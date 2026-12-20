@@ -186,7 +186,8 @@ enum GuestMemoryBacking {
     HostShadow {
         size: u64,
         host_visible: bool,
-        gpu_writable: bool,
+        storage_writable: bool,
+        pending_gpu_readback: bool,
         shadow: Option<Box<[u8]>>,
         mapped_offset: u64,
         mapped_size: u64,
@@ -478,7 +479,8 @@ impl GuestMemoryManager {
             GuestMemoryBacking::HostShadow {
                 size,
                 host_visible,
-                gpu_writable: false,
+                storage_writable: false,
+                pending_gpu_readback: false,
                 shadow: None,
                 mapped_offset: 0,
                 mapped_size: 0,
@@ -626,46 +628,79 @@ impl GuestMemoryManager {
         }
     }
 
-    /// Marks a `HostShadow` allocation as potentially written by the host GPU (e.g., bound to a
-    /// `TRANSFER_DST` / `STORAGE_BUFFER` buffer or a `VkImage`) so GPU->CPU sync points pull back
-    /// fresh host bytes without ever clobbering CPU-only upload buffers.
-    pub fn mark_gpu_writable(&mut self, handle: HeliosHandle) {
-        if let Some(GuestMemoryBacking::HostShadow { gpu_writable, .. }) =
-            self.allocations.get_mut(&handle.raw())
+    /// Marks a `HostShadow` allocation as bound to a storage resource (`STORAGE_BUFFER` /
+    /// `STORAGE_TEXEL_BUFFER` / `VkImage`) so compute dispatches can flag it for readback.
+    pub fn mark_storage_writable(&mut self, handle: HeliosHandle) {
+        if let Some(GuestMemoryBacking::HostShadow {
+            storage_writable, ..
+        }) = self.allocations.get_mut(&handle.raw())
         {
-            *gpu_writable = true;
+            *storage_writable = true;
         }
     }
 
-    /// Returns `(mapped_offset, mapped_size, gpu_writable)` for a currently-mapped `HostShadow`
-    /// allocation, or `None` for `COHERENT_SHM` or unmapped allocations.
-    pub fn shadow_mapped_range(&self, handle: HeliosHandle) -> Option<(u64, u64, bool)> {
-        match self.allocations.get(&handle.raw())? {
+    /// Flags a `HostShadow` allocation as having a pending GPU write from a submitted transfer
+    /// (`vkCmdCopyImageToBuffer`, `vkCmdCopyBuffer`, `vkCmdFillBuffer`).
+    pub fn mark_pending_gpu_readback(&mut self, handle: HeliosHandle) {
+        if let Some(GuestMemoryBacking::HostShadow {
+            host_visible: true,
+            pending_gpu_readback,
+            ..
+        }) = self.allocations.get_mut(&handle.raw())
+        {
+            *pending_gpu_readback = true;
+        }
+    }
+
+    /// Flags all storage-writable `HostShadow` allocations as having a pending GPU write
+    /// when a command buffer containing a compute dispatch is submitted.
+    pub fn mark_storage_shadows_pending_readback(&mut self) {
+        for backing in self.allocations.values_mut() {
+            if let GuestMemoryBacking::HostShadow {
+                host_visible: true,
+                storage_writable: true,
+                pending_gpu_readback,
+                ..
+            } = backing
+            {
+                *pending_gpu_readback = true;
+            }
+        }
+    }
+
+    /// If `handle` is a mapped `HostShadow` with a pending GPU write, clears the pending flag
+    /// and returns `(mapped_offset, mapped_size)` so `vkMapMemory` pulls fresh host data once.
+    pub fn take_shadow_readback_on_map(&mut self, handle: HeliosHandle) -> Option<(u64, u64)> {
+        match self.allocations.get_mut(&handle.raw())? {
             GuestMemoryBacking::CoherentShm { .. } => None,
             GuestMemoryBacking::HostShadow {
-                gpu_writable,
+                pending_gpu_readback,
                 mapped_offset,
                 mapped_size,
                 ..
-            } if *mapped_size > 0 => Some((*mapped_offset, *mapped_size, *gpu_writable)),
+            } if *pending_gpu_readback && *mapped_size > 0 => {
+                *pending_gpu_readback = false;
+                Some((*mapped_offset, *mapped_size))
+            }
             GuestMemoryBacking::HostShadow { .. } => None,
         }
     }
 
-    /// Lists all currently-mapped `HostShadow` ranges that may hold GPU-written data
-    /// (`COHERENT_SHM` and CPU-only upload buffers are excluded -> 0 overhead on fast path).
-    pub fn mapped_gpu_writable_shadows(&self) -> Vec<(HeliosHandle, u64, u64)> {
+    /// Takes all currently-mapped `HostShadow` ranges with pending GPU writes, clearing each
+    /// pending flag so upload-only uniform/vertex buffers are NEVER overwritten with stale host data.
+    pub fn take_pending_gpu_readback_shadows(&mut self) -> Vec<(HeliosHandle, u64, u64)> {
         let mut out = Vec::new();
-        for (&raw_handle, backing) in &self.allocations {
+        for (&raw_handle, backing) in &mut self.allocations {
             if let GuestMemoryBacking::HostShadow {
-                gpu_writable: true,
+                pending_gpu_readback,
                 shadow: Some(_),
                 mapped_offset,
                 mapped_size,
                 ..
             } = backing
             {
-                if *mapped_size > 0 {
+                if *pending_gpu_readback && *mapped_size > 0 {
+                    *pending_gpu_readback = false;
                     out.push((HeliosHandle(raw_handle), *mapped_offset, *mapped_size));
                 }
             }

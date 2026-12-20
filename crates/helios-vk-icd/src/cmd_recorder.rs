@@ -74,6 +74,12 @@ pub struct CmdRecorder {
     pub state: CmdBufLifecycle,
     pub writer: CmdStreamWriter,
     pub finalized_bytes: Vec<u8>,
+    /// Buffers explicitly targeted by GPU-write transfer ops (`COPY_IMAGE_TO_BUFFER`,
+    /// `COPY_BUFFER`, `FILL_BUFFER`) so `HostShadow` readback only pulls GPU-written
+    /// memory and never clobbers CPU-only uniform/vertex upload buffers.
+    pub gpu_write_buffers: Vec<HeliosHandle>,
+    /// Set when any compute dispatch is recorded into this command buffer.
+    pub has_compute_dispatch: bool,
 }
 
 impl CmdRecorder {
@@ -88,6 +94,8 @@ impl CmdRecorder {
             state: CmdBufLifecycle::Initial,
             writer: CmdStreamWriter::new(flags),
             finalized_bytes: Vec::new(),
+            gpu_write_buffers: Vec::new(),
+            has_compute_dispatch: false,
         }
     }
 
@@ -99,6 +107,8 @@ impl CmdRecorder {
         };
         self.writer.reset(flags);
         self.finalized_bytes.clear();
+        self.gpu_write_buffers.clear();
+        self.has_compute_dispatch = false;
         self.state = CmdBufLifecycle::Recording;
     }
 
@@ -121,6 +131,8 @@ impl CmdRecorder {
         };
         self.writer.reset(flags);
         self.finalized_bytes.clear();
+        self.gpu_write_buffers.clear();
+        self.has_compute_dispatch = false;
         self.state = CmdBufLifecycle::Initial;
     }
 
@@ -361,6 +373,7 @@ impl CmdRecorder {
     }
 
     pub fn cmd_dispatch(&mut self, x: u32, y: u32, z: u32) {
+        self.has_compute_dispatch = true;
         let args = CmdDispatchArgs {
             group_count_x: x,
             group_count_y: y,
@@ -371,6 +384,7 @@ impl CmdRecorder {
     }
 
     pub fn cmd_dispatch_indirect(&mut self, buffer: vk::Buffer, offset: vk::DeviceSize) {
+        self.has_compute_dispatch = true;
         let args = CmdDispatchIndirectArgs {
             buffer: HeliosHandle(buffer.as_raw()),
             offset,
@@ -388,9 +402,11 @@ impl CmdRecorder {
         dst_buffer: vk::Buffer,
         regions: &[CmdBufferCopyRegion],
     ) {
+        let dst_h = HeliosHandle(dst_buffer.as_raw());
+        self.gpu_write_buffers.push(dst_h);
         let hdr = CmdCopyBufferHeader {
             src_buffer: HeliosHandle(src_buffer.as_raw()),
-            dst_buffer: HeliosHandle(dst_buffer.as_raw()),
+            dst_buffer: dst_h,
         };
         self.writer
             .push_record_with(cmd_op::COPY_BUFFER2, 0, |rb| {
@@ -447,8 +463,10 @@ impl CmdRecorder {
         buffer: vk::Buffer,
         regions: &[CmdBufferImageCopyRegion],
     ) {
+        let dst_h = HeliosHandle(buffer.as_raw());
+        self.gpu_write_buffers.push(dst_h);
         let hdr = CmdCopyBufferImageHeader {
-            buffer: HeliosHandle(buffer.as_raw()),
+            buffer: dst_h,
             image: HeliosHandle(image.as_raw()),
             image_layout: image_layout.as_raw(),
             _pad: 0,
@@ -512,8 +530,10 @@ impl CmdRecorder {
         size: vk::DeviceSize,
         data: u32,
     ) {
+        let dst_h = HeliosHandle(dst_buffer.as_raw());
+        self.gpu_write_buffers.push(dst_h);
         let args = CmdFillBufferArgs {
-            dst_buffer: HeliosHandle(dst_buffer.as_raw()),
+            dst_buffer: dst_h,
             dst_offset,
             size,
             data,

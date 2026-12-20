@@ -2713,13 +2713,44 @@ pub(crate) fn read_memory_range_chunked(
     }
 }
 
-/// Pulls fresh host GPU-written bytes into any persistently mapped `HostShadow` buffers that are
-/// bound to GPU-writable resources (`TRANSFER_DST` / `STORAGE_BUFFER` / `VkImage`).
-/// Zero-cost no-op when all allocations live in `COHERENT_SHM`.
+/// Pulls fresh host GPU-written bytes into any persistently mapped `HostShadow` buffers that were
+/// explicitly targeted by a submitted GPU transfer or compute dispatch.
+/// Zero-cost no-op for `COHERENT_SHM` and CPU-only uniform/vertex upload buffers.
 pub(crate) fn sync_mapped_shadows_from_host(dev: &Arc<IcdDeviceInner>, q: u16) {
-    let ranges = dev.memory.lock().mapped_gpu_writable_shadows();
+    let ranges = dev.memory.lock().take_pending_gpu_readback_shadows();
     for (mem_h, off, sz) in ranges {
         read_memory_range_chunked(dev, q, mem_h, off, sz);
+    }
+}
+
+fn mark_submitted_gpu_writes(
+    dev: &Arc<IcdDeviceInner>,
+    gpu_write_buffers: &[HeliosHandle],
+    has_compute_dispatch: bool,
+) {
+    if gpu_write_buffers.is_empty() && !has_compute_dispatch {
+        return;
+    }
+    let mem_handles: Vec<HeliosHandle> = if gpu_write_buffers.is_empty() {
+        Vec::new()
+    } else {
+        let h = dev.handles.lock();
+        gpu_write_buffers
+            .iter()
+            .filter_map(|bh| {
+                h.buffers
+                    .get(&bh.raw())
+                    .map(|m| m.bound_memory)
+                    .filter(|m| !m.is_null())
+            })
+            .collect()
+    };
+    let mut mem = dev.memory.lock();
+    for mh in mem_handles {
+        mem.mark_pending_gpu_readback(mh);
+    }
+    if has_compute_dispatch {
+        mem.mark_storage_shadows_pending_readback();
     }
 }
 
@@ -2744,9 +2775,7 @@ unsafe extern "system" fn vk_map_memory(
             let mut mem = dev.memory.lock();
             let mapped = mem.map_memory(mem_h, offset, size);
             let pull_range = if let Ok((_, false)) = mapped {
-                mem.shadow_mapped_range(mem_h)
-                    .filter(|(_, _, gpu_w)| *gpu_w)
-                    .map(|(off, sz, _)| (off, sz))
+                mem.take_shadow_readback_on_map(mem_h)
             } else {
                 None
             };
@@ -3109,12 +3138,10 @@ unsafe extern "system" fn vk_bind_buffer_memory2(
         ) else {
             return vk::Result::ERROR_DEVICE_LOST;
         };
-        let gpu_write_mask = (vk::BufferUsageFlags::TRANSFER_DST
-            | vk::BufferUsageFlags::STORAGE_BUFFER
-            | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
-            | vk::BufferUsageFlags::TRANSFORM_FEEDBACK_BUFFER_EXT)
+        let storage_write_mask = (vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER)
             .as_raw();
-        let mut gpu_writable_mems = Vec::new();
+        let mut storage_writable_mems = Vec::new();
         {
             let mut h = dev.handles.lock();
             for info in infos {
@@ -3127,17 +3154,17 @@ unsafe extern "system" fn vk_bind_buffer_memory2(
                         origin_queue: q_used,
                         origin_seq: seq,
                     };
-                    if (meta.usage & gpu_write_mask) != 0 {
-                        gpu_writable_mems.push(mh);
+                    if (meta.usage & storage_write_mask) != 0 {
+                        storage_writable_mems.push(mh);
                     }
                 }
                 h.stamp_origin(bh, q_used, seq);
             }
         }
-        if !gpu_writable_mems.is_empty() {
+        if !storage_writable_mems.is_empty() {
             let mut mem = dev.memory.lock();
-            for mh in gpu_writable_mems {
-                mem.mark_gpu_writable(mh);
+            for mh in storage_writable_mems {
+                mem.mark_storage_writable(mh);
             }
         }
         vk::Result::SUCCESS
@@ -3419,7 +3446,7 @@ unsafe extern "system" fn vk_bind_image_memory2(
         {
             let mut mem = dev.memory.lock();
             for info in infos {
-                mem.mark_gpu_writable(HeliosHandle(info.memory.as_raw()));
+                mem.mark_storage_writable(HeliosHandle(info.memory.as_raw()));
             }
         }
         vk::Result::SUCCESS
@@ -4158,6 +4185,8 @@ unsafe extern "system" fn vk_queue_submit(
                 }
             }
             let mut cmd_streams = Vec::new();
+            let mut gpu_write_buffers = Vec::new();
+            let mut has_compute_dispatch = false;
             if si.command_buffer_count > 0 && !si.p_command_buffers.is_null() {
                 // SAFETY: Caller supplies `command_buffer_count` valid `IcdCommandBuffer` handles.
                 let cbs = unsafe {
@@ -4168,9 +4197,12 @@ unsafe extern "system" fn vk_queue_submit(
                     if !raw_cb.is_null() {
                         let rec = unsafe { &*raw_cb }.recorder.lock();
                         cmd_streams.push(rec.finalized_bytes.clone());
+                        gpu_write_buffers.extend_from_slice(&rec.gpu_write_buffers);
+                        has_compute_dispatch |= rec.has_compute_dispatch;
                     }
                 }
             }
+            mark_submitted_gpu_writes(&dev, &gpu_write_buffers, has_compute_dispatch);
             let batch_fence = if idx + 1 == submits.len() {
                 fence
             } else {
@@ -4249,6 +4281,8 @@ unsafe extern "system" fn vk_queue_submit2(
                 Vec::new()
             };
             let mut cmd_streams = Vec::new();
+            let mut gpu_write_buffers = Vec::new();
+            let mut has_compute_dispatch = false;
             if si.command_buffer_info_count > 0 && !si.p_command_buffer_infos.is_null() {
                 // SAFETY: Caller supplies `command_buffer_info_count` entries.
                 let infos = unsafe {
@@ -4262,9 +4296,12 @@ unsafe extern "system" fn vk_queue_submit2(
                     if !raw_cb.is_null() {
                         let rec = unsafe { &*raw_cb }.recorder.lock();
                         cmd_streams.push(rec.finalized_bytes.clone());
+                        gpu_write_buffers.extend_from_slice(&rec.gpu_write_buffers);
+                        has_compute_dispatch |= rec.has_compute_dispatch;
                     }
                 }
             }
+            mark_submitted_gpu_writes(&dev, &gpu_write_buffers, has_compute_dispatch);
             let batch_fence = if idx + 1 == submits.len() {
                 fence
             } else {
