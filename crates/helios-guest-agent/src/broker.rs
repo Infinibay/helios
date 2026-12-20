@@ -1,8 +1,67 @@
 //! Multi-process SHM queue and `COHERENT_SHM` super-slab lease manager & IPC servers
 //! (Linux Unix domain socket + `SCM_RIGHTS` FD passing; Windows Named Pipe broker).
 
+use helios_shm::layout::FLAG_SYNC_REPLY;
+use helios_shm::region::{ShmGuestSession, ShmRegion};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Reclaims any orphaned host contexts/devices owned by `queue_start..queue_start + queue_count`,
+/// waits for the host completion ack (up to a bounded timeout), and drains/resyncs `comp_rx`
+/// and `bulk_rx` before the broker returns the queue range to the free pool.
+pub fn reclaim_queues_on_disconnect(region: &ShmRegion, queue_start: u32, queue_count: u32) {
+    let Ok(mut sess) = ShmGuestSession::attach_existing(region.clone()) else {
+        return;
+    };
+    let mut rx_buf = Vec::with_capacity(256);
+    for q in queue_start..queue_start.saturating_add(queue_count) {
+        let Ok(mut ch) = sess.take_queue_channel(q, None) else {
+            continue;
+        };
+        // Drop any unread completions/bulk slices left behind by a crashed client first.
+        ch.comp_rx.resync_drop_pending();
+        if let Some(ref mut bulk_rx) = ch.bulk_rx {
+            bulk_rx.resync_drop_pending();
+        }
+
+        let seq = ch.cmd_tx.alloc_seq();
+        if ch
+            .cmd_tx
+            .push_blocking(
+                helios_proto::opcodes::OP_CTRL_DESTROY_CONTEXT,
+                FLAG_SYNC_REPLY,
+                seq,
+                u64::MAX,
+                &[],
+                Some(Duration::from_millis(250)),
+            )
+            .is_ok()
+        {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match ch.comp_rx.pop_blocking(&mut rx_buf, Some(remaining)) {
+                    Ok(Some(hdr)) => {
+                        if hdr.seq_id == seq {
+                            break;
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+
+        // Ensure `comp_rx` and `bulk_rx` are cleanly resynced before handing the queue to a new client.
+        ch.comp_rx.resync_drop_pending();
+        if let Some(ref mut bulk_rx) = ch.bulk_rx {
+            bulk_rx.resync_drop_pending();
+        }
+    }
+}
 
 /// Wire magic matching `helios-vk-icd/src/transport.rs` (`*b"HLBR"`).
 pub const BROKER_LEASE_MAGIC: [u8; 4] = *b"HLBR";
@@ -183,7 +242,10 @@ impl Drop for LeaseGuard {
 
 #[cfg(unix)]
 pub mod unix_server {
-    use super::{compute_super_slab_count, BrokerLeaseReply, LeaseGuard, LeaseManager};
+    use super::{
+        compute_super_slab_count, reclaim_queues_on_disconnect, BrokerLeaseReply, LeaseGuard,
+        LeaseManager,
+    };
     use helios_shm::layout::{
         FEAT_BULK_ARENA, FEAT_COHERENT_SHM, FEAT_MULTI_QUEUE, FEAT_TIMELINE_SLOTS,
         FEAT_VRAM_PRESSURE,
@@ -267,9 +329,21 @@ pub mod unix_server {
                 );
             }
 
-            let rc = libc::sendmsg(stream.as_raw_fd(), &msg, 0);
-            if rc < 0 {
-                return Err(std::io::Error::last_os_error());
+            #[cfg(target_os = "linux")]
+            let send_flags: libc::c_int = libc::MSG_NOSIGNAL;
+            #[cfg(not(target_os = "linux"))]
+            let send_flags: libc::c_int = 0;
+
+            loop {
+                let rc = libc::sendmsg(stream.as_raw_fd(), &msg, send_flags);
+                if rc >= 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
             }
         }
         Ok(())
@@ -338,30 +412,25 @@ pub mod unix_server {
                         if guard.is_some() {
                             // Hold lease until client closes socket or exits/crashes (EOF).
                             let mut buf = [0u8; 16];
-                            while let Ok(n) = stream.read(&mut buf) {
-                                if n == 0 {
-                                    break;
+                            loop {
+                                match stream.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(_) => continue,
+                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                        continue;
+                                    }
+                                    Err(_) => break,
                                 }
                             }
                             // Immediately tell `helios-host` to reclaim any orphaned `VkDevice`s
-                            // owned by this queue (even if the client crashed or was SIGKILL'd!)
-                            // BEFORE returning `queue_start` to the free pool.
-                            if let Ok(mut sess) = ShmGuestSession::attach_existing(_region.clone())
-                            {
-                                if let Ok(mut ch) = sess.take_queue_channel(reply.queue_start, None)
-                                {
-                                    const OP_CTRL_DESTROY_CONTEXT: u16 = 0x0003;
-                                    let seq = ch.cmd_tx.alloc_seq();
-                                    let _ = ch.cmd_tx.push_blocking(
-                                        OP_CTRL_DESTROY_CONTEXT,
-                                        0,
-                                        seq,
-                                        u64::MAX,
-                                        &[],
-                                        Some(Duration::from_millis(250)),
-                                    );
-                                }
-                            }
+                            // and CUDA resources owned by this queue (even if the client crashed
+                            // or was SIGKILL'd!), wait for ack, and drain/resync rings BEFORE
+                            // returning `queue_start` to the free pool.
+                            reclaim_queues_on_disconnect(
+                                &_region,
+                                reply.queue_start,
+                                reply.queue_count,
+                            );
                             log::info!(
                                 "helios-guest-agent reclaimed SHM queue {} (slab={}..+{}) on client disconnect",
                                 reply.queue_start,
@@ -423,7 +492,9 @@ pub mod unix_server {
 
 #[cfg(target_os = "windows")]
 pub mod windows_server {
-    use super::{compute_super_slab_count, LeaseGuard, LeaseManager};
+    use super::{
+        compute_super_slab_count, reclaim_queues_on_disconnect, LeaseGuard, LeaseManager,
+    };
     use helios_shm::layout::{
         FEAT_BULK_ARENA, FEAT_COHERENT_SHM, FEAT_MULTI_QUEUE, FEAT_TIMELINE_SLOTS,
         FEAT_VRAM_PRESSURE,
@@ -481,7 +552,7 @@ pub mod windows_server {
             .ok_or_else(|| "another Helios Windows broker already owns SHM".to_owned())?;
 
         // Probe ivshmem.sys geometry once so we know exact queue_count and super_slab count.
-        let (total_queues, total_slabs, shm_len) = match ShmRegion::open_ivshmem() {
+        let (shm_region, total_queues, total_slabs, shm_len) = match ShmRegion::open_ivshmem() {
             Ok(region) => {
                 let req_feats = FEAT_COHERENT_SHM
                     | FEAT_BULK_ARENA
@@ -500,11 +571,12 @@ pub mod windows_server {
                     .map_err(|e| format!("ivshmem attach failed: {e}"))?;
                 let q = session.geometry().queue_count;
                 let s = compute_super_slab_count(session.geometry().coherent_heap_size);
-                (q, s, region.len() as u64)
+                let len = region.len() as u64;
+                (Some(region), q, s, len)
             }
             Err(e) => {
                 log::warn!("ivshmem.sys not detected ({e}); directing clients to viosock");
-                (0, 0, 0)
+                (None, 0, 0, 0)
             }
         };
 
@@ -550,6 +622,7 @@ pub mod windows_server {
                 continue;
             }
             let mgr_clone = mgr.clone();
+            let region_clone = shm_region.clone();
             thread::spawn(move || {
                 let (guard, reply) = LeaseGuard::acquire(mgr_clone);
                 let bytes = reply.to_le_bytes();
@@ -579,6 +652,11 @@ pub mod windows_server {
                     }
                     let _ = DisconnectNamedPipe(pipe);
                     let _ = CloseHandle(pipe);
+                }
+                if guard.is_some() {
+                    if let Some(ref reg) = region_clone {
+                        reclaim_queues_on_disconnect(reg, reply.queue_start, reply.queue_count);
+                    }
                 }
                 drop(guard);
             });

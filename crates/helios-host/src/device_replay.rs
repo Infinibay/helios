@@ -14,11 +14,12 @@ use helios_proto::cmd_stream::{
     CmdDrawIndirectCountArgs, CmdEndQueryArgs, CmdFillBufferArgs, CmdImageBarrier2Pod,
     CmdImageBlitRegion, CmdImageCopyRegion, CmdImageResolveRegion, CmdImageSubresourceLayersPod,
     CmdImageSubresourceRangePod, CmdMemoryBarrier2Pod, CmdNextSubpassArgs, CmdPushConstantsHeader,
-    CmdPushDescriptorSetHeader, CmdRect2DPod, CmdRenderingAttachmentPod, CmdResetQueryPoolArgs,
-    CmdResolveImageHeader, CmdSetBlendConstantsArgs, CmdSetColorBlendEquationPod,
-    CmdSetCullFrontTopologyArgs, CmdSetDepthBiasArgs, CmdSetDepthBoundsArgs,
-    CmdSetDepthStencilEnableOpsArgs, CmdSetEds2StateArgs, CmdSetLineWidthArgs,
-    CmdSetStencilRefMaskArgs, CmdSetU32Arg, CmdStreamReader, CmdUpdateBufferHeader, CmdViewportPod,
+    CmdPushDescriptorSetHeader, CmdRect2DPod, CmdRenderingAttachmentPod, CmdResetEvent2Args,
+    CmdResetQueryPoolArgs, CmdResolveImageHeader, CmdSetBlendConstantsArgs,
+    CmdSetColorBlendEquationPod, CmdSetCullFrontTopologyArgs, CmdSetDepthBiasArgs,
+    CmdSetDepthBoundsArgs, CmdSetDepthStencilEnableOpsArgs, CmdSetEds2StateArgs,
+    CmdSetEvent2Header, CmdSetLineWidthArgs, CmdSetStencilRefMaskArgs, CmdSetU32Arg,
+    CmdStreamReader, CmdUpdateBufferHeader, CmdViewportPod, CmdWaitEvents2Header,
     CmdWriteTimestamp2Args,
 };
 use helios_proto::codec::BinReader;
@@ -51,6 +52,46 @@ fn to_vk_subresource_range(p: CmdImageSubresourceRangePod) -> vk::ImageSubresour
         base_array_layer: p.base_array_layer,
         layer_count: p.layer_count,
     }
+}
+
+/// Narrow Vulkan 1.3 `PipelineStageFlags2` down to Vulkan 1.0 `PipelineStageFlags` for `!supports_sync2` fallback.
+#[inline]
+fn stage2_to_stage1(raw: u64) -> vk::PipelineStageFlags {
+    let mut out = vk::PipelineStageFlags::from_raw((raw & 0x0001_FFFF) as u32);
+    if (raw & vk::PipelineStageFlags2::COPY.as_raw()) != 0
+        || (raw & vk::PipelineStageFlags2::RESOLVE.as_raw()) != 0
+        || (raw & vk::PipelineStageFlags2::BLIT.as_raw()) != 0
+        || (raw & vk::PipelineStageFlags2::CLEAR.as_raw()) != 0
+    {
+        out |= vk::PipelineStageFlags::TRANSFER;
+    }
+    if (raw & vk::PipelineStageFlags2::INDEX_INPUT.as_raw()) != 0
+        || (raw & vk::PipelineStageFlags2::VERTEX_ATTRIBUTE_INPUT.as_raw()) != 0
+    {
+        out |= vk::PipelineStageFlags::VERTEX_INPUT;
+    }
+    if (raw & vk::PipelineStageFlags2::PRE_RASTERIZATION_SHADERS.as_raw()) != 0 {
+        out |= vk::PipelineStageFlags::VERTEX_SHADER;
+    }
+    if out.is_empty() {
+        out = vk::PipelineStageFlags::ALL_COMMANDS;
+    }
+    out
+}
+
+/// Narrow Vulkan 1.3 `AccessFlags2` down to Vulkan 1.0 `AccessFlags` for `!supports_sync2` fallback.
+#[inline]
+fn access2_to_access1(raw: u64) -> vk::AccessFlags {
+    let mut out = vk::AccessFlags::from_raw((raw & 0x0001_FFFF) as u32);
+    if (raw & vk::AccessFlags2::SHADER_SAMPLED_READ.as_raw()) != 0
+        || (raw & vk::AccessFlags2::SHADER_STORAGE_READ.as_raw()) != 0
+    {
+        out |= vk::AccessFlags::SHADER_READ;
+    }
+    if (raw & vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw()) != 0 {
+        out |= vk::AccessFlags::SHADER_WRITE;
+    }
+    out
 }
 
 impl VmVkDevice {
@@ -242,12 +283,16 @@ impl VmVkDevice {
                         rec.read_pod_slice(256).map_err(|e| e.to_string())?;
                     if let Ok(&layout) = self.pipeline_layouts.get(h.layout) {
                         self.scratch.vk_desc_sets.clear();
+                        let mut all_valid = true;
                         for &sh in set_handles {
                             if let Ok(entry) = self.descriptor_sets.get(sh) {
                                 self.scratch.vk_desc_sets.push(entry.vk_set);
+                            } else {
+                                all_valid = false;
+                                break;
                             }
                         }
-                        if !self.scratch.vk_desc_sets.is_empty() {
+                        if all_valid && !self.scratch.vk_desc_sets.is_empty() {
                             // SAFETY: `layout` and `vk_desc_sets` belong to `self.device`.
                             unsafe {
                                 self.device.cmd_bind_descriptor_sets(
@@ -354,18 +399,23 @@ impl VmVkDevice {
                                     if !view_vecs[i].is_empty() {
                                         wds = wds.texel_buffer_view(&view_vecs[i]);
                                     }
+                                    if wds.descriptor_count == 0 {
+                                        continue;
+                                    }
                                     vk_writes.push(wds);
                                 }
-                                if let Some(ref ext) = self.push_descriptor_ext {
-                                    // SAFETY: `ext` is enabled on `self.device` and all descriptor info arrays are live.
-                                    unsafe {
-                                        ext.cmd_push_descriptor_set(
-                                            cmd_buf,
-                                            vk::PipelineBindPoint::from_raw(h.bind_point as i32),
-                                            layout,
-                                            h.set,
-                                            &vk_writes,
-                                        );
+                                if !vk_writes.is_empty() {
+                                    if let Some(ref ext) = self.push_descriptor_ext {
+                                        // SAFETY: `ext` is enabled on `self.device` and all descriptor info arrays are live.
+                                        unsafe {
+                                            ext.cmd_push_descriptor_set(
+                                                cmd_buf,
+                                                vk::PipelineBindPoint::from_raw(h.bind_point as i32),
+                                                layout,
+                                                h.set,
+                                                &vk_writes,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -380,13 +430,24 @@ impl VmVkDevice {
                     let offsets: &[u64] = rec.read_pod_slice(32).map_err(|e| e.to_string())?;
                     self.scratch.vk_buffers.clear();
                     self.scratch.vk_offsets.clear();
-                    for (&bh, &off) in handles.iter().zip(offsets.iter()) {
-                        if let Some(vb) = self.buffers.get(bh).ok().and_then(|b| b.vk_buffer) {
-                            self.scratch.vk_buffers.push(vb);
-                            self.scratch.vk_offsets.push(off);
+                    let mut all_valid = handles.len() == offsets.len();
+                    if all_valid {
+                        for (&bh, &off) in handles.iter().zip(offsets.iter()) {
+                            if bh.is_null() && self.caps.null_descriptor {
+                                self.scratch.vk_buffers.push(vk::Buffer::null());
+                                self.scratch.vk_offsets.push(off);
+                            } else if let Some(vb) =
+                                self.buffers.get(bh).ok().and_then(|b| b.vk_buffer)
+                            {
+                                self.scratch.vk_buffers.push(vb);
+                                self.scratch.vk_offsets.push(off);
+                            } else {
+                                all_valid = false;
+                                break;
+                            }
                         }
                     }
-                    if !self.scratch.vk_buffers.is_empty() {
+                    if all_valid && !self.scratch.vk_buffers.is_empty() {
                         // SAFETY: All bound buffers belong to `self.device`.
                         unsafe {
                             self.device.cmd_bind_vertex_buffers(
@@ -408,26 +469,50 @@ impl VmVkDevice {
                     let strides: &[u64] = rec.read_pod_slice(32).map_err(|e| e.to_string())?;
                     self.scratch.vk_buffers.clear();
                     self.scratch.vk_offsets.clear();
-                    for (&bh, &off) in handles.iter().zip(offsets.iter()) {
-                        if let Some(vb) = self.buffers.get(bh).ok().and_then(|b| b.vk_buffer) {
-                            self.scratch.vk_buffers.push(vb);
-                            self.scratch.vk_offsets.push(off);
+                    let mut all_valid = handles.len() == offsets.len();
+                    if all_valid {
+                        for (&bh, &off) in handles.iter().zip(offsets.iter()) {
+                            if bh.is_null() && self.caps.null_descriptor {
+                                self.scratch.vk_buffers.push(vk::Buffer::null());
+                                self.scratch.vk_offsets.push(off);
+                            } else if let Some(vb) =
+                                self.buffers.get(bh).ok().and_then(|b| b.vk_buffer)
+                            {
+                                self.scratch.vk_buffers.push(vb);
+                                self.scratch.vk_offsets.push(off);
+                            } else {
+                                all_valid = false;
+                                break;
+                            }
                         }
                     }
-                    if !self.scratch.vk_buffers.is_empty() {
-                        let sz_opt = (sizes.len() == self.scratch.vk_buffers.len()).then_some(sizes);
+                    if all_valid && !self.scratch.vk_buffers.is_empty() {
+                        let sz_opt =
+                            (sizes.len() == self.scratch.vk_buffers.len()).then_some(sizes);
                         let st_opt =
                             (strides.len() == self.scratch.vk_buffers.len()).then_some(strides);
-                        // SAFETY: Vulkan 1.3 core `cmd_bind_vertex_buffers2` with live slices.
-                        unsafe {
-                            self.device.cmd_bind_vertex_buffers2(
-                                cmd_buf,
-                                *first_binding,
-                                &self.scratch.vk_buffers,
-                                &self.scratch.vk_offsets,
-                                sz_opt,
-                                st_opt,
-                            );
+                        if self.supports_1_3 {
+                            // SAFETY: Vulkan 1.3 core `cmd_bind_vertex_buffers2` with live slices.
+                            unsafe {
+                                self.device.cmd_bind_vertex_buffers2(
+                                    cmd_buf,
+                                    *first_binding,
+                                    &self.scratch.vk_buffers,
+                                    &self.scratch.vk_offsets,
+                                    sz_opt,
+                                    st_opt,
+                                );
+                            }
+                        } else {
+                            // SAFETY: Fallback to core 1.0 `cmd_bind_vertex_buffers` on Vk < 1.3.
+                            unsafe {
+                                self.device.cmd_bind_vertex_buffers(
+                                    cmd_buf,
+                                    *first_binding,
+                                    &self.scratch.vk_buffers,
+                                    &self.scratch.vk_offsets,
+                                );
+                            }
                         }
                     }
                 }
@@ -442,6 +527,33 @@ impl VmVkDevice {
                                 a.offset,
                                 vk::IndexType::from_raw(a.index_type as i32),
                             );
+                        }
+                    }
+                }
+                cmd_op::BIND_INDEX_BUFFER2 => {
+                    let a: &CmdBindIndexBufferArgs = rec.read_pod().map_err(|e| e.to_string())?;
+                    if let Some(vb) = self.buffers.get(a.buffer).ok().and_then(|b| b.vk_buffer) {
+                        if let Some(ref ext) = self.maintenance5_ext {
+                            // SAFETY: `vb` belongs to `self.device` and `VK_KHR_maintenance5` is enabled.
+                            unsafe {
+                                ext.cmd_bind_index_buffer2(
+                                    cmd_buf,
+                                    vb,
+                                    a.offset,
+                                    a.size,
+                                    vk::IndexType::from_raw(a.index_type as i32),
+                                );
+                            }
+                        } else {
+                            // SAFETY: `vb` belongs to `self.device`.
+                            unsafe {
+                                self.device.cmd_bind_index_buffer(
+                                    cmd_buf,
+                                    vb,
+                                    a.offset,
+                                    vk::IndexType::from_raw(a.index_type as i32),
+                                );
+                            }
                         }
                     }
                 }
@@ -524,6 +636,404 @@ impl VmVkDevice {
                         // SAFETY: All handles belong to `self.device`.
                         unsafe {
                             self.device.cmd_pipeline_barrier2(cmd_buf, &dep);
+                        }
+                    } else {
+                        let mut src_stage = vk::PipelineStageFlags::empty();
+                        let mut dst_stage = vk::PipelineStageFlags::empty();
+                        let mut mb1 = Vec::with_capacity(mems.len());
+                        for m in mems {
+                            src_stage |= stage2_to_stage1(m.src_stage_mask);
+                            dst_stage |= stage2_to_stage1(m.dst_stage_mask);
+                            mb1.push(
+                                vk::MemoryBarrier::default()
+                                    .src_access_mask(access2_to_access1(m.src_access_mask))
+                                    .dst_access_mask(access2_to_access1(m.dst_access_mask)),
+                            );
+                        }
+                        let mut bb1 = Vec::with_capacity(self.scratch.buf_barriers.len());
+                        for b in &self.scratch.buf_barriers {
+                            src_stage |= stage2_to_stage1(b.src_stage_mask.as_raw());
+                            dst_stage |= stage2_to_stage1(b.dst_stage_mask.as_raw());
+                            bb1.push(
+                                vk::BufferMemoryBarrier::default()
+                                    .src_access_mask(access2_to_access1(b.src_access_mask.as_raw()))
+                                    .dst_access_mask(access2_to_access1(b.dst_access_mask.as_raw()))
+                                    .src_queue_family_index(b.src_queue_family_index)
+                                    .dst_queue_family_index(b.dst_queue_family_index)
+                                    .buffer(b.buffer)
+                                    .offset(b.offset)
+                                    .size(b.size),
+                            );
+                        }
+                        let mut ib1 = Vec::with_capacity(self.scratch.img_barriers.len());
+                        for im in &self.scratch.img_barriers {
+                            src_stage |= stage2_to_stage1(im.src_stage_mask.as_raw());
+                            dst_stage |= stage2_to_stage1(im.dst_stage_mask.as_raw());
+                            ib1.push(
+                                vk::ImageMemoryBarrier::default()
+                                    .src_access_mask(access2_to_access1(im.src_access_mask.as_raw()))
+                                    .dst_access_mask(access2_to_access1(im.dst_access_mask.as_raw()))
+                                    .old_layout(im.old_layout)
+                                    .new_layout(im.new_layout)
+                                    .src_queue_family_index(im.src_queue_family_index)
+                                    .dst_queue_family_index(im.dst_queue_family_index)
+                                    .image(im.image)
+                                    .subresource_range(im.subresource_range),
+                            );
+                        }
+                        if src_stage.is_empty() {
+                            src_stage = vk::PipelineStageFlags::ALL_COMMANDS;
+                        }
+                        if dst_stage.is_empty() {
+                            dst_stage = vk::PipelineStageFlags::ALL_COMMANDS;
+                        }
+                        // SAFETY: All handles belong to `self.device`.
+                        unsafe {
+                            self.device.cmd_pipeline_barrier(
+                                cmd_buf,
+                                src_stage,
+                                dst_stage,
+                                vk::DependencyFlags::empty(),
+                                &mb1,
+                                &bb1,
+                                &ib1,
+                            );
+                        }
+                    }
+                }
+                cmd_op::SET_EVENT2 => {
+                    let h: &CmdSetEvent2Header = rec.read_pod().map_err(|e| e.to_string())?;
+                    let mems: &[CmdMemoryBarrier2Pod] =
+                        rec.read_pod_slice(64).map_err(|e| e.to_string())?;
+                    let bufs: &[CmdBufferBarrier2Pod] =
+                        rec.read_pod_slice(256).map_err(|e| e.to_string())?;
+                    let imgs: &[CmdImageBarrier2Pod] =
+                        rec.read_pod_slice(256).map_err(|e| e.to_string())?;
+                    if let Ok(&ev) = self.events.get(h.event) {
+                        self.scratch.mem_barriers.clear();
+                        for m in mems {
+                            self.scratch.mem_barriers.push(
+                                vk::MemoryBarrier2::default()
+                                    .src_stage_mask(vk::PipelineStageFlags2::from_raw(
+                                        m.src_stage_mask,
+                                    ))
+                                    .src_access_mask(vk::AccessFlags2::from_raw(m.src_access_mask))
+                                    .dst_stage_mask(vk::PipelineStageFlags2::from_raw(
+                                        m.dst_stage_mask,
+                                    ))
+                                    .dst_access_mask(vk::AccessFlags2::from_raw(m.dst_access_mask)),
+                            );
+                        }
+                        self.scratch.buf_barriers.clear();
+                        for b in bufs {
+                            if let Some(vb) =
+                                self.buffers.get(b.buffer).ok().and_then(|x| x.vk_buffer)
+                            {
+                                self.scratch.buf_barriers.push(
+                                    vk::BufferMemoryBarrier2::default()
+                                        .src_stage_mask(vk::PipelineStageFlags2::from_raw(
+                                            b.src_stage_mask,
+                                        ))
+                                        .src_access_mask(vk::AccessFlags2::from_raw(
+                                            b.src_access_mask,
+                                        ))
+                                        .dst_stage_mask(vk::PipelineStageFlags2::from_raw(
+                                            b.dst_stage_mask,
+                                        ))
+                                        .dst_access_mask(vk::AccessFlags2::from_raw(
+                                            b.dst_access_mask,
+                                        ))
+                                        .src_queue_family_index(b.src_queue_family)
+                                        .dst_queue_family_index(b.dst_queue_family)
+                                        .buffer(vb)
+                                        .offset(b.offset)
+                                        .size(b.size),
+                                );
+                            }
+                        }
+                        self.scratch.img_barriers.clear();
+                        for im in imgs {
+                            if let Ok(ie) = self.images.get(im.image) {
+                                self.scratch.img_barriers.push(
+                                    vk::ImageMemoryBarrier2::default()
+                                        .src_stage_mask(vk::PipelineStageFlags2::from_raw(
+                                            im.src_stage_mask,
+                                        ))
+                                        .src_access_mask(vk::AccessFlags2::from_raw(
+                                            im.src_access_mask,
+                                        ))
+                                        .dst_stage_mask(vk::PipelineStageFlags2::from_raw(
+                                            im.dst_stage_mask,
+                                        ))
+                                        .dst_access_mask(vk::AccessFlags2::from_raw(
+                                            im.dst_access_mask,
+                                        ))
+                                        .old_layout(vk::ImageLayout::from_raw(im.old_layout))
+                                        .new_layout(vk::ImageLayout::from_raw(im.new_layout))
+                                        .src_queue_family_index(im.src_queue_family)
+                                        .dst_queue_family_index(im.dst_queue_family)
+                                        .image(ie.vk_image)
+                                        .subresource_range(vk::ImageSubresourceRange {
+                                            aspect_mask: vk::ImageAspectFlags::from_raw(
+                                                im.aspect_mask,
+                                            ),
+                                            base_mip_level: im.base_mip_level,
+                                            level_count: im.level_count,
+                                            base_array_layer: im.base_array_layer,
+                                            layer_count: im.layer_count,
+                                        }),
+                                );
+                            }
+                        }
+                        if self.supports_sync2 {
+                            let dep = vk::DependencyInfo::default()
+                                .memory_barriers(&self.scratch.mem_barriers)
+                                .buffer_memory_barriers(&self.scratch.buf_barriers)
+                                .image_memory_barriers(&self.scratch.img_barriers);
+                            // SAFETY: `ev` and all barrier handles belong to `self.device`.
+                            unsafe {
+                                self.device.cmd_set_event2(cmd_buf, ev, &dep);
+                            }
+                        } else {
+                            let mut stage = vk::PipelineStageFlags::empty();
+                            for m in mems {
+                                stage |= stage2_to_stage1(m.src_stage_mask);
+                            }
+                            for b in &self.scratch.buf_barriers {
+                                stage |= stage2_to_stage1(b.src_stage_mask.as_raw());
+                            }
+                            for im in &self.scratch.img_barriers {
+                                stage |= stage2_to_stage1(im.src_stage_mask.as_raw());
+                            }
+                            if stage.is_empty() {
+                                stage = vk::PipelineStageFlags::ALL_COMMANDS;
+                            }
+                            // SAFETY: `ev` belongs to `self.device`.
+                            unsafe {
+                                self.device.cmd_set_event(cmd_buf, ev, stage);
+                            }
+                        }
+                    }
+                }
+                cmd_op::RESET_EVENT2 => {
+                    let a: &CmdResetEvent2Args = rec.read_pod().map_err(|e| e.to_string())?;
+                    if let Ok(&ev) = self.events.get(a.event) {
+                        if self.supports_sync2 {
+                            // SAFETY: `ev` belongs to `self.device`.
+                            unsafe {
+                                self.device.cmd_reset_event2(
+                                    cmd_buf,
+                                    ev,
+                                    vk::PipelineStageFlags2::from_raw(a.stage_mask),
+                                );
+                            }
+                        } else {
+                            // SAFETY: `ev` belongs to `self.device`.
+                            unsafe {
+                                self.device.cmd_reset_event(
+                                    cmd_buf,
+                                    ev,
+                                    stage2_to_stage1(a.stage_mask),
+                                );
+                            }
+                        }
+                    }
+                }
+                cmd_op::WAIT_EVENTS2 => {
+                    let h: &CmdWaitEvents2Header = rec.read_pod().map_err(|e| e.to_string())?;
+                    let ev_handles: &[HeliosHandle] =
+                        rec.read_pod_slice(64).map_err(|e| e.to_string())?;
+                    let dep_count = (h.dep_count as usize).min(64);
+                    let mut dep_mems: Vec<Vec<vk::MemoryBarrier2<'static>>> =
+                        Vec::with_capacity(dep_count);
+                    let mut dep_bufs: Vec<Vec<vk::BufferMemoryBarrier2<'static>>> =
+                        Vec::with_capacity(dep_count);
+                    let mut dep_imgs: Vec<Vec<vk::ImageMemoryBarrier2<'static>>> =
+                        Vec::with_capacity(dep_count);
+                    for _ in 0..dep_count {
+                        let mems: &[CmdMemoryBarrier2Pod] =
+                            rec.read_pod_slice(64).map_err(|e| e.to_string())?;
+                        let bufs: &[CmdBufferBarrier2Pod] =
+                            rec.read_pod_slice(256).map_err(|e| e.to_string())?;
+                        let imgs: &[CmdImageBarrier2Pod] =
+                            rec.read_pod_slice(256).map_err(|e| e.to_string())?;
+                        dep_mems.push(
+                            mems.iter()
+                                .map(|m| {
+                                    vk::MemoryBarrier2::default()
+                                        .src_stage_mask(vk::PipelineStageFlags2::from_raw(
+                                            m.src_stage_mask,
+                                        ))
+                                        .src_access_mask(vk::AccessFlags2::from_raw(
+                                            m.src_access_mask,
+                                        ))
+                                        .dst_stage_mask(vk::PipelineStageFlags2::from_raw(
+                                            m.dst_stage_mask,
+                                        ))
+                                        .dst_access_mask(vk::AccessFlags2::from_raw(
+                                            m.dst_access_mask,
+                                        ))
+                                })
+                                .collect(),
+                        );
+                        let mut vb_list = Vec::with_capacity(bufs.len());
+                        for b in bufs {
+                            if let Some(vb) =
+                                self.buffers.get(b.buffer).ok().and_then(|x| x.vk_buffer)
+                            {
+                                vb_list.push(
+                                    vk::BufferMemoryBarrier2::default()
+                                        .src_stage_mask(vk::PipelineStageFlags2::from_raw(
+                                            b.src_stage_mask,
+                                        ))
+                                        .src_access_mask(vk::AccessFlags2::from_raw(
+                                            b.src_access_mask,
+                                        ))
+                                        .dst_stage_mask(vk::PipelineStageFlags2::from_raw(
+                                            b.dst_stage_mask,
+                                        ))
+                                        .dst_access_mask(vk::AccessFlags2::from_raw(
+                                            b.dst_access_mask,
+                                        ))
+                                        .src_queue_family_index(b.src_queue_family)
+                                        .dst_queue_family_index(b.dst_queue_family)
+                                        .buffer(vb)
+                                        .offset(b.offset)
+                                        .size(b.size),
+                                );
+                            }
+                        }
+                        dep_bufs.push(vb_list);
+                        let mut vi_list = Vec::with_capacity(imgs.len());
+                        for im in imgs {
+                            if let Ok(ie) = self.images.get(im.image) {
+                                vi_list.push(
+                                    vk::ImageMemoryBarrier2::default()
+                                        .src_stage_mask(vk::PipelineStageFlags2::from_raw(
+                                            im.src_stage_mask,
+                                        ))
+                                        .src_access_mask(vk::AccessFlags2::from_raw(
+                                            im.src_access_mask,
+                                        ))
+                                        .dst_stage_mask(vk::PipelineStageFlags2::from_raw(
+                                            im.dst_stage_mask,
+                                        ))
+                                        .dst_access_mask(vk::AccessFlags2::from_raw(
+                                            im.dst_access_mask,
+                                        ))
+                                        .old_layout(vk::ImageLayout::from_raw(im.old_layout))
+                                        .new_layout(vk::ImageLayout::from_raw(im.new_layout))
+                                        .src_queue_family_index(im.src_queue_family)
+                                        .dst_queue_family_index(im.dst_queue_family)
+                                        .image(ie.vk_image)
+                                        .subresource_range(vk::ImageSubresourceRange {
+                                            aspect_mask: vk::ImageAspectFlags::from_raw(
+                                                im.aspect_mask,
+                                            ),
+                                            base_mip_level: im.base_mip_level,
+                                            level_count: im.level_count,
+                                            base_array_layer: im.base_array_layer,
+                                            layer_count: im.layer_count,
+                                        }),
+                                );
+                            }
+                        }
+                        dep_imgs.push(vi_list);
+                    }
+                    let mut vk_events = Vec::with_capacity(ev_handles.len());
+                    let mut all_valid = !ev_handles.is_empty();
+                    for &eh in ev_handles {
+                        if let Ok(&ev) = self.events.get(eh) {
+                            vk_events.push(ev);
+                        } else {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                    if all_valid {
+                        if self.supports_sync2 && dep_count == vk_events.len() {
+                            let deps: Vec<vk::DependencyInfo<'_>> = (0..dep_count)
+                                .map(|i| {
+                                    vk::DependencyInfo::default()
+                                        .memory_barriers(&dep_mems[i])
+                                        .buffer_memory_barriers(&dep_bufs[i])
+                                        .image_memory_barriers(&dep_imgs[i])
+                                })
+                                .collect();
+                            // SAFETY: All event and barrier handles belong to `self.device`.
+                            unsafe {
+                                self.device.cmd_wait_events2(cmd_buf, &vk_events, &deps);
+                            }
+                        } else {
+                            let mut src_stage = vk::PipelineStageFlags::empty();
+                            let mut dst_stage = vk::PipelineStageFlags::empty();
+                            let mut mb1 = Vec::new();
+                            let mut bb1 = Vec::new();
+                            let mut ib1 = Vec::new();
+                            for i in 0..dep_count {
+                                for m in &dep_mems[i] {
+                                    src_stage |= stage2_to_stage1(m.src_stage_mask.as_raw());
+                                    dst_stage |= stage2_to_stage1(m.dst_stage_mask.as_raw());
+                                    mb1.push(
+                                        vk::MemoryBarrier::default()
+                                            .src_access_mask(access2_to_access1(
+                                                m.src_access_mask.as_raw(),
+                                            ))
+                                            .dst_access_mask(access2_to_access1(
+                                                m.dst_access_mask.as_raw(),
+                                            )),
+                                    );
+                                }
+                                for b in &dep_bufs[i] {
+                                    src_stage |= stage2_to_stage1(b.src_stage_mask.as_raw());
+                                    dst_stage |= stage2_to_stage1(b.dst_stage_mask.as_raw());
+                                    bb1.push(
+                                        vk::BufferMemoryBarrier::default()
+                                            .src_access_mask(access2_to_access1(
+                                                b.src_access_mask.as_raw(),
+                                            ))
+                                            .dst_access_mask(access2_to_access1(
+                                                b.dst_access_mask.as_raw(),
+                                            ))
+                                            .src_queue_family_index(b.src_queue_family_index)
+                                            .dst_queue_family_index(b.dst_queue_family_index)
+                                            .buffer(b.buffer)
+                                            .offset(b.offset)
+                                            .size(b.size),
+                                    );
+                                }
+                                for im in &dep_imgs[i] {
+                                    src_stage |= stage2_to_stage1(im.src_stage_mask.as_raw());
+                                    dst_stage |= stage2_to_stage1(im.dst_stage_mask.as_raw());
+                                    ib1.push(
+                                        vk::ImageMemoryBarrier::default()
+                                            .src_access_mask(access2_to_access1(
+                                                im.src_access_mask.as_raw(),
+                                            ))
+                                            .dst_access_mask(access2_to_access1(
+                                                im.dst_access_mask.as_raw(),
+                                            ))
+                                            .old_layout(im.old_layout)
+                                            .new_layout(im.new_layout)
+                                            .src_queue_family_index(im.src_queue_family_index)
+                                            .dst_queue_family_index(im.dst_queue_family_index)
+                                            .image(im.image)
+                                            .subresource_range(im.subresource_range),
+                                    );
+                                }
+                            }
+                            if src_stage.is_empty() {
+                                src_stage = vk::PipelineStageFlags::ALL_COMMANDS;
+                            }
+                            if dst_stage.is_empty() {
+                                dst_stage = vk::PipelineStageFlags::ALL_COMMANDS;
+                            }
+                            // SAFETY: All event and barrier handles belong to `self.device`.
+                            unsafe {
+                                self.device.cmd_wait_events(
+                                    cmd_buf, &vk_events, src_stage, dst_stage, &mb1, &bb1, &ib1,
+                                );
+                            }
                         }
                     }
                 }
@@ -978,8 +1488,11 @@ impl VmVkDevice {
                         .ok()
                         .and_then(|b| b.vk_buffer)
                     {
-                        if !data.is_empty() && data.len().is_multiple_of(4) {
-                            // SAFETY: `dst` belongs to `self.device` and `data` is <= 64 KiB and 4-byte aligned length.
+                        if !data.is_empty()
+                            && data.len().is_multiple_of(4)
+                            && h.dst_offset.is_multiple_of(4)
+                        {
+                            // SAFETY: `dst` belongs to `self.device` and `dst_offset` & `data.len()` are 4-byte aligned.
                             unsafe {
                                 self.device
                                     .cmd_update_buffer(cmd_buf, dst, h.dst_offset, data);
@@ -1064,20 +1577,22 @@ impl VmVkDevice {
                     }
                     if !self.scratch.viewports.is_empty() {
                         // `rec_hdr.flags == 0xFFFF` signals `vkCmdSetViewportWithCount`; otherwise `first_viewport`.
-                        if rec_hdr.flags == 0xFFFF {
+                        if rec_hdr.flags == 0xFFFF && self.supports_1_3 {
                             // SAFETY: `cmd_buf` is recording and Vulkan 1.3 core supports `cmd_set_viewport_with_count`.
                             unsafe {
                                 self.device
                                     .cmd_set_viewport_with_count(cmd_buf, &self.scratch.viewports);
                             }
                         } else {
+                            let first = if rec_hdr.flags == 0xFFFF {
+                                0
+                            } else {
+                                u32::from(rec_hdr.flags)
+                            };
                             // SAFETY: `cmd_buf` is recording.
                             unsafe {
-                                self.device.cmd_set_viewport(
-                                    cmd_buf,
-                                    u32::from(rec_hdr.flags),
-                                    &self.scratch.viewports,
-                                );
+                                self.device
+                                    .cmd_set_viewport(cmd_buf, first, &self.scratch.viewports);
                             }
                         }
                     }
@@ -1096,20 +1611,22 @@ impl VmVkDevice {
                         });
                     }
                     if !self.scratch.scissors.is_empty() {
-                        if rec_hdr.flags == 0xFFFF {
+                        if rec_hdr.flags == 0xFFFF && self.supports_1_3 {
                             // SAFETY: `cmd_buf` is recording and Vulkan 1.3 core supports `cmd_set_scissor_with_count`.
                             unsafe {
                                 self.device
                                     .cmd_set_scissor_with_count(cmd_buf, &self.scratch.scissors);
                             }
                         } else {
+                            let first = if rec_hdr.flags == 0xFFFF {
+                                0
+                            } else {
+                                u32::from(rec_hdr.flags)
+                            };
                             // SAFETY: `cmd_buf` is recording.
                             unsafe {
-                                self.device.cmd_set_scissor(
-                                    cmd_buf,
-                                    u32::from(rec_hdr.flags),
-                                    &self.scratch.scissors,
-                                );
+                                self.device
+                                    .cmd_set_scissor(cmd_buf, first, &self.scratch.scissors);
                             }
                         }
                     }
@@ -1168,52 +1685,59 @@ impl VmVkDevice {
                 cmd_op::SET_CULL_FRONT_TOPOLOGY => {
                     let a: &CmdSetCullFrontTopologyArgs =
                         rec.read_pod().map_err(|e| e.to_string())?;
-                    // SAFETY: Vulkan 1.3 core dynamic state commands on recording `cmd_buf`.
-                    unsafe {
-                        match a.field {
-                            0 => self
-                                .device
-                                .cmd_set_cull_mode(cmd_buf, vk::CullModeFlags::from_raw(a.value)),
-                            1 => self
-                                .device
-                                .cmd_set_front_face(cmd_buf, vk::FrontFace::from_raw(a.value as i32)),
-                            _ => self.device.cmd_set_primitive_topology(
-                                cmd_buf,
-                                vk::PrimitiveTopology::from_raw(a.value as i32),
-                            ),
+                    if self.supports_1_3 {
+                        // SAFETY: Vulkan 1.3 core dynamic state commands on recording `cmd_buf`.
+                        unsafe {
+                            match a.field {
+                                0 => self.device.cmd_set_cull_mode(
+                                    cmd_buf,
+                                    vk::CullModeFlags::from_raw(a.value),
+                                ),
+                                1 => self.device.cmd_set_front_face(
+                                    cmd_buf,
+                                    vk::FrontFace::from_raw(a.value as i32),
+                                ),
+                                _ => self.device.cmd_set_primitive_topology(
+                                    cmd_buf,
+                                    vk::PrimitiveTopology::from_raw(a.value as i32),
+                                ),
+                            }
                         }
                     }
                 }
                 cmd_op::SET_DEPTH_STENCIL_ENABLE_OPS => {
                     let a: &CmdSetDepthStencilEnableOpsArgs =
                         rec.read_pod().map_err(|e| e.to_string())?;
-                    // SAFETY: Vulkan 1.3 core dynamic state commands on recording `cmd_buf`.
-                    unsafe {
-                        match a.field {
-                            0 => self
-                                .device
-                                .cmd_set_depth_test_enable(cmd_buf, a.value_or_face != 0),
-                            1 => self
-                                .device
-                                .cmd_set_depth_write_enable(cmd_buf, a.value_or_face != 0),
-                            2 => self.device.cmd_set_depth_compare_op(
-                                cmd_buf,
-                                vk::CompareOp::from_raw(a.value_or_face as i32),
-                            ),
-                            3 => self
-                                .device
-                                .cmd_set_depth_bounds_test_enable(cmd_buf, a.value_or_face != 0),
-                            4 => self
-                                .device
-                                .cmd_set_stencil_test_enable(cmd_buf, a.value_or_face != 0),
-                            _ => self.device.cmd_set_stencil_op(
-                                cmd_buf,
-                                vk::StencilFaceFlags::from_raw(a.value_or_face),
-                                vk::StencilOp::from_raw(a.fail_op),
-                                vk::StencilOp::from_raw(a.pass_op),
-                                vk::StencilOp::from_raw(a.depth_fail_op),
-                                vk::CompareOp::from_raw(a.compare_op),
-                            ),
+                    if self.supports_1_3 {
+                        // SAFETY: Vulkan 1.3 core dynamic state commands on recording `cmd_buf`.
+                        unsafe {
+                            match a.field {
+                                0 => self
+                                    .device
+                                    .cmd_set_depth_test_enable(cmd_buf, a.value_or_face != 0),
+                                1 => self
+                                    .device
+                                    .cmd_set_depth_write_enable(cmd_buf, a.value_or_face != 0),
+                                2 => self.device.cmd_set_depth_compare_op(
+                                    cmd_buf,
+                                    vk::CompareOp::from_raw(a.value_or_face as i32),
+                                ),
+                                3 => self.device.cmd_set_depth_bounds_test_enable(
+                                    cmd_buf,
+                                    a.value_or_face != 0,
+                                ),
+                                4 => self
+                                    .device
+                                    .cmd_set_stencil_test_enable(cmd_buf, a.value_or_face != 0),
+                                _ => self.device.cmd_set_stencil_op(
+                                    cmd_buf,
+                                    vk::StencilFaceFlags::from_raw(a.value_or_face),
+                                    vk::StencilOp::from_raw(a.fail_op),
+                                    vk::StencilOp::from_raw(a.pass_op),
+                                    vk::StencilOp::from_raw(a.depth_fail_op),
+                                    vk::CompareOp::from_raw(a.compare_op),
+                                ),
+                            }
                         }
                     }
                 }
@@ -1222,11 +1746,13 @@ impl VmVkDevice {
                     // SAFETY: Vulkan 1.3 core / EDS2 dynamic state commands on recording `cmd_buf`.
                     unsafe {
                         match a.field {
-                            0 => self
+                            0 if self.supports_1_3 => self
                                 .device
                                 .cmd_set_rasterizer_discard_enable(cmd_buf, a.value != 0),
-                            1 => self.device.cmd_set_depth_bias_enable(cmd_buf, a.value != 0),
-                            2 => self
+                            1 if self.supports_1_3 => {
+                                self.device.cmd_set_depth_bias_enable(cmd_buf, a.value != 0)
+                            }
+                            2 if self.supports_1_3 => self
                                 .device
                                 .cmd_set_primitive_restart_enable(cmd_buf, a.value != 0),
                             3 => {
@@ -1234,7 +1760,7 @@ impl VmVkDevice {
                                     ext.cmd_set_patch_control_points(cmd_buf, a.value.max(1));
                                 }
                             }
-                            _ => {
+                            4 => {
                                 if let Some(ref ext) = self.eds2_ext {
                                     ext.cmd_set_logic_op(
                                         cmd_buf,
@@ -1242,6 +1768,7 @@ impl VmVkDevice {
                                     );
                                 }
                             }
+                            _ => {}
                         }
                     }
                 }
@@ -1251,11 +1778,21 @@ impl VmVkDevice {
                 // -----------------------------------------------------------
                 cmd_op::RESET_QUERY_POOL => {
                     let a: &CmdResetQueryPoolArgs = rec.read_pod().map_err(|e| e.to_string())?;
-                    if let Ok(&qp) = self.query_pools.get(a.query_pool) {
-                        // SAFETY: `qp` belongs to `self.device`.
-                        unsafe {
-                            self.device
-                                .cmd_reset_query_pool(cmd_buf, qp, a.first_query, a.query_count);
+                    if let Ok(qp) = self.query_pools.get(a.query_pool) {
+                        if a.query_count > 0
+                            && a.first_query
+                                .checked_add(a.query_count)
+                                .is_some_and(|end| end <= qp.query_count)
+                        {
+                            // SAFETY: `qp.vk_pool` belongs to `self.device` and range is validated.
+                            unsafe {
+                                self.device.cmd_reset_query_pool(
+                                    cmd_buf,
+                                    qp.vk_pool,
+                                    a.first_query,
+                                    a.query_count,
+                                );
+                            }
                         }
                     }
                 }
@@ -1263,39 +1800,55 @@ impl VmVkDevice {
                     // `rec_hdr.flags == 0` => BeginQuery; `rec_hdr.flags != 0` => EndQuery.
                     if rec_hdr.flags == 0 {
                         let a: &CmdBeginQueryArgs = rec.read_pod().map_err(|e| e.to_string())?;
-                        if let Ok(&qp) = self.query_pools.get(a.query_pool) {
-                            // SAFETY: `qp` belongs to `self.device`.
-                            unsafe {
-                                self.device.cmd_begin_query(
-                                    cmd_buf,
-                                    qp,
-                                    a.query,
-                                    vk::QueryControlFlags::from_raw(a.flags),
-                                );
+                        if let Ok(qp) = self.query_pools.get(a.query_pool) {
+                            if a.query < qp.query_count {
+                                // SAFETY: `qp.vk_pool` belongs to `self.device` and `query` is in bounds.
+                                unsafe {
+                                    self.device.cmd_begin_query(
+                                        cmd_buf,
+                                        qp.vk_pool,
+                                        a.query,
+                                        vk::QueryControlFlags::from_raw(a.flags),
+                                    );
+                                }
                             }
                         }
                     } else {
                         let a: &CmdEndQueryArgs = rec.read_pod().map_err(|e| e.to_string())?;
-                        if let Ok(&qp) = self.query_pools.get(a.query_pool) {
-                            // SAFETY: `qp` belongs to `self.device`.
-                            unsafe {
-                                self.device.cmd_end_query(cmd_buf, qp, a.query);
+                        if let Ok(qp) = self.query_pools.get(a.query_pool) {
+                            if a.query < qp.query_count {
+                                // SAFETY: `qp.vk_pool` belongs to `self.device` and `query` is in bounds.
+                                unsafe {
+                                    self.device.cmd_end_query(cmd_buf, qp.vk_pool, a.query);
+                                }
                             }
                         }
                     }
                 }
                 cmd_op::WRITE_TIMESTAMP2 => {
                     let a: &CmdWriteTimestamp2Args = rec.read_pod().map_err(|e| e.to_string())?;
-                    if let Ok(&qp) = self.query_pools.get(a.query_pool) {
-                        if self.supports_sync2 {
-                            // SAFETY: `qp` belongs to `self.device`.
-                            unsafe {
-                                self.device.cmd_write_timestamp2(
-                                    cmd_buf,
-                                    vk::PipelineStageFlags2::from_raw(a.stage_mask),
-                                    qp,
-                                    a.query,
-                                );
+                    if let Ok(qp) = self.query_pools.get(a.query_pool) {
+                        if a.query < qp.query_count {
+                            if self.supports_sync2 {
+                                // SAFETY: `qp.vk_pool` belongs to `self.device` and `query` is in bounds.
+                                unsafe {
+                                    self.device.cmd_write_timestamp2(
+                                        cmd_buf,
+                                        vk::PipelineStageFlags2::from_raw(a.stage_mask),
+                                        qp.vk_pool,
+                                        a.query,
+                                    );
+                                }
+                            } else {
+                                // SAFETY: `qp.vk_pool` belongs to `self.device` and `query` is in bounds.
+                                unsafe {
+                                    self.device.cmd_write_timestamp(
+                                        cmd_buf,
+                                        stage2_to_stage1(a.stage_mask),
+                                        qp.vk_pool,
+                                        a.query,
+                                    );
+                                }
                             }
                         }
                     }
@@ -1303,22 +1856,28 @@ impl VmVkDevice {
                 cmd_op::COPY_QUERY_POOL_RESULTS => {
                     let a: &CmdCopyQueryPoolResultsArgs =
                         rec.read_pod().map_err(|e| e.to_string())?;
-                    if let (Ok(&qp), Some(dst)) = (
+                    if let (Ok(qp), Some(dst)) = (
                         self.query_pools.get(a.query_pool),
                         self.buffers.get(a.dst_buffer).ok().and_then(|b| b.vk_buffer),
                     ) {
-                        // SAFETY: `qp` and `dst` belong to `self.device`.
-                        unsafe {
-                            self.device.cmd_copy_query_pool_results(
-                                cmd_buf,
-                                qp,
-                                a.first_query,
-                                a.query_count,
-                                dst,
-                                a.dst_offset,
-                                a.stride,
-                                vk::QueryResultFlags::from_raw(a.flags),
-                            );
+                        if a.query_count > 0
+                            && a.first_query
+                                .checked_add(a.query_count)
+                                .is_some_and(|end| end <= qp.query_count)
+                        {
+                            // SAFETY: `qp.vk_pool` and `dst` belong to `self.device` and range is validated.
+                            unsafe {
+                                self.device.cmd_copy_query_pool_results(
+                                    cmd_buf,
+                                    qp.vk_pool,
+                                    a.first_query,
+                                    a.query_count,
+                                    dst,
+                                    a.dst_offset,
+                                    a.stride,
+                                    vk::QueryResultFlags::from_raw(a.flags),
+                                );
+                            }
                         }
                     }
                 }
@@ -1355,12 +1914,14 @@ impl VmVkDevice {
                     let _pad = rec.read_pod::<u32>().map_err(|e| e.to_string())?;
                     let masks: &[u32] = rec.read_pod_slice(8).map_err(|e| e.to_string())?;
                     if let Some(ref ext) = self.eds3_ext {
-                        if !masks.is_empty() {
-                            // SAFETY: EDS3 extension is enabled on `self.device`.
+                        let clamped_samples = samples.max(1);
+                        let min_words = clamped_samples.div_ceil(32) as usize;
+                        if masks.len() >= min_words {
+                            // SAFETY: EDS3 extension is enabled and `masks.len() >= ceil(samples/32)`.
                             unsafe {
                                 ext.cmd_set_sample_mask(
                                     cmd_buf,
-                                    vk::SampleCountFlags::from_raw(samples.max(1)),
+                                    vk::SampleCountFlags::from_raw(clamped_samples),
                                     masks,
                                 );
                             }
@@ -1455,6 +2016,23 @@ impl VmVkDevice {
                             // SAFETY: EDS3 extension is enabled on `self.device`.
                             unsafe {
                                 ext.cmd_set_color_write_mask(cmd_buf, first, &vk_masks);
+                            }
+                        }
+                    }
+                }
+                cmd_op::SET_COLOR_WRITE_ENABLE => {
+                    let enables: &[u32] = rec.read_pod_slice(32).map_err(|e| e.to_string())?;
+                    if let Some(ref ext) = self.color_write_enable_ext {
+                        if !enables.is_empty() {
+                            let vk_bools: Vec<vk::Bool32> =
+                                enables.iter().map(|&v| vk::Bool32::from(v != 0)).collect();
+                            // SAFETY: `VK_EXT_color_write_enable` is enabled on `self.device`.
+                            unsafe {
+                                (ext.fp().cmd_set_color_write_enable_ext)(
+                                    cmd_buf,
+                                    vk_bools.len() as u32,
+                                    vk_bools.as_ptr(),
+                                );
                             }
                         }
                     }

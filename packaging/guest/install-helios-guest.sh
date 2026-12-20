@@ -153,6 +153,7 @@ KMS_USER_UNITS=(
   "org.gnome.Shell@wayland.service"
   "org.gnome.Shell@x11.service"
   "plasma-kwin_wayland.service"
+  "plasma-kwin_x11.service"
 )
 KMS_SYS_UNITS=(
   "gdm.service"
@@ -198,6 +199,9 @@ do_uninstall() {
   done
   if [[ -z "${DESTDIR}" ]] && command -v udevadm >/dev/null 2>&1; then
     udevadm control --reload-rules || true
+  fi
+  if [[ -z "${DESTDIR}" ]] && command -v ldconfig >/dev/null 2>&1; then
+    ldconfig || true
   fi
   echo "[helios] Uninstall complete."
 }
@@ -261,14 +265,14 @@ if [[ "${NO_DEPS}" -eq 0 && -z "${DESTDIR}" ]]; then
     apt-get update -qq
     apt-get install -y -qq --no-install-recommends \
       libvulkan1 libgl1-mesa-dri mesa-vulkan-drivers vulkan-tools \
-      libwayland-client0 libxcb1 libxcb-shm0 || true
+      libwayland-client0 libxcb1 libxcb-shm0 libx11-xcb1 || true
   elif command -v dnf >/dev/null 2>&1; then
     dnf install -y -q \
       vulkan-loader mesa-dri-drivers mesa-vulkan-drivers vulkan-tools \
-      wayland-libs libxcb || true
+      wayland-libs libxcb libX11-xcb || true
   elif command -v pacman >/dev/null 2>&1; then
     pacman -Sy --noconfirm --needed \
-      vulkan-icd-loader mesa vulkan-tools wayland libxcb || true
+      vulkan-icd-loader mesa vulkan-tools wayland libxcb libx11 || true
   else
     echo "[helios] WARN: unknown package manager; ensure libvulkan1 and Mesa Zink are installed."
   fi
@@ -356,8 +360,8 @@ if [[ "${ENABLE_GLOBAL_ZINK}" -eq 1 ]]; then
     install -d -m 0755 "${DESTDIR}/etc/systemd/user/${u}.d"
     cat >"${DESTDIR}/etc/systemd/user/${u}.d/10-helios-kms.conf" <<'EOF'
 [Service]
-# Keep KMS/GBM display compositor on native virtio-vga/kms_swrast; user apps use Helios Zink.
-UnsetEnvironment=MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER
+# Keep KMS/GBM display compositor on native virtio-vga/kms_swrast; user apps use Helios Zink/Vulkan.
+UnsetEnvironment=MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER GSK_RENDERER
 EOF
     chmod 0644 "${DESTDIR}/etc/systemd/user/${u}.d/10-helios-kms.conf"
   done
@@ -366,7 +370,7 @@ EOF
     cat >"${DESTDIR}/etc/systemd/system/${u}.d/10-helios-kms.conf" <<'EOF'
 [Service]
 # Keep display manager KMS greeter on native virtio-vga/kms_swrast.
-UnsetEnvironment=MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER
+UnsetEnvironment=MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER GSK_RENDERER
 EOF
     chmod 0644 "${DESTDIR}/etc/systemd/system/${u}.d/10-helios-kms.conf"
   done

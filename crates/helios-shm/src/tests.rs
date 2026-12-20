@@ -514,3 +514,79 @@ fn sequential_guest_reattach_and_attach_existing_state_guard() {
     // `attach_existing` also succeeds once HOST_STATE_ACTIVE.
     assert!(ShmGuestSession::attach_existing(region).is_ok());
 }
+
+#[test]
+fn sync_slot_fetch_max_monotonic_and_explicit_reset() {
+    let region = test_region(4 * 1024 * 1024);
+    let host = ShmHostSession::init(region, ShmLayoutConfig::compact_for_testing(1))
+        .expect("host init");
+    let sb = host.status_block();
+
+    // Monotonic `write_sync_slot` must never regress a slot behind a higher epoch.
+    sb.write_sync_slot(3, 10);
+    assert_eq!(sb.read_sync_slot(3), Some(10));
+    sb.write_sync_slot(3, 5);
+    assert_eq!(
+        sb.read_sync_slot(3),
+        Some(10),
+        "write_sync_slot must use fetch_max and never regress"
+    );
+    sb.write_sync_slot(3, 12);
+    assert_eq!(sb.read_sync_slot(3), Some(12));
+
+    // Explicit `reset_sync_slot` resets for initial creation / recycle.
+    sb.reset_sync_slot(3, 0);
+    assert_eq!(sb.read_sync_slot(3), Some(0));
+}
+
+#[test]
+fn ring_alignment_resync_and_queue_table_size_validation() {
+    let region = test_region(4 * 1024 * 1024);
+    let mut host = ShmHostSession::init(region.clone(), ShmLayoutConfig::compact_for_testing(2))
+        .expect("host init");
+    let geom = host.geometry().clone();
+
+    // 1. Corrupt queue 0 `cmd_head` to an unaligned value (13): `resync_drop_pending` must realign it!
+    let ctrl_ptr = unsafe { region.base_ptr().add(geom.queue_table_offset as usize) }
+        .cast::<QueuePairControl>();
+    let mut hq = host.take_queue_channel(0, None).expect("host q0");
+    unsafe {
+        (*core::ptr::addr_of!((*ctrl_ptr).cmd_head)).store(13, Ordering::Release);
+    }
+    let _ = hq.cmd_rx.try_pop(&mut Vec::new());
+    hq.cmd_rx.resync_drop_pending();
+    let aligned_head = unsafe { (*core::ptr::addr_of!((*ctrl_ptr).cmd_head)).load(Ordering::Acquire) };
+    let aligned_tail = unsafe { (*core::ptr::addr_of!((*ctrl_ptr).cmd_tail)).load(Ordering::Acquire) };
+    assert_eq!(aligned_head, 16);
+    assert_eq!(aligned_tail, 16);
+    assert_eq!(aligned_head & 7, 0);
+
+    // 2. Corrupt queue 1 `cmd_head` unaligned before guest `take_queue_channel`: must reject!
+    let ctrl1_ptr = unsafe {
+        region
+            .base_ptr()
+            .add(geom.queue_table_offset as usize + QUEUE_PAIR_CONTROL_STRIDE as usize)
+    }
+    .cast::<QueuePairControl>();
+    unsafe {
+        (*core::ptr::addr_of!((*ctrl1_ptr).cmd_head)).store(5, Ordering::Release);
+    }
+    let sb = host.superblock();
+    sb.host_state().store(HOST_STATE_ACTIVE, Ordering::Release);
+    let mut guest = ShmGuestSession::attach_existing(region.clone()).expect("attach_existing");
+    assert!(matches!(
+        guest.take_queue_channel(1, None),
+        Err(ShmError::Fault(ShmFault::CorruptCursor))
+    ));
+
+    // 3. Truncate `queue_table_size` in superblock so `queue_count * QUEUE_PAIR_CONTROL_STRIDE`
+    //    exceeds `queue_table_size`: `ShmGuestSession::attach_existing` must reject it!
+    let raw_sb = region.base_ptr().cast::<ShmSuperblock>();
+    unsafe {
+        (*raw_sb).queue_table_size = QUEUE_PAIR_CONTROL_STRIDE as u64; // too small for 2 queues
+    }
+    assert!(matches!(
+        ShmGuestSession::attach_existing(region),
+        Err(ShmError::InvalidSuperblock(_))
+    ));
+}

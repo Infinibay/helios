@@ -889,7 +889,6 @@ impl ShmHostSession {
         if self.queues_taken[idx] {
             return Err(ShmError::QueueAlreadyClaimed(queue_id));
         }
-        self.queues_taken[idx] = true;
 
         let qg = &self.geometry.queues[idx];
         let keepalive: Arc<dyn Send + Sync> = self.region.backing.clone();
@@ -899,7 +898,7 @@ impl ShmHostSession {
 
         // SAFETY: All offsets and capacities are validated and cached privately in `self.geometry`,
         // and `self.queues_taken[idx]` guarantees strictly one host consumer/producer per queue.
-        unsafe {
+        let channel = unsafe {
             let ctrl = base.add(ctrl_off).cast::<QueuePairControl>();
             let cmd_rx = RingConsumer::new(
                 keepalive.clone(),
@@ -922,7 +921,7 @@ impl ShmHostSession {
                 RingDirection::Comp,
                 self.doorbell_cfg,
                 kicker,
-            );
+            )?;
             let (bulk_rx, bulk_tx) = if self.geometry.bulk_arena_size > 0 {
                 let arena_hdr = base
                     .add(self.geometry.bulk_arena_offset as usize)
@@ -948,14 +947,16 @@ impl ShmHostSession {
                 (None, None)
             };
 
-            Ok(HostQueueChannel {
+            HostQueueChannel {
                 queue_id,
                 cmd_rx,
                 comp_tx,
                 bulk_rx,
                 bulk_tx,
-            })
-        }
+            }
+        };
+        self.queues_taken[idx] = true;
+        Ok(channel)
     }
 }
 
@@ -1147,10 +1148,13 @@ impl ShmGuestSession {
                 "invalid queue_count or stride".into(),
             ));
         }
+        let required_qt_size = (queue_count as u64)
+            .checked_mul(QUEUE_PAIR_CONTROL_STRIDE as u64)
+            .ok_or_else(|| ShmError::InvalidSuperblock("queue table size overflow".into()))?;
         let qt_end = queue_table_offset
             .checked_add(queue_table_size)
             .ok_or_else(|| ShmError::InvalidSuperblock("queue table overflow".into()))?;
-        if queue_table_offset != 0x2000 || qt_end > len {
+        if queue_table_offset != 0x2000 || queue_table_size < required_qt_size || qt_end > len {
             return Err(ShmError::InvalidSuperblock(
                 "queue table out of bounds".into(),
             ));
@@ -1341,7 +1345,6 @@ impl ShmGuestSession {
         if self.queues_taken[idx] {
             return Err(ShmError::QueueAlreadyClaimed(queue_id));
         }
-        self.queues_taken[idx] = true;
 
         let qg = &self.geometry.queues[idx];
         let keepalive: Arc<dyn Send + Sync> = self.region.backing.clone();
@@ -1351,7 +1354,7 @@ impl ShmGuestSession {
 
         // SAFETY: All geometry bounds verified in `parse_and_validate_geometry`, and
         // `self.queues_taken[idx]` guarantees strictly one guest SPSC handle per queue.
-        unsafe {
+        let channel = unsafe {
             let ctrl = base.add(ctrl_off).cast::<QueuePairControl>();
             let cmd_tx = RingProducer::new(
                 keepalive.clone(),
@@ -1363,7 +1366,7 @@ impl ShmGuestSession {
                 RingDirection::Cmd,
                 self.doorbell_cfg,
                 kicker.clone(),
-            );
+            )?;
             let comp_rx = RingConsumer::new(
                 keepalive.clone(),
                 ctrl,
@@ -1400,13 +1403,15 @@ impl ShmGuestSession {
                 (None, None)
             };
 
-            Ok(GuestQueueChannel {
+            GuestQueueChannel {
                 queue_id,
                 cmd_tx,
                 comp_rx,
                 bulk_tx,
                 bulk_rx,
-            })
-        }
+            }
+        };
+        self.queues_taken[idx] = true;
+        Ok(channel)
     }
 }

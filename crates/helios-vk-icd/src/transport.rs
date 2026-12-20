@@ -134,6 +134,7 @@ struct BrokerKeepalive;
 struct ShmTransport {
     session: ShmGuestSession,
     queues: Vec<Mutex<GuestQueueChannel>>,
+    last_sent_seq: Vec<AtomicU64>,
     leased_slab_range: Option<(u32, u32)>,
     leased_queue_range: Option<(u32, u32, u32)>,
     _owner_lock: Option<ShmOwnerLock>,
@@ -143,6 +144,7 @@ struct ShmTransport {
 struct StreamTransport {
     stream: Mutex<StreamIo>,
     next_seq: AtomicU64,
+    broken: AtomicBool,
 }
 
 enum StreamIo {
@@ -152,6 +154,47 @@ enum StreamIo {
     Vsock(std::fs::File),
     #[cfg(target_os = "windows")]
     WinVsock(win_vsock::WinVsockStream),
+}
+
+impl StreamIo {
+    fn set_read_timeout(&self, timeout: Option<Duration>) {
+        match self {
+            Self::Tcp(s) => {
+                let _ = s.set_read_timeout(timeout);
+            }
+            Self::Tls(s) => {
+                let _ = s.get_ref().set_read_timeout(timeout);
+            }
+            #[cfg(target_os = "linux")]
+            Self::Vsock(f) => {
+                use std::os::fd::AsRawFd;
+                let tv = match timeout {
+                    Some(d) => libc::timeval {
+                        tv_sec: d.as_secs().min(i64::MAX as u64) as libc::time_t,
+                        tv_usec: d.subsec_micros() as libc::suseconds_t,
+                    },
+                    None => libc::timeval {
+                        tv_sec: 0,
+                        tv_usec: 0,
+                    },
+                };
+                // SAFETY: `f` is a valid AF_VSOCK socket FD.
+                unsafe {
+                    libc::setsockopt(
+                        f.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_RCVTIMEO,
+                        (&tv as *const libc::timeval).cast(),
+                        core::mem::size_of::<libc::timeval>() as libc::socklen_t,
+                    );
+                }
+            }
+            #[cfg(target_os = "windows")]
+            Self::WinVsock(s) => {
+                s.set_read_timeout(timeout);
+            }
+        }
+    }
 }
 
 impl Read for StreamIo {
@@ -229,10 +272,12 @@ impl TransportClient {
             let ch = session.take_queue_channel(q, None)?;
             queues.push(Mutex::new(ch));
         }
+        let last_sent_seq = (0..queues.len()).map(|_| AtomicU64::new(0)).collect();
         Ok(Self {
             backend: TransportBackend::Shm(Box::new(ShmTransport {
                 session,
                 queues,
+                last_sent_seq,
                 leased_slab_range: None,
                 leased_queue_range: None,
                 _owner_lock: None,
@@ -281,10 +326,12 @@ impl TransportClient {
                 // overflow SHM processes never fall back to claiming all super-slabs!
                 let slab_range = Some((lease.slab_start, lease.slab_count));
                 let queue_range = Some((q_start, queues.len() as u32, total_q));
+                let last_sent_seq = (0..queues.len()).map(|_| AtomicU64::new(0)).collect();
                 let client = Self {
                     backend: TransportBackend::Shm(Box::new(ShmTransport {
                         session,
                         queues,
+                        last_sent_seq,
                         leased_slab_range: slab_range,
                         leased_queue_range: queue_range,
                         _owner_lock: None,
@@ -341,10 +388,12 @@ impl TransportClient {
             for q in 0..qcount {
                 queues.push(Mutex::new(session.take_queue_channel(q, None)?));
             }
+            let last_sent_seq = (0..queues.len()).map(|_| AtomicU64::new(0)).collect();
             let client = Self {
                 backend: TransportBackend::Shm(Box::new(ShmTransport {
                     session,
                     queues,
+                    last_sent_seq,
                     leased_slab_range: None,
                     leased_queue_range: None,
                     _owner_lock: owner_lock,
@@ -415,10 +464,12 @@ impl TransportClient {
                 return Err(TransportError::ShmBusyOverflow);
             }
             let effective_queue_range = leased_queue_range.map(|_| (q_start, queues.len() as u32, total_q));
+            let last_sent_seq = (0..queues.len()).map(|_| AtomicU64::new(0)).collect();
             let client = Self {
                 backend: TransportBackend::Shm(Box::new(ShmTransport {
                     session,
                     queues,
+                    last_sent_seq,
                     leased_slab_range,
                     leased_queue_range: effective_queue_range,
                     _owner_lock: owner_lock,
@@ -450,6 +501,7 @@ impl TransportClient {
                 backend: TransportBackend::Stream(StreamTransport {
                     stream: Mutex::new(StreamIo::Vsock(file)),
                     next_seq: AtomicU64::new(1),
+                    broken: AtomicBool::new(false),
                 }),
                 local_device_lost: AtomicBool::new(false),
                 stream_telemetry: StreamTelemetryMirror::default(),
@@ -464,6 +516,7 @@ impl TransportClient {
                 backend: TransportBackend::Stream(StreamTransport {
                     stream: Mutex::new(StreamIo::WinVsock(sock)),
                     next_seq: AtomicU64::new(1),
+                    broken: AtomicBool::new(false),
                 }),
                 local_device_lost: AtomicBool::new(false),
                 stream_telemetry: StreamTelemetryMirror::default(),
@@ -508,6 +561,7 @@ impl TransportClient {
             backend: TransportBackend::Stream(StreamTransport {
                 stream: Mutex::new(io),
                 next_seq: AtomicU64::new(1),
+                broken: AtomicBool::new(false),
             }),
             local_device_lost: AtomicBool::new(false),
             stream_telemetry: StreamTelemetryMirror::default(),
@@ -589,6 +643,26 @@ impl TransportClient {
         match &self.backend {
             TransportBackend::Shm(s) => s.leased_queue_range,
             TransportBackend::Stream(_) => None,
+        }
+    }
+
+    /// Translates a process-local queue index into the host's global SHM queue ID
+    /// (`q_start + local_queue` when brokered, or `local_queue` when standalone/stream).
+    #[inline]
+    pub fn global_queue_id(&self, local_queue: u16) -> u16 {
+        match self.leased_queue_range() {
+            Some((q_start, _, _)) => (q_start as u16).saturating_add(local_queue),
+            None => local_queue,
+        }
+    }
+
+    /// Returns the maximum single-packet payload size supported by this transport (accounting for
+    /// SHM G2H/H2G bulk arena capacity vs 16 MiB stream framing).
+    #[inline]
+    pub fn max_transfer_chunk_bytes(&self) -> usize {
+        match &self.backend {
+            TransportBackend::Shm(_) => 512 * 1024,
+            TransportBackend::Stream(_) => 8 * 1024 * 1024,
         }
     }
 
@@ -709,6 +783,7 @@ impl TransportClient {
 
     /// Emits `OP_CTRL_WAIT_QUEUE_SEQ` (`0x0006`, 16-byte `WaitQueueSeqPayload`) on `queue_id`
     /// if `target_queue != queue_id` and `consumed_cmd_seq(target_queue) < target_seq`.
+    /// Translates local `target_queue` to global SHM queue ID (`q_start + target_queue`) on the wire.
     pub fn ensure_cross_queue_order(
         &self,
         queue_id: u16,
@@ -722,8 +797,9 @@ impl TransportClient {
         if self.consumed_cmd_seq(target_queue) >= target_seq {
             return Ok(());
         }
+        let global_target = self.global_queue_id(target_queue);
         let payload = WaitQueueSeqPayload {
-            target_queue,
+            target_queue: global_target,
             _pad: [0; 6],
             target_seq,
         };
@@ -735,6 +811,30 @@ impl TransportClient {
             bytemuck::bytes_of(&payload),
         )?;
         Ok(())
+    }
+
+    /// Emits `OP_CTRL_WAIT_QUEUE_SEQ` on `queue_id` for every other local SHM queue that has
+    /// sent commands not yet consumed by the host. Used by `vkQueueWaitIdle` / `vkDeviceWaitIdle`
+    /// so all async `vkQueueSubmit` packets striped onto other queues finish before waiting.
+    pub fn barrier_all_queues_on(&self, queue_id: u16, context_id: u64) {
+        let TransportBackend::Shm(shm) = &self.backend else {
+            return;
+        };
+        let target_idx = (queue_id as usize) % shm.queues.len();
+        for (other_idx, seq_atom) in shm.last_sent_seq.iter().enumerate() {
+            if other_idx == target_idx {
+                continue;
+            }
+            let last_seq = seq_atom.load(Ordering::Acquire);
+            if last_seq > 0 {
+                let _ = self.ensure_cross_queue_order(
+                    target_idx as u16,
+                    context_id,
+                    other_idx as u16,
+                    last_seq,
+                );
+            }
+        }
     }
 
     /// Dispatches a host-to-guest out-of-band `FLAG_ASYNC_EVENT` packet (C3 fix) and returns
@@ -850,12 +950,23 @@ impl TransportClient {
                 let mut ch = shm.queues[idx].lock();
                 let seq = ch.cmd_tx.alloc_seq();
                 push_shm_packet(&mut ch, opcode, flags, seq, context_id, payload)?;
+                shm.last_sent_seq[idx].fetch_max(seq, Ordering::Release);
                 Ok((idx as u16, seq))
             }
             TransportBackend::Stream(st) => {
+                if st.broken.load(Ordering::Acquire) {
+                    return Err(TransportError::Io(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "stream transport disconnected",
+                    )));
+                }
                 let seq = st.next_seq.fetch_add(1, Ordering::Relaxed);
                 let mut io = st.stream.lock();
-                write_stream_packet(&mut *io, opcode, flags, seq, context_id, payload, false)?;
+                if let Err(e) = write_stream_packet(&mut *io, opcode, flags, seq, context_id, payload, false) {
+                    st.broken.store(true, Ordering::Release);
+                    self.local_device_lost.store(true, Ordering::Release);
+                    return Err(TransportError::Io(e));
+                }
                 Ok((0, seq))
             }
         }
@@ -873,9 +984,8 @@ impl TransportClient {
         self.send_async_on_queue(q, opcode, flags, context_id, payload)
     }
 
-    /// Executes a Class C synchronous round-trip (`FLAG_SYNC_REPLY`) on `queue_id` and waits for
-    /// the matching completion packet, properly dispatching out-of-band `FLAG_ASYNC_EVENT` /
-    /// `seq_id == 0` events instead of misinterpreting them as the sync reply (C3 fix).
+    /// Executes a Class C synchronous round-trip (`FLAG_SYNC_REPLY`) on `queue_id` with the default
+    /// 10-second timeout.
     pub fn call_sync_on_queue(
         &self,
         queue_id: u16,
@@ -884,6 +994,28 @@ impl TransportClient {
         context_id: u64,
         payload: &[u8],
     ) -> Result<(HeliosPacketHeader, Vec<u8>), TransportError> {
+        self.call_sync_on_queue_with_timeout(
+            queue_id,
+            opcode,
+            extra_flags,
+            context_id,
+            payload,
+            Some(DEFAULT_SYNC_TIMEOUT),
+        )
+    }
+
+    /// Executes a Class C synchronous round-trip (`FLAG_SYNC_REPLY`) on `queue_id` with an explicit
+    /// timeout (`None` = infinite wait with periodic host heartbeat / device-lost checks so long
+    /// GPU waits like `vkWaitForFences(u64::MAX)` or `vkDeviceWaitIdle` never falsely time out!).
+    pub fn call_sync_on_queue_with_timeout(
+        &self,
+        queue_id: u16,
+        opcode: u16,
+        extra_flags: u16,
+        context_id: u64,
+        payload: &[u8],
+        timeout: Option<Duration>,
+    ) -> Result<(HeliosPacketHeader, Vec<u8>), TransportError> {
         let flags = extra_flags | FLAG_SYNC_REPLY;
         match &self.backend {
             TransportBackend::Shm(shm) => {
@@ -891,14 +1023,58 @@ impl TransportClient {
                 let mut ch = shm.queues[idx].lock();
                 let seq = ch.cmd_tx.alloc_seq();
                 push_shm_packet(&mut ch, opcode, flags, seq, context_id, payload)?;
+                shm.last_sent_seq[idx].fetch_max(seq, Ordering::Release);
 
+                let deadline = timeout.and_then(|t| std::time::Instant::now().checked_add(t));
+                let mut last_hb = shm
+                    .session
+                    .status_block()
+                    .host_heartbeat_ns()
+                    .load(Ordering::Acquire);
+                let mut hb_stale_since = std::time::Instant::now();
                 let mut raw = Vec::new();
                 loop {
-                    let hdr = ch
+                    let poll_slice = match deadline {
+                        Some(dl) => {
+                            let rem = dl.saturating_duration_since(std::time::Instant::now());
+                            if rem.is_zero() {
+                                return Err(TransportError::Timeout);
+                            }
+                            rem.min(Duration::from_secs(1))
+                        }
+                        None => Duration::from_secs(1),
+                    };
+                    let maybe_hdr = ch
                         .comp_rx
-                        .pop_blocking(&mut raw, Some(DEFAULT_SYNC_TIMEOUT))
-                        .map_err(TransportError::ShmFault)?
-                        .ok_or(TransportError::Timeout)?;
+                        .pop_blocking(&mut raw, Some(poll_slice))
+                        .map_err(TransportError::ShmFault)?;
+                    let Some(hdr) = maybe_hdr else {
+                        if self.is_device_lost() {
+                            return Err(TransportError::Timeout);
+                        }
+                        if let Some(dl) = deadline {
+                            if std::time::Instant::now() >= dl {
+                                return Err(TransportError::Timeout);
+                            }
+                        } else {
+                            // For infinite waits, verify host heartbeat is still ticking (when active).
+                            let cur_hb = shm
+                                .session
+                                .status_block()
+                                .host_heartbeat_ns()
+                                .load(Ordering::Acquire);
+                            if cur_hb != last_hb {
+                                last_hb = cur_hb;
+                                hb_stale_since = std::time::Instant::now();
+                            } else if last_hb != 0
+                                && hb_stale_since.elapsed() > Duration::from_secs(15)
+                            {
+                                self.local_device_lost.store(true, Ordering::Release);
+                                return Err(TransportError::Timeout);
+                            }
+                        }
+                        continue;
+                    };
                     let body = extract_shm_reply_body(&mut ch, &hdr, &raw)?;
                     // C3 fix: out-of-band async events carry `FLAG_ASYNC_EVENT` or `seq_id == 0`.
                     if (hdr.flags & FLAG_ASYNC_EVENT) != 0 || hdr.seq_id == 0 {
@@ -929,21 +1105,38 @@ impl TransportClient {
                 }
             }
             TransportBackend::Stream(st) => {
+                if st.broken.load(Ordering::Acquire) {
+                    return Err(TransportError::Io(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "stream transport disconnected",
+                    )));
+                }
                 let seq = st.next_seq.fetch_add(1, Ordering::Relaxed);
                 let mut io = st.stream.lock();
-                write_stream_packet(&mut *io, opcode, flags, seq, context_id, payload, false)?;
+                io.set_read_timeout(timeout);
+                if let Err(e) = write_stream_packet(&mut *io, opcode, flags, seq, context_id, payload, false) {
+                    st.broken.store(true, Ordering::Release);
+                    self.local_device_lost.store(true, Ordering::Release);
+                    return Err(TransportError::Io(e));
+                }
                 let mut body = Vec::new();
                 loop {
                     let hdr =
-                        read_stream_packet(&mut *io, DEFAULT_POST_AUTH_LIMIT, false, &mut body)
-                            .map_err(|e| match e {
-                                helios_proto::stream::StreamReadError::Io(ioe) => {
-                                    TransportError::Io(ioe)
-                                }
-                                helios_proto::stream::StreamReadError::Proto(pe) => {
-                                    TransportError::Proto(pe)
-                                }
-                            })?;
+                        match read_stream_packet(&mut *io, DEFAULT_POST_AUTH_LIMIT, false, &mut body) {
+                            Ok(h) => h,
+                            Err(helios_proto::stream::StreamReadError::Io(ioe)) => {
+                                // A mid-packet read failure or timeout leaves the TCP/vsock byte stream
+                                // out of sync — mark stream broken so subsequent calls fail cleanly.
+                                st.broken.store(true, Ordering::Release);
+                                self.local_device_lost.store(true, Ordering::Release);
+                                return Err(TransportError::Io(ioe));
+                            }
+                            Err(helios_proto::stream::StreamReadError::Proto(pe)) => {
+                                st.broken.store(true, Ordering::Release);
+                                self.local_device_lost.store(true, Ordering::Release);
+                                return Err(TransportError::Proto(pe));
+                            }
+                        };
                     if (hdr.flags & FLAG_ASYNC_EVENT) != 0 || hdr.seq_id == 0 {
                         if let Some(ack) = self.handle_async_event(hdr.opcode, &body) {
                             let ack_seq = st.next_seq.fetch_add(1, Ordering::Relaxed);
@@ -1151,10 +1344,23 @@ fn try_connect_unix_broker(
         msg.msg_iovlen = 1;
         msg.msg_control = cmsg_space.as_mut_ptr().cast::<libc::c_void>();
         msg.msg_controllen = core::mem::size_of_val(&cmsg_space) as _;
-        let n = libc::recvmsg(stream.as_raw_fd(), &mut msg, 0);
-        if n <= 0 {
-            return Some(Err(TransportError::Io(std::io::Error::last_os_error())));
-        }
+        let n = loop {
+            let rc = libc::recvmsg(stream.as_raw_fd(), &mut msg, 0);
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Some(Err(TransportError::Io(err)));
+            }
+            if rc == 0 {
+                return Some(Err(TransportError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "guest broker closed connection before sending lease",
+                ))));
+            }
+            break rc;
+        };
         let mut got_fd: Option<OwnedFd> = None;
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
@@ -1241,6 +1447,18 @@ fn connect_linux_vsock(cid: u32, port: u32) -> Result<std::fs::File, TransportEr
             libc::close(fd);
             return Err(TransportError::Io(err));
         }
+        // Apply bounded send timeout so dead host connections don't hang indefinitely.
+        let snd_tv = libc::timeval {
+            tv_sec: 30,
+            tv_usec: 0,
+        };
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&snd_tv as *const libc::timeval).cast(),
+            core::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
         Ok(std::fs::File::from_raw_fd(fd))
     }
 }
@@ -1254,8 +1472,18 @@ mod win_vsock {
 
     const AF_VSOCK_DEFAULT: i32 = 40;
     const SOCK_STREAM: i32 = 1;
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_SNDTIMEO: i32 = 0x1005;
+    const SO_RCVTIMEO: i32 = 0x1006;
     const INVALID_SOCKET: usize = usize::MAX;
     const SOCKET_ERROR: i32 = -1;
+    // Canonical virtio-win viosock.sys IOCTL_GET_AF (vio_sockets.h).
+    const IOCTL_GET_AF: u32 = 0x0801_300C;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    const OPEN_EXISTING: u32 = 3;
+    const INVALID_HANDLE_VALUE: isize = -1;
 
     #[repr(C)]
     struct WsaData {
@@ -1275,10 +1503,72 @@ mod win_vsock {
         fn WSAStartup(w_version_requested: u16, lp_wsa_data: *mut WsaData) -> i32;
         fn socket(af: i32, ty: i32, protocol: i32) -> usize;
         fn connect(s: usize, name: *const SockAddrVm, namelen: i32) -> i32;
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
         fn recv(s: usize, buf: *mut u8, len: i32, flags: i32) -> i32;
         fn send(s: usize, buf: *const u8, len: i32, flags: i32) -> i32;
         fn closesocket(s: usize) -> i32;
         fn WSAGetLastError() -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileA(
+            lp_file_name: *const u8,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut core::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: isize,
+        ) -> isize;
+        fn DeviceIoControl(
+            h_device: isize,
+            dw_io_control_code: u32,
+            lp_in_buffer: *mut core::ffi::c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut core::ffi::c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    fn query_viosock_af() -> Option<i32> {
+        let dev_path = b"\\\\.\\Viosock\0";
+        // SAFETY: Standard Win32 `CreateFileA` + `DeviceIoControl(IOCTL_GET_AF)` on `\\.\Viosock`.
+        unsafe {
+            let h = CreateFileA(
+                dev_path.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                core::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                0,
+            );
+            if h == INVALID_HANDLE_VALUE || h == 0 {
+                return None;
+            }
+            let mut af: u32 = 0;
+            let mut bytes_ret: u32 = 0;
+            let ok = DeviceIoControl(
+                h,
+                IOCTL_GET_AF,
+                core::ptr::null_mut(),
+                0,
+                (&mut af as *mut u32).cast(),
+                core::mem::size_of::<u32>() as u32,
+                &mut bytes_ret,
+                core::ptr::null_mut(),
+            );
+            let _ = CloseHandle(h);
+            if ok != 0 && bytes_ret as usize >= core::mem::size_of::<u32>() && af > 0 {
+                Some(af as i32)
+            } else {
+                None
+            }
+        }
     }
 
     fn ensure_winsock_init() {
@@ -1302,6 +1592,7 @@ mod win_vsock {
             let af = std::env::var("HELIOS_VSOCK_AF")
                 .ok()
                 .and_then(|s| s.parse::<i32>().ok())
+                .or_else(query_viosock_af)
                 .unwrap_or(AF_VSOCK_DEFAULT);
             // SAFETY: Standard Winsock2 `socket` + `connect` over `viosock.sys` `AF_VSOCK`.
             unsafe {
@@ -1321,7 +1612,32 @@ mod win_vsock {
                     let _ = closesocket(s);
                     return Err(TransportError::Io(std::io::Error::from_raw_os_error(code)));
                 }
+                let snd_ms: u32 = 30_000;
+                let _ = setsockopt(
+                    s,
+                    SOL_SOCKET,
+                    SO_SNDTIMEO,
+                    (&snd_ms as *const u32).cast(),
+                    core::mem::size_of::<u32>() as i32,
+                );
                 Ok(Self { sock: s })
+            }
+        }
+
+        pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) {
+            let ms: u32 = match timeout {
+                Some(d) => d.as_millis().clamp(1, u32::MAX as u128) as u32,
+                None => 0,
+            };
+            // SAFETY: `self.sock` is an open Winsock2 socket.
+            unsafe {
+                let _ = setsockopt(
+                    self.sock,
+                    SOL_SOCKET,
+                    SO_RCVTIMEO,
+                    (&ms as *const u32).cast(),
+                    core::mem::size_of::<u32>() as i32,
+                );
             }
         }
     }
@@ -1475,6 +1791,68 @@ mod tests {
         assert_eq!(rhdr.opcode, OP_CTRL_PING);
         assert_eq!(rbody.len(), 24_576);
         assert!(rbody.iter().all(|&b| b == 0xCD));
+
+        host_thread.join().unwrap();
+    }
+
+    #[test]
+    fn brokered_global_queue_id_translation_in_wait_queue_seq() {
+        let mut cfg = ShmLayoutConfig::compact_for_testing(4);
+        cfg.total_shm_size = 16 * 1024 * 1024;
+        cfg.host_features = FEAT_MULTI_QUEUE | FEAT_BULK_ARENA;
+        let region = ShmRegion::create_memfd("helios-global-q-test", cfg.total_shm_size).unwrap();
+        let guest_region = region.clone();
+        let mut host = ShmHostSession::init(region, cfg).unwrap();
+
+        let host_thread = thread::spawn(move || {
+            let _ = host
+                .wait_guest_handshake(Duration::from_secs(3))
+                .expect("handshake");
+            // Broker leased global queues 2..4 (local queues 0 and 1).
+            let mut ch2 = host.take_queue_channel(2, None).unwrap();
+            let mut raw = Vec::new();
+            let hdr = ch2
+                .cmd_rx
+                .pop_blocking(&mut raw, Some(Duration::from_secs(3)))
+                .unwrap()
+                .unwrap();
+            assert_eq!(hdr.opcode, OP_CTRL_WAIT_QUEUE_SEQ);
+            let payload: WaitQueueSeqPayload = bytemuck::pod_read_unaligned(
+                &raw[HeliosPacketHeader::SIZE
+                    ..HeliosPacketHeader::SIZE + core::mem::size_of::<WaitQueueSeqPayload>()],
+            );
+            // Local target_queue=1 with q_start=2 MUST translate to global queue 3!
+            assert_eq!(payload.target_queue, 3);
+            assert_eq!(payload.target_seq, 42);
+        });
+
+        let mut guest = ShmGuestSession::attach(
+            guest_region,
+            FEAT_MULTI_QUEUE | FEAT_BULK_ARENA,
+            4,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let q2 = Mutex::new(guest.take_queue_channel(2, None).unwrap());
+        let q3 = Mutex::new(guest.take_queue_channel(3, None).unwrap());
+        let client = TransportClient {
+            backend: TransportBackend::Shm(Box::new(ShmTransport {
+                session: guest,
+                queues: vec![q2, q3],
+                last_sent_seq: vec![AtomicU64::new(0), AtomicU64::new(0)],
+                leased_slab_range: None,
+                leased_queue_range: Some((2, 2, 4)),
+                _owner_lock: None,
+                _broker_keepalive: None,
+            })),
+            local_device_lost: AtomicBool::new(false),
+            stream_telemetry: StreamTelemetryMirror::default(),
+        };
+        assert_eq!(client.global_queue_id(0), 2);
+        assert_eq!(client.global_queue_id(1), 3);
+        client
+            .ensure_cross_queue_order(0, 7, 1, 42)
+            .expect("emit OP_CTRL_WAIT_QUEUE_SEQ");
 
         host_thread.join().unwrap();
     }

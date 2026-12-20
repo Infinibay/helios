@@ -151,7 +151,7 @@ impl RingProducer {
         direction: RingDirection,
         doorbell_cfg: DoorbellConfig,
         kicker: Option<Arc<dyn DoorbellKicker>>,
-    ) -> Self {
+    ) -> Result<Self, ShmError> {
         debug_assert!(capacity.is_power_of_two() && capacity >= crate::layout::MIN_RING_CAPACITY);
         debug_assert!((max_inline_packet_bytes as u64) <= capacity / 4);
         // SAFETY: `ctrl` is valid per constructor safety contract; project only individual
@@ -170,7 +170,10 @@ impl RingProducer {
                 ),
             }
         };
-        Self {
+        if (head & 7) != 0 || (tail & 7) != 0 {
+            return Err(ShmError::Fault(ShmFault::CorruptCursor));
+        }
+        Ok(Self {
             _keepalive: keepalive,
             ctrl,
             buf_base,
@@ -185,7 +188,7 @@ impl RingProducer {
             doorbell_cfg,
             kicker,
             verify_crc: false,
-        }
+        })
     }
 
     pub fn set_crc_enabled(&mut self, enabled: bool) {
@@ -293,6 +296,10 @@ impl RingProducer {
             });
         }
 
+        if (self.local_head & 7) != 0 {
+            return Err(ShmError::Fault(ShmFault::CorruptCursor));
+        }
+
         let off = (self.local_head & self.mask) as usize;
         let rem = self.capacity - off as u64;
         let wraps = (off as u64) + aligned_size > self.capacity;
@@ -380,7 +387,11 @@ impl RingProducer {
             }
             let aligned_size =
                 align_up_8_u64(HeliosPacketHeader::SIZE as u64 + payload.len() as u64);
-            let off = (self.local_head & self.mask) as usize;
+            if (self.local_head & 7) != 0 {
+            return Err(ShmError::Fault(ShmFault::CorruptCursor));
+        }
+
+        let off = (self.local_head & self.mask) as usize;
             let needed = if (off as u64) + aligned_size > self.capacity {
                 (self.capacity - off as u64) + aligned_size
             } else {
@@ -494,15 +505,37 @@ impl RingConsumer {
     }
 
     /// Resynchronizes this consumer's `local_tail` and shared `tail` to the current `head`
-    /// (aligned down to 8 bytes), dropping any corrupt/unconsumed bytes so a single faulted
-    /// queue in a multi-queue brokered VM can self-heal without poisoning sibling queues.
+    /// (snapping any corrupt unaligned `head` forward to an 8-byte boundary), dropping any
+    /// corrupt/unconsumed bytes and waking a space-waiting producer so a single faulted queue
+    /// in a multi-queue brokered VM can self-heal without poisoning sibling queues.
     pub fn resync_drop_pending(&mut self) {
         // SAFETY: `self.ctrl` is valid for lifetime of `self._keepalive`; project atomic fields only.
-        let (head_a, tail_a, _, _, _, _) =
+        let (head_a, tail_a, _, prod_state_a, _, _) =
             unsafe { RingProducer::ctrl_atomics(self.ctrl, self.direction) };
-        let aligned_head = head_a.load(Ordering::Acquire) & !7u64;
+        let mut raw_head = head_a.load(Ordering::Acquire);
+        let aligned_head = loop {
+            let aligned = align_up_8_u64(raw_head);
+            if aligned == raw_head {
+                break aligned;
+            }
+            match head_a.compare_exchange(
+                raw_head,
+                aligned,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break aligned,
+                Err(actual) => raw_head = actual,
+            }
+        };
         self.local_tail = aligned_head;
         tail_a.store(aligned_head, Ordering::Release);
+        notify_producer_if_waiting(
+            prod_state_a,
+            self.doorbell_cfg.mode,
+            self.queue_id,
+            self.kicker.as_deref(),
+        );
     }
 
     /// Publishes `consumed_cmd_seq` (or `consumed_comp_seq`) with `Release` ordering so the

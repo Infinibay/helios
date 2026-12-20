@@ -10,6 +10,7 @@ description = "Multi-process SHM queue and COHERENT_SHM super-slab lease broker 
 workspace = true
 
 [dependencies]
+helios-proto.workspace = true
 helios-shm.workspace = true
 log.workspace = true
 env_logger.workspace = true

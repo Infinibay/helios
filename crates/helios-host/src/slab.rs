@@ -134,11 +134,20 @@ impl<T> GenSlab<T> {
 
     /// Inserts a live object at `handle`. Rejects duplicate live slots or out-of-cap indices.
     pub fn insert(&mut self, handle: HeliosHandle, value: T) -> Result<(), SlabError> {
-        let (chunk_idx, local_idx, gen_val) = self.validate_coords(handle)?;
+        self.try_insert(handle, value).map_err(|(e, _)| e)
+    }
+
+    /// Inserts a live object at `handle`, returning the uninserted `value` on error so callers
+    /// can deterministically destroy host Vulkan resources without leaking them.
+    pub fn try_insert(&mut self, handle: HeliosHandle, value: T) -> Result<(), (SlabError, T)> {
+        let (chunk_idx, local_idx, gen_val) = match self.validate_coords(handle) {
+            Ok(c) => c,
+            Err(e) => return Err((e, value)),
+        };
         let chunk = self.ensure_chunk(chunk_idx);
         let slot = &mut chunk[local_idx];
         if !matches!(slot.state, SlotState::Empty) {
-            return Err(SlabError::AlreadyOccupied);
+            return Err((SlabError::AlreadyOccupied, value));
         }
         slot.generation = gen_val;
         slot.state = SlotState::Live(value);

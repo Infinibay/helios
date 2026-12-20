@@ -38,6 +38,7 @@ pub const OP_VK_REGISTER_SHM_MEMORY: u16 = 0x0121;
 pub const OP_VK_FREE_MEMORY: u16 = 0x0122;
 pub const OP_VK_WRITE_MEMORY_RANGE: u16 = 0x0123;
 pub const OP_VK_READ_MEMORY_RANGE: u16 = 0x0124;
+pub const OP_VK_GET_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS: u16 = 0x0125;
 pub const OP_VK_CREATE_BUFFER: u16 = 0x0128;
 pub const OP_VK_DESTROY_BUFFER: u16 = 0x0129;
 pub const OP_VK_GET_BUFFER_MEM_REQS: u16 = 0x012A;
@@ -45,6 +46,7 @@ pub const OP_VK_BIND_BUFFER_MEMORY2: u16 = 0x012B;
 pub const OP_VK_GET_BUFFER_DEVICE_ADDRESS: u16 = 0x012C;
 pub const OP_VK_CREATE_BUFFER_VIEW: u16 = 0x012D;
 pub const OP_VK_DESTROY_BUFFER_VIEW: u16 = 0x012E;
+pub const OP_VK_GET_BUFFER_OPAQUE_CAPTURE_ADDRESS: u16 = 0x012F;
 
 // Images, Views & Samplers (0x0150..=0x017F)
 pub const OP_VK_CREATE_IMAGE: u16 = 0x0150;
@@ -58,6 +60,8 @@ pub const OP_VK_CREATE_SAMPLER: u16 = 0x0157;
 pub const OP_VK_DESTROY_SAMPLER: u16 = 0x0158;
 pub const OP_VK_CREATE_SAMPLER_YCBCR: u16 = 0x0159;
 pub const OP_VK_DESTROY_SAMPLER_YCBCR: u16 = 0x015A;
+pub const OP_VK_GET_DEVICE_IMAGE_MEM_REQS: u16 = 0x015B;
+pub const OP_VK_GET_DEVICE_IMAGE_SUBRESOURCE_LAYOUT: u16 = 0x015C;
 
 // Shaders, Descriptors & Pipelines (0x0180..=0x01BF)
 pub const OP_VK_CREATE_SHADER_MODULE: u16 = 0x0180;
@@ -162,6 +166,19 @@ pub const OP_CUDA_EVENT_DESTROY: u16 = 0x0A18;
 pub const OP_CUDA_EVENT_RECORD: u16 = 0x0A19;
 pub const OP_CUDA_EVENT_SYNCHRONIZE: u16 = 0x0A1A;
 pub const OP_CUDA_MEM_GET_INFO: u16 = 0x0A1B;
+pub const OP_CUDA_DEVICE_GET_UUID: u16 = 0x0A1C;
+pub const OP_CUDA_DEVICE_GET_PCI_BUS_ID: u16 = 0x0A1D;
+pub const OP_CUDA_STREAM_WAIT_EVENT: u16 = 0x0A1E;
+pub const OP_CUDA_STREAM_QUERY: u16 = 0x0A1F;
+pub const OP_CUDA_EVENT_QUERY: u16 = 0x0A20;
+pub const OP_CUDA_EVENT_ELAPSED_TIME: u16 = 0x0A21;
+pub const OP_CUDA_CTX_GET_LIMIT: u16 = 0x0A22;
+pub const OP_CUDA_CTX_SET_LIMIT: u16 = 0x0A23;
+pub const OP_CUDA_CTX_GET_STREAM_PRIORITY_RANGE: u16 = 0x0A24;
+pub const OP_CUDA_MEMCPY_HTOD_ASYNC: u16 = 0x0A25;
+pub const OP_CUDA_MEMCPY_DTOH_ASYNC: u16 = 0x0A26;
+pub const OP_CUDA_MEMCPY_DTOD_ASYNC: u16 = 0x0A27;
+pub const OP_CUDA_FUNC_GET_PARAM_INFO: u16 = 0x0A28;
 
 /// Canonical C2 Bulk Arena packet payload contract:
 /// When `FLAG_BULK_REF` is set on EITHER a G2H command packet or an H2G completion packet,

@@ -65,6 +65,7 @@ if ($Uninstall) {
 Write-Host "[helios] Installing Helios guest stack into $InstallDir ..."
 $Dirs = @(
     "bin",
+    "cuda\x64", "cuda\x32",
     "dxvk\x64", "dxvk\x32",
     "vkd3d\x64", "vkd3d\x32",
     "zink\x64", "zink\x32",
@@ -104,22 +105,40 @@ if (-not (Test-Path $Dll64Src)) {
 }
 if (Test-Path $Dll64Src) {
     Copy-Item -Path $Dll64Src -Destination (Join-Path $InstallDir "bin\helios_vk_icd.dll") -Force
+    $Manifest64 = @{
+        file_format_version = "1.0.1"
+        ICD = @{
+            library_path = ".\helios_vk_icd.dll"
+            api_version = "1.3.296"
+            is_portability_driver = $false
+        }
+    } | ConvertTo-Json -Depth 3
+    Set-Content -Path $IcdJson64 -Value $Manifest64 -Encoding Ascii
+
+    New-Item -Path $Reg64 -Force | Out-Null
+    New-ItemProperty -Path $Reg64 -Name $IcdJson64 -Value 0 -PropertyType DWord -Force | Out-Null
 } else {
-    Write-Warning "[helios] helios_vk_icd.dll not found under $SourceDir; writing manifest only."
+    Write-Warning "[helios] helios_vk_icd.dll not found under $SourceDir; skipping 64-bit Vulkan ICD registration."
 }
 
-$Manifest64 = @{
-    file_format_version = "1.0.1"
-    ICD = @{
-        library_path = ".\helios_vk_icd.dll"
-        api_version = "1.3.296"
-        is_portability_driver = $false
-    }
-} | ConvertTo-Json -Depth 3
-Set-Content -Path $IcdJson64 -Value $Manifest64 -Encoding Ascii
+# Deploy optional Helios CUDA Driver API shim (x64 + optional x86 WOW64, NEVER touch System32!)
+$CudaDll64Src = Join-Path $SourceDir "helios_cuda_icd.dll"
+if (-not (Test-Path $CudaDll64Src)) {
+    $CudaDll64Src = Join-Path $SourceDir "bin\helios_cuda_icd.dll"
+}
+if (Test-Path $CudaDll64Src) {
+    Copy-Item -Path $CudaDll64Src -Destination (Join-Path $InstallDir "bin\helios_cuda_icd.dll") -Force
+    Copy-Item -Path $CudaDll64Src -Destination (Join-Path $InstallDir "cuda\x64\nvcuda.dll") -Force
+}
 
-New-Item -Path $Reg64 -Force | Out-Null
-New-ItemProperty -Path $Reg64 -Name $IcdJson64 -Value 0 -PropertyType DWord -Force | Out-Null
+$CudaDll32Src = Join-Path $SourceDir "helios_cuda_icd_x86.dll"
+if (-not (Test-Path $CudaDll32Src)) {
+    $CudaDll32Src = Join-Path $SourceDir "bin\helios_cuda_icd_x86.dll"
+}
+if (Test-Path $CudaDll32Src) {
+    Copy-Item -Path $CudaDll32Src -Destination (Join-Path $InstallDir "bin\helios_cuda_icd_x86.dll") -Force
+    Copy-Item -Path $CudaDll32Src -Destination (Join-Path $InstallDir "cuda\x32\nvcuda.dll") -Force
+}
 
 $Dll32Src = Join-Path $SourceDir "helios_vk_icd_x86.dll"
 if (-not (Test-Path $Dll32Src)) {
@@ -157,15 +176,17 @@ if (-not (Test-Path $DxvkConfPath)) {
 # Tuned Helios defaults for DXVK (D3D8/9/10/11 -> Vulkan 1.3)
 dxgi.maxFrameLatency = 2
 dxgi.enableDummyCompositionSwapchain = True
-dxvk.enableGraphicsPipelineLibrary = Auto
+dxvk.enableGraphicsPipelineLibrary = False
 dxvk.numCompilerThreads = 0
 d3d9.deferSurfaceCreation = True
 "@ | Set-Content -Path $DxvkConfPath -Encoding Ascii
 }
 
-# 4. Install Vulkan Runtime if bundled and vulkan-1.dll is absent
+# 4. Install Vulkan Runtime if bundled and 64-bit or 32-bit WOW64 vulkan-1.dll is absent
 $VulkanRt = Join-Path $SourceDir "VulkanRT-Installer.exe"
-if (-not (Test-Path "$env:SystemRoot\System32\vulkan-1.dll") -and (Test-Path $VulkanRt)) {
+$HasVulkan64 = Test-Path "$env:SystemRoot\System32\vulkan-1.dll"
+$HasVulkan32 = Test-Path "$env:SystemRoot\SysWOW64\vulkan-1.dll"
+if ((-not $HasVulkan64 -or -not $HasVulkan32) -and (Test-Path $VulkanRt)) {
     Write-Host "[helios] Installing bundled Khronos Vulkan Runtime silently..."
     Start-Process -FilePath $VulkanRt -ArgumentList "/S" -Wait
 }
@@ -191,7 +212,11 @@ if (Test-Path $AgentBin) {
             Write-Warning "[helios] sc.exe failure config exited with code $LASTEXITCODE"
         }
     }
-    Start-Service -Name "HeliosGuestAgent" -ErrorAction SilentlyContinue
+    try {
+        Start-Service -Name "HeliosGuestAgent" -ErrorAction Stop
+    } catch {
+        Write-Warning "[helios] Failed to start HeliosGuestAgent service: $($_.Exception.Message)"
+    }
 }
 
 $LauncherBin = Join-Path $SourceDir "bin\helios-launch.exe"

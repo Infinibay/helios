@@ -54,7 +54,8 @@ struct VmBudgetEntry {
     used_bytes: u64,
     pressure_level: VramPressureLevel,
     pressure_seq: u64,
-    ref_count: usize,
+    session_refs: usize,
+    control_plane_registered: bool,
 }
 
 impl VmBudgetEntry {
@@ -127,10 +128,12 @@ impl HeliosVramLedger {
             used_bytes: 0,
             pressure_level: VramPressureLevel::Normal,
             pressure_seq: 0,
-            ref_count: 1,
+            session_refs: 0,
+            control_plane_registered: true,
         });
         entry.soft_limit_bytes = soft;
         entry.hard_limit_bytes = hard;
+        entry.control_plane_registered = true;
         entry.pressure_level = entry.compute_level();
         entry.snapshot()
     }
@@ -149,7 +152,7 @@ impl HeliosVramLedger {
         let soft = default_soft_bytes.min(hard);
         let key = vm_id.into();
         if let Some(entry) = g.vms.get_mut(&key) {
-            entry.ref_count = entry.ref_count.saturating_add(1);
+            entry.session_refs = entry.session_refs.saturating_add(1);
             entry.snapshot()
         } else {
             let entry = VmBudgetEntry {
@@ -158,7 +161,8 @@ impl HeliosVramLedger {
                 used_bytes: 0,
                 pressure_level: VramPressureLevel::Normal,
                 pressure_seq: 0,
-                ref_count: 1,
+                session_refs: 1,
+                control_plane_registered: false,
             };
             let snap = entry.snapshot();
             g.vms.insert(key, entry);
@@ -166,12 +170,13 @@ impl HeliosVramLedger {
         }
     }
 
-    /// Releases one `VmSession` reference; removes the ledger entry only when `ref_count == 0`.
+    /// Releases one `VmSession` reference; removes the ledger entry only when `session_refs == 0`
+    /// and the VM is not held open by control-plane registration.
     pub fn detach_session(&self, vm_id: &str) -> u64 {
         let mut g = self.inner.lock();
         let should_remove = if let Some(entry) = g.vms.get_mut(vm_id) {
-            entry.ref_count = entry.ref_count.saturating_sub(1);
-            entry.ref_count == 0
+            entry.session_refs = entry.session_refs.saturating_sub(1);
+            entry.session_refs == 0 && !entry.control_plane_registered
         } else {
             false
         };
@@ -184,15 +189,23 @@ impl HeliosVramLedger {
         0
     }
 
-    /// Unregisters a VM session and releases any remaining accounted VRAM.
+    /// Unregisters a VM from control-plane ownership; removes the entry immediately once no
+    /// active sessions remain (and releases any remaining accounted VRAM).
     pub fn unregister_vm(&self, vm_id: &str) -> u64 {
         let mut g = self.inner.lock();
-        if let Some(entry) = g.vms.remove(vm_id) {
-            g.total_allocated_bytes = g.total_allocated_bytes.saturating_sub(entry.used_bytes);
-            entry.used_bytes
+        let should_remove = if let Some(entry) = g.vms.get_mut(vm_id) {
+            entry.control_plane_registered = false;
+            entry.session_refs == 0
         } else {
-            0
+            false
+        };
+        if should_remove {
+            if let Some(entry) = g.vms.remove(vm_id) {
+                g.total_allocated_bytes = g.total_allocated_bytes.saturating_sub(entry.used_bytes);
+                return entry.used_bytes;
+            }
         }
+        0
     }
 
     pub fn snapshot(&self, vm_id: &str) -> Option<VmVramSnapshot> {

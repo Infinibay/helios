@@ -12,6 +12,8 @@ pub const CUDA_ERROR_OUT_OF_MEMORY: u32 = 2;
 pub const CUDA_ERROR_NOT_INITIALIZED: u32 = 3;
 pub const CUDA_ERROR_NO_DEVICE: u32 = 100;
 pub const CUDA_ERROR_INVALID_HANDLE: u32 = 400;
+pub const CUDA_ERROR_NOT_FOUND: u32 = 500;
+pub const CUDA_ERROR_NOT_READY: u32 = 600;
 pub const CUDA_ERROR_NOT_SUPPORTED: u32 = 801;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +45,8 @@ pub enum CudaRpcReq {
         stream_id: u64,
         /// Packed kernel arguments (each entry is raw little-endian parameter bytes).
         params: Vec<Vec<u8>>,
+        /// Optional packed parameter buffer (`CU_LAUNCH_PARAM_BUFFER_POINTER`).
+        extra_buffer: Vec<u8>,
     },
     StreamCreate { ctx_id: u64, flags: u32 },
     StreamDestroy { ctx_id: u64, stream_id: u64 },
@@ -52,6 +56,19 @@ pub enum CudaRpcReq {
     EventRecord { ctx_id: u64, event_id: u64, stream_id: u64 },
     EventSynchronize { ctx_id: u64, event_id: u64 },
     MemGetInfo { ctx_id: u64 },
+    DeviceGetUuid { ordinal: i32 },
+    DeviceGetPciBusId { ordinal: i32 },
+    StreamWaitEvent { ctx_id: u64, stream_id: u64, event_id: u64, flags: u32 },
+    StreamQuery { ctx_id: u64, stream_id: u64 },
+    EventQuery { ctx_id: u64, event_id: u64 },
+    EventElapsedTime { ctx_id: u64, start_event_id: u64, end_event_id: u64 },
+    CtxGetLimit { ctx_id: u64, limit: u32 },
+    CtxSetLimit { ctx_id: u64, limit: u32, value: u64 },
+    CtxGetStreamPriorityRange { ctx_id: u64 },
+    MemcpyHtoDAsync { ctx_id: u64, dst_dptr: u64, stream_id: u64, data: Vec<u8> },
+    MemcpyDtoHAsync { ctx_id: u64, src_dptr: u64, stream_id: u64, byte_size: u64 },
+    MemcpyDtoDAsync { ctx_id: u64, dst_dptr: u64, src_dptr: u64, stream_id: u64, byte_size: u64 },
+    FuncGetParamInfo { ctx_id: u64, func_id: u64 },
 }
 
 impl CudaRpcReq {
@@ -84,6 +101,19 @@ impl CudaRpcReq {
             Self::EventRecord { .. } => OP_CUDA_EVENT_RECORD,
             Self::EventSynchronize { .. } => OP_CUDA_EVENT_SYNCHRONIZE,
             Self::MemGetInfo { .. } => OP_CUDA_MEM_GET_INFO,
+            Self::DeviceGetUuid { .. } => OP_CUDA_DEVICE_GET_UUID,
+            Self::DeviceGetPciBusId { .. } => OP_CUDA_DEVICE_GET_PCI_BUS_ID,
+            Self::StreamWaitEvent { .. } => OP_CUDA_STREAM_WAIT_EVENT,
+            Self::StreamQuery { .. } => OP_CUDA_STREAM_QUERY,
+            Self::EventQuery { .. } => OP_CUDA_EVENT_QUERY,
+            Self::EventElapsedTime { .. } => OP_CUDA_EVENT_ELAPSED_TIME,
+            Self::CtxGetLimit { .. } => OP_CUDA_CTX_GET_LIMIT,
+            Self::CtxSetLimit { .. } => OP_CUDA_CTX_SET_LIMIT,
+            Self::CtxGetStreamPriorityRange { .. } => OP_CUDA_CTX_GET_STREAM_PRIORITY_RANGE,
+            Self::MemcpyHtoDAsync { .. } => OP_CUDA_MEMCPY_HTOD_ASYNC,
+            Self::MemcpyDtoHAsync { .. } => OP_CUDA_MEMCPY_DTOH_ASYNC,
+            Self::MemcpyDtoDAsync { .. } => OP_CUDA_MEMCPY_DTOD_ASYNC,
+            Self::FuncGetParamInfo { .. } => OP_CUDA_FUNC_GET_PARAM_INFO,
         }
     }
 
@@ -191,6 +221,7 @@ impl CudaRpcReq {
                 shared_mem_bytes,
                 stream_id,
                 params,
+                extra_buffer,
             } => {
                 w.write_u64(*ctx_id);
                 w.write_u64(*func_id);
@@ -203,18 +234,21 @@ impl CudaRpcReq {
                 w.write_u32(*shared_mem_bytes);
                 w.write_u64(*stream_id);
                 w.write_slice_with(params, |w, p| w.write_bytes(p))?;
+                w.write_bytes(extra_buffer)?;
             }
             Self::StreamCreate { ctx_id, flags } | Self::EventCreate { ctx_id, flags } => {
                 w.write_u64(*ctx_id);
                 w.write_u32(*flags);
             }
             Self::StreamDestroy { ctx_id, stream_id }
-            | Self::StreamSynchronize { ctx_id, stream_id } => {
+            | Self::StreamSynchronize { ctx_id, stream_id }
+            | Self::StreamQuery { ctx_id, stream_id } => {
                 w.write_u64(*ctx_id);
                 w.write_u64(*stream_id);
             }
             Self::EventDestroy { ctx_id, event_id }
-            | Self::EventSynchronize { ctx_id, event_id } => {
+            | Self::EventSynchronize { ctx_id, event_id }
+            | Self::EventQuery { ctx_id, event_id } => {
                 w.write_u64(*ctx_id);
                 w.write_u64(*event_id);
             }
@@ -226,6 +260,84 @@ impl CudaRpcReq {
                 w.write_u64(*ctx_id);
                 w.write_u64(*event_id);
                 w.write_u64(*stream_id);
+            }
+            Self::DeviceGetUuid { ordinal } | Self::DeviceGetPciBusId { ordinal } => {
+                w.write_i32(*ordinal);
+            }
+            Self::StreamWaitEvent {
+                ctx_id,
+                stream_id,
+                event_id,
+                flags,
+            } => {
+                w.write_u64(*ctx_id);
+                w.write_u64(*stream_id);
+                w.write_u64(*event_id);
+                w.write_u32(*flags);
+            }
+            Self::EventElapsedTime {
+                ctx_id,
+                start_event_id,
+                end_event_id,
+            } => {
+                w.write_u64(*ctx_id);
+                w.write_u64(*start_event_id);
+                w.write_u64(*end_event_id);
+            }
+            Self::CtxGetLimit { ctx_id, limit } => {
+                w.write_u64(*ctx_id);
+                w.write_u32(*limit);
+            }
+            Self::CtxSetLimit {
+                ctx_id,
+                limit,
+                value,
+            } => {
+                w.write_u64(*ctx_id);
+                w.write_u32(*limit);
+                w.write_u64(*value);
+            }
+            Self::CtxGetStreamPriorityRange { ctx_id } => {
+                w.write_u64(*ctx_id);
+            }
+            Self::MemcpyHtoDAsync {
+                ctx_id,
+                dst_dptr,
+                stream_id,
+                data,
+            } => {
+                w.write_u64(*ctx_id);
+                w.write_u64(*dst_dptr);
+                w.write_u64(*stream_id);
+                w.write_bytes(data)?;
+            }
+            Self::MemcpyDtoHAsync {
+                ctx_id,
+                src_dptr,
+                stream_id,
+                byte_size,
+            } => {
+                w.write_u64(*ctx_id);
+                w.write_u64(*src_dptr);
+                w.write_u64(*stream_id);
+                w.write_u64(*byte_size);
+            }
+            Self::MemcpyDtoDAsync {
+                ctx_id,
+                dst_dptr,
+                src_dptr,
+                stream_id,
+                byte_size,
+            } => {
+                w.write_u64(*ctx_id);
+                w.write_u64(*dst_dptr);
+                w.write_u64(*src_dptr);
+                w.write_u64(*stream_id);
+                w.write_u64(*byte_size);
+            }
+            Self::FuncGetParamInfo { ctx_id, func_id } => {
+                w.write_u64(*ctx_id);
+                w.write_u64(*func_id);
             }
         }
         Ok(())
@@ -316,6 +428,7 @@ impl CudaRpcReq {
                 params: r.read_vec_capped(MAX_CODEC_ARRAY_LEN.min(256), |r| {
                     Ok(r.read_bytes_capped(4096)?.to_vec())
                 })?,
+                extra_buffer: r.read_bytes_capped(65_536)?.to_vec(),
             },
             OP_CUDA_STREAM_CREATE => Self::StreamCreate {
                 ctx_id: r.read_u64()?,
@@ -349,6 +462,66 @@ impl CudaRpcReq {
             OP_CUDA_MEM_GET_INFO => Self::MemGetInfo {
                 ctx_id: r.read_u64()?,
             },
+            OP_CUDA_DEVICE_GET_UUID => Self::DeviceGetUuid {
+                ordinal: r.read_i32()?,
+            },
+            OP_CUDA_DEVICE_GET_PCI_BUS_ID => Self::DeviceGetPciBusId {
+                ordinal: r.read_i32()?,
+            },
+            OP_CUDA_STREAM_WAIT_EVENT => Self::StreamWaitEvent {
+                ctx_id: r.read_u64()?,
+                stream_id: r.read_u64()?,
+                event_id: r.read_u64()?,
+                flags: r.read_u32()?,
+            },
+            OP_CUDA_STREAM_QUERY => Self::StreamQuery {
+                ctx_id: r.read_u64()?,
+                stream_id: r.read_u64()?,
+            },
+            OP_CUDA_EVENT_QUERY => Self::EventQuery {
+                ctx_id: r.read_u64()?,
+                event_id: r.read_u64()?,
+            },
+            OP_CUDA_EVENT_ELAPSED_TIME => Self::EventElapsedTime {
+                ctx_id: r.read_u64()?,
+                start_event_id: r.read_u64()?,
+                end_event_id: r.read_u64()?,
+            },
+            OP_CUDA_CTX_GET_LIMIT => Self::CtxGetLimit {
+                ctx_id: r.read_u64()?,
+                limit: r.read_u32()?,
+            },
+            OP_CUDA_CTX_SET_LIMIT => Self::CtxSetLimit {
+                ctx_id: r.read_u64()?,
+                limit: r.read_u32()?,
+                value: r.read_u64()?,
+            },
+            OP_CUDA_CTX_GET_STREAM_PRIORITY_RANGE => Self::CtxGetStreamPriorityRange {
+                ctx_id: r.read_u64()?,
+            },
+            OP_CUDA_MEMCPY_HTOD_ASYNC => Self::MemcpyHtoDAsync {
+                ctx_id: r.read_u64()?,
+                dst_dptr: r.read_u64()?,
+                stream_id: r.read_u64()?,
+                data: r.read_bytes()?.to_vec(),
+            },
+            OP_CUDA_MEMCPY_DTOH_ASYNC => Self::MemcpyDtoHAsync {
+                ctx_id: r.read_u64()?,
+                src_dptr: r.read_u64()?,
+                stream_id: r.read_u64()?,
+                byte_size: r.read_u64()?,
+            },
+            OP_CUDA_MEMCPY_DTOD_ASYNC => Self::MemcpyDtoDAsync {
+                ctx_id: r.read_u64()?,
+                dst_dptr: r.read_u64()?,
+                src_dptr: r.read_u64()?,
+                stream_id: r.read_u64()?,
+                byte_size: r.read_u64()?,
+            },
+            OP_CUDA_FUNC_GET_PARAM_INFO => Self::FuncGetParamInfo {
+                ctx_id: r.read_u64()?,
+                func_id: r.read_u64()?,
+            },
             other => {
                 return Err(ProtoError::InvalidEnumValue {
                     field: "CudaOpcode",
@@ -359,7 +532,7 @@ impl CudaRpcReq {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CudaRpcResp {
     Status { cu_result: u32 },
     I32 { cu_result: u32, value: i32 },
@@ -367,6 +540,9 @@ pub enum CudaRpcResp {
     MemInfo { cu_result: u32, free_bytes: u64, total_bytes: u64 },
     Name { cu_result: u32, name: String },
     Data { cu_result: u32, data: Vec<u8> },
+    F32 { cu_result: u32, value: f32 },
+    I32Pair { cu_result: u32, a: i32, b: i32 },
+    ParamInfo { cu_result: u32, offsets: Vec<u32>, sizes: Vec<u32> },
 }
 
 impl CudaRpcResp {
@@ -406,6 +582,33 @@ impl CudaRpcResp {
                 w.write_u32(*cu_result);
                 w.write_bytes(data)?;
             }
+            Self::F32 { cu_result, value } => {
+                w.write_u8(6);
+                w.write_u32(*cu_result);
+                w.write_f32(*value);
+            }
+            Self::I32Pair { cu_result, a, b } => {
+                w.write_u8(7);
+                w.write_u32(*cu_result);
+                w.write_i32(*a);
+                w.write_i32(*b);
+            }
+            Self::ParamInfo {
+                cu_result,
+                offsets,
+                sizes,
+            } => {
+                w.write_u8(8);
+                w.write_u32(*cu_result);
+                w.write_slice_with(offsets, |w, &v| {
+                    w.write_u32(v);
+                    Ok(())
+                })?;
+                w.write_slice_with(sizes, |w, &v| {
+                    w.write_u32(v);
+                    Ok(())
+                })?;
+            }
         }
         Ok(())
     }
@@ -435,6 +638,20 @@ impl CudaRpcResp {
             5 => Self::Data {
                 cu_result,
                 data: r.read_bytes()?.to_vec(),
+            },
+            6 => Self::F32 {
+                cu_result,
+                value: r.read_f32()?,
+            },
+            7 => Self::I32Pair {
+                cu_result,
+                a: r.read_i32()?,
+                b: r.read_i32()?,
+            },
+            8 => Self::ParamInfo {
+                cu_result,
+                offsets: r.read_vec_capped(256, |r| r.read_u32())?,
+                sizes: r.read_vec_capped(256, |r| r.read_u32())?,
             },
             other => {
                 return Err(ProtoError::InvalidEnumValue {

@@ -207,7 +207,7 @@ pub struct GuestMemoryManager {
     buddies: Vec<SuperSlabBuddy>,
     /// Keyed by `slot_size` (`256`, `512`, `1024`, `2048`).
     sub_bins: HashMap<u64, Vec<SubPageBin>>,
-    quarantine: VecDeque<(ShmBlockKind, u16, u64)>, // (block, origin_queue, destroy_seq)
+    quarantine_by_queue: HashMap<u16, VecDeque<(ShmBlockKind, u64)>>, // queue -> (block, destroy_seq)
     allocations: HashMap<u64, GuestMemoryBacking>,
 }
 
@@ -294,7 +294,7 @@ impl GuestMemoryManager {
             tier2_min_slot,
             buddies,
             sub_bins: HashMap::new(),
-            quarantine: VecDeque::new(),
+            quarantine_by_queue: HashMap::new(),
             allocations: HashMap::new(),
         }
     }
@@ -320,13 +320,21 @@ impl GuestMemoryManager {
     }
 
     fn drain_quarantine(&mut self, mut consumed_fn: impl FnMut(u16) -> u64) {
-        while let Some(&(block, q, destroy_seq)) = self.quarantine.front() {
-            if consumed_fn(q) >= destroy_seq {
-                self.quarantine.pop_front();
-                self.release_block_now(block);
-            } else {
-                break;
+        let mut ready = Vec::new();
+        self.quarantine_by_queue.retain(|&q, deque| {
+            let consumed = consumed_fn(q);
+            while let Some(&(block, destroy_seq)) = deque.front() {
+                if consumed >= destroy_seq {
+                    deque.pop_front();
+                    ready.push(block);
+                } else {
+                    break;
+                }
             }
+            !deque.is_empty()
+        });
+        for block in ready {
+            self.release_block_now(block);
         }
     }
 
@@ -517,17 +525,22 @@ impl GuestMemoryManager {
                 {
                     return Err(ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw());
                 }
-                let ptr_off = heap_offset
+                let ptr_off_u64 = heap_offset
                     .checked_add(offset)
-                    .ok_or_else(|| ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw())?
-                    as usize;
-                if ptr_off.saturating_add(eff_size as usize) > self.heap_len
+                    .ok_or_else(|| ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw())?;
+                let ptr_off = usize::try_from(ptr_off_u64)
+                    .map_err(|_| ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw())?;
+                let eff_len = usize::try_from(eff_size)
+                    .map_err(|_| ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw())?;
+                if ptr_off
+                    .checked_add(eff_len)
+                    .is_none_or(|end| end > self.heap_len)
                     || self.heap_base.is_null()
                 {
                     return Err(ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw());
                 }
                 *mapped = true;
-                // SAFETY: `ptr_off + eff_size <= self.heap_len` verified above against mapped BAR2.
+                // SAFETY: `ptr_off + eff_len <= self.heap_len` verified above against mapped BAR2.
                 let ptr = unsafe { self.heap_base.add(ptr_off) };
                 Ok((ptr, true))
             }
@@ -553,11 +566,15 @@ impl GuestMemoryManager {
                 {
                     return Err(ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw());
                 }
-                let buf = shadow.get_or_insert_with(|| vec![0u8; *alloc_size as usize].into_boxed_slice());
+                let alloc_usize = usize::try_from(*alloc_size)
+                    .map_err(|_| ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw())?;
+                let off_usize = usize::try_from(offset)
+                    .map_err(|_| ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw())?;
+                let buf = shadow.get_or_insert_with(|| vec![0u8; alloc_usize].into_boxed_slice());
                 *mapped_offset = offset;
                 *mapped_size = eff_size;
-                // SAFETY: `offset + eff_size <= alloc_size == buf.len()` verified above.
-                let ptr = unsafe { buf.as_mut_ptr().add(offset as usize) };
+                // SAFETY: `off_usize <= alloc_usize == buf.len()` verified above.
+                let ptr = unsafe { buf.as_mut_ptr().add(off_usize) };
                 Ok((ptr, false))
             }
         }
@@ -584,7 +601,9 @@ impl GuestMemoryManager {
                 if sz == 0 {
                     return None;
                 }
-                let slice = shadow.as_ref()?.get(off as usize..(off + sz) as usize)?;
+                let start = usize::try_from(off).ok()?;
+                let end = off.checked_add(sz).and_then(|e| usize::try_from(e).ok())?;
+                let slice = shadow.as_ref()?.get(start..end)?;
                 Some((off, slice.to_vec()))
             }
         }
@@ -610,7 +629,11 @@ impl GuestMemoryManager {
                 } else {
                     size
                 };
-                let slice = shadow.as_ref()?.get(offset as usize..(offset + eff_size) as usize)?;
+                let start = usize::try_from(offset).ok()?;
+                let end = offset
+                    .checked_add(eff_size)
+                    .and_then(|e| usize::try_from(e).ok())?;
+                let slice = shadow.as_ref()?.get(start..end)?;
                 Some((offset, slice.to_vec()))
             }
         }
@@ -622,8 +645,13 @@ impl GuestMemoryManager {
             shadow: Some(buf), ..
         }) = self.allocations.get_mut(&handle.raw())
         {
-            if let Some(dst) = buf.get_mut(offset as usize..offset as usize + data.len()) {
-                dst.copy_from_slice(data);
+            if let Some((start, end)) = usize::try_from(offset)
+                .ok()
+                .and_then(|s| s.checked_add(data.len()).map(|e| (s, e)))
+            {
+                if let Some(dst) = buf.get_mut(start..end) {
+                    dst.copy_from_slice(data);
+                }
             }
         }
     }
@@ -668,18 +696,23 @@ impl GuestMemoryManager {
         }
     }
 
-    /// If `handle` is a mapped `HostShadow` with a pending GPU write, clears the pending flag
-    /// and returns `(mapped_offset, mapped_size)` so `vkMapMemory` pulls fresh host data once.
+    /// If `handle` is a mapped `HostShadow` with a pending GPU write, returns `(mapped_offset, mapped_size)`
+    /// so `vkMapMemory` pulls fresh host data. Only clears `pending_gpu_readback` when the full
+    /// allocation was mapped (`mapped_offset == 0 && mapped_size >= size`) so subsequent maps of
+    /// sibling sub-ranges never miss their GPU readback!
     pub fn take_shadow_readback_on_map(&mut self, handle: HeliosHandle) -> Option<(u64, u64)> {
         match self.allocations.get_mut(&handle.raw())? {
             GuestMemoryBacking::CoherentShm { .. } => None,
             GuestMemoryBacking::HostShadow {
+                size,
                 pending_gpu_readback,
                 mapped_offset,
                 mapped_size,
                 ..
             } if *pending_gpu_readback && *mapped_size > 0 => {
-                *pending_gpu_readback = false;
+                if *mapped_offset == 0 && *mapped_size >= *size {
+                    *pending_gpu_readback = false;
+                }
                 Some((*mapped_offset, *mapped_size))
             }
             GuestMemoryBacking::HostShadow { .. } => None,
@@ -687,11 +720,13 @@ impl GuestMemoryManager {
     }
 
     /// Takes all currently-mapped `HostShadow` ranges with pending GPU writes, clearing each
-    /// pending flag so upload-only uniform/vertex buffers are NEVER overwritten with stale host data.
+    /// pending flag when the full allocation is covered so upload-only uniform/vertex buffers
+    /// are NEVER overwritten with stale host data and partial maps don't lose unread sub-ranges.
     pub fn take_pending_gpu_readback_shadows(&mut self) -> Vec<(HeliosHandle, u64, u64)> {
         let mut out = Vec::new();
         for (&raw_handle, backing) in &mut self.allocations {
             if let GuestMemoryBacking::HostShadow {
+                size,
                 pending_gpu_readback,
                 shadow: Some(_),
                 mapped_offset,
@@ -700,7 +735,9 @@ impl GuestMemoryManager {
             } = backing
             {
                 if *pending_gpu_readback && *mapped_size > 0 {
-                    *pending_gpu_readback = false;
+                    if *mapped_offset == 0 && *mapped_size >= *size {
+                        *pending_gpu_readback = false;
+                    }
                     out.push((HeliosHandle(raw_handle), *mapped_offset, *mapped_size));
                 }
             }
@@ -711,10 +748,14 @@ impl GuestMemoryManager {
     /// Collects all currently mapped `HostShadow` ranges so persistent `HOST_COHERENT` mappings
     /// (which may never call `vkFlushMappedMemoryRanges` or `vkUnmapMemory`) are synchronized
     /// to the host before `vkQueueSubmit` / `vkQueueSubmit2` (H8 fix).
+    ///
+    /// Skips allocations with `pending_gpu_readback == true` so stale CPU shadow buffers NEVER
+    /// overwrite fresh GPU-written transfer/compute output buffers before readback completes!
     pub fn flush_all_mapped_shadows(&self) -> Vec<(HeliosHandle, u64, Vec<u8>)> {
         let mut out = Vec::new();
         for (&raw_handle, backing) in &self.allocations {
             if let GuestMemoryBacking::HostShadow {
+                pending_gpu_readback: false,
                 shadow: Some(buf),
                 mapped_offset,
                 mapped_size,
@@ -722,10 +763,15 @@ impl GuestMemoryManager {
             } = backing
             {
                 if *mapped_size > 0 {
-                    let start = *mapped_offset as usize;
-                    let end = start.saturating_add(*mapped_size as usize);
-                    if let Some(slice) = buf.get(start..end) {
-                        out.push((HeliosHandle(raw_handle), *mapped_offset, slice.to_vec()));
+                    if let (Ok(start), Some(end)) = (
+                        usize::try_from(*mapped_offset),
+                        mapped_offset
+                            .checked_add(*mapped_size)
+                            .and_then(|e| usize::try_from(e).ok()),
+                    ) {
+                        if let Some(slice) = buf.get(start..end) {
+                            out.push((HeliosHandle(raw_handle), *mapped_offset, slice.to_vec()));
+                        }
                     }
                 }
             }
@@ -804,14 +850,17 @@ impl GuestMemoryManager {
             return false;
         };
         if let GuestMemoryBacking::CoherentShm { block, .. } = entry {
-            self.quarantine.push_back((block, origin_queue, destroy_seq));
+            self.quarantine_by_queue
+                .entry(origin_queue)
+                .or_default()
+                .push_back((block, destroy_seq));
         }
         true
     }
 
     #[cfg(test)]
     pub fn is_fully_coalesced(&self) -> bool {
-        self.quarantine.is_empty()
+        self.quarantine_by_queue.is_empty()
             && self.sub_bins.values().all(|v| v.is_empty())
             && self.buddies.iter().all(|b| b.is_fully_coalesced())
     }
@@ -964,5 +1013,30 @@ mod tests {
         assert!(mgr.free_memory(h1, 0, 10));
         mgr.drain_quarantine(|_| 10);
         assert!(mgr.is_fully_coalesced());
+    }
+
+    #[test]
+    fn shadow_flush_does_not_clobber_pending_gpu_readback_buffer() {
+        let mut mgr = GuestMemoryManager::new(None, false, 0, 0, 0, 256, 64);
+        let h_ubo = HeliosHandle::pack(HandleType::DeviceMemory, 1, 1, 0);
+        let h_gpu_out = HeliosHandle::pack(HandleType::DeviceMemory, 1, 1, 1);
+        mgr.register_host_alloc(h_ubo, 64, 0, true);
+        mgr.register_host_alloc(h_gpu_out, 64, 0, true);
+        let _ = mgr.map_memory(h_ubo, 0, 64).unwrap();
+        let _ = mgr.map_memory(h_gpu_out, 0, 64).unwrap();
+
+        // Mark `h_gpu_out` as having pending GPU-written results waiting for readback.
+        mgr.mark_pending_gpu_readback(h_gpu_out);
+
+        // `flush_all_mapped_shadows` must flush `h_ubo` but skip `h_gpu_out` so stale CPU
+        // bytes never overwrite GPU-produced output on the host!
+        let flushes = mgr.flush_all_mapped_shadows();
+        assert_eq!(flushes.len(), 1);
+        assert_eq!(flushes[0].0, h_ubo);
+
+        // Pending GPU readback list still returns `h_gpu_out`.
+        let readbacks = mgr.take_pending_gpu_readback_shadows();
+        assert_eq!(readbacks.len(), 1);
+        assert_eq!(readbacks[0].0, h_gpu_out);
     }
 }

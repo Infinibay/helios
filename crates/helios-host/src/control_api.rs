@@ -376,7 +376,13 @@ pub fn spawn_control_api_server(
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
                     }
-                    Err(_) => break,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!("control API accept error (backing off): {e}");
+                        thread::sleep(Duration::from_millis(50));
+                    }
                 }
             }
             registry.shutdown_all(&services);

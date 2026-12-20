@@ -8,9 +8,9 @@ use std::collections::{HashMap, VecDeque};
 
 /// Per-type generational slab allocator on the guest ICD side.
 ///
-/// Freed slots enter a FIFO quarantine tagged with `(origin_queue, destroy_seq)` and are
-/// only returned to `free_list` once `consumed_cmd_seq(origin_queue) >= destroy_seq`,
-/// guaranteeing the host always processes `Destroy*(slot, gen)` before `Create*(slot, gen+1)`.
+/// Freed slots enter per-queue FIFO quarantines tagged with `destroy_seq` and are returned to
+/// `free_list` as soon as `consumed_cmd_seq(origin_queue) >= destroy_seq`, so one slow queue
+/// NEVER head-of-line blocks reclamation for faster queues.
 #[derive(Debug)]
 struct TypeAllocator {
     ty: HandleType,
@@ -19,7 +19,7 @@ struct TypeAllocator {
     next_fresh: u32,
     generations: Vec<u16>,
     free_list: Vec<u32>,
-    quarantine: VecDeque<(u32, u16, u64)>, // (slot_index, origin_queue, destroy_seq)
+    quarantine_by_queue: HashMap<u16, VecDeque<(u32, u64)>>, // queue -> (slot_index, destroy_seq)
 }
 
 impl TypeAllocator {
@@ -31,19 +31,23 @@ impl TypeAllocator {
             next_fresh: 0,
             generations: Vec::new(),
             free_list: Vec::new(),
-            quarantine: VecDeque::new(),
+            quarantine_by_queue: HashMap::new(),
         }
     }
 
     fn drain_quarantine(&mut self, mut consumed_fn: impl FnMut(u16) -> u64) {
-        while let Some(&(slot, q, destroy_seq)) = self.quarantine.front() {
-            if consumed_fn(q) >= destroy_seq {
-                self.quarantine.pop_front();
-                self.free_list.push(slot);
-            } else {
-                break;
+        self.quarantine_by_queue.retain(|&q, deque| {
+            let consumed = consumed_fn(q);
+            while let Some(&(slot, destroy_seq)) = deque.front() {
+                if consumed >= destroy_seq {
+                    deque.pop_front();
+                    self.free_list.push(slot);
+                } else {
+                    break;
+                }
             }
-        }
+            !deque.is_empty()
+        });
     }
 
     fn alloc(&mut self, consumed_fn: impl FnMut(u16) -> u64) -> Option<HeliosHandle> {
@@ -66,7 +70,10 @@ impl TypeAllocator {
             if let Some(cur) = self.generations.get_mut(slot as usize) {
                 if *cur == gen {
                     *cur = HeliosHandle::next_generation(*cur);
-                    self.quarantine.push_back((slot, origin_queue, destroy_seq));
+                    self.quarantine_by_queue
+                        .entry(origin_queue)
+                        .or_default()
+                        .push_back((slot, destroy_seq));
                 }
             }
         }
@@ -74,7 +81,7 @@ impl TypeAllocator {
 
     #[cfg(test)]
     fn quarantined_len(&self) -> usize {
-        self.quarantine.len()
+        self.quarantine_by_queue.values().map(VecDeque::len).sum()
     }
 }
 
@@ -161,6 +168,9 @@ pub struct DeviceHandleTable {
     sync_slot_start: u16,
     sync_slot_end: u16,
     free_sync_slots: Vec<u16>,
+    /// Per-queue quarantine for freed `sync_slot`s so a slot is NEVER reused before the host
+    /// processes `DestroyFence`/`DestroySemaphore` (eliminating `sync_slot` ABA races!).
+    quarantined_sync_slots: HashMap<u16, VecDeque<(u16, u64)>>,
     pub fences: HashMap<u64, FenceState>,
     pub semaphores: HashMap<u64, SemaphoreState>,
     pub buffers: HashMap<u64, BufferMeta>,
@@ -169,6 +179,9 @@ pub struct DeviceHandleTable {
     /// Tracks raw `*mut IcdCommandBuffer` addresses owned by each `VkCommandPool` so
     /// `vkResetCommandPool` and `vkDestroyCommandPool` reset/free them without leaking (M2 fix).
     pub pool_command_buffers: HashMap<u64, Vec<usize>>,
+    /// Tracks `VkDescriptorSet` handles allocated from each `VkDescriptorPool` so
+    /// `vkResetDescriptorPool` and `vkDestroyDescriptorPool` quarantine-free them without leaking.
+    pub pool_descriptor_sets: HashMap<u64, Vec<HeliosHandle>>,
 }
 
 /// Upper bound of guest-allocated sync slots (host swapchains allocate from `384..480`).
@@ -222,12 +235,14 @@ impl DeviceHandleTable {
             sync_slot_start: clamped_start,
             sync_slot_end: clamped_end,
             free_sync_slots,
+            quarantined_sync_slots: HashMap::new(),
             fences: HashMap::new(),
             semaphores: HashMap::new(),
             buffers: HashMap::new(),
             images: HashMap::new(),
             handle_origins: HashMap::new(),
             pool_command_buffers: HashMap::new(),
+            pool_descriptor_sets: HashMap::new(),
         }
     }
 
@@ -253,8 +268,42 @@ impl DeviceHandleTable {
         }
     }
 
+    pub fn drain_sync_slot_quarantine(&mut self, mut consumed_fn: impl FnMut(u16) -> u64) {
+        let start = self.sync_slot_start;
+        let end = self.sync_slot_end;
+        let free = &mut self.free_sync_slots;
+        self.quarantined_sync_slots.retain(|&q, deque| {
+            let consumed = consumed_fn(q);
+            while let Some(&(slot, destroy_seq)) = deque.front() {
+                if consumed >= destroy_seq {
+                    deque.pop_front();
+                    if slot >= start && slot < end && !free.contains(&slot) {
+                        free.push(slot);
+                    }
+                } else {
+                    break;
+                }
+            }
+            !deque.is_empty()
+        });
+    }
+
+    pub fn alloc_sync_slot_with_consumed(&mut self, consumed_fn: impl FnMut(u16) -> u64) -> u16 {
+        self.drain_sync_slot_quarantine(consumed_fn);
+        self.free_sync_slots.pop().unwrap_or(u16::MAX)
+    }
+
     pub fn alloc_sync_slot(&mut self) -> u16 {
         self.free_sync_slots.pop().unwrap_or(u16::MAX)
+    }
+
+    pub fn free_sync_slot_quarantined(&mut self, slot: u16, destroy_queue: u16, destroy_seq: u64) {
+        if slot >= self.sync_slot_start && slot < self.sync_slot_end {
+            self.quarantined_sync_slots
+                .entry(destroy_queue)
+                .or_default()
+                .push_back((slot, destroy_seq));
+        }
     }
 
     pub fn free_sync_slot(&mut self, slot: u16) {
@@ -264,6 +313,23 @@ impl DeviceHandleTable {
         {
             self.free_sync_slots.push(slot);
         }
+    }
+
+    /// Quarantine-frees all descriptor sets currently owned by `pool_handle`.
+    pub fn release_pool_descriptor_sets(
+        &mut self,
+        pool_handle: HeliosHandle,
+        origin_queue: u16,
+        destroy_seq: u64,
+    ) -> usize {
+        let Some(sets) = self.pool_descriptor_sets.remove(&pool_handle.raw()) else {
+            return 0;
+        };
+        let count = sets.len();
+        for ds in sets {
+            self.free_quarantined(HandleType::DescriptorSet, ds, origin_queue, destroy_seq);
+        }
+        count
     }
 
     pub fn stamp_origin(&mut self, handle: HeliosHandle, queue_id: u16, seq_id: u64) {
@@ -363,5 +429,31 @@ mod tests {
         assert_eq!(t1.alloc_sync_slot(), 48);
         t0.free_sync_slot(48); // out-of-range free must be ignored
         assert_eq!(t0.alloc_sync_slot(), 1);
+    }
+
+    #[test]
+    fn sync_slot_quarantine_and_descriptor_pool_set_eviction() {
+        let mut tbl = DeviceHandleTable::new_with_sync_slot_range(1, 0, 2);
+        let s0 = tbl.alloc_sync_slot_with_consumed(|_| 0);
+        let s1 = tbl.alloc_sync_slot_with_consumed(|_| 0);
+        assert_eq!((s0, s1), (0, 1));
+
+        // Quarantine s0 at destroy_seq=10 on queue 0: cannot be recycled while consumed < 10.
+        tbl.free_sync_slot_quarantined(s0, 0, 10);
+        assert_eq!(tbl.alloc_sync_slot_with_consumed(|_| 9), u16::MAX);
+        // Once host consumes seq=10, s0 becomes available again.
+        assert_eq!(tbl.alloc_sync_slot_with_consumed(|_| 10), 0);
+
+        // Descriptor pool set tracking & quarantine eviction on reset/destroy.
+        let pool_h = tbl.alloc(HandleType::DescriptorPool, |_| 0).unwrap();
+        let ds1 = tbl.alloc(HandleType::DescriptorSet, |_| 0).unwrap();
+        let ds2 = tbl.alloc(HandleType::DescriptorSet, |_| 0).unwrap();
+        tbl.pool_descriptor_sets
+            .entry(pool_h.raw())
+            .or_default()
+            .extend([ds1, ds2]);
+        tbl.release_pool_descriptor_sets(pool_h, 0, 20);
+        assert!(!tbl.pool_descriptor_sets.contains_key(&pool_h.raw()));
+        assert_eq!(tbl.quarantined_count(HandleType::DescriptorSet), 2);
     }
 }

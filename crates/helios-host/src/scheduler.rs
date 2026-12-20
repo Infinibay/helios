@@ -44,7 +44,8 @@ struct VmSchedState {
     submissions: u64,
     throttled_count: u64,
     last_active: Instant,
-    ref_count: usize,
+    session_refs: usize,
+    control_plane_registered: bool,
 }
 
 struct SchedulerInner {
@@ -74,6 +75,7 @@ impl DrrScheduler {
         let key = vm_id.into();
         if let Some(existing) = g.vms.get_mut(&key) {
             existing.weight = w;
+            existing.control_plane_registered = true;
             return;
         }
         g.vms.insert(
@@ -87,7 +89,8 @@ impl DrrScheduler {
                 submissions: 0,
                 throttled_count: 0,
                 last_active: Instant::now(),
-                ref_count: 1,
+                session_refs: 0,
+                control_plane_registered: true,
             },
         );
     }
@@ -96,7 +99,7 @@ impl DrrScheduler {
         let mut g = self.inner.lock();
         let key = vm_id.into();
         if let Some(existing) = g.vms.get_mut(&key) {
-            existing.ref_count = existing.ref_count.saturating_add(1);
+            existing.session_refs = existing.session_refs.saturating_add(1);
             return;
         }
         let w = weight.clamp(1, 16);
@@ -112,7 +115,8 @@ impl DrrScheduler {
                 submissions: 0,
                 throttled_count: 0,
                 last_active: Instant::now(),
-                ref_count: 1,
+                session_refs: 1,
+                control_plane_registered: false,
             },
         );
     }
@@ -120,8 +124,8 @@ impl DrrScheduler {
     pub fn detach_session(&self, vm_id: &str) {
         let mut g = self.inner.lock();
         let remove = if let Some(st) = g.vms.get_mut(vm_id) {
-            st.ref_count = st.ref_count.saturating_sub(1);
-            st.ref_count == 0
+            st.session_refs = st.session_refs.saturating_sub(1);
+            st.session_refs == 0 && !st.control_plane_registered
         } else {
             false
         };
@@ -131,7 +135,16 @@ impl DrrScheduler {
     }
 
     pub fn unregister_vm(&self, vm_id: &str) {
-        self.inner.lock().vms.remove(vm_id);
+        let mut g = self.inner.lock();
+        let remove = if let Some(st) = g.vms.get_mut(vm_id) {
+            st.control_plane_registered = false;
+            st.session_refs == 0
+        } else {
+            false
+        };
+        if remove {
+            g.vms.remove(vm_id);
+        }
     }
 
     /// Checks whether `vm_id` may submit immediately or should pace briefly under multi-VM contention.

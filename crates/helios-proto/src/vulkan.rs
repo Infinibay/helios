@@ -764,7 +764,7 @@ impl BindMemoryBatchReq {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CreateImageReq {
     pub image_handle: HeliosHandle,
     pub flags: u32,
@@ -1122,6 +1122,9 @@ pub struct CreateSamplerReq {
     pub max_lod: f32,
     pub border_color: i32,
     pub unnormalized_coordinates: bool,
+    pub has_custom_border_color: bool,
+    pub custom_border_color: [u32; 4],
+    pub custom_border_format: i32,
 }
 
 impl CreateSamplerReq {
@@ -1143,26 +1146,66 @@ impl CreateSamplerReq {
         w.write_f32(self.max_lod);
         w.write_i32(self.border_color);
         w.write_bool(self.unnormalized_coordinates);
+        w.write_bool(self.has_custom_border_color);
+        if self.has_custom_border_color {
+            for c in self.custom_border_color {
+                w.write_u32(c);
+            }
+            w.write_i32(self.custom_border_format);
+        }
     }
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
+        let sampler_handle = r.read_handle()?;
+        let flags = r.read_u32()?;
+        let mag_filter = r.read_i32()?;
+        let min_filter = r.read_i32()?;
+        let mipmap_mode = r.read_i32()?;
+        let address_mode_u = r.read_i32()?;
+        let address_mode_v = r.read_i32()?;
+        let address_mode_w = r.read_i32()?;
+        let mip_lod_bias = r.read_f32()?;
+        let anisotropy_enable = r.read_bool()?;
+        let max_anisotropy = r.read_f32()?;
+        let compare_enable = r.read_bool()?;
+        let compare_op = r.read_i32()?;
+        let min_lod = r.read_f32()?;
+        let max_lod = r.read_f32()?;
+        let border_color = r.read_i32()?;
+        let unnormalized_coordinates = r.read_bool()?;
+        let has_custom_border_color = if r.remaining() > 0 {
+            r.read_bool()?
+        } else {
+            false
+        };
+        let (custom_border_color, custom_border_format) = if has_custom_border_color {
+            (
+                [r.read_u32()?, r.read_u32()?, r.read_u32()?, r.read_u32()?],
+                r.read_i32()?,
+            )
+        } else {
+            ([0; 4], 0)
+        };
         Ok(Self {
-            sampler_handle: r.read_handle()?,
-            flags: r.read_u32()?,
-            mag_filter: r.read_i32()?,
-            min_filter: r.read_i32()?,
-            mipmap_mode: r.read_i32()?,
-            address_mode_u: r.read_i32()?,
-            address_mode_v: r.read_i32()?,
-            address_mode_w: r.read_i32()?,
-            mip_lod_bias: r.read_f32()?,
-            anisotropy_enable: r.read_bool()?,
-            max_anisotropy: r.read_f32()?,
-            compare_enable: r.read_bool()?,
-            compare_op: r.read_i32()?,
-            min_lod: r.read_f32()?,
-            max_lod: r.read_f32()?,
-            border_color: r.read_i32()?,
-            unnormalized_coordinates: r.read_bool()?,
+            sampler_handle,
+            flags,
+            mag_filter,
+            min_filter,
+            mipmap_mode,
+            address_mode_u,
+            address_mode_v,
+            address_mode_w,
+            mip_lod_bias,
+            anisotropy_enable,
+            max_anisotropy,
+            compare_enable,
+            compare_op,
+            min_lod,
+            max_lod,
+            border_color,
+            unnormalized_coordinates,
+            has_custom_border_color,
+            custom_border_color,
+            custom_border_format,
         })
     }
 }
@@ -1738,6 +1781,8 @@ pub struct GraphicsPipelineDesc {
     pub patch_control_points: u32,
     pub viewports: Vec<crate::cmd_stream::CmdViewportPod>,
     pub scissors: Vec<crate::cmd_stream::CmdRect2DPod>,
+    pub viewport_count: u32,
+    pub scissor_count: u32,
     pub depth_clamp_enable: bool,
     pub rasterizer_discard_enable: bool,
     pub polygon_mode: i32,
@@ -1837,6 +1882,8 @@ impl CreateGraphicsPipelinesReq {
                 w.write_pod(sc);
                 Ok(())
             })?;
+            w.write_u32(p.viewport_count);
+            w.write_u32(p.scissor_count);
             w.write_bool(p.depth_clamp_enable);
             w.write_bool(p.rasterizer_discard_enable);
             w.write_i32(p.polygon_mode);
@@ -1927,6 +1974,8 @@ impl CreateGraphicsPipelinesReq {
                     patch_control_points: r.read_u32()?,
                     viewports: r.read_vec_capped(32, |r| r.read_pod())?,
                     scissors: r.read_vec_capped(32, |r| r.read_pod())?,
+                    viewport_count: r.read_u32()?,
+                    scissor_count: r.read_u32()?,
                     depth_clamp_enable: r.read_bool()?,
                     rasterizer_discard_enable: r.read_bool()?,
                     polygon_mode: r.read_i32()?,
@@ -2520,6 +2569,73 @@ impl GetBufferDeviceAddressResp {
         Ok(Self {
             vk_result: r.read_i32()?,
             device_address: r.read_u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CreateSamplerYcbcrConversionReq {
+    pub conversion_handle: HeliosHandle,
+    pub format: i32,
+    pub ycbcr_model: i32,
+    pub ycbcr_range: i32,
+    pub components: [i32; 4],
+    pub x_chroma_offset: i32,
+    pub y_chroma_offset: i32,
+    pub chroma_filter: i32,
+    pub force_explicit_reconstruction: bool,
+}
+
+impl CreateSamplerYcbcrConversionReq {
+    pub fn encode(&self, w: &mut BinWriter) {
+        w.write_handle(self.conversion_handle);
+        w.write_i32(self.format);
+        w.write_i32(self.ycbcr_model);
+        w.write_i32(self.ycbcr_range);
+        for c in self.components {
+            w.write_i32(c);
+        }
+        w.write_i32(self.x_chroma_offset);
+        w.write_i32(self.y_chroma_offset);
+        w.write_i32(self.chroma_filter);
+        w.write_bool(self.force_explicit_reconstruction);
+    }
+    pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            conversion_handle: r.read_handle()?,
+            format: r.read_i32()?,
+            ycbcr_model: r.read_i32()?,
+            ycbcr_range: r.read_i32()?,
+            components: [r.read_i32()?, r.read_i32()?, r.read_i32()?, r.read_i32()?],
+            x_chroma_offset: r.read_i32()?,
+            y_chroma_offset: r.read_i32()?,
+            chroma_filter: r.read_i32()?,
+            force_explicit_reconstruction: r.read_bool()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GetDeviceImageSubresourceLayoutReq {
+    pub image: CreateImageReq,
+    pub aspect_mask: u32,
+    pub mip_level: u32,
+    pub array_layer: u32,
+}
+
+impl GetDeviceImageSubresourceLayoutReq {
+    pub fn encode(&self, w: &mut BinWriter) {
+        self.image.encode(w);
+        w.write_u32(self.aspect_mask);
+        w.write_u32(self.mip_level);
+        w.write_u32(self.array_layer);
+    }
+    pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            image: CreateImageReq::decode(r)?,
+            aspect_mask: r.read_u32()?,
+            mip_level: r.read_u32()?,
+            array_layer: r.read_u32()?,
         })
     }
 }

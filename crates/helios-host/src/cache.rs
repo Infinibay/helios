@@ -318,13 +318,13 @@ struct SpirvCasInner {
     used_bytes: usize,
     entries: HashMap<[u8; 32], Arc<ValidatedSpirv>>,
     order: VecDeque<[u8; 32]>,
-    hits: u64,
-    misses: u64,
 }
 
 /// Cross-VM BLAKE3 content-addressed validated SPIR-V cache.
 pub struct SpirvCas {
     inner: RwLock<SpirvCasInner>,
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 
 impl SpirvCas {
@@ -335,9 +335,9 @@ impl SpirvCas {
                 used_bytes: 0,
                 entries: HashMap::new(),
                 order: VecDeque::new(),
-                hits: 0,
-                misses: 0,
             }),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
         }
     }
 
@@ -348,7 +348,11 @@ impl SpirvCas {
 
     pub fn stats(&self) -> (usize, u64, u64) {
         let r = self.inner.read();
-        (r.entries.len(), r.hits, r.misses)
+        (
+            r.entries.len(),
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        )
     }
 
     /// Validates, verifies `claimed_hash` (if non-zero), and caches SPIR-V bytecode.
@@ -363,7 +367,7 @@ impl SpirvCas {
         }
         let existing = { self.inner.read().entries.get(&actual_hash).cloned() };
         if let Some(existing) = existing {
-            self.inner.write().hits += 1;
+            self.hits.fetch_add(1, Ordering::Relaxed);
             return Ok(existing);
         }
         let words = validate_spirv_bytes(bytes)?;
@@ -373,10 +377,11 @@ impl SpirvCas {
             words,
         });
         let mut w = self.inner.write();
-        w.misses += 1;
         if let Some(existing) = w.entries.get(&actual_hash).cloned() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
             return Ok(existing);
         }
+        self.misses.fetch_add(1, Ordering::Relaxed);
         while w.used_bytes + byte_len > w.max_bytes {
             let Some(old_key) = w.order.pop_front() else {
                 break;

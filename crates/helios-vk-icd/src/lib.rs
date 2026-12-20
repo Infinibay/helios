@@ -61,6 +61,9 @@ pub const MIN_ICD_LOADER_INTERFACE_VERSION: u32 = 5;
 /// Device slots are strictly `1..=255` (`0` is reserved as invalid/unassigned, C1 fix).
 static NEXT_DEVICE_SLOT: AtomicU8 = AtomicU8::new(1);
 
+/// Live device-slot occupancy bitmap (`bit 0` is reserved; bits `1..=255` track active `VkDevice`s).
+static ACTIVE_DEVICE_SLOTS: Mutex<[u64; 4]> = Mutex::new([1, 0, 0, 0]);
+
 fn alloc_device_slot() -> u8 {
     let mut cur = NEXT_DEVICE_SLOT.load(Ordering::Relaxed);
     loop {
@@ -76,6 +79,31 @@ fn alloc_device_slot() -> u8 {
             Err(observed) => cur = observed,
         }
     }
+}
+
+fn try_alloc_device_slot() -> Option<u8> {
+    let mut bitmap = ACTIVE_DEVICE_SLOTS.lock();
+    let start = alloc_device_slot();
+    for offset in 0..255u16 {
+        let cand = (((start as u16 - 1) + offset) % 255) as u8 + 1;
+        let word = (cand / 64) as usize;
+        let bit = 1u64 << (cand % 64);
+        if (bitmap[word] & bit) == 0 {
+            bitmap[word] |= bit;
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn free_device_slot(slot: u8) {
+    if slot == 0 {
+        return;
+    }
+    let mut bitmap = ACTIVE_DEVICE_SLOTS.lock();
+    let word = (slot / 64) as usize;
+    let bit = 1u64 << (slot % 64);
+    bitmap[word] &= !bit;
 }
 
 /// Hard cycle-guard bound for Vulkan `pNext` linked-list traversal (H4 fix).
@@ -139,7 +167,7 @@ pub(crate) unsafe fn find_pnext_const<'a, T>(
 /// # Safety
 /// Every link in `p_next` must be a valid, uniquely accessible Vulkan `BaseOutStructure`-prefixed
 /// struct alive for at least `'a`.
-unsafe fn find_pnext_mut<'a, T>(
+pub(crate) unsafe fn find_pnext_mut<'a, T>(
     mut p_next: *mut c_void,
     target: vk::StructureType,
 ) -> Option<&'a mut T> {
@@ -200,6 +228,7 @@ pub(crate) struct IcdDeviceInner {
     pub(crate) device_handle: HeliosHandle,
     pub(crate) snapshot: PhysicalDeviceSnapshot,
     pub(crate) buffer_req_table: BufferMemoryReqTable,
+    pub(crate) bda_active: bool,
     pub(crate) handles: Mutex<DeviceHandleTable>,
     pub(crate) memory: Mutex<GuestMemoryManager>,
     pub(crate) private_data: Mutex<HashMap<(u64, i32, u64), u64>>,
@@ -408,13 +437,29 @@ pub struct WinLuid {
 #[no_mangle]
 pub unsafe extern "system" fn vk_icdEnumerateAdapterPhysicalDevices(
     instance: vk::Instance,
-    _adapter_luid: WinLuid,
+    adapter_luid: WinLuid,
     p_physical_device_count: *mut u32,
     p_physical_devices: *mut vk::PhysicalDevice,
 ) -> vk::Result {
     ffi_guard(vk::Result::ERROR_INITIALIZATION_FAILED, || {
-        // SAFETY: Delegates directly to `vk_enumerate_physical_devices`.
-        unsafe { vk_enumerate_physical_devices(instance, p_physical_device_count, p_physical_devices) }
+        let raw = instance.as_raw() as usize as *const IcdInstance;
+        if raw.is_null() || p_physical_device_count.is_null() {
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        }
+        // SAFETY: `raw` is a valid `IcdInstance`.
+        let inst = unsafe { &*raw };
+        let devs = inst.physical_devices.lock();
+        let wildcard = adapter_luid.low_part == 0 && adapter_luid.high_part == 0;
+        let mut target_luid = [0u8; 8];
+        target_luid[..4].copy_from_slice(&adapter_luid.low_part.to_le_bytes());
+        target_luid[4..8].copy_from_slice(&adapter_luid.high_part.to_le_bytes());
+        let handles: Vec<vk::PhysicalDevice> = devs
+            .iter()
+            .filter(|pd| wildcard || pd.snapshot.device_uuid[..8] == target_luid)
+            .map(|pd| vk::PhysicalDevice::from_raw((&**pd as *const IcdPhysicalDevice) as usize as u64))
+            .collect();
+        // SAFETY: Output pointers validated by `enumerate_slice`.
+        unsafe { wsi::enumerate_slice(&handles, p_physical_device_count, p_physical_devices) }
     })
 }
 
@@ -489,7 +534,21 @@ fn resolve_physical_device_proc_addr(name: &str) -> *mut c_void {
     }
 }
 
-fn resolve_instance_proc_addr(_instance: vk::Instance, name: &str) -> *mut c_void {
+fn resolve_instance_proc_addr(instance: vk::Instance, name: &str) -> *mut c_void {
+    if instance == vk::Instance::null() {
+        return match name {
+            "vkGetInstanceProcAddr" => vk_icdGetInstanceProcAddr as *mut c_void,
+            "vkEnumerateInstanceVersion" => vk_enumerate_instance_version as *mut c_void,
+            "vkEnumerateInstanceExtensionProperties" => {
+                vk_enumerate_instance_extension_properties as *mut c_void
+            }
+            "vkEnumerateInstanceLayerProperties" => {
+                vk_enumerate_instance_layer_properties as *mut c_void
+            }
+            "vkCreateInstance" => vk_create_instance as *mut c_void,
+            _ => ptr::null_mut(),
+        };
+    }
     match name {
         "vkGetInstanceProcAddr" => vk_icdGetInstanceProcAddr as *mut c_void,
         "vkEnumerateInstanceVersion" => vk_enumerate_instance_version as *mut c_void,
@@ -603,11 +662,11 @@ fn resolve_device_proc_addr(name: &str) -> *mut c_void {
 }
 
 unsafe extern "system" fn vk_get_device_proc_addr(
-    _device: vk::Device,
+    device: vk::Device,
     p_name: *const c_char,
 ) -> vk::PFN_vkVoidFunction {
     ffi_guard(None, || {
-        if p_name.is_null() {
+        if device == vk::Device::null() || p_name.is_null() {
             return None;
         }
         // SAFETY: `p_name` checked non-null above.
@@ -830,8 +889,10 @@ fn fill_physical_device_properties(snap: &PhysicalDeviceSnapshot) -> vk::Physica
     };
     write_vk_cstr(&mut props.device_name, &snap.device_name);
 
-    if snap.raw_limits_bytes.len() == core::mem::size_of::<vk::PhysicalDeviceLimits>() {
-        // SAFETY: Exact byte-size verified against `vk::PhysicalDeviceLimits`.
+    let copied_raw_limits = if cfg!(target_pointer_width = "64")
+        && snap.raw_limits_bytes.len() == core::mem::size_of::<vk::PhysicalDeviceLimits>()
+    {
+        // SAFETY: Both host and guest are 64-bit little-endian with identical `VkPhysicalDeviceLimits` size.
         unsafe {
             ptr::copy_nonoverlapping(
                 snap.raw_limits_bytes.as_ptr(),
@@ -839,7 +900,42 @@ fn fill_physical_device_properties(snap: &PhysicalDeviceSnapshot) -> vk::Physica
                 snap.raw_limits_bytes.len(),
             );
         }
+        true
+    } else if cfg!(target_pointer_width = "32") && snap.raw_limits_bytes.len() == 504 {
+        // WOW64 / 32-bit guest decoding 64-bit host `VkPhysicalDeviceLimits`:
+        // `min_memory_map_alignment` is `size_t` (8 bytes on host, 4 bytes on 32-bit guest).
+        let prefix_len = core::mem::offset_of!(vk::PhysicalDeviceLimits, min_memory_map_alignment);
+        let host_map_off = (prefix_len + 7) & !7;
+        let host_next_off = host_map_off + 8;
+        let dst_next_off =
+            core::mem::offset_of!(vk::PhysicalDeviceLimits, min_texel_buffer_offset_alignment);
+        let dst_total = core::mem::size_of::<vk::PhysicalDeviceLimits>();
+        if snap.raw_limits_bytes.len() - host_next_off == dst_total - dst_next_off {
+            let dst = (&mut props.limits as *mut vk::PhysicalDeviceLimits).cast::<u8>();
+            // SAFETY: Prefix and suffix lengths match exact field offsets on both ABIs.
+            unsafe {
+                ptr::copy_nonoverlapping(snap.raw_limits_bytes.as_ptr(), dst, prefix_len);
+                let host_map_align = u64::from_le_bytes(
+                    snap.raw_limits_bytes[host_map_off..host_map_off + 8]
+                        .try_into()
+                        .unwrap_or([0; 8]),
+                );
+                props.limits.min_memory_map_alignment =
+                    host_map_align.min(usize::MAX as u64) as usize;
+                ptr::copy_nonoverlapping(
+                    snap.raw_limits_bytes.as_ptr().add(host_next_off),
+                    dst.add(dst_next_off),
+                    dst_total - dst_next_off,
+                );
+            }
+            true
+        } else {
+            false
+        }
     } else {
+        false
+    };
+    if !copied_raw_limits {
         props.limits.max_image_dimension1_d = 16384;
         props.limits.max_image_dimension2_d = 16384;
         props.limits.max_image_dimension3_d = 2048;
@@ -1150,7 +1246,12 @@ unsafe extern "system" fn vk_get_physical_device_properties2(
                     vk::StructureType::PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT,
                 )
             {
-                cbc.max_custom_border_color_samplers = 4000;
+                let has_cbc = pd
+                    .snapshot
+                    .supported_extensions
+                    .iter()
+                    .any(|e| e.name == "VK_EXT_custom_border_color");
+                cbc.max_custom_border_color_samplers = if has_cbc { 4096 } else { 0 };
             }
             if let Some(pv) =
                 find_pnext_mut::<vk::PhysicalDeviceProvokingVertexPropertiesEXT<'_>>(
@@ -1159,7 +1260,7 @@ unsafe extern "system" fn vk_get_physical_device_properties2(
                 )
             {
                 pv.provoking_vertex_mode_per_pipeline = vk::TRUE;
-                pv.transform_feedback_preserves_triangle_fan_provoking_vertex = vk::TRUE;
+                pv.transform_feedback_preserves_triangle_fan_provoking_vertex = vk::FALSE;
             }
             if let Some(lr) =
                 find_pnext_mut::<vk::PhysicalDeviceLineRasterizationPropertiesEXT<'_>>(
@@ -1175,16 +1276,16 @@ unsafe extern "system" fn vk_get_physical_device_properties2(
                     vk::StructureType::PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT,
                 )
             {
-                tf.max_transform_feedback_streams = 4;
-                tf.max_transform_feedback_buffers = 4;
-                tf.max_transform_feedback_buffer_size = u32::MAX as u64;
-                tf.max_transform_feedback_stream_data_size = 2048;
-                tf.max_transform_feedback_buffer_data_size = 512;
-                tf.max_transform_feedback_buffer_data_stride = 2048;
-                tf.transform_feedback_queries = vk::TRUE;
-                tf.transform_feedback_streams_lines_triangles = vk::TRUE;
-                tf.transform_feedback_rasterization_stream_select = vk::TRUE;
-                tf.transform_feedback_draw = vk::TRUE;
+                tf.max_transform_feedback_streams = 0;
+                tf.max_transform_feedback_buffers = 0;
+                tf.max_transform_feedback_buffer_size = 0;
+                tf.max_transform_feedback_stream_data_size = 0;
+                tf.max_transform_feedback_buffer_data_size = 0;
+                tf.max_transform_feedback_buffer_data_stride = 0;
+                tf.transform_feedback_queries = vk::FALSE;
+                tf.transform_feedback_streams_lines_triangles = vk::FALSE;
+                tf.transform_feedback_rasterization_stream_select = vk::FALSE;
+                tf.transform_feedback_draw = vk::FALSE;
             }
             if let Some(eds3) =
                 find_pnext_mut::<vk::PhysicalDeviceExtendedDynamicState3PropertiesEXT<'_>>(
@@ -1215,8 +1316,8 @@ unsafe extern "system" fn vk_get_physical_device_properties2(
                     vk::StructureType::PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT,
                 )
             {
-                gplp.graphics_pipeline_library_fast_linking = vk::TRUE;
-                gplp.graphics_pipeline_library_independent_interpolation_decoration = vk::TRUE;
+                gplp.graphics_pipeline_library_fast_linking = vk::FALSE;
+                gplp.graphics_pipeline_library_independent_interpolation_decoration = vk::FALSE;
             }
             if let Some(m5p) = find_pnext_mut::<vk::PhysicalDeviceMaintenance5PropertiesKHR<'_>>(
                 p2.p_next,
@@ -1370,7 +1471,7 @@ unsafe extern "system" fn vk_get_physical_device_features2(
                 f12.runtime_descriptor_array = vk::TRUE;
                 f12.sampler_filter_minmax = vk::TRUE;
                 f12.scalar_block_layout = vk::TRUE;
-                f12.imageless_framebuffer = vk::TRUE;
+                f12.imageless_framebuffer = vk::FALSE;
                 f12.uniform_buffer_standard_layout = vk::TRUE;
                 f12.shader_subgroup_extended_types = vk::TRUE;
                 f12.separate_depth_stencil_layouts = vk::TRUE;
@@ -1407,7 +1508,7 @@ unsafe extern "system" fn vk_get_physical_device_features2(
                 f2.p_next,
                 vk::StructureType::PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES,
             ) {
-                im.imageless_framebuffer = vk::TRUE;
+                im.imageless_framebuffer = vk::FALSE;
             }
             if let Some(tl) = find_pnext_mut::<vk::PhysicalDeviceTimelineSemaphoreFeatures<'_>>(
                 f2.p_next,
@@ -1597,8 +1698,13 @@ unsafe extern "system" fn vk_get_physical_device_features2(
                     vk::StructureType::PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT,
                 )
             {
-                cbc.custom_border_colors = vk::TRUE;
-                cbc.custom_border_color_without_format = vk::TRUE;
+                let has_cbc = pd
+                    .snapshot
+                    .supported_extensions
+                    .iter()
+                    .any(|e| e.name == "VK_EXT_custom_border_color");
+                cbc.custom_border_colors = vk::Bool32::from(has_cbc);
+                cbc.custom_border_color_without_format = vk::Bool32::from(has_cbc);
             }
             if let Some(vad) =
                 find_pnext_mut::<vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT<'_>>(
@@ -1614,7 +1720,7 @@ unsafe extern "system" fn vk_get_physical_device_features2(
                 vk::StructureType::PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
             ) {
                 pv.provoking_vertex_last = vk::TRUE;
-                pv.transform_feedback_preserves_provoking_vertex = vk::TRUE;
+                pv.transform_feedback_preserves_provoking_vertex = vk::FALSE;
             }
             if let Some(lr) =
                 find_pnext_mut::<vk::PhysicalDeviceLineRasterizationFeaturesEXT<'_>>(
@@ -1635,8 +1741,8 @@ unsafe extern "system" fn vk_get_physical_device_features2(
                     vk::StructureType::PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
                 )
             {
-                tf.transform_feedback = vk::TRUE;
-                tf.geometry_streams = vk::TRUE;
+                tf.transform_feedback = vk::FALSE;
+                tf.geometry_streams = vk::FALSE;
             }
             if let Some(dce) =
                 find_pnext_mut::<vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'_>>(
@@ -1652,8 +1758,8 @@ unsafe extern "system" fn vk_get_physical_device_features2(
                     vk::StructureType::PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT,
                 )
             {
-                cr.conditional_rendering = vk::TRUE;
-                cr.inherited_conditional_rendering = vk::TRUE;
+                cr.conditional_rendering = vk::FALSE;
+                cr.inherited_conditional_rendering = vk::FALSE;
             }
             if let Some(r2) = find_pnext_mut::<vk::PhysicalDeviceRobustness2FeaturesEXT<'_>>(
                 f2.p_next,
@@ -1687,7 +1793,7 @@ unsafe extern "system" fn vk_get_physical_device_features2(
                     vk::StructureType::PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
                 )
             {
-                gpl.graphics_pipeline_library = vk::TRUE;
+                gpl.graphics_pipeline_library = vk::FALSE;
             }
         }
     });
@@ -1926,8 +2032,8 @@ unsafe extern "system" fn vk_get_physical_device_image_format_properties(
     physical_device: vk::PhysicalDevice,
     format: vk::Format,
     image_type: vk::ImageType,
-    _tiling: vk::ImageTiling,
-    _usage: vk::ImageUsageFlags,
+    tiling: vk::ImageTiling,
+    usage: vk::ImageUsageFlags,
     _flags: vk::ImageCreateFlags,
     p_props: *mut vk::ImageFormatProperties,
 ) -> vk::Result {
@@ -1938,8 +2044,40 @@ unsafe extern "system" fn vk_get_physical_device_image_format_properties(
         }
         // SAFETY: `raw` is a valid `IcdPhysicalDevice`.
         let pd = unsafe { &*raw };
-        if !pd.format_map.is_empty() && !pd.format_map.contains_key(&format.as_raw()) {
-            return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+        if !pd.format_map.is_empty() {
+            let Some(fp) = pd.format_map.get(&format.as_raw()) else {
+                return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+            };
+            let feats = match tiling {
+                vk::ImageTiling::LINEAR => fp.linear_tiling_features,
+                vk::ImageTiling::OPTIMAL => fp.optimal_tiling_features,
+                _ => return vk::Result::ERROR_FORMAT_NOT_SUPPORTED,
+            };
+            if feats.is_empty() {
+                return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+            }
+            let mut required = vk::FormatFeatureFlags::empty();
+            if usage.contains(vk::ImageUsageFlags::SAMPLED) {
+                required |= vk::FormatFeatureFlags::SAMPLED_IMAGE;
+            }
+            if usage.contains(vk::ImageUsageFlags::STORAGE) {
+                required |= vk::FormatFeatureFlags::STORAGE_IMAGE;
+            }
+            if usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
+                required |= vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+            }
+            if usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT) {
+                required |= vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT;
+            }
+            if usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+                required |= vk::FormatFeatureFlags::TRANSFER_SRC;
+            }
+            if usage.contains(vk::ImageUsageFlags::TRANSFER_DST) {
+                required |= vk::FormatFeatureFlags::TRANSFER_DST;
+            }
+            if !feats.contains(required) {
+                return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+            }
         }
         let max_extent = match image_type {
             vk::ImageType::TYPE_1D => vk::Extent3D {
@@ -2242,7 +2380,9 @@ unsafe extern "system" fn vk_create_device(
                     )
                     .is_some_and(|f| f.buffer_device_address != vk::FALSE)
             };
-        let device_slot = alloc_device_slot();
+        let Some(device_slot) = try_alloc_device_slot() else {
+            return vk::Result::ERROR_TOO_MANY_OBJECTS;
+        };
         let device_handle = HeliosHandle::pack(HandleType::Device, device_slot, 1, 0);
         // Pack `(instance_context_id << 8) | device_slot` so every `(VkInstance, VkDevice)` across
         // all concurrent guest processes gets a globally unique host device key in `VmSession`.
@@ -2261,6 +2401,7 @@ unsafe extern "system" fn vk_create_device(
         };
         let mut w = BinWriter::with_capacity(256);
         if req.encode(&mut w).is_err() {
+            free_device_slot(device_slot);
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
         let Ok((_, resp_bytes)) = pd.transport.call_sync_on_queue(
@@ -2270,14 +2411,17 @@ unsafe extern "system" fn vk_create_device(
             device_context_id,
             w.as_slice(),
         ) else {
+            free_device_slot(device_slot);
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         };
         let mut r = BinReader::new(&resp_bytes);
         let Ok(resp) = CreateDeviceResp::decode(&mut r) else {
+            free_device_slot(device_slot);
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         };
         let vk_res = vk::Result::from_raw(resp.vk_result);
         if vk_res != vk::Result::SUCCESS {
+            free_device_slot(device_slot);
             return vk_res;
         }
 
@@ -2340,6 +2484,7 @@ unsafe extern "system" fn vk_create_device(
             device_handle,
             snapshot: pd.snapshot.clone(),
             buffer_req_table: resp.buffer_req_table,
+            bda_active: resp.bda_active,
             handles: Mutex::new(handle_table),
             memory: Mutex::new(mem_mgr),
             private_data: Mutex::new(HashMap::new()),
@@ -2382,6 +2527,7 @@ unsafe extern "system" fn vk_destroy_device(
             dev.inner.context_id,
             w.as_slice(),
         );
+        free_device_slot(dev.inner.device_handle.device_slot());
         drop(dev);
     });
 }
@@ -2459,6 +2605,39 @@ unsafe extern "system" fn vk_allocate_memory(
             }
         };
 
+        // Parse `pNext` flags & dedicated allocation info BEFORE `COHERENT_SHM` routing so
+        // dedicated allocations or unsupported BDA requests never get silently sub-allocated
+        // into a `COHERENT_SHM` super-slab.
+        let mut allocate_flags = 0u32;
+        let mut dedicated_image = HeliosHandle::NULL;
+        let mut dedicated_buffer = HeliosHandle::NULL;
+        // SAFETY: Valid Vulkan `pNext` chain.
+        unsafe {
+            if let Some(fi) = find_pnext_const::<vk::MemoryAllocateFlagsInfo<'_>>(
+                ai.p_next,
+                vk::StructureType::MEMORY_ALLOCATE_FLAGS_INFO,
+            ) {
+                allocate_flags = fi.flags.as_raw();
+            }
+            if let Some(di) = find_pnext_const::<vk::MemoryDedicatedAllocateInfo<'_>>(
+                ai.p_next,
+                vk::StructureType::MEMORY_DEDICATED_ALLOCATE_INFO,
+            ) {
+                dedicated_image = HeliosHandle(di.image.as_raw());
+                dedicated_buffer = HeliosHandle(di.buffer.as_raw());
+            }
+        }
+        let is_dedicated = !dedicated_image.is_null() || !dedicated_buffer.is_null();
+        let wants_bda = (allocate_flags & vk::MemoryAllocateFlags::DEVICE_ADDRESS.as_raw()) != 0;
+        let shm_supports_bda = dev.bda_active && {
+            let coh_bit = 1u32.checked_shl(dev.snapshot.coherent_shm_memory_type_index).unwrap_or(0);
+            dev.buffer_req_table
+                .lookup_local(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw(), 256)
+                .map(|(_, _, bits)| (bits & coh_bit) != 0)
+                .unwrap_or(false)
+        };
+        let allow_shm_fastpath = !is_dedicated && (!wants_bda || shm_supports_bda);
+
         let host_visible = dev
             .snapshot
             .memory_types
@@ -2473,7 +2652,7 @@ unsafe extern "system" fn vk_allocate_memory(
         // Route ANY `HOST_VISIBLE` memory type on the `COHERENT_SHM` heap (e.g. both Type 1
         // uncached and Type 2 cached) into `COHERENT_SHM` so DXVK/VKD3D/Zink staging buffers
         // hit zero-copy BAR2 memory (H8 fix).
-        let shm_suballoc = {
+        let shm_suballoc = if allow_shm_fastpath {
             let mut mem = dev.memory.lock();
             let coherent_heap_idx = dev
                 .snapshot
@@ -2496,6 +2675,8 @@ unsafe extern "system" fn vk_allocate_memory(
             } else {
                 None
             }
+        } else {
+            None
         };
 
         if let Some((super_slab_id, slab_offset)) = shm_suballoc {
@@ -2519,29 +2700,20 @@ unsafe extern "system" fn vk_allocate_memory(
                     }
                     return vk::Result::SUCCESS;
                 }
-                Err(_) => return vk::Result::ERROR_DEVICE_LOST,
+                Err(_) => {
+                    dev.memory.lock().free_memory(mem_h, 0, 0);
+                    dev.handles
+                        .lock()
+                        .free_quarantined(HandleType::DeviceMemory, mem_h, 0, 0);
+                    return vk::Result::ERROR_DEVICE_LOST;
+                }
             }
         }
 
-        // Host VRAM / shadow-buffered allocation: Class C Sync if large (>64 MiB) or under pressure.
-        let mut allocate_flags = 0u32;
-        let mut dedicated_image = HeliosHandle::NULL;
-        let mut dedicated_buffer = HeliosHandle::NULL;
-        // SAFETY: Valid Vulkan `pNext` chain.
-        unsafe {
-            if let Some(fi) = find_pnext_const::<vk::MemoryAllocateFlagsInfo<'_>>(
-                ai.p_next,
-                vk::StructureType::MEMORY_ALLOCATE_FLAGS_INFO,
-            ) {
-                allocate_flags = fi.flags.as_raw();
-            }
-            if let Some(di) = find_pnext_const::<vk::MemoryDedicatedAllocateInfo<'_>>(
-                ai.p_next,
-                vk::StructureType::MEMORY_DEDICATED_ALLOCATE_INFO,
-            ) {
-                dedicated_image = HeliosHandle(di.image.as_raw());
-                dedicated_buffer = HeliosHandle(di.buffer.as_raw());
-            }
+        // Host VRAM / shadow-buffered allocation: ensure causal order for any dedicated resource.
+        let q = dev.transport.select_thread_queue();
+        if is_dedicated {
+            vk13::ensure_deps_on_queue(&dev, q, &[dedicated_image, dedicated_buffer]);
         }
 
         let mut w = BinWriter::with_capacity(64);
@@ -2563,18 +2735,25 @@ unsafe extern "system" fn vk_allocate_memory(
                 .unwrap_or(false);
 
         if needs_sync {
-            let Ok((_, resp_bytes)) = dev.transport.call_sync(
+            let Ok((_, resp_bytes)) = dev.transport.call_sync_on_queue(
+                q,
                 OP_VK_ALLOCATE_MEMORY,
                 0,
                 dev.context_id,
                 w.as_slice(),
             ) else {
+                dev.handles
+                    .lock()
+                    .free_quarantined(HandleType::DeviceMemory, mem_h, 0, 0);
                 return vk::Result::ERROR_DEVICE_LOST;
             };
             let mut r = BinReader::new(&resp_bytes);
             if let Ok(vr) = VkResultResp::decode(&mut r) {
                 let res = vk::Result::from_raw(vr.vk_result);
                 if res != vk::Result::SUCCESS {
+                    dev.handles
+                        .lock()
+                        .free_quarantined(HandleType::DeviceMemory, mem_h, 0, 0);
                     return res;
                 }
             }
@@ -2582,13 +2761,19 @@ unsafe extern "system" fn vk_allocate_memory(
                 .lock()
                 .register_host_alloc(mem_h, ai.allocation_size, ai.memory_type_index, host_visible);
         } else {
-            let Ok((q, seq)) =
-                dev.transport
-                    .send_async(OP_VK_ALLOCATE_MEMORY, 0, dev.context_id, w.as_slice())
-            else {
+            let Ok((q_used, seq)) = dev.transport.send_async_on_queue(
+                q,
+                OP_VK_ALLOCATE_MEMORY,
+                0,
+                dev.context_id,
+                w.as_slice(),
+            ) else {
+                dev.handles
+                    .lock()
+                    .free_quarantined(HandleType::DeviceMemory, mem_h, 0, 0);
                 return vk::Result::ERROR_DEVICE_LOST;
             };
-            dev.handles.lock().stamp_origin(mem_h, q, seq);
+            dev.handles.lock().stamp_origin(mem_h, q_used, seq);
             dev.memory
                 .lock()
                 .register_host_alloc(mem_h, ai.allocation_size, ai.memory_type_index, host_visible);
@@ -2616,16 +2801,18 @@ unsafe extern "system" fn vk_free_memory(
             return;
         };
         let mem_h = HeliosHandle(memory.as_raw());
+        let q = dev.transport.select_thread_queue();
+        vk13::ensure_deps_on_queue(&dev, q, &[mem_h]);
         let mut w = BinWriter::with_capacity(16);
         DestroyHandleReq { handle: mem_h }.encode(&mut w);
-        let (q, seq) = dev
+        let (q_used, seq) = dev
             .transport
-            .send_async(OP_VK_FREE_MEMORY, 0, dev.context_id, w.as_slice())
-            .unwrap_or((0, 0));
-        dev.memory.lock().free_memory(mem_h, q, seq);
+            .send_async_on_queue(q, OP_VK_FREE_MEMORY, 0, dev.context_id, w.as_slice())
+            .unwrap_or((q, 0));
+        dev.memory.lock().free_memory(mem_h, q_used, seq);
         dev.handles
             .lock()
-            .free_quarantined(HandleType::DeviceMemory, mem_h, q, seq);
+            .free_quarantined(HandleType::DeviceMemory, mem_h, q_used, seq);
     });
 }
 
@@ -2639,12 +2826,10 @@ pub(crate) fn write_memory_range_chunked(
     if data.is_empty() {
         return;
     }
-    let max_chunk = if dev.transport.is_shm() {
-        512 * 1024
-    } else {
-        8 * 1024 * 1024
-    };
+    vk13::ensure_deps_on_queue(dev, q, &[mem_h]);
+    let max_chunk = dev.transport.max_transfer_chunk_bytes();
     let mut pos = 0usize;
+    let mut last_seq = None;
     while pos < data.len() {
         let end = (pos + max_chunk).min(data.len());
         let chunk = &data[pos..end];
@@ -2655,15 +2840,20 @@ pub(crate) fn write_memory_range_chunked(
             data: chunk.to_vec(),
         };
         if req.encode(&mut w).is_ok() {
-            let _ = dev.transport.send_async_on_queue(
+            if let Ok((q_used, seq)) = dev.transport.send_async_on_queue(
                 q,
                 OP_VK_WRITE_MEMORY_RANGE,
                 0,
                 dev.context_id,
                 w.as_slice(),
-            );
+            ) {
+                last_seq = Some((q_used, seq));
+            }
         }
         pos = end;
+    }
+    if let Some((q_used, seq)) = last_seq {
+        dev.handles.lock().stamp_origin(mem_h, q_used, seq);
     }
 }
 
@@ -2677,11 +2867,8 @@ pub(crate) fn read_memory_range_chunked(
     if size == 0 {
         return;
     }
-    let max_chunk: u64 = if dev.transport.is_shm() {
-        512 * 1024
-    } else {
-        8 * 1024 * 1024
-    };
+    vk13::ensure_deps_on_queue(dev, q, &[mem_h]);
+    let max_chunk: u64 = dev.transport.max_transfer_chunk_bytes() as u64;
     let mut done = 0u64;
     while done < size {
         let cur_sz = (size - done).min(max_chunk);
@@ -2963,15 +3150,17 @@ unsafe extern "system" fn vk_destroy_buffer(
             return;
         };
         let buf_h = HeliosHandle(buffer.as_raw());
+        let q = dev.transport.select_thread_queue();
+        vk13::ensure_deps_on_queue(&dev, q, &[buf_h]);
         let mut w = BinWriter::with_capacity(16);
         DestroyHandleReq { handle: buf_h }.encode(&mut w);
-        let (q, seq) = dev
+        let (q_used, seq) = dev
             .transport
-            .send_async(OP_VK_DESTROY_BUFFER, 0, dev.context_id, w.as_slice())
-            .unwrap_or((0, 0));
+            .send_async_on_queue(q, OP_VK_DESTROY_BUFFER, 0, dev.context_id, w.as_slice())
+            .unwrap_or((q, 0));
         let mut h = dev.handles.lock();
         h.buffers.remove(&buf_h.raw());
-        h.free_quarantined(HandleType::Buffer, buf_h, q, seq);
+        h.free_quarantined(HandleType::Buffer, buf_h, q_used, seq);
     });
 }
 
@@ -3061,7 +3250,15 @@ unsafe extern "system" fn vk_get_buffer_memory_requirements2(
         let info = unsafe { &*p_info };
         let reqs = get_buffer_mem_reqs_impl(&dev, info.buffer);
         unsafe {
-            (*p_memory_requirements).memory_requirements = reqs;
+            let out = &mut *p_memory_requirements;
+            out.memory_requirements = reqs;
+            if let Some(ded) = find_pnext_mut::<vk::MemoryDedicatedRequirements<'_>>(
+                out.p_next,
+                vk::StructureType::MEMORY_DEDICATED_REQUIREMENTS,
+            ) {
+                ded.prefers_dedicated_allocation = vk::FALSE;
+                ded.requires_dedicated_allocation = vk::FALSE;
+            }
         }
     });
 }
@@ -3102,28 +3299,19 @@ unsafe extern "system" fn vk_bind_buffer_memory2(
         let infos = unsafe { slice::from_raw_parts(p_bind_infos, bind_info_count as usize) };
         let q = dev.transport.select_thread_queue();
         let mut binds = Vec::with_capacity(infos.len());
-        {
-            let h = dev.handles.lock();
-            for info in infos {
-                let bh = HeliosHandle(info.buffer.as_raw());
-                let mh = HeliosHandle(info.memory.as_raw());
-                for dep in [bh, mh] {
-                    if let Some(o) = h.origin_of(dep) {
-                        let _ = dev.transport.ensure_cross_queue_order(
-                            q,
-                            dev.context_id,
-                            o.origin_queue,
-                            o.origin_seq,
-                        );
-                    }
-                }
-                binds.push(BindMemoryEntry {
-                    resource_handle: bh,
-                    memory_handle: mh,
-                    memory_offset: info.memory_offset,
-                });
-            }
+        let mut deps = Vec::with_capacity(infos.len() * 2);
+        for info in infos {
+            let bh = HeliosHandle(info.buffer.as_raw());
+            let mh = HeliosHandle(info.memory.as_raw());
+            deps.push(bh);
+            deps.push(mh);
+            binds.push(BindMemoryEntry {
+                resource_handle: bh,
+                memory_handle: mh,
+                memory_offset: info.memory_offset,
+            });
         }
+        vk13::ensure_deps_on_queue(&dev, q, &deps);
         let mut w = BinWriter::with_capacity(16 + binds.len() * 24);
         let batch = BindMemoryBatchReq { binds };
         if batch.encode(&mut w).is_err() {
@@ -3259,15 +3447,17 @@ unsafe extern "system" fn vk_destroy_image(
             return;
         };
         let img_h = HeliosHandle(image.as_raw());
+        let q = dev.transport.select_thread_queue();
+        vk13::ensure_deps_on_queue(&dev, q, &[img_h]);
         let mut w = BinWriter::with_capacity(16);
         DestroyHandleReq { handle: img_h }.encode(&mut w);
-        let (q, seq) = dev
+        let (q_used, seq) = dev
             .transport
-            .send_async(OP_VK_DESTROY_IMAGE, 0, dev.context_id, w.as_slice())
-            .unwrap_or((0, 0));
+            .send_async_on_queue(q, OP_VK_DESTROY_IMAGE, 0, dev.context_id, w.as_slice())
+            .unwrap_or((q, 0));
         let mut h = dev.handles.lock();
         h.images.remove(&img_h.raw());
-        h.free_quarantined(HandleType::Image, img_h, q, seq);
+        h.free_quarantined(HandleType::Image, img_h, q_used, seq);
     });
 }
 
@@ -3360,7 +3550,15 @@ unsafe extern "system" fn vk_get_image_memory_requirements2(
         let info = unsafe { &*p_info };
         let reqs = get_image_mem_reqs_impl(&dev, info.image);
         unsafe {
-            (*p_memory_requirements).memory_requirements = reqs;
+            let out = &mut *p_memory_requirements;
+            out.memory_requirements = reqs;
+            if let Some(ded) = find_pnext_mut::<vk::MemoryDedicatedRequirements<'_>>(
+                out.p_next,
+                vk::StructureType::MEMORY_DEDICATED_REQUIREMENTS,
+            ) {
+                ded.prefers_dedicated_allocation = vk::FALSE;
+                ded.requires_dedicated_allocation = vk::FALSE;
+            }
         }
     });
 }
@@ -3401,28 +3599,19 @@ unsafe extern "system" fn vk_bind_image_memory2(
         let infos = unsafe { slice::from_raw_parts(p_bind_infos, bind_info_count as usize) };
         let q = dev.transport.select_thread_queue();
         let mut binds = Vec::with_capacity(infos.len());
-        {
-            let h = dev.handles.lock();
-            for info in infos {
-                let ih = HeliosHandle(info.image.as_raw());
-                let mh = HeliosHandle(info.memory.as_raw());
-                for dep in [ih, mh] {
-                    if let Some(o) = h.origin_of(dep) {
-                        let _ = dev.transport.ensure_cross_queue_order(
-                            q,
-                            dev.context_id,
-                            o.origin_queue,
-                            o.origin_seq,
-                        );
-                    }
-                }
-                binds.push(BindMemoryEntry {
-                    resource_handle: ih,
-                    memory_handle: mh,
-                    memory_offset: info.memory_offset,
-                });
-            }
+        let mut deps = Vec::with_capacity(infos.len() * 2);
+        for info in infos {
+            let ih = HeliosHandle(info.image.as_raw());
+            let mh = HeliosHandle(info.memory.as_raw());
+            deps.push(ih);
+            deps.push(mh);
+            binds.push(BindMemoryEntry {
+                resource_handle: ih,
+                memory_handle: mh,
+                memory_offset: info.memory_offset,
+            });
         }
+        vk13::ensure_deps_on_queue(&dev, q, &deps);
         let mut w = BinWriter::with_capacity(16 + binds.len() * 24);
         let batch = BindMemoryBatchReq { binds };
         if batch.encode(&mut w).is_err() {
@@ -3522,15 +3711,17 @@ unsafe extern "system" fn vk_destroy_shader_module(
             return;
         };
         let sh = HeliosHandle(shader_module.as_raw());
+        let q = dev.transport.select_thread_queue();
+        vk13::ensure_deps_on_queue(&dev, q, &[sh]);
         let mut w = BinWriter::with_capacity(16);
         DestroyHandleReq { handle: sh }.encode(&mut w);
-        let (q, seq) = dev
+        let (q_used, seq) = dev
             .transport
-            .send_async(OP_VK_DESTROY_SHADER_MODULE, 0, dev.context_id, w.as_slice())
-            .unwrap_or((0, 0));
+            .send_async_on_queue(q, OP_VK_DESTROY_SHADER_MODULE, 0, dev.context_id, w.as_slice())
+            .unwrap_or((q, 0));
         dev.handles
             .lock()
-            .free_quarantined(HandleType::ShaderModule, sh, q, seq);
+            .free_quarantined(HandleType::ShaderModule, sh, q_used, seq);
     });
 }
 
@@ -3560,7 +3751,7 @@ unsafe extern "system" fn vk_create_fence(
             let Some(fh) = h.alloc(HandleType::Fence, |q| dev.transport.consumed_cmd_seq(q)) else {
                 return vk::Result::ERROR_TOO_MANY_OBJECTS;
             };
-            let slot = h.alloc_sync_slot();
+            let slot = h.alloc_sync_slot_with_consumed(|q| dev.transport.consumed_cmd_seq(q));
             (fh, slot)
         };
         let mut w = BinWriter::with_capacity(16);
@@ -3574,6 +3765,9 @@ unsafe extern "system" fn vk_create_fence(
             dev.transport
                 .send_async(OP_VK_CREATE_FENCE, 0, dev.context_id, w.as_slice())
         else {
+            let mut h = dev.handles.lock();
+            h.free_sync_slot_quarantined(sync_slot, 0, 0);
+            h.free_quarantined(HandleType::Fence, fence_h, 0, 0);
             return vk::Result::ERROR_DEVICE_LOST;
         };
         // H3 fix: read the current value of `sync_slot` in `HostStatusBlock` and start
@@ -3616,17 +3810,19 @@ unsafe extern "system" fn vk_destroy_fence(
             return;
         };
         let fh = HeliosHandle(fence.as_raw());
+        let q = dev.transport.select_thread_queue();
+        vk13::ensure_deps_on_queue(&dev, q, &[fh]);
         let mut w = BinWriter::with_capacity(16);
         DestroyHandleReq { handle: fh }.encode(&mut w);
-        let (q, seq) = dev
+        let (q_used, seq) = dev
             .transport
-            .send_async(OP_VK_DESTROY_FENCE, 0, dev.context_id, w.as_slice())
-            .unwrap_or((0, 0));
+            .send_async_on_queue(q, OP_VK_DESTROY_FENCE, 0, dev.context_id, w.as_slice())
+            .unwrap_or((q, 0));
         let mut h = dev.handles.lock();
         if let Some(st) = h.fences.remove(&fh.raw()) {
-            h.free_sync_slot(st.sync_slot);
+            h.free_sync_slot_quarantined(st.sync_slot, q_used, seq);
         }
-        h.free_quarantined(HandleType::Fence, fh, q, seq);
+        h.free_quarantined(HandleType::Fence, fh, q_used, seq);
     });
 }
 
@@ -3651,6 +3847,8 @@ unsafe extern "system" fn vk_reset_fences(
             .iter()
             .map(|f| HeliosHandle(f.as_raw()))
             .collect();
+        let q = dev.transport.select_thread_queue();
+        vk13::ensure_deps_on_queue(&dev, q, &fences);
         let mut w = BinWriter::with_capacity(16 + fences.len() * 8);
         if (ResetFencesReq {
             fences: fences.clone(),
@@ -3660,10 +3858,13 @@ unsafe extern "system" fn vk_reset_fences(
         {
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
-        let Ok((q, seq)) =
-            dev.transport
-                .send_async(OP_VK_RESET_FENCES, 0, dev.context_id, w.as_slice())
-        else {
+        let Ok((q_used, seq)) = dev.transport.send_async_on_queue(
+            q,
+            OP_VK_RESET_FENCES,
+            0,
+            dev.context_id,
+            w.as_slice(),
+        ) else {
             return vk::Result::ERROR_DEVICE_LOST;
         };
         // CRITICAL (F3): Increment monotonic `expected_epoch` on every reset fence so stale
@@ -3674,11 +3875,11 @@ unsafe extern "system" fn vk_reset_fences(
                 st.expected_epoch = st.expected_epoch.saturating_add(1);
                 st.signaled_at_create = false;
                 st.origin = OriginStamp {
-                    origin_queue: q,
+                    origin_queue: q_used,
                     origin_seq: seq,
                 };
             }
-            h.stamp_origin(fh, q, seq);
+            h.stamp_origin(fh, q_used, seq);
         }
         vk::Result::SUCCESS
     })
@@ -3709,24 +3910,30 @@ unsafe extern "system" fn vk_get_fence_status(
         // ~15 ns zero-RTT fast path via `HostStatusBlock::sync_slots`!
         if let Some(signaled) = check_fence_signaled_fast(&dev, fh) {
             return if signaled {
+                let q = dev.transport.select_thread_queue();
+                sync_mapped_shadows_from_host(&dev, q);
                 vk::Result::SUCCESS
             } else {
                 vk::Result::NOT_READY
             };
         }
+        let q = dev.transport.select_thread_queue();
+        vk13::ensure_deps_on_queue(&dev, q, &[fh]);
         let mut w = BinWriter::with_capacity(16);
         DestroyHandleReq { handle: fh }.encode(&mut w);
-        match dev
-            .transport
-            .call_sync(OP_VK_GET_FENCE_STATUS, 0, dev.context_id, w.as_slice())
-        {
+        match dev.transport.call_sync_on_queue(
+            q,
+            OP_VK_GET_FENCE_STATUS,
+            0,
+            dev.context_id,
+            w.as_slice(),
+        ) {
             Ok((_, bytes)) => {
                 let mut r = BinReader::new(&bytes);
                 let vr = VkResultResp::decode(&mut r)
                     .map(|vr| vk::Result::from_raw(vr.vk_result))
                     .unwrap_or(vk::Result::ERROR_DEVICE_LOST);
                 if vr == vk::Result::SUCCESS {
-                    let q = dev.transport.select_thread_queue();
                     sync_mapped_shadows_from_host(&dev, q);
                 }
                 vr
@@ -3786,13 +3993,13 @@ unsafe extern "system" fn vk_wait_for_fences(
                 return vk::Result::TIMEOUT;
             }
             // Brief spin on SHM sync_slots (covers <50 us fast GPU submits with 0 RPC!).
-            let spin_deadline = Instant::now() + Duration::from_micros(50);
+            let spin_deadline = Instant::now().checked_add(Duration::from_micros(50));
             let total_deadline = if timeout == u64::MAX {
                 None
             } else {
-                Some(Instant::now() + Duration::from_nanos(timeout))
+                Instant::now().checked_add(Duration::from_nanos(timeout))
             };
-            while Instant::now() < spin_deadline {
+            while spin_deadline.is_some_and(|dl| Instant::now() < dl) {
                 if dev.transport.is_device_lost() {
                     return vk::Result::ERROR_DEVICE_LOST;
                 }
@@ -3812,19 +4019,7 @@ unsafe extern "system" fn vk_wait_for_fences(
 
         // Fall through to Class C Sync `OP_VK_WAIT_FOR_FENCES` with cross-queue ordering.
         let q = dev.transport.select_thread_queue();
-        {
-            let h = dev.handles.lock();
-            for &fh in &fences {
-                if let Some(o) = h.origin_of(fh) {
-                    let _ = dev.transport.ensure_cross_queue_order(
-                        q,
-                        dev.context_id,
-                        o.origin_queue,
-                        o.origin_seq,
-                    );
-                }
-            }
-        }
+        vk13::ensure_deps_on_queue(&dev, q, &fences);
         let mut w = BinWriter::with_capacity(32 + fences.len() * 8);
         if (WaitForFencesReq {
             fences,
@@ -3836,17 +4031,25 @@ unsafe extern "system" fn vk_wait_for_fences(
         {
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
-        match dev
-            .transport
-            .call_sync_on_queue(q, OP_VK_WAIT_FOR_FENCES, 0, dev.context_id, w.as_slice())
-        {
+        let rpc_timeout = if timeout == u64::MAX {
+            None
+        } else {
+            Some(Duration::from_nanos(timeout).saturating_add(Duration::from_secs(5)))
+        };
+        match dev.transport.call_sync_on_queue_with_timeout(
+            q,
+            OP_VK_WAIT_FOR_FENCES,
+            0,
+            dev.context_id,
+            w.as_slice(),
+            rpc_timeout,
+        ) {
             Ok((_, bytes)) => {
                 let mut r = BinReader::new(&bytes);
                 let vr = VkResultResp::decode(&mut r)
                     .map(|vr| vk::Result::from_raw(vr.vk_result))
                     .unwrap_or(vk::Result::ERROR_DEVICE_LOST);
                 if vr == vk::Result::SUCCESS {
-                    let q = dev.transport.select_thread_queue();
                     sync_mapped_shadows_from_host(&dev, q);
                 }
                 vr
@@ -3887,7 +4090,7 @@ unsafe extern "system" fn vk_create_semaphore(
                 return vk::Result::ERROR_TOO_MANY_OBJECTS;
             };
             let slot = if is_timeline {
-                h.alloc_sync_slot()
+                h.alloc_sync_slot_with_consumed(|q| dev.transport.consumed_cmd_seq(q))
             } else {
                 u16::MAX
             };
@@ -3905,6 +4108,9 @@ unsafe extern "system" fn vk_create_semaphore(
             dev.transport
                 .send_async(OP_VK_CREATE_SEMAPHORE, 0, dev.context_id, w.as_slice())
         else {
+            let mut h = dev.handles.lock();
+            h.free_sync_slot_quarantined(sync_slot, 0, 0);
+            h.free_quarantined(HandleType::Semaphore, sem_h, 0, 0);
             return vk::Result::ERROR_DEVICE_LOST;
         };
         let mut h = dev.handles.lock();
@@ -3942,17 +4148,19 @@ unsafe extern "system" fn vk_destroy_semaphore(
             return;
         };
         let sh = HeliosHandle(semaphore.as_raw());
+        let q = dev.transport.select_thread_queue();
+        vk13::ensure_deps_on_queue(&dev, q, &[sh]);
         let mut w = BinWriter::with_capacity(16);
         DestroyHandleReq { handle: sh }.encode(&mut w);
-        let (q, seq) = dev
+        let (q_used, seq) = dev
             .transport
-            .send_async(OP_VK_DESTROY_SEMAPHORE, 0, dev.context_id, w.as_slice())
-            .unwrap_or((0, 0));
+            .send_async_on_queue(q, OP_VK_DESTROY_SEMAPHORE, 0, dev.context_id, w.as_slice())
+            .unwrap_or((q, 0));
         let mut h = dev.handles.lock();
         if let Some(st) = h.semaphores.remove(&sh.raw()) {
-            h.free_sync_slot(st.sync_slot);
+            h.free_sync_slot_quarantined(st.sync_slot, q_used, seq);
         }
-        h.free_quarantined(HandleType::Semaphore, sh, q, seq);
+        h.free_quarantined(HandleType::Semaphore, sh, q_used, seq);
     });
 }
 
@@ -3971,20 +4179,33 @@ unsafe extern "system" fn vk_get_semaphore_counter_value(
         }
         let sh = HeliosHandle(semaphore.as_raw());
         if let Some(st) = dev.handles.lock().semaphores.get(&sh.raw()).copied() {
-            if let Some(val) = dev.transport.read_sync_slot(st.sync_slot) {
-                // SAFETY: `p_value` checked non-null above.
-                unsafe {
-                    *p_value = val;
+            // Only use SHM fast-read once the host has processed `OP_VK_CREATE_SEMAPHORE`
+            // (which initializes `sync_slot` with `initial_value`) so stale slot values or
+            // uninitialized 0s can never be observed.
+            if st.is_timeline
+                && st.sync_slot != u16::MAX
+                && dev.transport.consumed_cmd_seq(st.origin.origin_queue) >= st.origin.origin_seq
+            {
+                if let Some(val) = dev.transport.read_sync_slot(st.sync_slot) {
+                    // SAFETY: `p_value` checked non-null above.
+                    unsafe {
+                        *p_value = val;
+                    }
+                    return vk::Result::SUCCESS;
                 }
-                return vk::Result::SUCCESS;
             }
         }
+        let q = dev.transport.select_thread_queue();
+        vk13::ensure_deps_on_queue(&dev, q, &[sh]);
         let mut w = BinWriter::with_capacity(16);
         DestroyHandleReq { handle: sh }.encode(&mut w);
-        match dev
-            .transport
-            .call_sync(OP_VK_GET_SEMAPHORE_COUNTER, 0, dev.context_id, w.as_slice())
-        {
+        match dev.transport.call_sync_on_queue(
+            q,
+            OP_VK_GET_SEMAPHORE_COUNTER,
+            0,
+            dev.context_id,
+            w.as_slice(),
+        ) {
             Ok((_, bytes)) => {
                 let mut r = BinReader::new(&bytes);
                 if let (Ok(res), Ok(val)) = (r.read_i32(), r.read_u64()) {
@@ -4024,35 +4245,28 @@ fn submit_batch(
     }
 
     let fence_h = HeliosHandle(fence.as_raw());
-    let fence_signal_epoch = {
-        let h = dev.handles.lock();
-        // Enforce cross-queue causal ordering (`OP_CTRL_WAIT_QUEUE_SEQ`) for wait semaphores & fence.
-        for s in &wait_sems {
-            if let Some(o) = h.origin_of(s.semaphore_handle) {
-                let _ = dev.transport.ensure_cross_queue_order(
-                    q,
-                    dev.context_id,
-                    o.origin_queue,
-                    o.origin_seq,
-                );
-            }
-        }
-        if !fence_h.is_null() {
-            if let Some(o) = h.origin_of(fence_h) {
-                let _ = dev.transport.ensure_cross_queue_order(
-                    q,
-                    dev.context_id,
-                    o.origin_queue,
-                    o.origin_seq,
-                );
-            }
-            h.fences
-                .get(&fence_h.raw())
-                .map(|f| f.expected_epoch)
-                .unwrap_or(1)
-        } else {
-            0
-        }
+    let mut deps = Vec::with_capacity(wait_sems.len() + signal_sems.len() + 1);
+    for s in &wait_sems {
+        deps.push(s.semaphore_handle);
+    }
+    for s in &signal_sems {
+        deps.push(s.semaphore_handle);
+    }
+    if !fence_h.is_null() {
+        deps.push(fence_h);
+    }
+    // Enforce cross-queue causal ordering (`OP_CTRL_WAIT_QUEUE_SEQ`) without holding `handles.lock()`.
+    vk13::ensure_deps_on_queue(dev, q, &deps);
+
+    let fence_signal_epoch = if !fence_h.is_null() {
+        dev.handles
+            .lock()
+            .fences
+            .get(&fence_h.raw())
+            .map(|f| f.expected_epoch)
+            .unwrap_or(1)
+    } else {
+        0
     };
 
     let req = QueueSubmit2Req {
@@ -4322,13 +4536,18 @@ unsafe extern "system" fn vk_queue_wait_idle(queue: vk::Queue) -> vk::Result {
         let Some((dev, qf, qi)) = (unsafe { queue_ref_from_vk(queue) }) else {
             return vk::Result::ERROR_DEVICE_LOST;
         };
+        dev.transport.barrier_all_queues_on(0, dev.context_id);
         let mut w = BinWriter::with_capacity(8);
         w.write_u32(qf);
         w.write_u32(qi);
-        match dev
-            .transport
-            .call_sync_on_queue(0, OP_VK_QUEUE_WAIT_IDLE, 0, dev.context_id, w.as_slice())
-        {
+        match dev.transport.call_sync_on_queue_with_timeout(
+            0,
+            OP_VK_QUEUE_WAIT_IDLE,
+            0,
+            dev.context_id,
+            w.as_slice(),
+            None,
+        ) {
             Ok((_, bytes)) => {
                 let mut r = BinReader::new(&bytes);
                 let vr = VkResultResp::decode(&mut r)
@@ -4350,10 +4569,15 @@ unsafe extern "system" fn vk_device_wait_idle(device: vk::Device) -> vk::Result 
         let Some(dev) = (unsafe { device_inner_from_vk(device) }) else {
             return vk::Result::ERROR_DEVICE_LOST;
         };
-        match dev
-            .transport
-            .call_sync_on_queue(0, OP_VK_DEVICE_WAIT_IDLE, 0, dev.context_id, &[])
-        {
+        dev.transport.barrier_all_queues_on(0, dev.context_id);
+        match dev.transport.call_sync_on_queue_with_timeout(
+            0,
+            OP_VK_DEVICE_WAIT_IDLE,
+            0,
+            dev.context_id,
+            &[],
+            None,
+        ) {
             Ok((_, bytes)) => {
                 let mut r = BinReader::new(&bytes);
                 let vr = VkResultResp::decode(&mut r)
@@ -5087,8 +5311,17 @@ unsafe extern "system" fn vk_cmd_execute_commands(
         let secs = unsafe { slice::from_raw_parts(p_command_buffers, count as usize) };
         let mut pri_rec = pri.recorder.lock();
         for &sec in secs {
+            if sec == cb {
+                continue;
+            }
             if let Some(sec_cb) = unsafe { cb_ref(sec) } {
-                let bytes = sec_cb.recorder.lock().finalized_bytes.clone();
+                let sec_rec = sec_cb.recorder.lock();
+                let bytes = sec_rec.finalized_bytes.clone();
+                pri_rec
+                    .gpu_write_buffers
+                    .extend_from_slice(&sec_rec.gpu_write_buffers);
+                pri_rec.has_compute_dispatch |= sec_rec.has_compute_dispatch;
+                drop(sec_rec);
                 let _ = pri_rec.cmd_execute_secondary(&bytes);
             }
         }

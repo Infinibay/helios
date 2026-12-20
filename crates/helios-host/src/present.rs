@@ -17,7 +17,8 @@ use helios_proto::present::{
     HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE, HPRS_MSG_UNREGISTER_SURFACE, REG_FLAG_HAS_TIMELINE_SEM,
     REG_FLAG_OPAQUE_FD,
 };
-use std::path::Path;
+use parking_lot::Mutex;
+use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -76,9 +77,12 @@ impl HostSwapchainEntry {
 }
 
 /// Optional Unix `SOCK_SEQPACKET` client speaking `HPRS` to `infinigpu-host` (`/run/helios/present.sock`).
+/// Enforces bounded `SO_RCVTIMEO`/`SO_SNDTIMEO` and automatic reconnect on broken pipe.
 pub struct PresentIpcClient {
     #[cfg(unix)]
-    sock: Option<OwnedFd>,
+    path: Option<PathBuf>,
+    #[cfg(unix)]
+    sock: Mutex<Option<OwnedFd>>,
 }
 
 impl PresentIpcClient {
@@ -86,7 +90,10 @@ impl PresentIpcClient {
         #[cfg(unix)]
         {
             let sock = path.and_then(|p| connect_seqpacket(p).ok());
-            Self { sock }
+            Self {
+                path: path.map(Path::to_path_buf),
+                sock: Mutex::new(sock),
+            }
         }
         #[cfg(not(unix))]
         {
@@ -98,12 +105,34 @@ impl PresentIpcClient {
     pub fn is_connected(&self) -> bool {
         #[cfg(unix)]
         {
-            self.sock.is_some()
+            let mut g = self.sock.lock();
+            if g.is_some() {
+                return true;
+            }
+            if let Some(ref p) = self.path {
+                if let Ok(fd) = connect_seqpacket(p) {
+                    *g = Some(fd);
+                    return true;
+                }
+            }
+            false
         }
         #[cfg(not(unix))]
         {
             false
         }
+    }
+
+    #[cfg(unix)]
+    fn try_reconnect_locked(&self, guard: &mut Option<OwnedFd>) -> bool {
+        *guard = None;
+        if let Some(ref p) = self.path {
+            if let Ok(fd) = connect_seqpacket(p) {
+                *guard = Some(fd);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn register_swapchain_image(
@@ -114,15 +143,29 @@ impl PresentIpcClient {
     ) -> std::io::Result<()> {
         #[cfg(unix)]
         {
-            let Some(sock) = &self.sock else {
+            let mut g = self.sock.lock();
+            if g.is_none() && !self.try_reconnect_locked(&mut g) {
                 return Ok(());
-            };
+            }
             let mut fds = Vec::with_capacity(2);
             fds.push(image_fd);
             if let Some(sfd) = sem_fd {
                 fds.push(sfd);
             }
-            send_seqpacket_with_fds(sock.as_raw_fd(), bytemuck::bytes_of(msg), &fds)
+            let raw = bytemuck::bytes_of(msg);
+            let res = send_seqpacket_with_fds(g.as_ref().unwrap().as_raw_fd(), raw, &fds);
+            match res {
+                Ok(()) => Ok(()),
+                Err(e) if is_broken_pipe(&e) && self.try_reconnect_locked(&mut g) => {
+                    send_seqpacket_with_fds(g.as_ref().unwrap().as_raw_fd(), raw, &fds)
+                }
+                Err(e) => {
+                    if is_broken_pipe(&e) {
+                        *g = None;
+                    }
+                    Err(e)
+                }
+            }
         }
         #[cfg(not(unix))]
         {
@@ -134,19 +177,62 @@ impl PresentIpcClient {
     pub fn send_present_slot(&self, msg: &PresentSlot) -> std::io::Result<Option<PresentAck>> {
         #[cfg(unix)]
         {
-            let Some(sock) = &self.sock else {
+            let mut g = self.sock.lock();
+            if g.is_none() && !self.try_reconnect_locked(&mut g) {
                 return Ok(None);
-            };
-            send_seqpacket_with_fds(sock.as_raw_fd(), bytemuck::bytes_of(msg), &[])?;
-            let mut buf = [0u8; core::mem::size_of::<PresentAck>()];
-            // SAFETY: `sock` is a valid connected `SOCK_SEQPACKET` FD and `buf` is writable.
-            let n = unsafe { libc::recv(sock.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
-            if n == buf.len() as isize {
-                if let Ok(ack) = bytemuck::try_from_bytes::<PresentAck>(&buf) {
-                    if ack.magic == HELIOS_PRESENT_MAGIC && ack.msg_type == HPRS_MSG_PRESENT_ACK {
-                        return Ok(Some(*ack));
+            }
+            let raw = bytemuck::bytes_of(msg);
+            for attempt in 0..2 {
+                let fd = match g.as_ref() {
+                    Some(s) => s.as_raw_fd(),
+                    None => return Ok(None),
+                };
+                if let Err(e) = send_seqpacket_with_fds(fd, raw, &[]) {
+                    if attempt == 0 && is_broken_pipe(&e) && self.try_reconnect_locked(&mut g) {
+                        continue;
+                    }
+                    if is_broken_pipe(&e) {
+                        *g = None;
+                    }
+                    return Err(e);
+                }
+                let mut buf = [0u8; core::mem::size_of::<PresentAck>()];
+                let n = loop {
+                    // SAFETY: `fd` is a valid connected `SOCK_SEQPACKET` FD and `buf` is writable.
+                    let rc = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if attempt == 0 && is_broken_pipe(&err) && self.try_reconnect_locked(&mut g)
+                        {
+                            break -2isize;
+                        }
+                        if is_broken_pipe(&err) {
+                            *g = None;
+                        }
+                        return Err(err);
+                    }
+                    break rc;
+                };
+                if n == -2 {
+                    continue;
+                }
+                if n == 0 {
+                    // Peer closed SEQPACKET connection; reconnect lazily on next present.
+                    *g = None;
+                    return Ok(None);
+                }
+                if n == buf.len() as isize {
+                    if let Ok(ack) = bytemuck::try_from_bytes::<PresentAck>(&buf) {
+                        if ack.magic == HELIOS_PRESENT_MAGIC && ack.msg_type == HPRS_MSG_PRESENT_ACK
+                        {
+                            return Ok(Some(*ack));
+                        }
                     }
                 }
+                return Ok(None);
             }
             Ok(None)
         }
@@ -166,12 +252,32 @@ impl PresentIpcClient {
             surface_id,
         };
         #[cfg(unix)]
-        if let Some(sock) = &self.sock {
-            let _ = send_seqpacket_with_fds(sock.as_raw_fd(), bytemuck::bytes_of(&msg), &[]);
+        {
+            let mut g = self.sock.lock();
+            if let Some(sock) = g.as_ref() {
+                if let Err(e) =
+                    send_seqpacket_with_fds(sock.as_raw_fd(), bytemuck::bytes_of(&msg), &[])
+                {
+                    if is_broken_pipe(&e) {
+                        *g = None;
+                    }
+                }
+            }
         }
         #[cfg(not(unix))]
         let _ = msg;
     }
+}
+
+#[cfg(unix)]
+fn is_broken_pipe(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::UnexpectedEof
+    )
 }
 
 /// Computes a stable 64-bit hash of `vm_id` for `HPRS` messages.
@@ -311,6 +417,28 @@ fn connect_seqpacket(path: &Path) -> std::io::Result<OwnedFd> {
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // Enforce bounded send/receive timeouts so a stalled compositor/encoder never blocks helios-host forever.
+    let tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 500_000,
+    };
+    // SAFETY: `owned` is a valid socket FD and `tv` is a stack `timeval`.
+    unsafe {
+        let _ = libc::setsockopt(
+            owned.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&tv as *const libc::timeval).cast(),
+            core::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            owned.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&tv as *const libc::timeval).cast(),
+            core::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
     Ok(owned)
 }
 
@@ -360,10 +488,16 @@ fn send_seqpacket_with_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> std::i
         }
     }
 
-    // SAFETY: `sock` is a valid connected `SOCK_SEQPACKET` FD and `msg` points to valid buffers.
-    let sent = unsafe { libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL) };
-    if sent < 0 {
-        return Err(std::io::Error::last_os_error());
+    loop {
+        // SAFETY: `sock` is a valid connected `SOCK_SEQPACKET` FD and `msg` points to valid buffers.
+        let sent = unsafe { libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL) };
+        if sent >= 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
     }
-    Ok(())
 }

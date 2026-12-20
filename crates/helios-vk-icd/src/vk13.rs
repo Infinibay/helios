@@ -7,12 +7,15 @@
 use crate::cmd_recorder::{
     clear_color_to_pod, clear_value_to_pod, subresource_layers_to_pod, subresource_range_to_pod,
 };
-use crate::{cb_ref, cstr_to_string, device_inner_from_vk, ffi_guard, find_pnext_const};
+use crate::{
+    cb_ref, cstr_to_string, device_inner_from_vk, ffi_guard, find_pnext_const, find_pnext_mut,
+};
 use ash::vk::{self, Handle};
 use helios_proto::cmd_stream::{
-    cmd_op, CmdBufferCopyRegion, CmdBufferImageCopyRegion, CmdClearAttachmentPod, CmdClearRectPod,
-    CmdClearValuePod, CmdImageBlitRegion, CmdImageCopyRegion, CmdImageResolveRegion,
-    CmdImageSubresourceRangePod, CmdRect2DPod, CmdSetColorBlendEquationPod, CmdViewportPod,
+    cmd_op, CmdBufferBarrier2Pod, CmdBufferCopyRegion, CmdBufferImageCopyRegion,
+    CmdClearAttachmentPod, CmdClearRectPod, CmdClearValuePod, CmdImageBarrier2Pod,
+    CmdImageBlitRegion, CmdImageCopyRegion, CmdImageResolveRegion, CmdImageSubresourceRangePod,
+    CmdMemoryBarrier2Pod, CmdRect2DPod, CmdSetColorBlendEquationPod, CmdViewportPod,
 };
 use helios_proto::codec::{BinReader, BinWriter};
 use helios_proto::handle::{HandleType, HeliosHandle};
@@ -21,12 +24,15 @@ use helios_proto::opcodes::{
     OP_VK_CREATE_DESC_POOL, OP_VK_CREATE_DESC_SET_LAYOUT, OP_VK_CREATE_EVENT,
     OP_VK_CREATE_FRAMEBUFFER, OP_VK_CREATE_GRAPHICS_PIPELINES, OP_VK_CREATE_IMAGE_VIEW,
     OP_VK_CREATE_PIPELINE_CACHE, OP_VK_CREATE_PIPELINE_LAYOUT, OP_VK_CREATE_QUERY_POOL,
-    OP_VK_CREATE_RENDER_PASS2, OP_VK_CREATE_SAMPLER, OP_VK_CREATE_SHADER_MODULE,
-    OP_VK_DESTROY_BUFFER_VIEW, OP_VK_DESTROY_DESC_POOL, OP_VK_DESTROY_DESC_SET_LAYOUT,
-    OP_VK_DESTROY_EVENT, OP_VK_DESTROY_FRAMEBUFFER, OP_VK_DESTROY_IMAGE_VIEW,
-    OP_VK_DESTROY_PIPELINE, OP_VK_DESTROY_PIPELINE_CACHE, OP_VK_DESTROY_PIPELINE_LAYOUT,
-    OP_VK_DESTROY_QUERY_POOL, OP_VK_DESTROY_RENDER_PASS, OP_VK_DESTROY_SAMPLER,
-    OP_VK_DESTROY_SHADER_MODULE, OP_VK_FREE_DESC_SETS, OP_VK_GET_BUFFER_DEVICE_ADDRESS,
+    OP_VK_CREATE_RENDER_PASS2, OP_VK_CREATE_SAMPLER, OP_VK_CREATE_SAMPLER_YCBCR,
+    OP_VK_CREATE_SHADER_MODULE, OP_VK_DESTROY_BUFFER_VIEW, OP_VK_DESTROY_DESC_POOL,
+    OP_VK_DESTROY_DESC_SET_LAYOUT, OP_VK_DESTROY_EVENT, OP_VK_DESTROY_FRAMEBUFFER,
+    OP_VK_DESTROY_IMAGE_VIEW, OP_VK_DESTROY_PIPELINE, OP_VK_DESTROY_PIPELINE_CACHE,
+    OP_VK_DESTROY_PIPELINE_LAYOUT, OP_VK_DESTROY_QUERY_POOL, OP_VK_DESTROY_RENDER_PASS,
+    OP_VK_DESTROY_SAMPLER, OP_VK_DESTROY_SAMPLER_YCBCR, OP_VK_DESTROY_SHADER_MODULE,
+    OP_VK_FREE_DESC_SETS, OP_VK_GET_BUFFER_DEVICE_ADDRESS,
+    OP_VK_GET_BUFFER_OPAQUE_CAPTURE_ADDRESS, OP_VK_GET_DEVICE_IMAGE_MEM_REQS,
+    OP_VK_GET_DEVICE_IMAGE_SUBRESOURCE_LAYOUT, OP_VK_GET_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS,
     OP_VK_GET_EVENT_STATUS, OP_VK_GET_IMAGE_SUBRESOURCE_LAYOUT, OP_VK_GET_PIPELINE_CACHE_DATA,
     OP_VK_GET_QUERY_POOL_RESULTS, OP_VK_MERGE_PIPELINE_CACHES, OP_VK_RESET_DESC_POOL,
     OP_VK_RESET_EVENT, OP_VK_RESET_QUERY_POOL, OP_VK_SET_EVENT, OP_VK_SIGNAL_SEMAPHORE,
@@ -36,14 +42,15 @@ use helios_proto::vulkan::{
     AllocateDescriptorSetsReq, AttachmentDescriptionDesc, AttachmentReferenceDesc,
     ComputePipelineDesc, CopyDescriptorSetDesc, CreateBufferViewReq, CreateComputePipelinesReq,
     CreateDescriptorPoolReq, CreateDescriptorSetLayoutReq, CreateEventReq, CreateFramebufferReq,
-    CreateGraphicsPipelinesReq, CreateImageViewReq, CreatePipelineCacheReq,
+    CreateGraphicsPipelinesReq, CreateImageReq, CreateImageViewReq, CreatePipelineCacheReq,
     CreatePipelineLayoutReq, CreateQueryPoolReq, CreateRenderPassReq, CreateSamplerReq,
-    CreateShaderModuleReq, DescriptorBufferInfoDesc, DescriptorImageInfoDesc,
-    DescriptorPoolSizeDesc, DescriptorSetLayoutBindingDesc, DestroyHandleReq,
-    FreeDescriptorSetsReq, GetBufferDeviceAddressReq, GetBufferDeviceAddressResp,
-    GetEventStatusReq, GetImageSubresourceLayoutReq, GetPipelineCacheDataReq,
-    GetPipelineCacheDataResp, GetQueryPoolResultsReq, GetQueryPoolResultsResp,
-    GraphicsPipelineDesc, ImageSubresourceLayoutResp, MergePipelineCachesReq,
+    CreateSamplerYcbcrConversionReq, CreateShaderModuleReq, DescriptorBufferInfoDesc,
+    DescriptorImageInfoDesc, DescriptorPoolSizeDesc, DescriptorSetLayoutBindingDesc,
+    DestroyHandleReq, FreeDescriptorSetsReq, GetBufferDeviceAddressReq,
+    GetBufferDeviceAddressResp, GetDeviceImageSubresourceLayoutReq, GetEventStatusReq,
+    GetImageSubresourceLayoutReq, GetPipelineCacheDataReq, GetPipelineCacheDataResp,
+    GetQueryPoolResultsReq, GetQueryPoolResultsResp, GraphicsPipelineDesc,
+    ImageSubresourceLayoutResp, MemoryRequirementsResp, MergePipelineCachesReq,
     PipelineColorBlendAttachmentDesc, PipelineShaderStageDesc, PushConstantRangeDesc,
     ResetDescriptorPoolReq, ResetEventReq, ResetQueryPoolReq, SetEventReq, SignalSemaphoreReq,
     SpecializationMapEntryDesc, StencilOpStateDesc, SubpassDependencyDesc, SubpassDescriptionDesc,
@@ -53,6 +60,7 @@ use helios_proto::vulkan::{
 use std::ffi::c_void;
 use std::ptr;
 use std::slice;
+use std::time::Duration;
 
 pub(crate) fn get_device_proc_addr(name: &str) -> *mut c_void {
     match name {
@@ -63,6 +71,15 @@ pub(crate) fn get_device_proc_addr(name: &str) -> *mut c_void {
         "vkDestroyBufferView" => vk_destroy_buffer_view as *mut c_void,
         "vkCreateSampler" => vk_create_sampler as *mut c_void,
         "vkDestroySampler" => vk_destroy_sampler as *mut c_void,
+        "vkCreateSamplerYcbcrConversion" | "vkCreateSamplerYcbcrConversionKHR" => {
+            vk_create_sampler_ycbcr_conversion as *mut c_void
+        }
+        "vkDestroySamplerYcbcrConversion" | "vkDestroySamplerYcbcrConversionKHR" => {
+            vk_destroy_sampler_ycbcr_conversion as *mut c_void
+        }
+        "vkGetDeviceGroupPeerMemoryFeatures" | "vkGetDeviceGroupPeerMemoryFeaturesKHR" => {
+            vk_get_device_group_peer_memory_features as *mut c_void
+        }
         "vkGetImageSubresourceLayout" => vk_get_image_subresource_layout as *mut c_void,
         "vkGetDeviceImageSubresourceLayout" | "vkGetDeviceImageSubresourceLayoutKHR" => {
             vk_get_device_image_subresource_layout as *mut c_void
@@ -110,6 +127,12 @@ pub(crate) fn get_device_proc_addr(name: &str) -> *mut c_void {
         "vkGetBufferDeviceAddress"
         | "vkGetBufferDeviceAddressKHR"
         | "vkGetBufferDeviceAddressEXT" => vk_get_buffer_device_address as *mut c_void,
+        "vkGetBufferOpaqueCaptureAddress" | "vkGetBufferOpaqueCaptureAddressKHR" => {
+            vk_get_buffer_opaque_capture_address as *mut c_void
+        }
+        "vkGetDeviceMemoryOpaqueCaptureAddress" | "vkGetDeviceMemoryOpaqueCaptureAddressKHR" => {
+            vk_get_device_memory_opaque_capture_address as *mut c_void
+        }
         // Command Buffer Recording (RenderPass, Transfers, Clears, Indirect, Queries, EDS1/2/3)
         "vkCmdBeginRenderPass" => vk_cmd_begin_render_pass as *mut c_void,
         "vkCmdBeginRenderPass2" | "vkCmdBeginRenderPass2KHR" => {
@@ -169,12 +192,12 @@ pub(crate) fn get_device_proc_addr(name: &str) -> *mut c_void {
         | "vkGetImageSubresourceLayout2EXT" => vk_get_image_subresource_layout2 as *mut c_void,
         "vkCmdDispatchBase" | "vkCmdDispatchBaseKHR" => vk_cmd_dispatch_base as *mut c_void,
         "vkCmdSetDeviceMask" | "vkCmdSetDeviceMaskKHR" => vk_cmd_set_device_mask as *mut c_void,
-        "vkCmdSetEvent" => vk_cmd_set_event_noop as *mut c_void,
-        "vkCmdResetEvent" => vk_cmd_reset_event_noop as *mut c_void,
-        "vkCmdWaitEvents" => vk_cmd_wait_events_noop as *mut c_void,
-        "vkCmdSetEvent2" | "vkCmdSetEvent2KHR" => vk_cmd_set_event2_noop as *mut c_void,
-        "vkCmdResetEvent2" | "vkCmdResetEvent2KHR" => vk_cmd_reset_event2_noop as *mut c_void,
-        "vkCmdWaitEvents2" | "vkCmdWaitEvents2KHR" => vk_cmd_wait_events2_noop as *mut c_void,
+        "vkCmdSetEvent" => vk_cmd_set_event as *mut c_void,
+        "vkCmdResetEvent" => vk_cmd_reset_event as *mut c_void,
+        "vkCmdWaitEvents" => vk_cmd_wait_events as *mut c_void,
+        "vkCmdSetEvent2" | "vkCmdSetEvent2KHR" => vk_cmd_set_event2 as *mut c_void,
+        "vkCmdResetEvent2" | "vkCmdResetEvent2KHR" => vk_cmd_reset_event2 as *mut c_void,
+        "vkCmdWaitEvents2" | "vkCmdWaitEvents2KHR" => vk_cmd_wait_events2 as *mut c_void,
         "vkCmdSetLineStipple" | "vkCmdSetLineStippleKHR" | "vkCmdSetLineStippleEXT" => {
             vk_cmd_set_line_stipple_noop as *mut c_void
         }
@@ -292,17 +315,22 @@ pub(crate) fn get_device_proc_addr(name: &str) -> *mut c_void {
 // Shared internal helpers
 // ---------------------------------------------------------------------------
 
-fn ensure_deps_on_queue(dev: &crate::IcdDeviceInner, q: u16, deps: &[HeliosHandle]) {
-    let h = dev.handles.lock();
-    for &dep in deps {
-        if let Some(o) = h.origin_of(dep) {
-            let _ = dev.transport.ensure_cross_queue_order(
-                q,
-                dev.context_id,
-                o.origin_queue,
-                o.origin_seq,
-            );
-        }
+pub(crate) fn ensure_deps_on_queue(dev: &crate::IcdDeviceInner, q: u16, deps: &[HeliosHandle]) {
+    // Snapshot origins under `dev.handles.lock()` and DROP the lock BEFORE calling
+    // `ensure_cross_queue_order`, which may block on SHM ring space or acquire a queue mutex.
+    let stamps: Vec<crate::handles::OriginStamp> = {
+        let h = dev.handles.lock();
+        deps.iter()
+            .filter_map(|&dep| h.origin_of(dep))
+            .collect()
+    };
+    for o in stamps {
+        let _ = dev.transport.ensure_cross_queue_order(
+            q,
+            dev.context_id,
+            o.origin_queue,
+            o.origin_seq,
+        );
     }
 }
 
@@ -452,7 +480,7 @@ unsafe extern "system" fn vk_get_rendering_area_granularity(
 }
 
 unsafe extern "system" fn vk_get_device_image_subresource_layout(
-    _device: vk::Device,
+    device: vk::Device,
     p_info: *const vk::DeviceImageSubresourceInfoKHR<'_>,
     p_layout: *mut vk::SubresourceLayout2KHR<'_>,
 ) {
@@ -469,6 +497,60 @@ unsafe extern "system" fn vk_get_device_image_subresource_layout(
         }
         // SAFETY: `p_create_info` checked non-null above.
         let ci = unsafe { &*info.p_create_info };
+        let sub = if info.p_subresource.is_null() {
+            vk::ImageSubresource {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                array_layer: 0,
+            }
+        } else {
+            // SAFETY: `p_subresource` checked non-null above.
+            unsafe { (*info.p_subresource).image_subresource }
+        };
+        if let Some(dev) = unsafe { device_inner_from_vk(device) } {
+            let q = dev.transport.select_thread_queue();
+            let req = GetDeviceImageSubresourceLayoutReq {
+                image: CreateImageReq {
+                    image_handle: HeliosHandle::NULL,
+                    flags: ci.flags.as_raw(),
+                    image_type: ci.image_type.as_raw(),
+                    format: ci.format.as_raw(),
+                    width: ci.extent.width.max(1),
+                    height: ci.extent.height.max(1),
+                    depth: ci.extent.depth.max(1),
+                    mip_levels: ci.mip_levels.max(1),
+                    array_layers: ci.array_layers.max(1),
+                    samples: ci.samples.as_raw().max(1),
+                    tiling: ci.tiling.as_raw(),
+                    usage: ci.usage.as_raw(),
+                    initial_layout: ci.initial_layout.as_raw(),
+                },
+                aspect_mask: sub.aspect_mask.as_raw(),
+                mip_level: sub.mip_level,
+                array_layer: sub.array_layer,
+            };
+            let mut w = BinWriter::with_capacity(80);
+            req.encode(&mut w);
+            if let Ok((_, resp_bytes)) = dev.transport.call_sync_on_queue(
+                q,
+                OP_VK_GET_DEVICE_IMAGE_SUBRESOURCE_LAYOUT,
+                0,
+                dev.context_id,
+                w.as_slice(),
+            ) {
+                let mut r = BinReader::new(&resp_bytes);
+                if let Ok(resp) = ImageSubresourceLayoutResp::decode(&mut r) {
+                    out.subresource_layout = vk::SubresourceLayout {
+                        offset: resp.offset,
+                        size: resp.size,
+                        row_pitch: resp.row_pitch,
+                        array_pitch: resp.array_pitch,
+                        depth_pitch: resp.depth_pitch,
+                    };
+                    return;
+                }
+            }
+        }
         let bpp = match ci.format {
             vk::Format::R8_UNORM | vk::Format::R8_UINT | vk::Format::R8_SINT => 1u64,
             vk::Format::R16_UNORM
@@ -756,7 +838,17 @@ unsafe extern "system" fn vk_create_sampler(
                 None => return vk::Result::ERROR_TOO_MANY_OBJECTS,
             }
         };
-        let mut w = BinWriter::with_capacity(80);
+        let (has_custom_border_color, custom_border_color, custom_border_format) = unsafe {
+            if let Some(cbc) = find_pnext_const::<vk::SamplerCustomBorderColorCreateInfoEXT<'_>>(
+                ci.p_next,
+                vk::StructureType::SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
+            ) {
+                (true, cbc.custom_border_color.uint32, cbc.format.as_raw())
+            } else {
+                (false, [0; 4], 0)
+            }
+        };
+        let mut w = BinWriter::with_capacity(104);
         CreateSamplerReq {
             sampler_handle: samp_h,
             flags: ci.flags.as_raw(),
@@ -775,6 +867,9 @@ unsafe extern "system" fn vk_create_sampler(
             max_lod: ci.max_lod,
             border_color: ci.border_color.as_raw(),
             unnormalized_coordinates: ci.unnormalized_coordinates != vk::FALSE,
+            has_custom_border_color,
+            custom_border_color,
+            custom_border_format,
         }
         .encode(&mut w);
         let Ok((q, seq)) =
@@ -804,6 +899,115 @@ unsafe extern "system" fn vk_destroy_sampler(
             OP_VK_DESTROY_SAMPLER,
             sampler.as_raw(),
         );
+    });
+}
+
+unsafe extern "system" fn vk_create_sampler_ycbcr_conversion(
+    device: vk::Device,
+    p_create_info: *const vk::SamplerYcbcrConversionCreateInfo<'_>,
+    _p_allocator: *const vk::AllocationCallbacks<'_>,
+    p_ycbcr_conversion: *mut vk::SamplerYcbcrConversion,
+) -> vk::Result {
+    ffi_guard(vk::Result::ERROR_OUT_OF_HOST_MEMORY, || {
+        // SAFETY: `device` is a valid dispatchable `IcdDevice`.
+        let Some(dev) = (unsafe { device_inner_from_vk(device) }) else {
+            return vk::Result::ERROR_DEVICE_LOST;
+        };
+        if p_create_info.is_null() || p_ycbcr_conversion.is_null() {
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        }
+        // SAFETY: `p_create_info` checked non-null above.
+        let ci = unsafe { &*p_create_info };
+        let conv_h = {
+            let mut h = dev.handles.lock();
+            match h.alloc(HandleType::SamplerYcbcrConversion, |q| {
+                dev.transport.consumed_cmd_seq(q)
+            }) {
+                Some(handle) => handle,
+                None => return vk::Result::ERROR_TOO_MANY_OBJECTS,
+            }
+        };
+        let mut w = BinWriter::with_capacity(64);
+        CreateSamplerYcbcrConversionReq {
+            conversion_handle: conv_h,
+            format: ci.format.as_raw(),
+            ycbcr_model: ci.ycbcr_model.as_raw(),
+            ycbcr_range: ci.ycbcr_range.as_raw(),
+            components: [
+                ci.components.r.as_raw(),
+                ci.components.g.as_raw(),
+                ci.components.b.as_raw(),
+                ci.components.a.as_raw(),
+            ],
+            x_chroma_offset: ci.x_chroma_offset.as_raw(),
+            y_chroma_offset: ci.y_chroma_offset.as_raw(),
+            chroma_filter: ci.chroma_filter.as_raw(),
+            force_explicit_reconstruction: ci.force_explicit_reconstruction != vk::FALSE,
+        }
+        .encode(&mut w);
+        let q = dev.transport.select_thread_queue();
+        let Ok((_, resp_bytes)) = dev.transport.call_sync_on_queue(
+            q,
+            OP_VK_CREATE_SAMPLER_YCBCR,
+            0,
+            dev.context_id,
+            w.as_slice(),
+        ) else {
+            dev.handles
+                .lock()
+                .free_quarantined(HandleType::SamplerYcbcrConversion, conv_h, q, 0);
+            return vk::Result::ERROR_DEVICE_LOST;
+        };
+        let mut r = BinReader::new(&resp_bytes);
+        let vr = VkResultResp::decode(&mut r)
+            .map(|vr| vk::Result::from_raw(vr.vk_result))
+            .unwrap_or(vk::Result::ERROR_INITIALIZATION_FAILED);
+        if vr != vk::Result::SUCCESS {
+            dev.handles
+                .lock()
+                .free_quarantined(HandleType::SamplerYcbcrConversion, conv_h, q, 0);
+            return vr;
+        }
+        // SAFETY: `p_ycbcr_conversion` checked non-null above.
+        unsafe {
+            *p_ycbcr_conversion = vk::SamplerYcbcrConversion::from_raw(conv_h.raw());
+        }
+        vk::Result::SUCCESS
+    })
+}
+
+unsafe extern "system" fn vk_destroy_sampler_ycbcr_conversion(
+    device: vk::Device,
+    ycbcr_conversion: vk::SamplerYcbcrConversion,
+    _p_allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    ffi_guard((), || {
+        destroy_simple_handle(
+            device,
+            HandleType::SamplerYcbcrConversion,
+            OP_VK_DESTROY_SAMPLER_YCBCR,
+            ycbcr_conversion.as_raw(),
+        );
+    });
+}
+
+unsafe extern "system" fn vk_get_device_group_peer_memory_features(
+    _device: vk::Device,
+    _heap_index: u32,
+    _local_device_index: u32,
+    _remote_device_index: u32,
+    p_peer_memory_features: *mut vk::PeerMemoryFeatureFlags,
+) {
+    ffi_guard((), || {
+        if !p_peer_memory_features.is_null() {
+            // SAFETY: Single-device group; `p_peer_memory_features` checked non-null.
+            unsafe {
+                *p_peer_memory_features = vk::PeerMemoryFeatureFlags::COPY_SRC
+                    | vk::PeerMemoryFeatureFlags::COPY_DST
+                    | vk::PeerMemoryFeatureFlags::GENERIC_SRC
+                    | vk::PeerMemoryFeatureFlags::GENERIC_DST;
+            }
+        }
     });
 }
 
@@ -1049,12 +1253,25 @@ unsafe extern "system" fn vk_destroy_descriptor_pool(
     _p_allocator: *const vk::AllocationCallbacks<'_>,
 ) {
     ffi_guard((), || {
-        destroy_simple_handle(
-            device,
-            HandleType::DescriptorPool,
-            OP_VK_DESTROY_DESC_POOL,
-            descriptor_pool.as_raw(),
-        );
+        if descriptor_pool == vk::DescriptorPool::null() {
+            return;
+        }
+        // SAFETY: `device` is a valid dispatchable `IcdDevice`.
+        let Some(dev) = (unsafe { device_inner_from_vk(device) }) else {
+            return;
+        };
+        let pool_h = HeliosHandle(descriptor_pool.as_raw());
+        let q = dev.transport.select_thread_queue();
+        ensure_deps_on_queue(&dev, q, &[pool_h]);
+        let mut w = BinWriter::with_capacity(16);
+        DestroyHandleReq { handle: pool_h }.encode(&mut w);
+        let (q_used, seq) = dev
+            .transport
+            .send_async_on_queue(q, OP_VK_DESTROY_DESC_POOL, 0, dev.context_id, w.as_slice())
+            .unwrap_or((0, 0));
+        let mut h = dev.handles.lock();
+        h.release_pool_descriptor_sets(pool_h, q_used, seq);
+        h.free_quarantined(HandleType::DescriptorPool, pool_h, q_used, seq);
     });
 }
 
@@ -1085,7 +1302,9 @@ unsafe extern "system" fn vk_reset_descriptor_pool(
             w.as_slice(),
         ) {
             Ok((q_used, seq)) => {
-                dev.handles.lock().stamp_origin(pool_h, q_used, seq);
+                let mut h = dev.handles.lock();
+                h.release_pool_descriptor_sets(pool_h, q_used, seq);
+                h.stamp_origin(pool_h, q_used, seq);
                 vk::Result::SUCCESS
             }
             Err(_) => vk::Result::ERROR_DEVICE_LOST,
@@ -1196,6 +1415,13 @@ unsafe extern "system" fn vk_allocate_descriptor_sets(
             }
             return res;
         }
+        {
+            let mut h = dev.handles.lock();
+            h.pool_descriptor_sets
+                .entry(pool_h.raw())
+                .or_default()
+                .extend_from_slice(&set_handles);
+        }
         // SAFETY: Caller supplies array of `count` `VkDescriptorSet` outputs.
         unsafe {
             for (i, sh) in set_handles.iter().enumerate() {
@@ -1232,7 +1458,10 @@ unsafe extern "system" fn vk_free_descriptor_sets(
         }
         let pool_h = HeliosHandle(descriptor_pool.as_raw());
         let q = dev.transport.select_thread_queue();
-        ensure_deps_on_queue(&dev, q, &[pool_h]);
+        let mut deps = Vec::with_capacity(1 + set_handles.len());
+        deps.push(pool_h);
+        deps.extend_from_slice(&set_handles);
+        ensure_deps_on_queue(&dev, q, &deps);
         let req = FreeDescriptorSetsReq {
             pool_handle: pool_h,
             set_handles: set_handles.clone(),
@@ -1251,6 +1480,9 @@ unsafe extern "system" fn vk_free_descriptor_sets(
             return vk::Result::ERROR_DEVICE_LOST;
         };
         let mut h = dev.handles.lock();
+        if let Some(owned) = h.pool_descriptor_sets.get_mut(&pool_h.raw()) {
+            owned.retain(|s| !set_handles.contains(s));
+        }
         for sh in set_handles {
             h.free_quarantined(HandleType::DescriptorSet, sh, q_used, seq);
         }
@@ -1318,6 +1550,14 @@ unsafe extern "system" fn vk_update_descriptor_sets(
             }
             deps.extend_from_slice(&wr.texel_buffer_views);
         }
+        for c in &copies {
+            if !c.src_set.is_null() {
+                deps.push(c.src_set);
+            }
+            if !c.dst_set.is_null() {
+                deps.push(c.dst_set);
+            }
+        }
         ensure_deps_on_queue(&dev, q, &deps);
 
         let req = UpdateDescriptorSetsReq { writes, copies };
@@ -1333,6 +1573,9 @@ unsafe extern "system" fn vk_update_descriptor_sets(
                 let mut h = dev.handles.lock();
                 for wr in &req.writes {
                     h.stamp_origin(wr.dst_set, q_used, seq);
+                }
+                for c in &req.copies {
+                    h.stamp_origin(c.dst_set, q_used, seq);
                 }
             }
         }
@@ -1740,8 +1983,12 @@ unsafe extern "system" fn vk_create_graphics_pipelines(
 
             let mut viewports = Vec::new();
             let mut scissors = Vec::new();
+            let mut viewport_count = 0u32;
+            let mut scissor_count = 0u32;
             if !ci.p_viewport_state.is_null() {
                 let vp = unsafe { &*ci.p_viewport_state };
+                viewport_count = vp.viewport_count;
+                scissor_count = vp.scissor_count;
                 if vp.viewport_count > 0 && !vp.p_viewports.is_null() {
                     for v in unsafe { slice::from_raw_parts(vp.p_viewports, vp.viewport_count as usize) } {
                         viewports.push(CmdViewportPod {
@@ -1766,9 +2013,11 @@ unsafe extern "system" fn vk_create_graphics_pipelines(
                 }
             }
 
+            // Strip DERIVATIVE_BIT since basePipelineHandle is not forwarded across RPC.
+            let clean_flags = ci.flags & !vk::PipelineCreateFlags::DERIVATIVE;
             let mut desc = GraphicsPipelineDesc {
                 pipeline_handle: pipe_h,
-                flags: ci.flags.as_raw(),
+                flags: clean_flags.as_raw(),
                 stages,
                 vertex_bindings,
                 vertex_attributes,
@@ -1777,6 +2026,8 @@ unsafe extern "system" fn vk_create_graphics_pipelines(
                 patch_control_points,
                 viewports,
                 scissors,
+                viewport_count,
+                scissor_count,
                 line_width: 1.0,
                 rasterization_samples: 1,
                 layout: HeliosHandle(ci.layout.as_raw()),
@@ -1989,9 +2240,10 @@ unsafe extern "system" fn vk_create_compute_pipelines(
             let layout = HeliosHandle(ci.layout.as_raw());
             deps.push(stage.module);
             deps.push(layout);
+            let clean_flags = ci.flags & !vk::PipelineCreateFlags::DERIVATIVE;
             descs.push(ComputePipelineDesc {
                 pipeline_handle: pipe_h,
-                flags: ci.flags.as_raw(),
+                flags: clean_flags.as_raw(),
                 stage,
                 layout,
             });
@@ -2546,13 +2798,15 @@ unsafe extern "system" fn vk_reset_query_pool(
             query_count,
         }
         .encode(&mut w);
-        let _ = dev.transport.send_async_on_queue(
+        if let Ok((q_used, seq)) = dev.transport.send_async_on_queue(
             q,
             OP_VK_RESET_QUERY_POOL,
             0,
             dev.context_id,
             w.as_slice(),
-        );
+        ) {
+            dev.handles.lock().stamp_origin(qp_h, q_used, seq);
+        }
     });
 }
 
@@ -2737,7 +2991,7 @@ unsafe extern "system" fn vk_get_event_status(device: vk::Device, event: vk::Eve
                 let vr = VkResultResp::decode(&mut r)
                     .map(|vr| vk::Result::from_raw(vr.vk_result))
                     .unwrap_or(vk::Result::ERROR_DEVICE_LOST);
-                if vr == vk::Result::SUCCESS {
+                if vr == vk::Result::EVENT_SET {
                     crate::sync_mapped_shadows_from_host(&dev, q);
                 }
                 vr
@@ -2819,23 +3073,35 @@ unsafe extern "system" fn vk_wait_semaphores(
                 .collect();
         let values: Vec<u64> = unsafe { slice::from_raw_parts(wi.p_values, count) }.to_vec();
 
-        // ~15 ns SHM sync_slot fast check for timeline semaphores!
+        // ~15 ns SHM sync_slot fast check for timeline semaphores — ONLY trusted after the host
+        // has consumed each semaphore's creation/signal origin command so a recycled slot or
+        // uninitialized 0 can never cause a premature wakeup or false timeout!
         let wait_any = wi.flags.contains(vk::SemaphoreWaitFlags::ANY);
         if dev.transport.is_shm() {
-            let slots: Vec<Option<u16>> = {
+            let slot_states: Vec<Option<(u16, crate::handles::OriginStamp)>> = {
                 let h = dev.handles.lock();
                 semaphores
                     .iter()
-                    .map(|sh| h.semaphores.get(&sh.raw()).map(|s| s.sync_slot))
+                    .map(|sh| {
+                        h.semaphores
+                            .get(&sh.raw())
+                            .filter(|s| s.is_timeline && s.sync_slot != u16::MAX)
+                            .map(|s| (s.sync_slot, s.origin))
+                    })
                     .collect()
             };
-            if slots.iter().all(|s| s.is_some_and(|idx| idx != u16::MAX)) {
+            let all_host_ready = slot_states.iter().all(|opt| {
+                opt.is_some_and(|(_, origin)| {
+                    dev.transport.consumed_cmd_seq(origin.origin_queue) >= origin.origin_seq
+                })
+            });
+            if all_host_ready {
                 let satisfied = || -> bool {
                     let mut any_ok = false;
                     let mut all_ok = true;
-                    for (slot_opt, &target) in slots.iter().zip(values.iter()) {
+                    for (slot_opt, &target) in slot_states.iter().zip(values.iter()) {
                         let cur = slot_opt
-                            .and_then(|s| dev.transport.read_sync_slot(s))
+                            .and_then(|(s, _)| dev.transport.read_sync_slot(s))
                             .unwrap_or(0);
                         let ok = cur >= target;
                         any_ok |= ok;
@@ -2866,19 +3132,25 @@ unsafe extern "system" fn vk_wait_semaphores(
         if req.encode(&mut w).is_err() {
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
-        match dev.transport.call_sync_on_queue(
+        let rpc_timeout = if timeout == u64::MAX {
+            None
+        } else {
+            Some(Duration::from_nanos(timeout).saturating_add(Duration::from_secs(5)))
+        };
+        match dev.transport.call_sync_on_queue_with_timeout(
             q,
             OP_VK_WAIT_SEMAPHORES,
             0,
             dev.context_id,
             w.as_slice(),
+            rpc_timeout,
         ) {
             Ok((_, bytes)) => {
                 let mut r = BinReader::new(&bytes);
                 let vr = VkResultResp::decode(&mut r)
                     .map(|vr| vk::Result::from_raw(vr.vk_result))
                     .unwrap_or(vk::Result::ERROR_DEVICE_LOST);
-                if vr == vk::Result::SUCCESS {
+                if vr == vk::Result::EVENT_SET {
                     crate::sync_mapped_shadows_from_host(&dev, q);
                 }
                 vr
@@ -2938,6 +3210,77 @@ unsafe extern "system" fn vk_get_buffer_device_address(
             }
         }
         0
+    })
+}
+
+unsafe extern "system" fn vk_get_buffer_opaque_capture_address(
+    device: vk::Device,
+    p_info: *const vk::BufferDeviceAddressInfo<'_>,
+) -> u64 {
+    ffi_guard(0, || {
+        let Some(dev) = (unsafe { device_inner_from_vk(device) }) else {
+            return 0;
+        };
+        if p_info.is_null() {
+            return 0;
+        }
+        // SAFETY: `p_info` checked non-null above.
+        let buf_h = HeliosHandle(unsafe { (*p_info).buffer.as_raw() });
+        let q = dev.transport.select_thread_queue();
+        ensure_deps_on_queue(&dev, q, &[buf_h]);
+        let mut w = BinWriter::with_capacity(16);
+        GetBufferDeviceAddressReq {
+            buffer_handle: buf_h,
+        }
+        .encode(&mut w);
+        let Ok((_, resp_bytes)) = dev.transport.call_sync_on_queue(
+            q,
+            OP_VK_GET_BUFFER_OPAQUE_CAPTURE_ADDRESS,
+            0,
+            dev.context_id,
+            w.as_slice(),
+        ) else {
+            return 0;
+        };
+        let mut r = BinReader::new(&resp_bytes);
+        GetBufferDeviceAddressResp::decode(&mut r)
+            .ok()
+            .filter(|resp| resp.vk_result == 0)
+            .map_or(0, |resp| resp.device_address)
+    })
+}
+
+unsafe extern "system" fn vk_get_device_memory_opaque_capture_address(
+    device: vk::Device,
+    p_info: *const vk::DeviceMemoryOpaqueCaptureAddressInfo<'_>,
+) -> u64 {
+    ffi_guard(0, || {
+        let Some(dev) = (unsafe { device_inner_from_vk(device) }) else {
+            return 0;
+        };
+        if p_info.is_null() {
+            return 0;
+        }
+        // SAFETY: `p_info` checked non-null above.
+        let mem_h = HeliosHandle(unsafe { (*p_info).memory.as_raw() });
+        let q = dev.transport.select_thread_queue();
+        ensure_deps_on_queue(&dev, q, &[mem_h]);
+        let mut w = BinWriter::with_capacity(16);
+        DestroyHandleReq { handle: mem_h }.encode(&mut w);
+        let Ok((_, resp_bytes)) = dev.transport.call_sync_on_queue(
+            q,
+            OP_VK_GET_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS,
+            0,
+            dev.context_id,
+            w.as_slice(),
+        ) else {
+            return 0;
+        };
+        let mut r = BinReader::new(&resp_bytes);
+        GetBufferDeviceAddressResp::decode(&mut r)
+            .ok()
+            .filter(|resp| resp.vk_result == 0)
+            .map_or(0, |resp| resp.device_address)
     })
 }
 
@@ -4395,7 +4738,7 @@ unsafe extern "system" fn vk_cmd_bind_index_buffer2_khr(
         if let Some(cmd) = unsafe { cb_ref(cb) } {
             cmd.recorder
                 .lock()
-                .cmd_bind_index_buffer(buffer, offset, size, index_type);
+                .cmd_bind_index_buffer2(buffer, offset, size, index_type);
         }
     });
 }
@@ -4465,6 +4808,13 @@ unsafe extern "system" fn vk_get_device_buffer_memory_requirements(
         };
         unsafe {
             (*p_memory_requirements).memory_requirements = reqs;
+            if let Some(ded) = find_pnext_mut::<vk::MemoryDedicatedRequirements<'_>>(
+                (*p_memory_requirements).p_next,
+                vk::StructureType::MEMORY_DEDICATED_REQUIREMENTS,
+            ) {
+                ded.prefers_dedicated_allocation = vk::FALSE;
+                ded.requires_dedicated_allocation = vk::FALSE;
+            }
         }
     });
 }
@@ -4487,20 +4837,92 @@ unsafe extern "system" fn vk_get_device_image_memory_requirements(
             return;
         }
         let ici = unsafe { &*info.p_create_info };
-        let pixels = (ici.extent.width.max(1) as u64)
-            .saturating_mul(ici.extent.height.max(1) as u64)
-            .saturating_mul(ici.extent.depth.max(1) as u64)
-            .saturating_mul(ici.array_layers.max(1) as u64);
-        let est = pixels.saturating_mul(16).div_ceil(4096) * 4096;
-        let mem_bits = (1u32 << dev.snapshot.memory_types.len().min(31))
-            .saturating_sub(1)
-            .max(1);
+        let q = dev.transport.select_thread_queue();
+        let req = CreateImageReq {
+            image_handle: HeliosHandle::NULL,
+            flags: ici.flags.as_raw(),
+            image_type: ici.image_type.as_raw(),
+            format: ici.format.as_raw(),
+            width: ici.extent.width.max(1),
+            height: ici.extent.height.max(1),
+            depth: ici.extent.depth.max(1),
+            mip_levels: ici.mip_levels.max(1),
+            array_layers: ici.array_layers.max(1),
+            samples: ici.samples.as_raw().max(1),
+            tiling: ici.tiling.as_raw(),
+            usage: ici.usage.as_raw(),
+            initial_layout: ici.initial_layout.as_raw(),
+        };
+        let mut w = BinWriter::with_capacity(64);
+        req.encode(&mut w);
+        let (reqs, prefers_ded, requires_ded) = if let Ok((_, resp_bytes)) = dev
+            .transport
+            .call_sync_on_queue(
+                q,
+                OP_VK_GET_DEVICE_IMAGE_MEM_REQS,
+                0,
+                dev.context_id,
+                w.as_slice(),
+            )
+        {
+            let mut r = BinReader::new(&resp_bytes);
+            if let Ok(resp) = MemoryRequirementsResp::decode(&mut r) {
+                (
+                    vk::MemoryRequirements {
+                        size: resp.size,
+                        alignment: resp.alignment,
+                        memory_type_bits: resp.memory_type_bits,
+                    },
+                    vk::FALSE,
+                    vk::FALSE,
+                )
+            } else {
+                let pixels = (ici.extent.width.max(1) as u64)
+                    .saturating_mul(ici.extent.height.max(1) as u64)
+                    .saturating_mul(ici.extent.depth.max(1) as u64)
+                    .saturating_mul(ici.array_layers.max(1) as u64);
+                let est = pixels.saturating_mul(16).div_ceil(4096) * 4096;
+                let mem_bits = (1u32 << dev.snapshot.memory_types.len().min(31))
+                    .saturating_sub(1)
+                    .max(1);
+                (
+                    vk::MemoryRequirements {
+                        size: est.max(4096),
+                        alignment: 4096,
+                        memory_type_bits: mem_bits,
+                    },
+                    vk::FALSE,
+                    vk::FALSE,
+                )
+            }
+        } else {
+            let pixels = (ici.extent.width.max(1) as u64)
+                .saturating_mul(ici.extent.height.max(1) as u64)
+                .saturating_mul(ici.extent.depth.max(1) as u64)
+                .saturating_mul(ici.array_layers.max(1) as u64);
+            let est = pixels.saturating_mul(16).div_ceil(4096) * 4096;
+            let mem_bits = (1u32 << dev.snapshot.memory_types.len().min(31))
+                .saturating_sub(1)
+                .max(1);
+            (
+                vk::MemoryRequirements {
+                    size: est.max(4096),
+                    alignment: 4096,
+                    memory_type_bits: mem_bits,
+                },
+                vk::FALSE,
+                vk::FALSE,
+            )
+        };
         unsafe {
-            (*p_memory_requirements).memory_requirements = vk::MemoryRequirements {
-                size: est.max(4096),
-                alignment: 4096,
-                memory_type_bits: mem_bits,
-            };
+            (*p_memory_requirements).memory_requirements = reqs;
+            if let Some(ded) = find_pnext_mut::<vk::MemoryDedicatedRequirements<'_>>(
+                (*p_memory_requirements).p_next,
+                vk::StructureType::MEMORY_DEDICATED_REQUIREMENTS,
+            ) {
+                ded.prefers_dedicated_allocation = prefers_ded;
+                ded.requires_dedicated_allocation = requires_ded;
+            }
         }
     });
 }
@@ -4914,9 +5336,9 @@ unsafe extern "system" fn vk_get_image_subresource_layout2(
 
 unsafe extern "system" fn vk_cmd_dispatch_base(
     command_buffer: vk::CommandBuffer,
-    _base_group_x: u32,
-    _base_group_y: u32,
-    _base_group_z: u32,
+    base_group_x: u32,
+    base_group_y: u32,
+    base_group_z: u32,
     group_count_x: u32,
     group_count_y: u32,
     group_count_z: u32,
@@ -4924,64 +5346,296 @@ unsafe extern "system" fn vk_cmd_dispatch_base(
     ffi_guard((), || {
         // SAFETY: `command_buffer` is a valid dispatchable `IcdCommandBuffer`.
         if let Some(cmd) = unsafe { cb_ref(command_buffer) } {
-            cmd.recorder
-                .lock()
-                .cmd_dispatch(group_count_x, group_count_y, group_count_z);
+            cmd.recorder.lock().cmd_dispatch_base(
+                base_group_x,
+                base_group_y,
+                base_group_z,
+                group_count_x,
+                group_count_y,
+                group_count_z,
+            );
         }
     });
 }
 
 unsafe extern "system" fn vk_cmd_set_device_mask(_command_buffer: vk::CommandBuffer, _mask: u32) {}
 
-unsafe extern "system" fn vk_cmd_set_event_noop(
-    _command_buffer: vk::CommandBuffer,
-    _event: vk::Event,
-    _stage_mask: vk::PipelineStageFlags,
+unsafe fn extract_dependency_info_barriers(
+    dep: &vk::DependencyInfo<'_>,
+    mem_out: &mut Vec<CmdMemoryBarrier2Pod>,
+    buf_out: &mut Vec<CmdBufferBarrier2Pod>,
+    img_out: &mut Vec<CmdImageBarrier2Pod>,
 ) {
+    if dep.memory_barrier_count > 0 && !dep.p_memory_barriers.is_null() {
+        // SAFETY: Caller supplies `memory_barrier_count` valid barriers.
+        for m in unsafe {
+            slice::from_raw_parts(dep.p_memory_barriers, dep.memory_barrier_count as usize)
+        } {
+            mem_out.push(CmdMemoryBarrier2Pod {
+                src_stage_mask: m.src_stage_mask.as_raw(),
+                src_access_mask: m.src_access_mask.as_raw(),
+                dst_stage_mask: m.dst_stage_mask.as_raw(),
+                dst_access_mask: m.dst_access_mask.as_raw(),
+            });
+        }
+    }
+    if dep.buffer_memory_barrier_count > 0 && !dep.p_buffer_memory_barriers.is_null() {
+        // SAFETY: Caller supplies `buffer_memory_barrier_count` valid barriers.
+        for b in unsafe {
+            slice::from_raw_parts(
+                dep.p_buffer_memory_barriers,
+                dep.buffer_memory_barrier_count as usize,
+            )
+        } {
+            buf_out.push(CmdBufferBarrier2Pod {
+                src_stage_mask: b.src_stage_mask.as_raw(),
+                src_access_mask: b.src_access_mask.as_raw(),
+                dst_stage_mask: b.dst_stage_mask.as_raw(),
+                dst_access_mask: b.dst_access_mask.as_raw(),
+                buffer: HeliosHandle(b.buffer.as_raw()),
+                offset: b.offset,
+                size: b.size,
+                src_queue_family: b.src_queue_family_index,
+                dst_queue_family: b.dst_queue_family_index,
+            });
+        }
+    }
+    if dep.image_memory_barrier_count > 0 && !dep.p_image_memory_barriers.is_null() {
+        // SAFETY: Caller supplies `image_memory_barrier_count` valid barriers.
+        for im in unsafe {
+            slice::from_raw_parts(
+                dep.p_image_memory_barriers,
+                dep.image_memory_barrier_count as usize,
+            )
+        } {
+            img_out.push(CmdImageBarrier2Pod {
+                src_stage_mask: im.src_stage_mask.as_raw(),
+                src_access_mask: im.src_access_mask.as_raw(),
+                dst_stage_mask: im.dst_stage_mask.as_raw(),
+                dst_access_mask: im.dst_access_mask.as_raw(),
+                image: HeliosHandle(im.image.as_raw()),
+                old_layout: im.old_layout.as_raw(),
+                new_layout: im.new_layout.as_raw(),
+                src_queue_family: im.src_queue_family_index,
+                dst_queue_family: im.dst_queue_family_index,
+                aspect_mask: im.subresource_range.aspect_mask.as_raw(),
+                base_mip_level: im.subresource_range.base_mip_level,
+                level_count: im.subresource_range.level_count,
+                base_array_layer: im.subresource_range.base_array_layer,
+                layer_count: im.subresource_range.layer_count,
+                _pad: 0,
+            });
+        }
+    }
 }
 
-unsafe extern "system" fn vk_cmd_reset_event_noop(
-    _command_buffer: vk::CommandBuffer,
-    _event: vk::Event,
-    _stage_mask: vk::PipelineStageFlags,
+unsafe extern "system" fn vk_cmd_set_event(
+    command_buffer: vk::CommandBuffer,
+    event: vk::Event,
+    stage_mask: vk::PipelineStageFlags,
 ) {
+    ffi_guard((), || {
+        // SAFETY: `command_buffer` is a valid dispatchable `IcdCommandBuffer`.
+        if let Some(cmd) = unsafe { cb_ref(command_buffer) } {
+            let mem = [CmdMemoryBarrier2Pod {
+                src_stage_mask: stage_mask.as_raw() as u64,
+                src_access_mask: 0,
+                dst_stage_mask: 0,
+                dst_access_mask: 0,
+            }];
+            cmd.recorder
+                .lock()
+                .cmd_set_event2(event, 0, &mem, &[], &[]);
+        }
+    });
 }
 
-unsafe extern "system" fn vk_cmd_wait_events_noop(
-    _command_buffer: vk::CommandBuffer,
-    _event_count: u32,
-    _p_events: *const vk::Event,
-    _src_stage_mask: vk::PipelineStageFlags,
-    _dst_stage_mask: vk::PipelineStageFlags,
-    _memory_barrier_count: u32,
-    _p_memory_barriers: *const vk::MemoryBarrier<'_>,
-    _buffer_memory_barrier_count: u32,
-    _p_buffer_memory_barriers: *const vk::BufferMemoryBarrier<'_>,
-    _image_memory_barrier_count: u32,
-    _p_image_memory_barriers: *const vk::ImageMemoryBarrier<'_>,
+unsafe extern "system" fn vk_cmd_reset_event(
+    command_buffer: vk::CommandBuffer,
+    event: vk::Event,
+    stage_mask: vk::PipelineStageFlags,
 ) {
+    ffi_guard((), || {
+        // SAFETY: `command_buffer` is a valid dispatchable `IcdCommandBuffer`.
+        if let Some(cmd) = unsafe { cb_ref(command_buffer) } {
+            cmd.recorder
+                .lock()
+                .cmd_reset_event2(event, stage_mask.as_raw() as u64);
+        }
+    });
 }
 
-unsafe extern "system" fn vk_cmd_set_event2_noop(
-    _command_buffer: vk::CommandBuffer,
-    _event: vk::Event,
-    _p_dependency_info: *const vk::DependencyInfo<'_>,
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn vk_cmd_wait_events(
+    command_buffer: vk::CommandBuffer,
+    event_count: u32,
+    p_events: *const vk::Event,
+    src_stage_mask: vk::PipelineStageFlags,
+    dst_stage_mask: vk::PipelineStageFlags,
+    memory_barrier_count: u32,
+    p_memory_barriers: *const vk::MemoryBarrier<'_>,
+    buffer_memory_barrier_count: u32,
+    p_buffer_memory_barriers: *const vk::BufferMemoryBarrier<'_>,
+    image_memory_barrier_count: u32,
+    p_image_memory_barriers: *const vk::ImageMemoryBarrier<'_>,
 ) {
+    ffi_guard((), || {
+        if event_count == 0 || p_events.is_null() {
+            return;
+        }
+        // SAFETY: `command_buffer` is a valid dispatchable `IcdCommandBuffer`.
+        let Some(cmd) = (unsafe { cb_ref(command_buffer) }) else {
+            return;
+        };
+        // SAFETY: Caller supplies `event_count` valid events.
+        let events = unsafe { slice::from_raw_parts(p_events, event_count as usize) };
+        let src_s = src_stage_mask.as_raw() as u64;
+        let dst_s = dst_stage_mask.as_raw() as u64;
+
+        let mut mems = Vec::new();
+        if memory_barrier_count > 0 && !p_memory_barriers.is_null() {
+            for m in unsafe {
+                slice::from_raw_parts(p_memory_barriers, memory_barrier_count as usize)
+            } {
+                mems.push(CmdMemoryBarrier2Pod {
+                    src_stage_mask: src_s,
+                    src_access_mask: m.src_access_mask.as_raw() as u64,
+                    dst_stage_mask: dst_s,
+                    dst_access_mask: m.dst_access_mask.as_raw() as u64,
+                });
+            }
+        }
+        let mut bufs = Vec::new();
+        if buffer_memory_barrier_count > 0 && !p_buffer_memory_barriers.is_null() {
+            for b in unsafe {
+                slice::from_raw_parts(
+                    p_buffer_memory_barriers,
+                    buffer_memory_barrier_count as usize,
+                )
+            } {
+                bufs.push(CmdBufferBarrier2Pod {
+                    src_stage_mask: src_s,
+                    src_access_mask: b.src_access_mask.as_raw() as u64,
+                    dst_stage_mask: dst_s,
+                    dst_access_mask: b.dst_access_mask.as_raw() as u64,
+                    buffer: HeliosHandle(b.buffer.as_raw()),
+                    offset: b.offset,
+                    size: b.size,
+                    src_queue_family: b.src_queue_family_index,
+                    dst_queue_family: b.dst_queue_family_index,
+                });
+            }
+        }
+        let mut imgs = Vec::new();
+        if image_memory_barrier_count > 0 && !p_image_memory_barriers.is_null() {
+            for im in unsafe {
+                slice::from_raw_parts(p_image_memory_barriers, image_memory_barrier_count as usize)
+            } {
+                imgs.push(CmdImageBarrier2Pod {
+                    src_stage_mask: src_s,
+                    src_access_mask: im.src_access_mask.as_raw() as u64,
+                    dst_stage_mask: dst_s,
+                    dst_access_mask: im.dst_access_mask.as_raw() as u64,
+                    image: HeliosHandle(im.image.as_raw()),
+                    old_layout: im.old_layout.as_raw(),
+                    new_layout: im.new_layout.as_raw(),
+                    src_queue_family: im.src_queue_family_index,
+                    dst_queue_family: im.dst_queue_family_index,
+                    aspect_mask: im.subresource_range.aspect_mask.as_raw(),
+                    base_mip_level: im.subresource_range.base_mip_level,
+                    level_count: im.subresource_range.level_count,
+                    base_array_layer: im.subresource_range.base_array_layer,
+                    layer_count: im.subresource_range.layer_count,
+                    _pad: 0,
+                });
+            }
+        }
+        if mems.is_empty() && bufs.is_empty() && imgs.is_empty() {
+            mems.push(CmdMemoryBarrier2Pod {
+                src_stage_mask: src_s,
+                src_access_mask: 0,
+                dst_stage_mask: dst_s,
+                dst_access_mask: 0,
+            });
+        }
+        cmd.recorder
+            .lock()
+            .cmd_wait_events2(events, 0, &mems, &bufs, &imgs);
+    });
 }
 
-unsafe extern "system" fn vk_cmd_reset_event2_noop(
-    _command_buffer: vk::CommandBuffer,
-    _event: vk::Event,
-    _stage_mask: vk::PipelineStageFlags2,
+unsafe extern "system" fn vk_cmd_set_event2(
+    command_buffer: vk::CommandBuffer,
+    event: vk::Event,
+    p_dependency_info: *const vk::DependencyInfo<'_>,
 ) {
+    ffi_guard((), || {
+        if p_dependency_info.is_null() {
+            return;
+        }
+        // SAFETY: `command_buffer` and `p_dependency_info` validated non-null.
+        let Some(cmd) = (unsafe { cb_ref(command_buffer) }) else {
+            return;
+        };
+        let dep = unsafe { &*p_dependency_info };
+        let (mut mems, mut bufs, mut imgs) = (Vec::new(), Vec::new(), Vec::new());
+        unsafe { extract_dependency_info_barriers(dep, &mut mems, &mut bufs, &mut imgs) };
+        cmd.recorder.lock().cmd_set_event2(
+            event,
+            dep.dependency_flags.as_raw(),
+            &mems,
+            &bufs,
+            &imgs,
+        );
+    });
 }
 
-unsafe extern "system" fn vk_cmd_wait_events2_noop(
-    _command_buffer: vk::CommandBuffer,
-    _event_count: u32,
-    _p_events: *const vk::Event,
-    _p_dependency_infos: *const vk::DependencyInfo<'_>,
+unsafe extern "system" fn vk_cmd_reset_event2(
+    command_buffer: vk::CommandBuffer,
+    event: vk::Event,
+    stage_mask: vk::PipelineStageFlags2,
 ) {
+    ffi_guard((), || {
+        // SAFETY: `command_buffer` is a valid dispatchable `IcdCommandBuffer`.
+        if let Some(cmd) = unsafe { cb_ref(command_buffer) } {
+            cmd.recorder
+                .lock()
+                .cmd_reset_event2(event, stage_mask.as_raw());
+        }
+    });
+}
+
+unsafe extern "system" fn vk_cmd_wait_events2(
+    command_buffer: vk::CommandBuffer,
+    event_count: u32,
+    p_events: *const vk::Event,
+    p_dependency_infos: *const vk::DependencyInfo<'_>,
+) {
+    ffi_guard((), || {
+        if event_count == 0 || p_events.is_null() || p_dependency_infos.is_null() {
+            return;
+        }
+        // SAFETY: `command_buffer` is a valid dispatchable `IcdCommandBuffer`.
+        let Some(cmd) = (unsafe { cb_ref(command_buffer) }) else {
+            return;
+        };
+        // SAFETY: Caller supplies `event_count` events and `event_count` dependency infos.
+        let events = unsafe { slice::from_raw_parts(p_events, event_count as usize) };
+        let deps = unsafe { slice::from_raw_parts(p_dependency_infos, event_count as usize) };
+        let mut rec = cmd.recorder.lock();
+        // Record each `(event[i], dep[i])` preserving exact per-event dependency flags and barriers!
+        for (ev, dep) in events.iter().zip(deps.iter()) {
+            let (mut mems, mut bufs, mut imgs) = (Vec::new(), Vec::new(), Vec::new());
+            unsafe { extract_dependency_info_barriers(dep, &mut mems, &mut bufs, &mut imgs) };
+            rec.cmd_wait_events2(
+                std::slice::from_ref(ev),
+                dep.dependency_flags.as_raw(),
+                &mems,
+                &bufs,
+                &imgs,
+            );
+        }
+    });
 }
 
 unsafe extern "system" fn vk_cmd_set_line_stipple_noop(

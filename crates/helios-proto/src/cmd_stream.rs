@@ -306,6 +306,30 @@ pub struct CmdWriteTimestamp2Args {
     pub _pad: u32,
 }
 
+/// Header for `cmd_op::SET_EVENT2` (`0x0021`), followed by `mems`, `bufs`, `imgs` barrier slices.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct CmdSetEvent2Header {
+    pub event: HeliosHandle,
+}
+
+/// Payload for `cmd_op::RESET_EVENT2` (`0x0022`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct CmdResetEvent2Args {
+    pub event: HeliosHandle,
+    pub stage_mask: u64,
+}
+
+/// Header for `cmd_op::WAIT_EVENTS2` (`0x0023`), followed by `events: [HeliosHandle]`
+/// and `dep_count` triples of `(mems, bufs, imgs)` barrier slices.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct CmdWaitEvents2Header {
+    pub dep_count: u32,
+    pub _pad: u32,
+}
+
 // ---------------------------------------------------------------------------
 // Extended Vulkan 1.3 + Dynamic Rendering + Transfer + EDS1/2/3 POD Records
 // ---------------------------------------------------------------------------

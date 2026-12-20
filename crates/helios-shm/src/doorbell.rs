@@ -166,20 +166,21 @@ pub fn wait_for_data(
     timeout: Option<Duration>,
 ) -> bool {
     let start = Instant::now();
-    let overall_deadline = timeout.map(|t| start + t);
+    let overall_deadline = timeout.and_then(|t| start.checked_add(t));
 
     // Phase 1: Hot spin (< 2 us latency, zero syscalls)
     if cfg.spin_budget_ns > 0 {
         let spin_dur = Duration::from_nanos(cfg.spin_budget_ns);
-        let spin_until = match overall_deadline {
-            Some(dl) => (start + spin_dur).min(dl),
-            None => start + spin_dur,
+        let spin_until = match (start.checked_add(spin_dur), overall_deadline) {
+            (Some(s), Some(dl)) => Some(s.min(dl)),
+            (Some(s), None) => Some(s),
+            (None, dl) => dl,
         };
         loop {
             if head.load(Ordering::Acquire) != local_tail {
                 return true;
             }
-            if Instant::now() >= spin_until {
+            if spin_until.is_some_and(|su| Instant::now() >= su) {
                 break;
             }
             core::hint::spin_loop();
@@ -296,7 +297,7 @@ pub fn wait_for_space(
     timeout: Option<Duration>,
 ) -> bool {
     let start = Instant::now();
-    let overall_deadline = timeout.map(|t| start + t);
+    let overall_deadline = timeout.and_then(|t| start.checked_add(t));
 
     let has_space = |obs_tail: u64| -> bool {
         let used = local_head.wrapping_sub(obs_tail);
@@ -305,15 +306,17 @@ pub fn wait_for_space(
 
     // Short hot spin first
     if cfg.spin_budget_ns > 0 {
-        let spin_until = match overall_deadline {
-            Some(dl) => (start + Duration::from_nanos(cfg.spin_budget_ns)).min(dl),
-            None => start + Duration::from_nanos(cfg.spin_budget_ns),
+        let spin_dur = Duration::from_nanos(cfg.spin_budget_ns);
+        let spin_until = match (start.checked_add(spin_dur), overall_deadline) {
+            (Some(s), Some(dl)) => Some(s.min(dl)),
+            (Some(s), None) => Some(s),
+            (None, dl) => dl,
         };
         loop {
             if has_space(tail.load(Ordering::Acquire)) {
                 return true;
             }
-            if Instant::now() >= spin_until {
+            if spin_until.is_some_and(|su| Instant::now() >= su) {
                 break;
             }
             core::hint::spin_loop();

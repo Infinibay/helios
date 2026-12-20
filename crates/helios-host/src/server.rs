@@ -39,7 +39,7 @@ use helios_shm::{
     HostQueueChannel, ShmHostSession, ShmLayoutConfig, ShmRegion, StatusBlockRef, FLAG_ASYNC_EVENT,
     FLAG_BULK_REF, FLAG_ERROR, FLAG_SYNC_REPLY,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
@@ -237,12 +237,42 @@ impl HostServices {
     }
 }
 
-/// Wrapper tracking which SHM queue owns a `VmVkDevice` so crashed/exited guest processes
-/// have their host `VkDevice`, VRAM, and `COHERENT_SHM` imports reclaimed immediately when
-/// `helios-guest-agent` signals queue reclaim or a new process authenticates on that queue.
+/// Wrapper tracking which SHM queue owns a `VmVkDevice` and synchronizing concurrent blocking
+/// operations (`vkWaitForFences`, `vkWaitSemaphores`, `vkQueueWaitIdle`, `vkDeviceWaitIdle`,
+/// `PresentIpcClient::send_present_slot`, `vkCreate*Pipelines`) against resource destruction
+/// without holding a global session mutex.
+///
+/// Lock hierarchy (strictly ordered to prevent deadlock):
+/// `VmSession.devices` -> `OwnedVmDevice.alive` -> `sync_destroy_lock` / `pipeline_dep_lock` -> `dev`.
 struct OwnedVmDevice {
     owner_queue_id: u16,
-    dev: VmVkDevice,
+    alive: RwLock<bool>,
+    sync_destroy_lock: RwLock<()>,
+    pipeline_dep_lock: RwLock<()>,
+    dev: Mutex<VmVkDevice>,
+}
+
+impl OwnedVmDevice {
+    fn new(owner_queue_id: u16, dev: VmVkDevice) -> Self {
+        Self {
+            owner_queue_id,
+            alive: RwLock::new(true),
+            sync_destroy_lock: RwLock::new(()),
+            pipeline_dep_lock: RwLock::new(()),
+            dev: Mutex::new(dev),
+        }
+    }
+
+    fn destroy(&self, status_block: Option<StatusBlockRef<'_>>) {
+        let mut alive = self.alive.write();
+        if !*alive {
+            return;
+        }
+        *alive = false;
+        let _sync_guard = self.sync_destroy_lock.write();
+        let _pipe_guard = self.pipeline_dep_lock.write();
+        self.dev.lock().destroy(status_block);
+    }
 }
 
 /// Sentinel `context_id` sent by `helios-guest-agent` with `OP_CTRL_DESTROY_CONTEXT` when a
@@ -250,23 +280,26 @@ struct OwnedVmDevice {
 pub const RECLAIM_QUEUE_CONTEXT_ID: u64 = u64::MAX;
 
 /// Per-VM session state wrapping auth, multi-device Vulkan map (C1), and unified CUDA dispatcher.
+///
+/// Uses fine-grained interior mutability (`RwLock<HashMap<_, Arc<OwnedVmDevice>>>` + lock-free
+/// `AtomicBool` shutdown flag) so concurrent queues never deadlock or block the SHM heartbeat.
 pub struct VmSession {
     vm_id: String,
     services: Arc<HostServices>,
-    authenticated: bool,
+    authenticated: AtomicBool,
     /// True ONLY for hypervisor-bound per-VM `ivshmem-plain` / registered `AF_VSOCK` sessions,
     /// strictly false on TCP/TLS or unregistered stream listeners (REAL-VM BUG #1).
-    shm_hypervisor_bound: bool,
+    shm_hypervisor_bound: AtomicBool,
     next_context_id: AtomicU64,
     shm_attachment: Option<(ShmRegion, u64, u64)>,
     /// Keyed by `(device_context_id, device_slot)` so concurrent guest processes (each starting
     /// at `device_slot = 1`) and multiple `VkDevice`s per instance never overwrite each other.
-    devices: HashMap<(u64, u8), OwnedVmDevice>,
-    active_device_key: Option<(u64, u8)>,
+    devices: RwLock<HashMap<(u64, u8), Arc<OwnedVmDevice>>>,
+    active_device_key: Mutex<Option<(u64, u8)>>,
     wsi_pool: Arc<Mutex<WsiSyncSlotPool>>,
     cuda: CudaSessionDispatcher,
-    shutdown_requested: bool,
-    detached: bool,
+    shutdown_requested: Arc<AtomicBool>,
+    detached: AtomicBool,
 }
 
 impl VmSession {
@@ -289,22 +322,22 @@ impl VmSession {
         Self {
             vm_id,
             services,
-            authenticated: false,
-            shm_hypervisor_bound: false,
+            authenticated: AtomicBool::new(false),
+            shm_hypervisor_bound: AtomicBool::new(false),
             next_context_id: AtomicU64::new(1),
             shm_attachment,
-            devices: HashMap::new(),
-            active_device_key: None,
+            devices: RwLock::new(HashMap::new()),
+            active_device_key: Mutex::new(None),
             wsi_pool: Arc::new(Mutex::new(WsiSyncSlotPool::default())),
             cuda,
-            shutdown_requested: false,
-            detached: false,
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+            detached: AtomicBool::new(false),
         }
     }
 
     /// Marks this session as backed by a hypervisor-bound per-VM `ivshmem-plain` region.
-    pub fn set_shm_hypervisor_bound(&mut self, bound: bool) {
-        self.shm_hypervisor_bound = bound;
+    pub fn set_shm_hypervisor_bound(&self, bound: bool) {
+        self.shm_hypervisor_bound.store(bound, Ordering::Release);
     }
 
     pub fn vm_id(&self) -> &str {
@@ -312,89 +345,107 @@ impl VmSession {
     }
 
     pub fn is_authenticated(&self) -> bool {
-        self.authenticated
+        self.authenticated.load(Ordering::Acquire)
     }
 
     pub fn shutdown_requested(&self) -> bool {
-        self.shutdown_requested
+        self.shutdown_requested.load(Ordering::Acquire)
     }
 
-    pub fn device(&self) -> Option<&VmVkDevice> {
-        self.active_device_key
-            .and_then(|k| self.devices.get(&k).map(|o| &o.dev))
-            .or_else(|| self.devices.values().next().map(|o| &o.dev))
+    pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutdown_requested)
     }
 
-    pub fn device_mut(&mut self) -> Option<&mut VmVkDevice> {
-        if let Some(k) = self.active_device_key {
-            if self.devices.contains_key(&k) {
-                return self.devices.get_mut(&k).map(|o| &mut o.dev);
-            }
-        }
-        self.devices.values_mut().next().map(|o| &mut o.dev)
+    pub fn device_count(&self) -> usize {
+        self.devices.read().len()
     }
 
-    fn reclaim_devices_for_queue(
-        &mut self,
+    pub fn reclaim_devices_for_queue(
+        &self,
         queue_id: u16,
         status_block: Option<StatusBlockRef<'_>>,
     ) {
-        let stale_keys: Vec<(u64, u8)> = self
-            .devices
-            .iter()
-            .filter_map(|(&k, o)| (o.owner_queue_id == queue_id).then_some(k))
-            .collect();
-        for k in stale_keys {
-            if let Some(mut owned) = self.devices.remove(&k) {
-                log::debug!(
-                    "reclaiming orphaned VkDevice key={k:?} on queue {queue_id} for vm {}",
-                    self.vm_id
-                );
-                owned.dev.destroy(status_block);
+        let removed: Vec<((u64, u8), Arc<OwnedVmDevice>)> = {
+            let mut devs = self.devices.write();
+            let stale_keys: Vec<(u64, u8)> = devs
+                .iter()
+                .filter_map(|(&k, o)| (o.owner_queue_id == queue_id).then_some(k))
+                .collect();
+            let mut out = Vec::with_capacity(stale_keys.len());
+            for k in stale_keys {
+                if let Some(owned) = devs.remove(&k) {
+                    out.push((k, owned));
+                }
             }
-            if self.active_device_key == Some(k) {
-                self.active_device_key = None;
+            let mut active = self.active_device_key.lock();
+            if active.is_some_and(|ak| !devs.contains_key(&ak)) {
+                *active = devs.keys().next().copied();
             }
+            out
+        };
+        for (k, owned) in removed {
+            log::debug!(
+                "reclaiming orphaned VkDevice key={k:?} on queue {queue_id} for vm {}",
+                self.vm_id
+            );
+            owned.destroy(status_block);
         }
-        if self.active_device_key.is_none() {
-            self.active_device_key = self.devices.keys().next().copied();
-        }
+        // Also reclaim any CUDA contexts/allocations/modules/streams/events owned by `queue_id`.
+        self.cuda.reclaim_for_queue(queue_id, status_block);
     }
 
-    fn resolve_target_key(&self, context_id: u64) -> Option<(u64, u8)> {
+    fn resolve_target_key(
+        &self,
+        context_id: u64,
+        queue_id: u16,
+    ) -> Option<((u64, u8), Arc<OwnedVmDevice>)> {
+        let devs = self.devices.read();
         if context_id != 0 {
             let slot_hint = (context_id & 0xFF) as u8;
             // 1. Canonical `(inst_ctx << 8) | dev_slot` fast path (O(1) exact match).
             if slot_hint != 0 {
                 let exact = (context_id, slot_hint);
-                if self.devices.contains_key(&exact) {
-                    return Some(exact);
+                if let Some(owned) = devs.get(&exact) {
+                    if owned.owner_queue_id == queue_id {
+                        return Some((exact, Arc::clone(owned)));
+                    }
+                    return None;
                 }
             }
             // 2. Plain `inst_ctx` match (e.g. callers passing unshifted `context_id`).
-            if let Some(&k) = self.devices.keys().find(|(ctx, _)| *ctx == context_id) {
-                return Some(k);
+            if let Some((&k, owned)) = devs
+                .iter()
+                .find(|(&(ctx, _), o)| ctx == context_id && o.owner_queue_id == queue_id)
+            {
+                return Some((k, Arc::clone(owned)));
             }
             // 3. Legacy `(0, slot_hint)` match for single-context callers passing raw `device_slot`.
             if slot_hint != 0 && (context_id >> 8) == 0 {
                 let legacy = (0, slot_hint);
-                if self.devices.contains_key(&legacy) {
-                    return Some(legacy);
+                if let Some(owned) = devs.get(&legacy) {
+                    if owned.owner_queue_id == queue_id {
+                        return Some((legacy, Arc::clone(owned)));
+                    }
                 }
             }
             return None;
         }
-        if let Some(k) = self.active_device_key {
-            if self.devices.contains_key(&k) {
-                return Some(k);
+        // When `context_id == 0`, NEVER fall back to a device owned by a different queue!
+        if let Some(k) = *self.active_device_key.lock() {
+            if let Some(owned) = devs.get(&k) {
+                if owned.owner_queue_id == queue_id {
+                    return Some((k, Arc::clone(owned)));
+                }
             }
         }
-        self.devices.keys().next().copied()
+        devs.iter()
+            .find(|(_, o)| o.owner_queue_id == queue_id)
+            .map(|(&k, o)| (k, Arc::clone(o)))
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn handle_packet(
-        &mut self,
+        &self,
         opcode: u16,
         flags: u16,
         seq_id: u64,
@@ -418,7 +469,7 @@ impl VmSession {
 
     #[allow(clippy::too_many_arguments)]
     pub fn handle_packet_with_drr(
-        &mut self,
+        &self,
         opcode: u16,
         flags: u16,
         seq_id: u64,
@@ -433,7 +484,7 @@ impl VmSession {
         let mut r = BinReader::new(payload);
 
         // Pre-auth gate: only AUTH_HELLO and PING allowed prior to auth when auth_secret is set.
-        if !self.authenticated
+        if !self.authenticated.load(Ordering::Acquire)
             && self.services.auth.requires_auth()
             && opcode != op::OP_CTRL_AUTH_HELLO
             && opcode != op::OP_CTRL_PING
@@ -453,7 +504,7 @@ impl VmSession {
 
         // Unified CUDA Driver API proxy (`0x0A00..=0x0AFF`) sharing `HeliosVramLedger`!
         if (op::OP_CUDA_RANGE_START..=op::OP_CUDA_RANGE_END).contains(&opcode) {
-            let out = self.cuda.dispatch(opcode, payload, status_block);
+            let out = self.cuda.dispatch(opcode, queue_id, payload, status_block);
             let async_event = out
                 .pressure_event
                 .map(|pe| (op::OP_EVT_VRAM_PRESSURE, bytemuck::bytes_of(&pe).to_vec()));
@@ -468,16 +519,16 @@ impl VmSession {
                 let Ok(req) = AuthHelloReq::decode(&mut r) else {
                     return error_outcome(-3, HeliosErrorCode::MalformedPayload, "bad AuthHello");
                 };
-                let auth_res = if self.shm_hypervisor_bound {
+                let auth_res = if self.shm_hypervisor_bound.load(Ordering::Acquire) {
                     self.services.auth.verify_hello_hypervisor_bound(&req)
                 } else {
                     self.services.auth.verify_hello(&req)
                 };
                 match auth_res {
                     Ok(()) => {
-                        self.authenticated = true;
+                        self.authenticated.store(true, Ordering::Release);
                         // A brand-new guest client took ownership of this exclusive SHM queue:
-                        // reclaim any stale orphaned VkDevices left behind by a crashed prior client.
+                        // reclaim any stale orphaned VkDevices & CUDA contexts left behind by a crashed prior client.
                         if self.shm_attachment.is_some() {
                             self.reclaim_devices_for_queue(queue_id, status_block);
                         }
@@ -560,30 +611,35 @@ impl VmSession {
                 if context_id == RECLAIM_QUEUE_CONTEXT_ID {
                     self.reclaim_devices_for_queue(queue_id, status_block);
                 } else {
-                    // Only destroy devices owned by `context_id` so exiting guest apps never
-                    // tear down other concurrent apps sharing this VM's `VmSession`!
-                    let keys_to_remove: Vec<(u64, u8)> = self
-                        .devices
-                        .keys()
-                        .copied()
-                        .filter(|&(ctx, _)| {
-                            if context_id == 0 {
-                                ctx == 0
-                            } else {
-                                ctx == context_id || (ctx >> 8) == context_id
+                    // Only destroy devices owned by BOTH `context_id` AND `queue_id` so one guest
+                    // process can NEVER tear down another concurrent process's VkDevice!
+                    let to_destroy: Vec<Arc<OwnedVmDevice>> = {
+                        let mut devs = self.devices.write();
+                        let keys_to_remove: Vec<(u64, u8)> = devs
+                            .iter()
+                            .filter_map(|(&(ctx, slot), o)| {
+                                let ctx_match = if context_id == 0 {
+                                    ctx == 0
+                                } else {
+                                    ctx == context_id || (ctx >> 8) == context_id
+                                };
+                                (ctx_match && o.owner_queue_id == queue_id).then_some((ctx, slot))
+                            })
+                            .collect();
+                        let mut out = Vec::with_capacity(keys_to_remove.len());
+                        for k in keys_to_remove {
+                            if let Some(owned) = devs.remove(&k) {
+                                out.push(owned);
                             }
-                        })
-                        .collect();
-                    for k in keys_to_remove {
-                        if let Some(mut owned) = self.devices.remove(&k) {
-                            owned.dev.destroy(status_block);
                         }
-                        if self.active_device_key == Some(k) {
-                            self.active_device_key = None;
+                        let mut active = self.active_device_key.lock();
+                        if active.is_some_and(|ak| !devs.contains_key(&ak)) {
+                            *active = devs.keys().next().copied();
                         }
-                    }
-                    if self.active_device_key.is_none() {
-                        self.active_device_key = self.devices.keys().next().copied();
+                        out
+                    };
+                    for owned in to_destroy {
+                        owned.destroy(status_block);
                     }
                 }
                 if wants_reply {
@@ -601,11 +657,30 @@ impl VmSession {
                 }
             }
             op::OP_CTRL_SHUTDOWN => {
-                self.shutdown_requested = true;
-                for (_, mut owned) in self.devices.drain() {
-                    owned.dev.destroy(status_block);
+                // Multi-process isolation: NEVER allow an untrusted guest SHM queue to kill the
+                // entire VM SHM session! Only single-client non-SHM streams may request shutdown.
+                if self.shm_attachment.is_some() || self.shm_hypervisor_bound.load(Ordering::Acquire)
+                {
+                    log::warn!(
+                        "rejecting OP_CTRL_SHUTDOWN from guest queue {queue_id} on shared VM session '{}'",
+                        self.vm_id
+                    );
+                    return error_outcome(
+                        -3,
+                        HeliosErrorCode::AuthRejected,
+                        "OP_CTRL_SHUTDOWN is not permitted on shared guest queues",
+                    );
                 }
-                self.active_device_key = None;
+                self.shutdown_requested.store(true, Ordering::Release);
+                let drained: Vec<Arc<OwnedVmDevice>> = {
+                    let mut devs = self.devices.write();
+                    *self.active_device_key.lock() = None;
+                    devs.drain().map(|(_, o)| o).collect()
+                };
+                for owned in drained {
+                    owned.destroy(status_block);
+                }
+                self.cuda.destroy_all(status_block);
                 if wants_reply {
                     let mut w = BinWriter::new();
                     VkResultResp { vk_result: 0 }.encode(&mut w);
@@ -634,8 +709,24 @@ impl VmSession {
                     );
                 }
                 let dev_key = (context_id, dev_slot);
-                if let Some(mut prev) = self.devices.remove(&dev_key) {
-                    prev.dev.destroy(status_block);
+                // Ensure we do not overwrite a live device belonging to a DIFFERENT queue.
+                let prev_owned = {
+                    let mut devs = self.devices.write();
+                    if let Some(existing) = devs.get(&dev_key) {
+                        if existing.owner_queue_id != queue_id {
+                            return error_outcome(
+                                -3,
+                                HeliosErrorCode::AuthRejected,
+                                "CreateDevice target key belongs to another queue",
+                            );
+                        }
+                        devs.remove(&dev_key)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(prev) = prev_owned {
+                    prev.destroy(status_block);
                 }
                 let present_ipc = PresentIpcClient::connect_optional(
                     self.services.cfg.present_sock_path.as_deref(),
@@ -659,14 +750,12 @@ impl VmSession {
                     Ok(mut dev) => {
                         dev.set_wsi_pool(Arc::clone(&self.wsi_pool));
                         let resp = dev.create_device_response();
-                        self.devices.insert(
-                            dev_key,
-                            OwnedVmDevice {
-                                owner_queue_id: queue_id,
-                                dev,
-                            },
-                        );
-                        self.active_device_key = Some(dev_key);
+                        let owned = Arc::new(OwnedVmDevice::new(queue_id, dev));
+                        {
+                            let mut devs = self.devices.write();
+                            devs.insert(dev_key, owned);
+                            *self.active_device_key.lock() = Some(dev_key);
+                        }
                         let mut w = BinWriter::new();
                         let _ = resp.encode(&mut w);
                         DispatchOutcome {
@@ -681,8 +770,41 @@ impl VmSession {
                     ),
                 }
             }
+            op::OP_VK_DESTROY_DEVICE => {
+                let Some((key, owned)) = self.resolve_target_key(context_id, queue_id) else {
+                    return if wants_reply {
+                        let mut w = BinWriter::new();
+                        VkResultResp { vk_result: 0 }.encode(&mut w);
+                        DispatchOutcome {
+                            reply: Some((0, w.into_vec())),
+                            async_event: None,
+                        }
+                    } else {
+                        DispatchOutcome::none()
+                    };
+                };
+                {
+                    let mut devs = self.devices.write();
+                    devs.remove(&key);
+                    let mut active = self.active_device_key.lock();
+                    if *active == Some(key) {
+                        *active = devs.keys().next().copied();
+                    }
+                }
+                owned.destroy(status_block);
+                if wants_reply {
+                    let mut w = BinWriter::new();
+                    VkResultResp { vk_result: 0 }.encode(&mut w);
+                    DispatchOutcome {
+                        reply: Some((0, w.into_vec())),
+                        async_event: None,
+                    }
+                } else {
+                    DispatchOutcome::none()
+                }
+            }
             _ => {
-                let Some(key) = self.resolve_target_key(context_id) else {
+                let Some((_key, owned)) = self.resolve_target_key(context_id, queue_id) else {
                     if wants_reply {
                         return error_outcome(
                             -3,
@@ -695,9 +817,83 @@ impl VmSession {
                         async_event: None,
                     };
                 };
-                let out = {
-                    let owned = self.devices.get_mut(&key).expect("key checked above");
-                    owned.dev.dispatch_packet_with_drr(
+                let alive = owned.alive.read();
+                if !*alive {
+                    return if wants_reply {
+                        error_outcome(
+                            -3,
+                            HeliosErrorCode::InvalidHandle,
+                            "VkDevice already destroyed",
+                        )
+                    } else {
+                        DispatchOutcome::none()
+                    };
+                }
+                match opcode {
+                    op::OP_VK_WAIT_FOR_FENCES
+                    | op::OP_VK_WAIT_SEMAPHORES
+                    | op::OP_VK_QUEUE_WAIT_IDLE
+                    | op::OP_VK_DEVICE_WAIT_IDLE => {
+                        let _sync_rd = owned.sync_destroy_lock.read();
+                        VmVkDevice::dispatch_with_mutex(
+                            &owned.dev,
+                            opcode,
+                            flags,
+                            seq_id,
+                            queue_id,
+                            payload,
+                            bulk_data,
+                            status_block,
+                            pre_admitted_drr_ns,
+                        )
+                    }
+                    op::OP_VK_DESTROY_FENCE | op::OP_VK_DESTROY_SEMAPHORE => {
+                        let _sync_wr = owned.sync_destroy_lock.write();
+                        VmVkDevice::dispatch_with_mutex(
+                            &owned.dev,
+                            opcode,
+                            flags,
+                            seq_id,
+                            queue_id,
+                            payload,
+                            bulk_data,
+                            status_block,
+                            pre_admitted_drr_ns,
+                        )
+                    }
+                    op::OP_VK_CREATE_GRAPHICS_PIPELINES | op::OP_VK_CREATE_COMPUTE_PIPELINES => {
+                        let _pipe_rd = owned.pipeline_dep_lock.read();
+                        VmVkDevice::dispatch_with_mutex(
+                            &owned.dev,
+                            opcode,
+                            flags,
+                            seq_id,
+                            queue_id,
+                            payload,
+                            bulk_data,
+                            status_block,
+                            pre_admitted_drr_ns,
+                        )
+                    }
+                    op::OP_VK_DESTROY_SHADER_MODULE
+                    | op::OP_VK_DESTROY_PIPELINE_LAYOUT
+                    | op::OP_VK_DESTROY_RENDER_PASS
+                    | op::OP_VK_DESTROY_PIPELINE_CACHE => {
+                        let _pipe_wr = owned.pipeline_dep_lock.write();
+                        VmVkDevice::dispatch_with_mutex(
+                            &owned.dev,
+                            opcode,
+                            flags,
+                            seq_id,
+                            queue_id,
+                            payload,
+                            bulk_data,
+                            status_block,
+                            pre_admitted_drr_ns,
+                        )
+                    }
+                    _ => VmVkDevice::dispatch_with_mutex(
+                        &owned.dev,
                         opcode,
                         flags,
                         seq_id,
@@ -706,26 +902,23 @@ impl VmSession {
                         bulk_data,
                         status_block,
                         pre_admitted_drr_ns,
-                    )
-                };
-                if opcode == op::OP_VK_DESTROY_DEVICE {
-                    self.devices.remove(&key);
-                    if self.active_device_key == Some(key) {
-                        self.active_device_key = self.devices.keys().next().copied();
-                    }
+                    ),
                 }
-                out
             }
         }
     }
 
-    pub fn teardown(&mut self, status_block: Option<StatusBlockRef<'_>>) {
-        for (_, mut owned) in self.devices.drain() {
-            owned.dev.destroy(status_block);
+    pub fn teardown(&self, status_block: Option<StatusBlockRef<'_>>) {
+        let drained: Vec<Arc<OwnedVmDevice>> = {
+            let mut devs = self.devices.write();
+            *self.active_device_key.lock() = None;
+            devs.drain().map(|(_, o)| o).collect()
+        };
+        for owned in drained {
+            owned.destroy(status_block);
         }
-        self.active_device_key = None;
-        if !self.detached {
-            self.detached = true;
+        self.cuda.destroy_all(status_block);
+        if !self.detached.swap(true, Ordering::AcqRel) {
             self.services.vram_ledger.detach_session(&self.vm_id);
             self.services.scheduler.detach_session(&self.vm_id);
         }
@@ -774,13 +967,14 @@ pub fn run_shm_session(
         .coherent_heap_raw()
         .map(|(_, off, len)| (region.clone(), off, len as u64));
 
-    let mut vm_sess = VmSession::new(
+    let vm_sess = VmSession::new(
         vm_id.clone(),
         Arc::clone(&services),
         shm_attachment,
     );
     vm_sess.set_shm_hypervisor_bound(true);
-    let session = Arc::new(Mutex::new(vm_sess));
+    let session = Arc::new(vm_sess);
+    let shutdown_flag = session.shutdown_flag();
 
     // Wait for guest handshake (or stop signal).
     while !stop.load(Ordering::Acquire) {
@@ -790,7 +984,7 @@ pub fn run_shm_session(
         thread::sleep(Duration::from_micros(200));
     }
     if stop.load(Ordering::Acquire) {
-        session.lock().teardown(Some(region.status_block()));
+        session.teardown(Some(region.status_block()));
         return Ok(());
     }
 
@@ -813,12 +1007,13 @@ pub fn run_shm_session(
     }
 
     // Heartbeat loop (refreshes `HostStatusBlock.host_heartbeat_ns` every 50 ms).
+    // Lock-free: NEVER touches any session or device mutex so heavy GPU waits cannot stall heartbeat!
     while !stop.load(Ordering::Acquire) {
         region
             .status_block()
             .host_heartbeat_ns()
             .store(monotonic_ns(), Ordering::Release);
-        if session.lock().shutdown_requested() {
+        if shutdown_flag.load(Ordering::Acquire) {
             stop.store(true, Ordering::Release);
             break;
         }
@@ -828,7 +1023,7 @@ pub fn run_shm_session(
     for h in handles {
         let _ = h.join();
     }
-    session.lock().teardown(Some(region.status_block()));
+    session.teardown(Some(region.status_block()));
     Ok(())
 }
 
@@ -845,7 +1040,7 @@ fn read_queue_consumed_seq(region: &ShmRegion, queue_table_offset: u64, target_q
 #[allow(clippy::too_many_arguments)]
 fn run_shm_queue_worker(
     mut ch: HostQueueChannel,
-    session: Arc<Mutex<VmSession>>,
+    session: Arc<VmSession>,
     services: Arc<HostServices>,
     vm_id: String,
     region: ShmRegion,
@@ -875,9 +1070,7 @@ fn run_shm_queue_worker(
                 log::warn!(
                     "SHM queue {qid} read fault (isolated to queue {qid}; reclaiming & resyncing): {e}"
                 );
-                session
-                    .lock()
-                    .reclaim_devices_for_queue(qid, Some(region.status_block()));
+                session.reclaim_devices_for_queue(qid, Some(region.status_block()));
                 ch.cmd_rx.resync_drop_pending();
                 if let Some(ref mut bulk_rx) = ch.bulk_rx {
                     bulk_rx.resync_drop_pending();
@@ -893,16 +1086,31 @@ fn run_shm_queue_worker(
         let pkt_payload = &payload_buf[payload_start..payload_end];
 
         // Cross-queue causal dependency barrier (`OP_CTRL_WAIT_QUEUE_SEQ`, 16-byte payload).
+        // Reject self-wait (`target_queue == qid`) to prevent self-deadlock, decode via
+        // `pod_read_unaligned`, and use adaptive spin -> yield -> short sleep instead of 5s busy-spin.
         if hdr.opcode == op::OP_CTRL_WAIT_QUEUE_SEQ {
-            if let Ok(wait_req) = bytemuck::try_from_bytes::<WaitQueueSeqPayload>(pkt_payload) {
-                if (wait_req.target_queue as u32) < queue_count {
+            if pkt_payload.len() == core::mem::size_of::<WaitQueueSeqPayload>() {
+                let wait_req: WaitQueueSeqPayload = bytemuck::pod_read_unaligned(pkt_payload);
+                if wait_req.target_queue == qid {
+                    log::warn!(
+                        "SHM queue {qid} ignoring self-referential OP_CTRL_WAIT_QUEUE_SEQ"
+                    );
+                } else if (wait_req.target_queue as u32) < queue_count {
                     let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut iters = 0u32;
                     while read_queue_consumed_seq(&region, queue_table_offset, wait_req.target_queue)
                         < wait_req.target_seq
                         && !stop.load(Ordering::Acquire)
                         && Instant::now() < deadline
                     {
-                        core::hint::spin_loop();
+                        if iters < 64 {
+                            core::hint::spin_loop();
+                        } else if iters < 96 {
+                            thread::yield_now();
+                        } else {
+                            thread::sleep(Duration::from_micros(100));
+                        }
+                        iters = iters.saturating_add(1);
                     }
                 }
             }
@@ -932,9 +1140,7 @@ fn run_shm_queue_worker(
                 log::warn!(
                     "SHM queue {qid} BulkArenaRef fault (isolated to queue {qid}; reclaiming & resyncing): {e}"
                 );
-                session
-                    .lock()
-                    .reclaim_devices_for_queue(qid, Some(region.status_block()));
+                session.reclaim_devices_for_queue(qid, Some(region.status_block()));
                 bulk_rx.resync_drop_pending();
                 ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
                 continue;
@@ -944,7 +1150,7 @@ fn run_shm_queue_worker(
             pkt_payload
         };
 
-        // H5: Perform work-conserving DRR admission & throttle sleep OUTSIDE `session.lock()`!
+        // H5: Perform work-conserving DRR admission & throttle sleep outside any device lock!
         let pre_admitted_drr_ns = if hdr.opcode == op::OP_VK_QUEUE_SUBMIT2 {
             let (decision, prov) = services.scheduler.admit_submission(&vm_id);
             if let AdmitDecision::Throttle(delay) = decision {
@@ -955,20 +1161,17 @@ fn run_shm_queue_worker(
             None
         };
 
-        let outcome = {
-            let mut guard = session.lock();
-            guard.handle_packet_with_drr(
-                hdr.opcode,
-                hdr.flags,
-                hdr.seq_id,
-                qid,
-                hdr.context_id,
-                eff_payload,
-                None,
-                Some(region.status_block()),
-                pre_admitted_drr_ns,
-            )
-        };
+        let outcome = session.handle_packet_with_drr(
+            hdr.opcode,
+            hdr.flags,
+            hdr.seq_id,
+            qid,
+            hdr.context_id,
+            eff_payload,
+            None,
+            Some(region.status_block()),
+            pre_admitted_drr_ns,
+        );
 
         // Advance `QueuePairControl[qid].consumed_cmd_seq` with Release ordering AFTER execution!
         ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
@@ -1045,7 +1248,7 @@ fn run_shm_queue_worker(
             }
         }
 
-        if hdr.opcode == op::OP_CTRL_SHUTDOWN {
+        if session.shutdown_requested() {
             stop.store(true, Ordering::Release);
             break;
         }
@@ -1100,7 +1303,7 @@ fn run_stream_connection_with_trust<S: Read + Write>(
     mut on_authenticated: impl FnMut(&mut S),
 ) {
     let requires_auth = services.auth.requires_auth();
-    let mut sess = VmSession::new(vm_id, services, None);
+    let sess = VmSession::new(vm_id, services, None);
     sess.set_shm_hypervisor_bound(hypervisor_bound);
     let mut payload = Vec::with_capacity(4096);
     let mut auth_hook_fired = false;
@@ -1262,7 +1465,13 @@ pub fn spawn_tcp_listener(
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
                 }
-                Err(_) => break,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    continue;
+                }
+                Err(e) => {
+                    log::warn!("TCP accept transient error (backing off): {e}");
+                    thread::sleep(Duration::from_millis(50));
+                }
             }
         }
     }))
@@ -1366,7 +1575,12 @@ pub fn spawn_vsock_listener(
                     thread::sleep(Duration::from_millis(10));
                     continue;
                 }
-                break;
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                log::warn!("AF_VSOCK accept4 transient error (backing off): {err}");
+                thread::sleep(Duration::from_millis(50));
+                continue;
             }
             let Some(guard) = try_acquire_stream_slot(&services.active_stream_conns) else {
                 // SAFETY: `cfd` was just returned by `accept4`; close immediately when over cap.
@@ -1550,7 +1764,7 @@ mod tests {
         };
 
         // 1. Hypervisor-bound SHM session: rejects Viewer, accepts GpuGuest without TOKENKEY!
-        let mut shm_sess = VmSession::new("vm-shm", Arc::clone(&services), None);
+        let shm_sess = VmSession::new("vm-shm", Arc::clone(&services), None);
         shm_sess.set_shm_hypervisor_bound(true);
 
         let viewer_out = shm_sess.handle_packet(
@@ -1585,7 +1799,7 @@ mod tests {
         assert!(shm_sess.is_authenticated());
 
         // 2. Non-SHM stream session (TCP/TLS/AF_VSOCK): STILL strictly rejects missing HMAC!
-        let mut tcp_sess = VmSession::new("vm-tcp", Arc::clone(&services), None);
+        let tcp_sess = VmSession::new("vm-tcp", Arc::clone(&services), None);
         let tcp_out = tcp_sess.handle_packet(
             op::OP_CTRL_AUTH_HELLO,
             FLAG_SYNC_REPLY,
@@ -1610,7 +1824,7 @@ mod tests {
             ..HostConfig::default()
         })
         .expect("HostServices init");
-        let mut sess = VmSession::new("vm-multi-app", Arc::clone(&services), None);
+        let sess = VmSession::new("vm-multi-app", Arc::clone(&services), None);
         sess.set_shm_hypervisor_bound(true);
 
         // Two independent guest processes both allocate `device_slot = 1` under distinct contexts.
@@ -1683,13 +1897,49 @@ mod tests {
             .reply
             .unwrap();
         assert_eq!(f2 & FLAG_ERROR, 0);
-        assert_eq!(sess.devices.len(), 2);
+        assert_eq!(sess.device_count(), 2);
 
-        // Destroying context 1 MUST leave context 2's VkDevice intact!
+        // Cross-queue isolation: queue 0 CANNOT access or destroy queue 1's device, and
+        // OP_CTRL_SHUTDOWN from a shared guest queue MUST be rejected!
+        assert!(sess.resolve_target_key(dev2_ctx, 0).is_none());
+        assert!(sess.resolve_target_key(dev1_ctx, 1).is_none());
+        let (sf, _) = sess
+            .handle_packet_with_drr(
+                op::OP_CTRL_SHUTDOWN,
+                FLAG_SYNC_REPLY,
+                5,
+                0,
+                0,
+                &[],
+                None,
+                None,
+                None,
+            )
+            .reply
+            .unwrap();
+        assert_ne!(sf & FLAG_ERROR, 0);
+        assert!(!sess.shutdown_requested());
+        assert_eq!(sess.device_count(), 2);
+
+        // Queue 0 attempting to destroy ctx2 MUST leave queue 1's VkDevice intact!
         let _ = sess.handle_packet_with_drr(
             op::OP_CTRL_DESTROY_CONTEXT,
             0,
-            5,
+            6,
+            0,
+            ctx2,
+            &[],
+            None,
+            None,
+            None,
+        );
+        assert_eq!(sess.device_count(), 2);
+
+        // Destroying context 1 on its owning queue (0) MUST leave context 2's VkDevice intact!
+        let _ = sess.handle_packet_with_drr(
+            op::OP_CTRL_DESTROY_CONTEXT,
+            0,
+            7,
             0,
             ctx1,
             &[],
@@ -1697,8 +1947,11 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(sess.devices.len(), 1);
-        assert!(sess.resolve_target_key(dev1_ctx).is_none());
-        assert_eq!(sess.resolve_target_key(dev2_ctx), Some((dev2_ctx, 1)));
+        assert_eq!(sess.device_count(), 1);
+        assert!(sess.resolve_target_key(dev1_ctx, 0).is_none());
+        assert_eq!(
+            sess.resolve_target_key(dev2_ctx, 1).map(|(k, _)| k),
+            Some((dev2_ctx, 1))
+        );
     }
 }

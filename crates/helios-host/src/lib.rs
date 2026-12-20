@@ -1199,6 +1199,8 @@ mod live_gpu_tests {
                 patch_control_points: 0,
                 viewports: vec![],
                 scissors: vec![],
+                viewport_count: 1,
+                scissor_count: 1,
                 depth_clamp_enable: false,
                 rasterizer_discard_enable: false,
                 polygon_mode: vk::PolygonMode::FILL.as_raw(),
@@ -1609,17 +1611,17 @@ mod live_gpu_tests {
     fn live_cuda_dispatcher_vram_ledger_accounting() {
         let ledger = Arc::new(HeliosVramLedger::new(8 * 1024 * 1024 * 1024));
         ledger.register_vm("cuda-vm", 1024 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
-        let mut cuda = CudaSessionDispatcher::new("cuda-vm".to_owned(), Arc::clone(&ledger));
+        let cuda = CudaSessionDispatcher::new("cuda-vm".to_owned(), Arc::clone(&ledger));
 
-        let call = |cuda: &mut CudaSessionDispatcher, req: CudaRpcReq| -> CudaRpcResp {
+        let call = |cuda: &CudaSessionDispatcher, req: CudaRpcReq| -> CudaRpcResp {
             let op = req.opcode();
             let mut w = BinWriter::new();
             req.encode(&mut w).unwrap();
-            let out = cuda.dispatch(op, &w.into_vec(), None);
+            let out = cuda.dispatch(op, 0, &w.into_vec(), None);
             CudaRpcResp::decode(&mut BinReader::new(&out.reply_payload)).unwrap()
         };
 
-        let init_resp = call(&mut cuda, CudaRpcReq::Init { flags: 0 });
+        let init_resp = call(&cuda, CudaRpcReq::Init { flags: 0 });
         if !CudaSessionDispatcher::is_driver_available() {
             assert_eq!(
                 init_resp,
@@ -1634,7 +1636,7 @@ mod live_gpu_tests {
         let CudaRpcResp::I32 {
             cu_result,
             value: count,
-        } = call(&mut cuda, CudaRpcReq::DeviceGetCount)
+        } = call(&cuda, CudaRpcReq::DeviceGetCount)
         else {
             panic!("expected I32 response");
         };
@@ -1647,7 +1649,7 @@ mod live_gpu_tests {
             cu_result,
             value: ctx_id,
         } = call(
-            &mut cuda,
+            &cuda,
             CudaRpcReq::CtxCreate {
                 ordinal: 0,
                 flags: 0,
@@ -1664,7 +1666,7 @@ mod live_gpu_tests {
             cu_result,
             value: dptr,
         } = call(
-            &mut cuda,
+            &cuda,
             CudaRpcReq::MemAlloc {
                 ctx_id,
                 byte_size: alloc_bytes,
@@ -1680,7 +1682,7 @@ mod live_gpu_tests {
         let payload = vec![0xA5u8; 4096];
         assert_eq!(
             call(
-                &mut cuda,
+                &cuda,
                 CudaRpcReq::MemcpyHtoD {
                     ctx_id,
                     dst_dptr: dptr,
@@ -1692,7 +1694,7 @@ mod live_gpu_tests {
             }
         );
         let CudaRpcResp::Data { cu_result, data } = call(
-            &mut cuda,
+            &cuda,
             CudaRpcReq::MemcpyDtoH {
                 ctx_id,
                 src_dptr: dptr,
@@ -1706,14 +1708,14 @@ mod live_gpu_tests {
 
         // Free -> verify HeliosVramLedger drops back to 0!
         assert_eq!(
-            call(&mut cuda, CudaRpcReq::MemFree { ctx_id, dptr }),
+            call(&cuda, CudaRpcReq::MemFree { ctx_id, dptr }),
             CudaRpcResp::Status {
                 cu_result: CUDA_SUCCESS
             }
         );
         assert_eq!(ledger.snapshot("cuda-vm").unwrap().used_bytes, 0);
         assert_eq!(
-            call(&mut cuda, CudaRpcReq::CtxDestroy { ctx_id }),
+            call(&cuda, CudaRpcReq::CtxDestroy { ctx_id }),
             CudaRpcResp::Status {
                 cu_result: CUDA_SUCCESS
             }

@@ -443,6 +443,7 @@ fn full_vulkan_1_3_graphics_descriptors_renderpass_and_cuda_roundtrip() {
         shared_mem_bytes: 1024,
         stream_id: 0,
         params: vec![0x1000u64.to_le_bytes().to_vec(), 42u32.to_le_bytes().to_vec()],
+        extra_buffer: Vec::new(),
     };
     w.clear();
     launch.encode(&mut w).unwrap();

@@ -358,6 +358,7 @@ pub struct FramePacer {
     pub next_frame_seq: u64,
     pub next_cursor: usize,
     pub slot_busy_until: [u64; 8],
+    pub slot_acquired: [bool; 8],
     pub last_acquire_at: Option<Instant>,
     pub past_timings: VecDeque<vk::PastPresentationTimingGOOGLE>,
 }
@@ -379,6 +380,7 @@ impl FramePacer {
             next_frame_seq: 1,
             next_cursor: 0,
             slot_busy_until: [0; 8],
+            slot_acquired: [false; 8],
             last_acquire_at: None,
             past_timings: VecDeque::with_capacity(16),
         }
@@ -400,11 +402,12 @@ impl FramePacer {
         pacing_phase_offset_ns: i64,
         vrr_enabled: bool,
     ) -> AcquireDecision {
-        // 1. Find a free image slot whose encode_done_val (`2 * frame_seq`) has passed.
+        // 1. Find a free image slot that is NOT currently acquired AND whose encode_done_val
+        // (`2 * frame_seq`) has passed, so the same image is NEVER returned twice before present!
         let mut chosen = None;
         for step in 0..self.image_count {
             let idx = (self.next_cursor + step) % self.image_count;
-            if timeline_counter >= self.slot_busy_until[idx] {
+            if !self.slot_acquired[idx] && timeline_counter >= self.slot_busy_until[idx] {
                 chosen = Some(idx);
                 break;
             }
@@ -484,6 +487,7 @@ impl FramePacer {
         }
 
         let idx = chosen.expect("checked above");
+        self.slot_acquired[idx] = true;
         self.next_cursor = (idx + 1) % self.image_count;
         self.last_acquire_at = Some(now);
         AcquireDecision::Ready {
@@ -491,11 +495,12 @@ impl FramePacer {
         }
     }
 
-    /// Marks `image_index` busy until `signal_timeline_value = 2 * frame_seq`.
+    /// Marks `image_index` busy until `signal_timeline_value = 2 * frame_seq` and releases its acquired bit.
     pub fn record_present(&mut self, image_index: u32, present_id: u32, timestamp_ns: u64) -> u64 {
         let seq = self.next_frame_seq;
         self.next_frame_seq = self.next_frame_seq.wrapping_add(1).max(1);
         let idx = (image_index as usize) % self.image_count;
+        self.slot_acquired[idx] = false;
         self.slot_busy_until[idx] = seq.saturating_mul(2);
         if self.past_timings.len() >= 16 {
             self.past_timings.pop_front();
@@ -1082,7 +1087,7 @@ impl PlatformPresenter {
             }
             #[cfg(target_os = "linux")]
             SurfaceTarget::Xcb { connection, window } => {
-                Self::Xcb(linux_xcb::XcbPresenter::new(connection, window))
+                Self::Xcb(linux_xcb::XcbPresenter::new(connection, window, use_alpha))
             }
             #[cfg(target_os = "windows")]
             SurfaceTarget::Win32 { hwnd } => Self::Win32(win32::Win32Presenter::new(hwnd)),
@@ -1090,11 +1095,11 @@ impl PlatformPresenter {
     }
 
     /// Zero-staging fast path for backends that can copy straight from a validated `COHERENT_SHM`
-    /// pointer into their native compositor buffer (`wl_shm`), eliminating the intermediate `Vec<u8>`.
+    /// pointer into their native compositor buffer (`wl_shm` / Win32 DIB), eliminating intermediate `Vec<u8>`.
     ///
     /// # Safety
     /// `src_ptr` must be valid for reads of `src_len` bytes for the duration of this call.
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(unused_variables))]
     unsafe fn present_from_raw_ptr(
         &mut self,
         width: u32,
@@ -1110,6 +1115,10 @@ impl PlatformPresenter {
         match self {
             #[cfg(target_os = "linux")]
             Self::Wayland(p) => Some(unsafe {
+                p.present_from_raw_ptr(width, height, src_stride, format, src_ptr, src_len)
+            }),
+            #[cfg(target_os = "windows")]
+            Self::Win32(p) => Some(unsafe {
                 p.present_from_raw_ptr(width, height, src_stride, format, src_ptr, src_len)
             }),
             _ => None,
@@ -1219,7 +1228,7 @@ pub fn copy_rows_to_bgra(
 ///
 /// # Safety
 /// `src_ptr` must be valid for reads of `src_len` bytes and not overlap `dst`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[allow(clippy::too_many_arguments)]
 unsafe fn copy_rows_to_bgra_from_ptr(
     src_ptr: *const u8,
@@ -1524,6 +1533,12 @@ unsafe extern "system" fn vk_destroy_swapchain_khr(
         };
         // SAFETY: `device` is valid or we fall back to `sc.dev`.
         let dev = unsafe { device_inner_from_vk(device) }.unwrap_or_else(|| sc.dev.clone());
+        let mut deps = vec![sc.swapchain_handle];
+        if let Some(ref rb) = sc.readback_shm {
+            deps.push(rb.buffer_handle);
+            deps.push(rb.memory_handle);
+        }
+        crate::vk13::ensure_deps_on_queue(&dev, 0, &deps);
         let mut w = BinWriter::with_capacity(16);
         WsiDestroySwapchainReq {
             swapchain_handle: sc.swapchain_handle,
@@ -1594,6 +1609,29 @@ unsafe extern "system" fn vk_get_swapchain_images_khr(
     })
 }
 
+/// Queries live XCB / Win32 window dimensions to detect resize (`SUBOPTIMAL_KHR`) or
+/// minimized 0x0 windows (`ERROR_OUT_OF_DATE_KHR`).
+fn check_surface_resize(target: &SurfaceTarget, sc_width: u32, sc_height: u32) -> Option<vk::Result> {
+    let ext = match *target {
+        SurfaceTarget::Headless => None,
+        #[cfg(target_os = "linux")]
+        SurfaceTarget::Wayland { .. } => None,
+        #[cfg(target_os = "linux")]
+        SurfaceTarget::Xcb { connection, window } => {
+            linux_xcb::query_window_extent(connection, window)
+        }
+        #[cfg(target_os = "windows")]
+        SurfaceTarget::Win32 { hwnd } => win32::query_window_extent(hwnd),
+    }?;
+    if ext.width == 0 || ext.height == 0 {
+        Some(vk::Result::ERROR_OUT_OF_DATE_KHR)
+    } else if ext.width != sc_width || ext.height != sc_height {
+        Some(vk::Result::SUBOPTIMAL_KHR)
+    } else {
+        None
+    }
+}
+
 fn acquire_next_image_impl(
     dev: &Arc<IcdDeviceInner>,
     swapchain: vk::SwapchainKHR,
@@ -1612,10 +1650,15 @@ fn acquire_next_image_impl(
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
 
+    let resize_status = check_surface_resize(&sc.target, sc.width, sc.height);
+    if resize_status == Some(vk::Result::ERROR_OUT_OF_DATE_KHR) {
+        return vk::Result::ERROR_OUT_OF_DATE_KHR;
+    }
+
     let deadline = if timeout == u64::MAX {
         None
     } else {
-        Some(Instant::now() + Duration::from_nanos(timeout))
+        Instant::now().checked_add(Duration::from_nanos(timeout))
     };
     let timeout_is_zero = timeout == 0;
 
@@ -1659,11 +1702,26 @@ fn acquire_next_image_impl(
             }
         }
     } else {
-        // Non-SHM stream fallback: pick next cursor round-robin and sync with host.
+        // Non-SHM stream fallback: pick next unacquired cursor round-robin and sync with host.
         let mut p = sc.pacer.lock();
-        let idx = p.next_cursor as u32;
-        p.next_cursor = (p.next_cursor + 1) % p.image_count;
-        idx
+        let mut found = None;
+        for step in 0..p.image_count {
+            let idx = (p.next_cursor + step) % p.image_count;
+            if !p.slot_acquired[idx] {
+                found = Some(idx);
+                break;
+            }
+        }
+        let Some(idx) = found else {
+            return if timeout_is_zero {
+                vk::Result::NOT_READY
+            } else {
+                vk::Result::TIMEOUT
+            };
+        };
+        p.slot_acquired[idx] = true;
+        p.next_cursor = (idx + 1) % p.image_count;
+        idx as u32
     };
 
     // Retrieve monotonic `fence_epoch` for `fence` (prevents async `vkResetFences` ABA).
@@ -1690,11 +1748,16 @@ fn acquire_next_image_impl(
     let mut w = BinWriter::with_capacity(64);
     req.encode(&mut w);
 
+    let q = dev.transport.select_thread_queue();
+    crate::vk13::ensure_deps_on_queue(dev, q, &[sc.swapchain_handle, sem_h, fence_h]);
+
     if dev.transport.is_shm() {
         let Ok((q_acq, seq_acq)) =
             dev.transport
-                .send_async(OP_WSI_ACQUIRE_SYNC, 0, dev.context_id, w.as_slice())
+                .send_async_on_queue(q, OP_WSI_ACQUIRE_SYNC, 0, dev.context_id, w.as_slice())
         else {
+            sc.pacer.lock().slot_acquired[(image_index as usize) % sc.image_handles.len().max(1)] =
+                false;
             return vk::Result::ERROR_DEVICE_LOST;
         };
         // CRITICAL (Spec 04 §5.2): Stamp `(origin_queue, origin_seq)` on acquire sync handles
@@ -1705,14 +1768,18 @@ fn acquire_next_image_impl(
     } else {
         let Ok((_, resp_bytes)) =
             dev.transport
-                .call_sync(OP_WSI_ACQUIRE_SYNC, 0, dev.context_id, w.as_slice())
+                .call_sync_on_queue(q, OP_WSI_ACQUIRE_SYNC, 0, dev.context_id, w.as_slice())
         else {
+            sc.pacer.lock().slot_acquired[(image_index as usize) % sc.image_handles.len().max(1)] =
+                false;
             return vk::Result::ERROR_DEVICE_LOST;
         };
         let mut r = BinReader::new(&resp_bytes);
         if let Ok(vr) = VkResultResp::decode(&mut r) {
             let res = vk::Result::from_raw(vr.vk_result);
             if res != vk::Result::SUCCESS {
+                sc.pacer.lock().slot_acquired
+                    [(image_index as usize) % sc.image_handles.len().max(1)] = false;
                 return res;
             }
         }
@@ -1722,7 +1789,7 @@ fn acquire_next_image_impl(
     unsafe {
         *p_image_index = image_index;
     }
-    vk::Result::SUCCESS
+    resize_status.unwrap_or(vk::Result::SUCCESS)
 }
 
 unsafe extern "system" fn vk_acquire_next_image_khr(
@@ -1850,17 +1917,9 @@ unsafe extern "system" fn vk_queue_present_khr(
         let q = dev.transport.select_thread_queue();
         let now_ns = dev.elapsed_ns();
 
-        // Enforce cross-queue causal ordering for any wait semaphore created/signaled on another queue.
-        for &sem in &wait_semaphores {
-            if let Some(origin) = dev.handles.lock().origin_of(sem) {
-                let _ = dev.transport.ensure_cross_queue_order(
-                    q,
-                    dev.context_id,
-                    origin.origin_queue,
-                    origin.origin_seq,
-                );
-            }
-        }
+        // Enforce cross-queue causal ordering for any wait semaphore created/signaled on another queue
+        // without holding `dev.handles.lock()` across transport calls!
+        crate::vk13::ensure_deps_on_queue(&dev, q, &wait_semaphores);
 
         for i in 0..count {
             let sems = if i == 0 {
@@ -1872,6 +1931,8 @@ unsafe extern "system" fn vk_queue_present_khr(
             let res = match get_swapchain(swapchains[i]) {
                 None => vk::Result::ERROR_INITIALIZATION_FAILED,
                 Some(sc) => {
+                    let resize_status = check_surface_resize(&sc.target, sc.width, sc.height);
+                    crate::vk13::ensure_deps_on_queue(&dev, q, &[sc.swapchain_handle]);
                     let promote_direct = should_promote_to_direct(&sc);
                     let (mode, readback_buf) = if promote_direct {
                         (PresentMode::DirectZeroCopy, HeliosHandle::NULL)
@@ -1894,7 +1955,7 @@ unsafe extern "system" fn vk_queue_present_khr(
                         wait_semaphores: sems,
                     };
                     let mut w = BinWriter::with_capacity(128);
-                    if req.encode(&mut w).is_err() {
+                    let present_res = if req.encode(&mut w).is_err() {
                         vk::Result::ERROR_INITIALIZATION_FAILED
                     } else if mode == PresentMode::DirectZeroCopy && dev.transport.is_shm() {
                         // Class B Fire-and-Forget (0 round-trips, FLAG_END_OF_FRAME)!
@@ -1937,13 +1998,18 @@ unsafe extern "system" fn vk_queue_present_khr(
                                                 present_id as u32,
                                                 now_ns,
                                             );
+                                            let stride = if resp.stride > 0 {
+                                                resp.stride
+                                            } else {
+                                                sc.width.saturating_mul(4)
+                                            };
                                             match mode {
                                                 PresentMode::DirectZeroCopy => vk::Result::SUCCESS,
                                                 PresentMode::ReadbackShm => {
                                                     if let Some(ref rb) = sc.readback_shm {
-                                                        // Zero-staging single-copy fast path (Wayland `wl_shm`):
-                                                        // copies straight from `COHERENT_SHM` into `wl_shm` slot!
-                                                        let direct_res = {
+                                                        // Validate & obtain raw SHM pointer under `dev.memory.lock()`,
+                                                        // then DROP `dev.memory.lock()` BEFORE calling into Wayland/Win32 IPC!
+                                                        let raw_ptr_opt = {
                                                             let mem = dev.memory.lock();
                                                             // SAFETY: Sync `OP_WSI_PRESENT` reply guarantees host
                                                             // `vkCmdCopyImageToBuffer` finished writing `rb`.
@@ -1954,17 +2020,20 @@ unsafe extern "system" fn vk_queue_present_khr(
                                                                     rb.byte_len,
                                                                 )
                                                             }
-                                                            .and_then(|src_ptr| unsafe {
+                                                        };
+                                                        let direct_res = raw_ptr_opt.and_then(|src_ptr| {
+                                                            // SAFETY: `sc` owns `rb.memory_handle` for this call and SHM BAR2 stays mapped.
+                                                            unsafe {
                                                                 sc.presenter.lock().present_from_raw_ptr(
                                                                     sc.width,
                                                                     sc.height,
-                                                                    sc.width * 4,
+                                                                    stride,
                                                                     sc.vk_format,
                                                                     src_ptr,
                                                                     rb.byte_len,
                                                                 )
-                                                            })
-                                                        };
+                                                            }
+                                                        });
                                                         if let Some(res) = direct_res {
                                                             res
                                                         } else {
@@ -1988,7 +2057,7 @@ unsafe extern "system" fn vk_queue_present_khr(
                                                                 sc.presenter.lock().present(
                                                                     sc.width,
                                                                     sc.height,
-                                                                    sc.width * 4,
+                                                                    stride,
                                                                     sc.vk_format,
                                                                     &staging,
                                                                 )
@@ -2004,7 +2073,7 @@ unsafe extern "system" fn vk_queue_present_khr(
                                                     sc.presenter.lock().present(
                                                         resp.width,
                                                         resp.height,
-                                                        resp.stride,
+                                                        stride,
                                                         sc.vk_format,
                                                         &resp.stream_pixels,
                                                     )
@@ -2017,6 +2086,11 @@ unsafe extern "system" fn vk_queue_present_khr(
                             }
                             Err(_) => vk::Result::ERROR_DEVICE_LOST,
                         }
+                    };
+                    if present_res == vk::Result::SUCCESS {
+                        resize_status.unwrap_or(vk::Result::SUCCESS)
+                    } else {
+                        present_res
                     }
                 }
             };
@@ -2057,7 +2131,7 @@ unsafe extern "system" fn vk_wait_for_present_khr(
             let deadline = if timeout == u64::MAX {
                 None
             } else {
-                Some(Instant::now() + Duration::from_nanos(timeout))
+                Instant::now().checked_add(Duration::from_nanos(timeout))
             };
             loop {
                 if dev.transport.is_device_lost() {
@@ -2085,11 +2159,19 @@ unsafe extern "system" fn vk_wait_for_present_khr(
                 timeout_ns: timeout,
             }
             .encode(&mut w);
-            match dev.transport.call_sync(
+            let q = dev.transport.select_thread_queue();
+            let rpc_timeout = if timeout == u64::MAX {
+                None
+            } else {
+                Some(Duration::from_nanos(timeout).saturating_add(Duration::from_secs(5)))
+            };
+            match dev.transport.call_sync_on_queue_with_timeout(
+                q,
                 OP_WSI_WAIT_FOR_PRESENT,
                 0,
                 dev.context_id,
                 w.as_slice(),
+                rpc_timeout,
             ) {
                 Ok((_, bytes)) => {
                     let mut r = BinReader::new(&bytes);
@@ -2142,20 +2224,36 @@ unsafe extern "system" fn vk_get_past_presentation_timing_google(
         let Some(sc) = get_swapchain(swapchain) else {
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         };
+        if p_presentation_timing_count.is_null() {
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        }
         let mut pacer = sc.pacer.lock();
         if p_presentation_timings.is_null() {
-            if p_presentation_timing_count.is_null() {
-                return vk::Result::ERROR_INITIALIZATION_FAILED;
-            }
             // SAFETY: `p_presentation_timing_count` checked non-null above.
             unsafe {
                 *p_presentation_timing_count = pacer.past_timings.len() as u32;
             }
             return vk::Result::SUCCESS;
         }
-        let items: Vec<vk::PastPresentationTimingGOOGLE> = pacer.past_timings.drain(..).collect();
-        // SAFETY: Output pointers validated by `enumerate_slice`.
-        unsafe { enumerate_slice(&items, p_presentation_timing_count, p_presentation_timings) }
+        // SAFETY: Caller supplies capacity `*p_presentation_timing_count`.
+        let cap = unsafe { *p_presentation_timing_count } as usize;
+        let to_copy = cap.min(pacer.past_timings.len());
+        for i in 0..to_copy {
+            if let Some(item) = pacer.past_timings.pop_front() {
+                // SAFETY: `i < cap`, caller supplies `cap` output slots.
+                unsafe {
+                    *p_presentation_timings.add(i) = item;
+                }
+            }
+        }
+        unsafe {
+            *p_presentation_timing_count = to_copy as u32;
+        }
+        if !pacer.past_timings.is_empty() {
+            vk::Result::INCOMPLETE
+        } else {
+            vk::Result::SUCCESS
+        }
     })
 }
 
@@ -2443,7 +2541,7 @@ mod linux_wayland {
         use_alpha: bool,
         queue: usize,
         shm: usize,
-        slots: [Option<ShmSlot>; 3],
+        slots: Vec<Option<ShmSlot>>,
         next_slot: usize,
     }
 
@@ -2455,7 +2553,7 @@ mod linux_wayland {
                 use_alpha,
                 queue: 0,
                 shm: 0,
-                slots: [None, None, None],
+                slots: vec![None, None, None],
                 next_slot: 0,
             }
         }
@@ -2587,6 +2685,9 @@ mod linux_wayland {
             let Some(byte_len) = tight_stride.checked_mul(height as usize) else {
                 return vk::Result::ERROR_SURFACE_LOST_KHR;
             };
+            if byte_len == 0 || byte_len > i32::MAX as usize {
+                return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
+            }
             let dpy = self.display as *mut c_void;
             let queue = self.queue as *mut c_void;
             // Pump pending `wl_buffer.release` events on our private queue (M4 fix).
@@ -2595,9 +2696,13 @@ mod linux_wayland {
                 let _ = (wl.display_dispatch_queue_pending)(dpy, queue);
             }
 
-            // Pick a non-busy slot; if all 3 slots are still held by the compositor, wait
-            // once via `wl_display_roundtrip_queue` to collect pending release events.
-            let find_free_slot = |slots: &[Option<ShmSlot>; 3], start: usize| -> Option<usize> {
+            // Pick a non-busy slot; NEVER overwrite a busy `wl_buffer`! If all current slots are
+            // held by the compositor, pump/roundtrip, grow up to 8 slots, or wait for release.
+            const MAX_WL_SLOTS: usize = 8;
+            let find_free_slot = |slots: &[Option<ShmSlot>], start: usize| -> Option<usize> {
+                if slots.is_empty() {
+                    return None;
+                }
                 for step in 0..slots.len() {
                     let i = (start + step) % slots.len();
                     match &slots[i] {
@@ -2611,11 +2716,35 @@ mod linux_wayland {
             let slot_idx = match find_free_slot(&self.slots, self.next_slot) {
                 Some(i) => i,
                 None => {
-                    // SAFETY: Private Wayland event queue roundtrip waits for compositor release.
+                    // SAFETY: Private Wayland event queue roundtrip collects pending release events.
                     unsafe {
                         let _ = (wl.display_roundtrip_queue)(dpy, queue);
                     }
-                    find_free_slot(&self.slots, self.next_slot).unwrap_or(self.next_slot)
+                    if let Some(i) = find_free_slot(&self.slots, self.next_slot) {
+                        i
+                    } else if self.slots.len() < MAX_WL_SLOTS {
+                        self.slots.push(None);
+                        self.slots.len() - 1
+                    } else {
+                        // All 8 slots are held by the compositor: wait up to 50 roundtrips for release.
+                        let mut released = None;
+                        for _ in 0..50 {
+                            unsafe {
+                                if (wl.display_roundtrip_queue)(dpy, queue) < 0 {
+                                    return vk::Result::ERROR_SURFACE_LOST_KHR;
+                                }
+                            }
+                            if let Some(i) = find_free_slot(&self.slots, self.next_slot) {
+                                released = Some(i);
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        let Some(i) = released else {
+                            return vk::Result::ERROR_OUT_OF_DATE_KHR;
+                        };
+                        i
+                    }
                 }
             };
             self.next_slot = (slot_idx + 1) % self.slots.len();
@@ -2852,6 +2981,7 @@ mod linux_xcb {
             *const u8,
         ) -> XcbVoidCookie,
         flush: unsafe extern "C" fn(*mut c_void) -> c_int,
+        get_maximum_request_length: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
     }
 
     // SAFETY: Immutable function pointer table loaded from `libxcb.so.1`.
@@ -2881,6 +3011,10 @@ mod linux_xcb {
                     get_geometry_reply: linux_dl::sym(lib, b"xcb_get_geometry_reply\0")?,
                     put_image: linux_dl::sym(lib, b"xcb_put_image\0")?,
                     flush: linux_dl::sym(lib, b"xcb_flush\0")?,
+                    get_maximum_request_length: linux_dl::sym(
+                        lib,
+                        b"xcb_get_maximum_request_length\0",
+                    ),
                 })
             }
         })
@@ -2942,16 +3076,20 @@ mod linux_xcb {
         window: u32,
         gc: u32,
         depth: u8,
+        use_alpha: bool,
+        max_req_bytes: usize,
         staging: Vec<u8>,
     }
 
     impl XcbPresenter {
-        pub fn new(connection: usize, window: u32) -> Self {
+        pub fn new(connection: usize, window: u32, use_alpha: bool) -> Self {
             Self {
                 connection,
                 window,
                 gc: 0,
                 depth: 24,
+                use_alpha,
+                max_req_bytes: 256 * 1024,
                 staging: Vec::new(),
             }
         }
@@ -2975,6 +3113,14 @@ mod linux_xcb {
                         }
                         libc::free(reply.cast::<c_void>());
                     }
+                    if let Some(get_max_req) = xcb.get_maximum_request_length {
+                        let units = get_max_req(conn) as usize;
+                        // X11 request length is in 4-byte units; reserve 256B for PutImage header.
+                        let max_bytes = units.saturating_mul(4).saturating_sub(256);
+                        if max_bytes >= 4096 {
+                            self.max_req_bytes = max_bytes.min(1024 * 1024);
+                        }
+                    }
                     let gc = (xcb.generate_id)(conn);
                     (xcb.create_gc)(conn, gc, self.window, 0, ptr::null());
                     self.gc = gc;
@@ -2997,7 +3143,8 @@ mod linux_xcb {
             if !self.ensure_gc(xcb) {
                 return vk::Result::ERROR_SURFACE_LOST_KHR;
             }
-            if width > u16::MAX as u32 || height > u16::MAX as u32 {
+            // `xcb_put_image` takes `dst_y: i16`, so clamp dimensions to `i16::MAX` to prevent overflow.
+            if width > i16::MAX as u32 || height > i16::MAX as u32 {
                 return vk::Result::ERROR_OUT_OF_DATE_KHR;
             }
             let w = width as usize;
@@ -3009,7 +3156,8 @@ mod linux_xcb {
                 return vk::Result::ERROR_SURFACE_LOST_KHR;
             };
             let swizzle = is_rgba_format(format);
-            let data: &[u8] = if !swizzle && src_stride as usize == tight_stride {
+            let force_opaque = self.depth == 32 && !self.use_alpha;
+            let data: &[u8] = if !swizzle && !force_opaque && src_stride as usize == tight_stride {
                 if pixels.len() < needed {
                     return vk::Result::ERROR_SURFACE_LOST_KHR;
                 }
@@ -3029,14 +3177,19 @@ mod linux_xcb {
                 ) {
                     return vk::Result::ERROR_SURFACE_LOST_KHR;
                 }
+                if force_opaque {
+                    for px in self.staging.as_chunks_mut::<4>().0 {
+                        px[3] = 0xFF;
+                    }
+                }
                 &self.staging
             };
 
-            // Strip-chunked `xcb_put_image` stays well under X11 request-length limits.
-            let rows_per_strip = ((1024 * 1024usize) / tight_stride).max(1);
+            // Strip-chunked `xcb_put_image` strictly honors `xcb_get_maximum_request_length`.
+            let rows_per_strip = (self.max_req_bytes / tight_stride).max(1);
             let conn = self.connection as *mut c_void;
             let mut y = 0usize;
-            // SAFETY: `offset + len <= data.len()` verified by loop bounds.
+            // SAFETY: `offset + len <= data.len()` and `y <= i16::MAX` verified by bounds above.
             unsafe {
                 while y < h {
                     let strip_h = rows_per_strip.min(h - y);
@@ -3091,7 +3244,7 @@ mod linux_xcb {
 
 #[cfg(target_os = "windows")]
 mod win32 {
-    use super::{copy_rows_to_bgra, is_rgba_format};
+    use super::{copy_rows_to_bgra, copy_rows_to_bgra_from_ptr, is_rgba_format};
     use ash::vk;
     use std::ffi::c_void;
     use std::ptr;
@@ -3338,6 +3491,33 @@ mod win32 {
             }
         }
 
+        /// Zero-staging present copying directly from a validated raw SHM pointer into `self.dib_bits`.
+        ///
+        /// # Safety
+        /// `src_ptr` must be valid for reads of `src_len` bytes for the duration of this call.
+        pub unsafe fn present_from_raw_ptr(
+            &mut self,
+            width: u32,
+            height: u32,
+            src_stride: u32,
+            format: i32,
+            src_ptr: *const u8,
+            src_len: usize,
+        ) -> vk::Result {
+            self.present_with(width, height, |dst, tight_stride| unsafe {
+                copy_rows_to_bgra_from_ptr(
+                    src_ptr,
+                    src_len,
+                    src_stride as usize,
+                    dst,
+                    tight_stride,
+                    width as usize,
+                    height as usize,
+                    is_rgba_format(format),
+                )
+            })
+        }
+
         pub fn present(
             &mut self,
             width: u32,
@@ -3345,6 +3525,25 @@ mod win32 {
             src_stride: u32,
             format: i32,
             pixels: &[u8],
+        ) -> vk::Result {
+            self.present_with(width, height, |dst, tight_stride| {
+                copy_rows_to_bgra(
+                    pixels,
+                    src_stride as usize,
+                    dst,
+                    tight_stride,
+                    width as usize,
+                    height as usize,
+                    is_rgba_format(format),
+                )
+            })
+        }
+
+        fn present_with(
+            &mut self,
+            width: u32,
+            height: u32,
+            fill_dst: impl FnOnce(&mut [u8], usize) -> bool,
         ) -> vk::Result {
             if self.hwnd == 0 {
                 return vk::Result::ERROR_SURFACE_LOST_KHR;
@@ -3366,15 +3565,7 @@ mod win32 {
                     return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
                 }
                 let dst = core::slice::from_raw_parts_mut(self.dib_bits, needed);
-                let copied = copy_rows_to_bgra(
-                    pixels,
-                    src_stride as usize,
-                    dst,
-                    tight_stride,
-                    width as usize,
-                    height as usize,
-                    is_rgba_format(format),
-                );
+                let copied = fill_dst(dst, tight_stride);
                 let ok = if copied {
                     BitBlt(
                         hdc,

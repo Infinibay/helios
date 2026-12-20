@@ -17,9 +17,9 @@ use helios_proto::cmd_stream::{
     CmdResetQueryPoolArgs, CmdResolveImageHeader, CmdSetBlendConstantsArgs,
     CmdSetColorBlendEquationPod, CmdSetCullFrontTopologyArgs, CmdSetDepthBiasArgs,
     CmdSetDepthBoundsArgs, CmdSetDepthStencilEnableOpsArgs, CmdSetEds2StateArgs,
-    CmdSetLineWidthArgs, CmdSetStencilRefMaskArgs, CmdSetU32Arg, CmdStreamWriter,
-    CmdUpdateBufferHeader, CmdViewportPod, CmdWriteTimestamp2Args, HCMD_FLAG_DYNAMIC_RENDERING,
-    HCMD_FLAG_SECONDARY,
+    CmdSetEvent2Header, CmdSetLineWidthArgs, CmdSetStencilRefMaskArgs, CmdSetU32Arg,
+    CmdStreamWriter, CmdUpdateBufferHeader, CmdViewportPod, CmdWaitEvents2Header,
+    CmdWriteTimestamp2Args, CmdResetEvent2Args, HCMD_FLAG_DYNAMIC_RENDERING, HCMD_FLAG_SECONDARY,
 };
 use helios_proto::handle::HeliosHandle;
 
@@ -256,6 +256,23 @@ impl CmdRecorder {
             });
     }
 
+    pub fn cmd_bind_index_buffer2(
+        &mut self,
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+        size: vk::DeviceSize,
+        index_type: vk::IndexType,
+    ) {
+        let args = CmdBindIndexBufferArgs {
+            buffer: HeliosHandle(buffer.as_raw()),
+            offset,
+            size,
+            index_type: index_type.as_raw() as u32,
+            _pad: 0,
+        };
+        self.writer.push_pod(cmd_op::BIND_INDEX_BUFFER2, 0, &args);
+    }
+
     pub fn cmd_bind_index_buffer(
         &mut self,
         buffer: vk::Buffer,
@@ -381,6 +398,23 @@ impl CmdRecorder {
             _pad: 0,
         };
         self.writer.push_pod(cmd_op::DISPATCH, 0, &args);
+    }
+
+    pub fn cmd_dispatch_base(
+        &mut self,
+        base_x: u32,
+        base_y: u32,
+        base_z: u32,
+        count_x: u32,
+        count_y: u32,
+        count_z: u32,
+    ) {
+        self.has_compute_dispatch = true;
+        let words = [base_x, base_y, base_z, count_x, count_y, count_z];
+        self.writer
+            .push_record_with(cmd_op::DISPATCH_BASE, 0, |rb| {
+                rb.write_pod_slice(&words);
+            });
     }
 
     pub fn cmd_dispatch_indirect(&mut self, buffer: vk::Buffer, offset: vk::DeviceSize) {
@@ -548,8 +582,10 @@ impl CmdRecorder {
         dst_offset: vk::DeviceSize,
         data: &[u8],
     ) {
+        let dst_h = HeliosHandle(dst_buffer.as_raw());
+        self.gpu_write_buffers.push(dst_h);
         let hdr = CmdUpdateBufferHeader {
-            dst_buffer: HeliosHandle(dst_buffer.as_raw()),
+            dst_buffer: dst_h,
             dst_offset,
         };
         self.writer
@@ -630,6 +666,56 @@ impl CmdRecorder {
     ) {
         self.writer
             .push_record_with(cmd_op::PIPELINE_BARRIER2, 0, |rb| {
+                rb.write_pod_slice(mem_barriers);
+                rb.write_pod_slice(buf_barriers);
+                rb.write_pod_slice(img_barriers);
+            });
+    }
+
+    pub fn cmd_set_event2(
+        &mut self,
+        event: vk::Event,
+        _dependency_flags: u32,
+        mem_barriers: &[CmdMemoryBarrier2Pod],
+        buf_barriers: &[CmdBufferBarrier2Pod],
+        img_barriers: &[CmdImageBarrier2Pod],
+    ) {
+        let hdr = CmdSetEvent2Header {
+            event: HeliosHandle(event.as_raw()),
+        };
+        self.writer.push_record_with(cmd_op::SET_EVENT2, 0, |rb| {
+            rb.write_pod(&hdr);
+            rb.write_pod_slice(mem_barriers);
+            rb.write_pod_slice(buf_barriers);
+            rb.write_pod_slice(img_barriers);
+        });
+    }
+
+    pub fn cmd_reset_event2(&mut self, event: vk::Event, stage_mask: u64) {
+        let args = CmdResetEvent2Args {
+            event: HeliosHandle(event.as_raw()),
+            stage_mask,
+        };
+        self.writer.push_pod(cmd_op::RESET_EVENT2, 0, &args);
+    }
+
+    pub fn cmd_wait_events2(
+        &mut self,
+        events: &[vk::Event],
+        _dependency_flags: u32,
+        mem_barriers: &[CmdMemoryBarrier2Pod],
+        buf_barriers: &[CmdBufferBarrier2Pod],
+        img_barriers: &[CmdImageBarrier2Pod],
+    ) {
+        let hdr = CmdWaitEvents2Header {
+            dep_count: 1,
+            _pad: 0,
+        };
+        let handles: Vec<HeliosHandle> = events.iter().map(|e| HeliosHandle(e.as_raw())).collect();
+        self.writer
+            .push_record_with(cmd_op::WAIT_EVENTS2, 0, |rb| {
+                rb.write_pod(&hdr);
+                rb.write_pod_slice(&handles);
                 rb.write_pod_slice(mem_barriers);
                 rb.write_pod_slice(buf_barriers);
                 rb.write_pod_slice(img_barriers);
@@ -741,6 +827,9 @@ impl CmdRecorder {
     }
 
     pub fn cmd_set_viewports(&mut self, first: u32, viewports: &[vk::Viewport]) {
+        if first >= 0xFFFF {
+            return;
+        }
         self.cmd_set_viewports_raw(first as u16, viewports);
     }
 
@@ -761,6 +850,9 @@ impl CmdRecorder {
     }
 
     pub fn cmd_set_scissors(&mut self, first: u32, scissors: &[vk::Rect2D]) {
+        if first >= 0xFFFF {
+            return;
+        }
         self.cmd_set_scissors_raw(first as u16, scissors);
     }
 
@@ -924,9 +1016,11 @@ impl CmdRecorder {
         stride: vk::DeviceSize,
         flags: u32,
     ) {
+        let dst_h = HeliosHandle(dst_buffer.as_raw());
+        self.gpu_write_buffers.push(dst_h);
         let args = CmdCopyQueryPoolResultsArgs {
             query_pool: HeliosHandle(query_pool.as_raw()),
-            dst_buffer: HeliosHandle(dst_buffer.as_raw()),
+            dst_buffer: dst_h,
             dst_offset,
             stride,
             first_query,

@@ -657,8 +657,22 @@ impl<'a> StatusBlockRef<'a> {
         self.sync_slot(slot).map(|a| a.load(Ordering::Acquire))
     }
 
+    /// Monotonically advances a sync slot (`fetch_max`) so asynchronous pollers can never
+    /// regress a slot value already published by a faster inline completion path.
     #[inline]
     pub fn write_sync_slot(self, slot: u16, value: u64) -> bool {
+        if let Some(a) = self.sync_slot(slot) {
+            a.fetch_max(value, Ordering::AcqRel);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Explicitly initializes or resets a sync slot to `value` (used on object creation or
+    /// after slot quarantine/recycling when no prior waiter can observe the old slot).
+    #[inline]
+    pub fn reset_sync_slot(self, slot: u16, value: u64) -> bool {
         if let Some(a) = self.sync_slot(slot) {
             a.store(value, Ordering::Release);
             true

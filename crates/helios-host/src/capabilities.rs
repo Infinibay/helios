@@ -74,11 +74,8 @@ pub const GUEST_ALLOWED_DEVICE_EXTENSIONS: &[&str] = &[
     "VK_EXT_extended_dynamic_state2",
     "VK_EXT_extended_dynamic_state3",
     "VK_KHR_push_descriptor",
-    "VK_EXT_transform_feedback",
     "VK_EXT_robustness2",
-    "VK_EXT_custom_border_color",
     "VK_KHR_shader_draw_parameters",
-    "VK_EXT_graphics_pipeline_library",
     "VK_EXT_memory_budget",
     "VK_KHR_maintenance1",
     "VK_KHR_maintenance2",
@@ -101,7 +98,6 @@ pub const GUEST_ALLOWED_DEVICE_EXTENSIONS: &[&str] = &[
     "VK_KHR_dedicated_allocation",
     "VK_KHR_descriptor_update_template",
     "VK_KHR_image_format_list",
-    "VK_KHR_imageless_framebuffer",
     "VK_KHR_sampler_mirror_clamp_to_edge",
     "VK_KHR_variable_pointers",
     "VK_KHR_multiview",
@@ -118,7 +114,7 @@ pub const GUEST_ALLOWED_DEVICE_EXTENSIONS: &[&str] = &[
     "VK_EXT_provoking_vertex",
     "VK_EXT_depth_clip_enable",
     "VK_EXT_color_write_enable",
-    "VK_EXT_conditional_rendering",
+    "VK_EXT_custom_border_color",
     "VK_EXT_conservative_rasterization",
     "VK_KHR_fragment_shader_barycentric",
     "VK_KHR_present_id",
@@ -134,6 +130,7 @@ pub struct SupportedVulkan11Features {
     pub storage_buffer16_bit_access: bool,
     pub variable_pointers: bool,
     pub variable_pointers_storage_buffer: bool,
+    pub sampler_ycbcr_conversion: bool,
 }
 
 /// Queried host Vulkan 1.2 feature support flags (plain POD, no lifetime pointers).
@@ -226,7 +223,12 @@ pub struct HostGpuCapabilities {
     pub supports_extended_dynamic_state: bool,
     pub supports_extended_dynamic_state2: bool,
     pub supports_extended_dynamic_state3: bool,
+    pub supports_color_write_enable: bool,
+    pub supports_color_write_enable_feature: bool,
+    pub supports_maintenance5: bool,
     pub supports_custom_border_color: bool,
+    pub supports_custom_border_color_feature: bool,
+    pub supports_custom_border_color_without_format: bool,
     pub supports_transform_feedback: bool,
     pub supports_device_fault_feature: bool,
     pub supported_features10: vk::PhysicalDeviceFeatures,
@@ -595,6 +597,8 @@ fn probe_physical_device(
         host_extensions.contains("VK_EXT_extended_dynamic_state2");
     let supports_extended_dynamic_state3 =
         host_extensions.contains("VK_EXT_extended_dynamic_state3");
+    let supports_color_write_enable = host_extensions.contains("VK_EXT_color_write_enable");
+    let supports_maintenance5 = host_extensions.contains("VK_KHR_maintenance5");
     let supports_custom_border_color = host_extensions.contains("VK_EXT_custom_border_color");
     let supports_transform_feedback = host_extensions.contains("VK_EXT_transform_feedback");
 
@@ -628,6 +632,8 @@ fn probe_physical_device(
     let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
     let mut rob2_feats = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
     let mut fault_feats = vk::PhysicalDeviceFaultFeaturesEXT::default();
+    let mut cwe_feats = vk::PhysicalDeviceColorWriteEnableFeaturesEXT::default();
+    let mut cbc_feats = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
     let mut features2 = vk::PhysicalDeviceFeatures2::default();
     if supports_1_2 {
         features2 = features2.push_next(&mut f11).push_next(&mut f12);
@@ -640,6 +646,12 @@ fn probe_physical_device(
     }
     if supports_device_fault {
         features2 = features2.push_next(&mut fault_feats);
+    }
+    if supports_color_write_enable {
+        features2 = features2.push_next(&mut cwe_feats);
+    }
+    if supports_custom_border_color {
+        features2 = features2.push_next(&mut cbc_feats);
     }
     // SAFETY: All feature structs live on the stack for the duration of the call.
     unsafe {
@@ -654,6 +666,7 @@ fn probe_physical_device(
         variable_pointers: supports_1_2 && f11.variable_pointers != 0,
         variable_pointers_storage_buffer: supports_1_2
             && f11.variable_pointers_storage_buffer != 0,
+        sampler_ycbcr_conversion: supports_1_2 && f11.sampler_ycbcr_conversion != 0,
     };
     let supported_features12 = SupportedVulkan12Features {
         timeline_semaphore: supports_1_2 && f12.timeline_semaphore != 0,
@@ -798,7 +811,15 @@ fn probe_physical_device(
         supports_extended_dynamic_state,
         supports_extended_dynamic_state2,
         supports_extended_dynamic_state3,
+        supports_color_write_enable,
+        supports_color_write_enable_feature: supports_color_write_enable
+            && cwe_feats.color_write_enable != 0,
+        supports_maintenance5,
         supports_custom_border_color,
+        supports_custom_border_color_feature: supports_custom_border_color
+            && cbc_feats.custom_border_colors != 0,
+        supports_custom_border_color_without_format: supports_custom_border_color
+            && cbc_feats.custom_border_color_without_format != 0,
         supports_transform_feedback,
         supports_device_fault_feature: supports_device_fault && fault_feats.device_fault != 0,
         supported_features10,
