@@ -1,0 +1,719 @@
+//! Client-side `COHERENT_SHM` dynamic `16..=64 MiB` super-slab buddy + alignment-clamped
+//! Tier 2 sub-page slab allocator (with `consumed_cmd_seq` quarantine) and transparent
+//! dirty-range shadow-buffer fallback (Spec 03 §2).
+
+use helios_proto::handle::HeliosHandle;
+use std::collections::{HashMap, VecDeque};
+
+pub const SLAB_GRANULARITY: u64 = 4096;
+pub const MIN_SUPER_SLAB_SIZE: u64 = 16 * 1024 * 1024;
+pub const MAX_SUPER_SLAB_SIZE: u64 = 64 * 1024 * 1024;
+
+/// Computes the canonical `COHERENT_SHM` `super_slab_size` (`16..=64 MiB`, power-of-two)
+/// and count for a given `coherent_heap_size` (Spec 03 §2.1.1 & `00-SPEC-REVIEW-SIGN-OFF.md` §2.4).
+/// Returns `(0, 0)` if `coherent_heap_size < 16 MiB` (disabling `COHERENT_SHM` cleanly).
+pub fn compute_super_slab_geometry(coherent_heap_size: u64) -> (u64, u32) {
+    if coherent_heap_size < MIN_SUPER_SLAB_SIZE {
+        return (0, 0);
+    }
+    let largest_pow2 = 1u64 << (63 - coherent_heap_size.leading_zeros());
+    let slab_size = largest_pow2.clamp(MIN_SUPER_SLAB_SIZE, MAX_SUPER_SLAB_SIZE);
+    let count = (coherent_heap_size / slab_size) as u32;
+    (slab_size, count)
+}
+
+/// Computes the Tier 2 sub-page minimum slot size clamped to driver alignment constraints
+/// (preventing `VUID-vkBindBufferMemory-memoryOffset-01036`, Spec 03 §2.2).
+/// Returns `None` if Tier 2 must be disabled (`min_slot >= SLAB_GRANULARITY`).
+pub fn compute_tier2_min_slot(
+    max_coherent_buffer_alignment: u64,
+    min_memory_map_alignment: u64,
+) -> Option<u64> {
+    let raw = 256u64
+        .max(max_coherent_buffer_alignment)
+        .max(min_memory_map_alignment);
+    let pow2 = raw.checked_next_power_of_two()?;
+    if pow2 >= SLAB_GRANULARITY {
+        None
+    } else {
+        Some(pow2)
+    }
+}
+
+/// One power-of-two buddy allocator governing a single `super_slab_size` (`16..=64 MiB`) slab.
+#[derive(Debug)]
+struct SuperSlabBuddy {
+    slab_id: u16,
+    slab_size: u64,
+    max_order: usize,
+    /// `free_lists[order]` holds byte offsets within this super-slab for blocks of size `4096 << order`.
+    free_lists: Vec<Vec<u64>>,
+}
+
+impl SuperSlabBuddy {
+    fn new(slab_id: u16, slab_size: u64) -> Self {
+        debug_assert!(slab_size.is_power_of_two() && slab_size >= SLAB_GRANULARITY);
+        let max_order = (slab_size / SLAB_GRANULARITY).trailing_zeros() as usize;
+        let mut free_lists = vec![Vec::new(); max_order + 1];
+        free_lists[max_order].push(0);
+        Self {
+            slab_id,
+            slab_size,
+            max_order,
+            free_lists,
+        }
+    }
+
+    fn order_for_size(&self, size: u64) -> Option<usize> {
+        let pages = size.max(SLAB_GRANULARITY).div_ceil(SLAB_GRANULARITY);
+        let order = pages.next_power_of_two().trailing_zeros() as usize;
+        if order <= self.max_order {
+            Some(order)
+        } else {
+            None
+        }
+    }
+
+    fn alloc(&mut self, size: u64) -> Option<(u64, usize)> {
+        let target = self.order_for_size(size)?;
+        let mut found = None;
+        for (o, list) in self
+            .free_lists
+            .iter()
+            .enumerate()
+            .take(self.max_order + 1)
+            .skip(target)
+        {
+            if !list.is_empty() {
+                found = Some(o);
+                break;
+            }
+        }
+        let mut cur = found?;
+        let offset = self.free_lists[cur].pop()?;
+        while cur > target {
+            cur -= 1;
+            let buddy_offset = offset + (SLAB_GRANULARITY << cur);
+            self.free_lists[cur].push(buddy_offset);
+        }
+        Some((offset, target))
+    }
+
+    fn free(&mut self, mut offset: u64, mut order: usize) {
+        debug_assert!(offset < self.slab_size);
+        while order < self.max_order {
+            let block_size = SLAB_GRANULARITY << order;
+            let buddy = offset ^ block_size;
+            if let Some(pos) = self.free_lists[order].iter().position(|&x| x == buddy) {
+                self.free_lists[order].swap_remove(pos);
+                offset = offset.min(buddy);
+                order += 1;
+            } else {
+                break;
+            }
+        }
+        self.free_lists[order].push(offset);
+    }
+
+    #[cfg(test)]
+    fn is_fully_coalesced(&self) -> bool {
+        self.free_lists[self.max_order].len() == 1
+            && self.free_lists[self.max_order][0] == 0
+            && self.free_lists[..self.max_order]
+                .iter()
+                .all(|l| l.is_empty())
+    }
+}
+
+/// One 4 KiB page carved into fixed-size Tier 2 sub-page slots (`min_slot..=2048 B`).
+#[derive(Debug)]
+struct SubPageBin {
+    slab_id: u16,
+    page_offset: u64,
+    slot_size: u64,
+    total_slots: u16,
+    free_slots: Vec<u16>,
+}
+
+impl SubPageBin {
+    fn new(slab_id: u16, page_offset: u64, slot_size: u64) -> Self {
+        let total_slots = (SLAB_GRANULARITY / slot_size) as u16;
+        let free_slots = (0..total_slots).rev().collect();
+        Self {
+            slab_id,
+            page_offset,
+            slot_size,
+            total_slots,
+            free_slots,
+        }
+    }
+
+    fn alloc_slot(&mut self) -> Option<(u16, u64)> {
+        let idx = self.free_slots.pop()?;
+        Some((idx, self.page_offset + (idx as u64) * self.slot_size))
+    }
+
+    fn free_slot(&mut self, idx: u16) -> bool {
+        self.free_slots.push(idx);
+        self.free_slots.len() == self.total_slots as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ShmBlockKind {
+    Buddy {
+        slab_id: u16,
+        offset: u64,
+        order: usize,
+    },
+    SubPage {
+        slab_id: u16,
+        page_offset: u64,
+        slot_size: u64,
+        slot_idx: u16,
+    },
+}
+
+/// A live guest `VkDeviceMemory` allocation record (either zero-copy `COHERENT_SHM` or host VRAM/shadow).
+#[derive(Debug)]
+enum GuestMemoryBacking {
+    CoherentShm {
+        heap_offset: u64,
+        size: u64,
+        block: ShmBlockKind,
+        mapped: bool,
+    },
+    HostShadow {
+        size: u64,
+        host_visible: bool,
+        shadow: Option<Box<[u8]>>,
+        mapped_offset: u64,
+        mapped_size: u64,
+    },
+}
+
+/// Manages all guest `COHERENT_SHM` buddy/sub-page allocations (with `consumed_cmd_seq`
+/// quarantine) plus transparent shadow-buffer fallback for non-SHM `HOST_VISIBLE` allocations.
+pub struct GuestMemoryManager {
+    heap_base: *mut u8,
+    heap_len: usize,
+    super_slab_size: u64,
+    coherent_shm_active: bool,
+    coherent_memory_type_index: u32,
+    tier2_min_slot: Option<u64>,
+    buddies: Vec<SuperSlabBuddy>,
+    /// Keyed by `slot_size` (`256`, `512`, `1024`, `2048`).
+    sub_bins: HashMap<u64, Vec<SubPageBin>>,
+    quarantine: VecDeque<(ShmBlockKind, u16, u64)>, // (block, origin_queue, destroy_seq)
+    allocations: HashMap<u64, GuestMemoryBacking>,
+}
+
+// SAFETY: `GuestMemoryManager` is always accessed behind a `Mutex` on `IcdDeviceInner`;
+// `heap_base` stays valid for the lifetime of the `ShmGuestSession` held by the same device.
+unsafe impl Send for GuestMemoryManager {}
+
+impl GuestMemoryManager {
+    pub fn new(
+        heap_raw: Option<(*mut u8, usize)>,
+        coherent_shm_active: bool,
+        coherent_memory_type_index: u32,
+        requested_slab_size: u64,
+        requested_slab_count: u32,
+        max_coherent_buffer_alignment: u64,
+        min_memory_map_alignment: u64,
+    ) -> Self {
+        let (heap_base, heap_len) = heap_raw.unwrap_or((core::ptr::null_mut(), 0));
+        let (slab_size, slab_count) = if coherent_shm_active && !heap_base.is_null() && heap_len > 0
+        {
+            if requested_slab_size >= MIN_SUPER_SLAB_SIZE
+                && requested_slab_size.is_power_of_two()
+                && requested_slab_count > 0
+                && requested_slab_size.saturating_mul(requested_slab_count as u64)
+                    <= heap_len as u64
+            {
+                (requested_slab_size, requested_slab_count)
+            } else {
+                compute_super_slab_geometry(heap_len as u64)
+            }
+        } else {
+            (0, 0)
+        };
+
+        let active = slab_size > 0 && slab_count > 0;
+        let buddies = if active {
+            (0..slab_count as u16)
+                .map(|id| SuperSlabBuddy::new(id, slab_size))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let tier2_min_slot = if active {
+            compute_tier2_min_slot(max_coherent_buffer_alignment, min_memory_map_alignment)
+        } else {
+            None
+        };
+
+        Self {
+            heap_base,
+            heap_len,
+            super_slab_size: slab_size,
+            coherent_shm_active: active,
+            coherent_memory_type_index,
+            tier2_min_slot,
+            buddies,
+            sub_bins: HashMap::new(),
+            quarantine: VecDeque::new(),
+            allocations: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    pub fn is_coherent_shm_active(&self) -> bool {
+        self.coherent_shm_active
+    }
+
+    #[inline]
+    pub fn coherent_memory_type_index(&self) -> u32 {
+        self.coherent_memory_type_index
+    }
+
+    #[inline]
+    pub fn super_slab_size(&self) -> u64 {
+        self.super_slab_size
+    }
+
+    #[inline]
+    pub fn tier2_min_slot(&self) -> Option<u64> {
+        self.tier2_min_slot
+    }
+
+    fn drain_quarantine(&mut self, mut consumed_fn: impl FnMut(u16) -> u64) {
+        while let Some(&(block, q, destroy_seq)) = self.quarantine.front() {
+            if consumed_fn(q) >= destroy_seq {
+                self.quarantine.pop_front();
+                self.release_block_now(block);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn release_block_now(&mut self, block: ShmBlockKind) {
+        match block {
+            ShmBlockKind::Buddy {
+                slab_id,
+                offset,
+                order,
+            } => {
+                if let Some(b) = self.buddies.get_mut(slab_id as usize) {
+                    b.free(offset, order);
+                }
+            }
+            ShmBlockKind::SubPage {
+                slab_id,
+                page_offset,
+                slot_size,
+                slot_idx,
+            } => {
+                let mut recycle_page = false;
+                if let Some(bins) = self.sub_bins.get_mut(&slot_size) {
+                    if let Some(pos) = bins
+                        .iter()
+                        .position(|b| b.slab_id == slab_id && b.page_offset == page_offset)
+                    {
+                        if bins[pos].free_slot(slot_idx) {
+                            bins.swap_remove(pos);
+                            recycle_page = true;
+                        }
+                    }
+                }
+                if recycle_page {
+                    if let Some(b) = self.buddies.get_mut(slab_id as usize) {
+                        b.free(page_offset, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Attempts to allocate `size` bytes from `COHERENT_SHM`. Returns `(super_slab_id, slab_offset)`
+    /// on success and records the allocation under `handle`.
+    pub fn try_alloc_shm(
+        &mut self,
+        handle: HeliosHandle,
+        size: u64,
+        consumed_fn: impl FnMut(u16) -> u64,
+    ) -> Option<(u16, u64)> {
+        if !self.coherent_shm_active || size == 0 || size > self.super_slab_size {
+            return None;
+        }
+        self.drain_quarantine(consumed_fn);
+
+        // Tier 2 sub-page slab fast path for small allocations (`<= 2048 B`).
+        if let Some(min_slot) = self.tier2_min_slot {
+            if size <= SLAB_GRANULARITY / 2 {
+                let slot_size = size.max(min_slot).next_power_of_two();
+                if slot_size < SLAB_GRANULARITY {
+                    let bins = self.sub_bins.entry(slot_size).or_default();
+                    for bin in bins.iter_mut() {
+                        if let Some((slot_idx, slab_offset)) = bin.alloc_slot() {
+                            let slab_id = bin.slab_id;
+                            let heap_offset = (slab_id as u64) * self.super_slab_size + slab_offset;
+                            self.allocations.insert(
+                                handle.raw(),
+                                GuestMemoryBacking::CoherentShm {
+                                    heap_offset,
+                                    size,
+                                    block: ShmBlockKind::SubPage {
+                                        slab_id,
+                                        page_offset: bin.page_offset,
+                                        slot_size,
+                                        slot_idx,
+                                    },
+                                    mapped: false,
+                                },
+                            );
+                            return Some((slab_id, slab_offset));
+                        }
+                    }
+                    // Carve a fresh 4 KiB page from any super-slab buddy.
+                    for buddy in &mut self.buddies {
+                        if let Some((page_offset, _)) = buddy.alloc(SLAB_GRANULARITY) {
+                            let slab_id = buddy.slab_id;
+                            let mut new_bin = SubPageBin::new(slab_id, page_offset, slot_size);
+                            let (slot_idx, slab_offset) = new_bin.alloc_slot()?;
+                            bins.push(new_bin);
+                            let heap_offset = (slab_id as u64) * self.super_slab_size + slab_offset;
+                            self.allocations.insert(
+                                handle.raw(),
+                                GuestMemoryBacking::CoherentShm {
+                                    heap_offset,
+                                    size,
+                                    block: ShmBlockKind::SubPage {
+                                        slab_id,
+                                        page_offset,
+                                        slot_size,
+                                        slot_idx,
+                                    },
+                                    mapped: false,
+                                },
+                            );
+                            return Some((slab_id, slab_offset));
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+
+        // Tier 1 power-of-two buddy allocation (`4 KiB ..= super_slab_size`).
+        for buddy in &mut self.buddies {
+            if let Some((slab_offset, order)) = buddy.alloc(size) {
+                let slab_id = buddy.slab_id;
+                let heap_offset = (slab_id as u64) * self.super_slab_size + slab_offset;
+                self.allocations.insert(
+                    handle.raw(),
+                    GuestMemoryBacking::CoherentShm {
+                        heap_offset,
+                        size,
+                        block: ShmBlockKind::Buddy {
+                            slab_id,
+                            offset: slab_offset,
+                            order,
+                        },
+                        mapped: false,
+                    },
+                );
+                return Some((slab_id, slab_offset));
+            }
+        }
+        None
+    }
+
+    /// Registers a non-SHM (host VRAM or shadow-buffered `HOST_VISIBLE`) allocation.
+    pub fn register_host_alloc(
+        &mut self,
+        handle: HeliosHandle,
+        size: u64,
+        _memory_type_index: u32,
+        host_visible: bool,
+    ) {
+        self.allocations.insert(
+            handle.raw(),
+            GuestMemoryBacking::HostShadow {
+                size,
+                host_visible,
+                shadow: None,
+                mapped_offset: 0,
+                mapped_size: 0,
+            },
+        );
+    }
+
+    /// Maps `memory` at `[offset .. offset + size)` into guest CPU virtual memory.
+    /// For `COHERENT_SHM`, returns a direct pointer into the `ivshmem` BAR2 mapping (zero copies!).
+    pub fn map_memory(
+        &mut self,
+        handle: HeliosHandle,
+        offset: u64,
+        size: u64,
+    ) -> Result<(*mut u8, bool), i32> {
+        let Some(entry) = self.allocations.get_mut(&handle.raw()) else {
+            return Err(ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw());
+        };
+        match entry {
+            GuestMemoryBacking::CoherentShm {
+                heap_offset,
+                size: alloc_size,
+                mapped,
+                ..
+            } => {
+                let eff_size = if size == ash::vk::WHOLE_SIZE {
+                    alloc_size.saturating_sub(offset)
+                } else {
+                    size
+                };
+                if offset
+                    .checked_add(eff_size)
+                    .is_none_or(|end| end > *alloc_size)
+                {
+                    return Err(ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw());
+                }
+                let ptr_off = heap_offset
+                    .checked_add(offset)
+                    .ok_or_else(|| ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw())?
+                    as usize;
+                if ptr_off.saturating_add(eff_size as usize) > self.heap_len
+                    || self.heap_base.is_null()
+                {
+                    return Err(ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw());
+                }
+                *mapped = true;
+                // SAFETY: `ptr_off + eff_size <= self.heap_len` verified above against mapped BAR2.
+                let ptr = unsafe { self.heap_base.add(ptr_off) };
+                Ok((ptr, true))
+            }
+            GuestMemoryBacking::HostShadow {
+                size: alloc_size,
+                host_visible,
+                shadow,
+                mapped_offset,
+                mapped_size,
+                ..
+            } => {
+                if !*host_visible {
+                    return Err(ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw());
+                }
+                let eff_size = if size == ash::vk::WHOLE_SIZE {
+                    alloc_size.saturating_sub(offset)
+                } else {
+                    size
+                };
+                if offset
+                    .checked_add(eff_size)
+                    .is_none_or(|end| end > *alloc_size)
+                {
+                    return Err(ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw());
+                }
+                let buf = shadow.get_or_insert_with(|| vec![0u8; *alloc_size as usize].into_boxed_slice());
+                *mapped_offset = offset;
+                *mapped_size = eff_size;
+                // SAFETY: `offset + eff_size <= alloc_size == buf.len()` verified above.
+                let ptr = unsafe { buf.as_mut_ptr().add(offset as usize) };
+                Ok((ptr, false))
+            }
+        }
+    }
+
+    /// Unmaps `memory`. Returns `Some((offset, bytes_to_flush))` if a shadow-mapped buffer needs flushing.
+    pub fn unmap_memory(&mut self, handle: HeliosHandle) -> Option<(u64, Vec<u8>)> {
+        let entry = self.allocations.get_mut(&handle.raw())?;
+        match entry {
+            GuestMemoryBacking::CoherentShm { mapped, .. } => {
+                *mapped = false;
+                None
+            }
+            GuestMemoryBacking::HostShadow {
+                shadow,
+                mapped_offset,
+                mapped_size,
+                ..
+            } => {
+                let off = *mapped_offset;
+                let sz = *mapped_size;
+                *mapped_offset = 0;
+                *mapped_size = 0;
+                if sz == 0 {
+                    return None;
+                }
+                let slice = shadow.as_ref()?.get(off as usize..(off + sz) as usize)?;
+                Some((off, slice.to_vec()))
+            }
+        }
+    }
+
+    /// Extracts dirty bytes for `vkFlushMappedMemoryRanges` on a shadow allocation.
+    /// Returns `None` for `COHERENT_SHM` (already hardware-coherent -> 0 wire traffic!).
+    pub fn read_shadow_range(
+        &self,
+        handle: HeliosHandle,
+        offset: u64,
+        size: u64,
+    ) -> Option<(u64, Vec<u8>)> {
+        match self.allocations.get(&handle.raw())? {
+            GuestMemoryBacking::CoherentShm { .. } => None,
+            GuestMemoryBacking::HostShadow {
+                size: alloc_size,
+                shadow,
+                ..
+            } => {
+                let eff_size = if size == ash::vk::WHOLE_SIZE {
+                    alloc_size.saturating_sub(offset)
+                } else {
+                    size
+                };
+                let slice = shadow.as_ref()?.get(offset as usize..(offset + eff_size) as usize)?;
+                Some((offset, slice.to_vec()))
+            }
+        }
+    }
+
+    /// Writes freshly invalidated host bytes into a shadow allocation (`vkInvalidateMappedMemoryRanges`).
+    pub fn write_shadow_range(&mut self, handle: HeliosHandle, offset: u64, data: &[u8]) {
+        if let Some(GuestMemoryBacking::HostShadow {
+            shadow: Some(buf), ..
+        }) = self.allocations.get_mut(&handle.raw())
+        {
+            if let Some(dst) = buf.get_mut(offset as usize..offset as usize + data.len()) {
+                dst.copy_from_slice(data);
+            }
+        }
+    }
+
+    /// Returns a direct slice into a `COHERENT_SHM` allocation for zero-copy WSI `ReadbackShm` blits.
+    ///
+    /// # Safety
+    /// Caller must ensure host GPU writes to `[offset .. offset + len)` have completed before reading.
+    pub unsafe fn coherent_shm_slice(
+        &self,
+        handle: HeliosHandle,
+        offset: u64,
+        len: usize,
+    ) -> Option<&[u8]> {
+        let GuestMemoryBacking::CoherentShm {
+            heap_offset,
+            size: alloc_size,
+            ..
+        } = self.allocations.get(&handle.raw())?
+        else {
+            return None;
+        };
+        if offset.checked_add(len as u64)? > *alloc_size {
+            return None;
+        }
+        let start = heap_offset.checked_add(offset)? as usize;
+        if start.checked_add(len)? > self.heap_len || self.heap_base.is_null() {
+            return None;
+        }
+        // SAFETY: Bounds validated against `self.heap_len` and caller ensures GPU writes completed.
+        Some(unsafe { core::slice::from_raw_parts(self.heap_base.add(start), len) })
+    }
+
+    /// Frees `handle`, placing `COHERENT_SHM` blocks in `consumed_cmd_seq` quarantine before reuse.
+    pub fn free_memory(
+        &mut self,
+        handle: HeliosHandle,
+        origin_queue: u16,
+        destroy_seq: u64,
+    ) -> bool {
+        let Some(entry) = self.allocations.remove(&handle.raw()) else {
+            return false;
+        };
+        if let GuestMemoryBacking::CoherentShm { block, .. } = entry {
+            self.quarantine.push_back((block, origin_queue, destroy_seq));
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub fn is_fully_coalesced(&self) -> bool {
+        self.quarantine.is_empty()
+            && self.sub_bins.values().all(|v| v.is_empty())
+            && self.buddies.iter().all(|b| b.is_fully_coalesced())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helios_proto::handle::HandleType;
+
+    #[test]
+    fn super_slab_geometry_handles_64m_and_256m_shm() {
+        // 36 MiB heap inside a 64 MiB SHM -> 1 x 32 MiB slab (fixes Spec 03 F5!)
+        assert_eq!(compute_super_slab_geometry(36 * 1024 * 1024), (32 * 1024 * 1024, 1));
+        // 24 MiB heap -> 1 x 16 MiB slab
+        assert_eq!(compute_super_slab_geometry(24 * 1024 * 1024), (16 * 1024 * 1024, 1));
+        // 228 MiB heap inside a 256 MiB SHM -> 3 x 64 MiB slabs
+        assert_eq!(compute_super_slab_geometry(228 * 1024 * 1024), (64 * 1024 * 1024, 3));
+        // < 16 MiB disables COHERENT_SHM cleanly
+        assert_eq!(compute_super_slab_geometry(8 * 1024 * 1024), (0, 0));
+    }
+
+    #[test]
+    fn tier2_alignment_clamping_respects_driver_limits() {
+        assert_eq!(compute_tier2_min_slot(64, 64), Some(256));
+        assert_eq!(compute_tier2_min_slot(512, 64), Some(512));
+        assert_eq!(compute_tier2_min_slot(4096, 64), None);
+    }
+
+    #[test]
+    fn buddy_and_subpage_alloc_quarantine_and_coalesce() {
+        let mut backing = vec![0u8; 32 * 1024 * 1024];
+        let mut mgr = GuestMemoryManager::new(
+            Some((backing.as_mut_ptr(), backing.len())),
+            true,
+            0,
+            16 * 1024 * 1024,
+            2,
+            256,
+            64,
+        );
+        assert!(mgr.is_coherent_shm_active());
+        assert_eq!(mgr.tier2_min_slot(), Some(256));
+
+        let h1 = HeliosHandle::pack(HandleType::DeviceMemory, 0, 1, 0);
+        let h2 = HeliosHandle::pack(HandleType::DeviceMemory, 0, 1, 1);
+        let h3 = HeliosHandle::pack(HandleType::DeviceMemory, 0, 1, 2);
+
+        // Sub-page allocations (Tier 2)
+        let (s1, o1) = mgr.try_alloc_shm(h1, 128, |_| 0).unwrap();
+        let (s2, o2) = mgr.try_alloc_shm(h2, 200, |_| 0).unwrap();
+        assert_eq!(s1, s2);
+        assert_eq!(o1, 0);
+        assert_eq!(o2, 256);
+
+        // Map & write directly into COHERENT_SHM
+        let (ptr, is_shm) = mgr.map_memory(h1, 0, 128).unwrap();
+        assert!(is_shm);
+        // SAFETY: `ptr` points to 128 valid bytes inside `backing`.
+        unsafe { core::ptr::write_bytes(ptr, 0xAB, 128) };
+        assert_eq!(backing[0], 0xAB);
+
+        // Buddy allocation (Tier 1: 8 MiB)
+        let (s3, o3) = mgr.try_alloc_shm(h3, 8 * 1024 * 1024, |_| 0).unwrap();
+        assert_eq!(s3, 0);
+        assert_eq!(o3, 8 * 1024 * 1024);
+
+        // Free all at destroy_seq = 50 -> quarantined until consumed >= 50
+        assert!(mgr.free_memory(h1, 0, 50));
+        assert!(mgr.free_memory(h2, 0, 50));
+        assert!(mgr.free_memory(h3, 0, 50));
+        assert!(!mgr.is_fully_coalesced());
+
+        // Drain quarantine with consumed_seq = 50 -> full coalescing back to 2 x 16 MiB
+        mgr.drain_quarantine(|_| 50);
+        assert!(mgr.is_fully_coalesced());
+    }
+}

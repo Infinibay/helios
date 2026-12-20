@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# Unattended Linux guest installer for the Helios paravirtualized Vulkan 1.3 ICD
+# and Mesa Zink OpenGL 4.6 acceleration stack.
+#
+# Supports:
+#   DESTDIR=/tmp/stage ./install-helios-guest.sh --lib ./target/release/libhelios_vk_icd.so --no-deps
+#   sudo ./install-helios-guest.sh --lib /path/to/libhelios_vk_icd.so
+#   sudo ./install-helios-guest.sh --uninstall
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DESTDIR="${DESTDIR:-}"
+LIB_SRC=""
+UNINSTALL=0
+NO_DEPS=0
+ENABLE_ZINK=1
+PRESENT_MODE="${HELIOS_PRESENT_MODE:-hybrid}"
+TRANSPORT="${HELIOS_TRANSPORT:-auto}"
+TARGET_USER="${SUDO_USER:-}"
+
+usage() {
+  cat <<'EOF'
+Usage: install-helios-guest.sh [OPTIONS]
+
+Options:
+  --lib <path>          Path to libhelios_vk_icd.so (auto-detected if omitted)
+  --destdir <dir>       Stage installation under <dir> (or set DESTDIR env var)
+  --present-mode <mode> Default HELIOS_PRESENT_MODE (hybrid|direct|readback|tcp)
+  --transport <mode>    Default HELIOS_TRANSPORT (auto|shm|vsock|tcp)
+  --user <username>     Add <username> to video/render groups for non-root ivshmem
+  --no-zink             Do not enable Mesa Zink OpenGL-over-Vulkan globally
+  --no-deps             Skip distro package installation (for offline/staged installs)
+  --uninstall           Remove Helios guest ICD, udev rules, and environment files
+  -h, --help            Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --lib)
+      LIB_SRC="${2:-}"
+      shift 2
+      ;;
+    --destdir)
+      DESTDIR="${2:-}"
+      shift 2
+      ;;
+    --present-mode)
+      PRESENT_MODE="${2:-hybrid}"
+      shift 2
+      ;;
+    --transport)
+      TRANSPORT="${2:-auto}"
+      shift 2
+      ;;
+    --user)
+      TARGET_USER="${2:-}"
+      shift 2
+      ;;
+    --no-zink)
+      ENABLE_ZINK=0
+      shift
+      ;;
+    --no-deps)
+      NO_DEPS=1
+      shift
+      ;;
+    --uninstall)
+      UNINSTALL=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64|amd64)
+    MULTIARCH="x86_64-linux-gnu"
+    ICD_ARCH="x86_64"
+    ;;
+  aarch64|arm64)
+    MULTIARCH="aarch64-linux-gnu"
+    ICD_ARCH="aarch64"
+    ;;
+  *)
+    MULTIARCH="${ARCH}-linux-gnu"
+    ICD_ARCH="${ARCH}"
+    ;;
+esac
+
+if [[ -d "${DESTDIR}/usr/lib/${MULTIARCH}" ]] || [[ -d "/usr/lib/${MULTIARCH}" ]]; then
+  LIB_DIR="/usr/lib/${MULTIARCH}"
+elif [[ -d "/usr/lib64" ]]; then
+  LIB_DIR="/usr/lib64"
+else
+  LIB_DIR="/usr/lib/${MULTIARCH}"
+fi
+
+ICD_DIR="/usr/share/vulkan/icd.d"
+ICD_JSON_PATH="${ICD_DIR}/helios_icd.${ICD_ARCH}.json"
+LIB_DEST_PATH="${LIB_DIR}/libhelios_vk_icd.so"
+UDEV_RULE_PATH="/etc/udev/rules.d/90-helios-ivshmem.rules"
+ENV_D_PATH="/etc/environment.d/50-helios.conf"
+PROFILE_PATH="/etc/profile.d/helios.sh"
+
+require_root_if_live() {
+  if [[ -z "${DESTDIR}" && "$(id -u)" -ne 0 ]]; then
+    echo "ERROR: root privileges required for live install (use sudo or set DESTDIR=...)" >&2
+    exit 1
+  fi
+}
+
+do_uninstall() {
+  require_root_if_live
+  echo "[helios] Uninstalling Helios Linux guest components (DESTDIR='${DESTDIR}')..."
+  rm -f \
+    "${DESTDIR}${LIB_DEST_PATH}" \
+    "${DESTDIR}${ICD_JSON_PATH}" \
+    "${DESTDIR}${UDEV_RULE_PATH}" \
+    "${DESTDIR}${ENV_D_PATH}" \
+    "${DESTDIR}${PROFILE_PATH}"
+  if [[ -z "${DESTDIR}" ]] && command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules || true
+  fi
+  echo "[helios] Uninstall complete."
+}
+
+if [[ "${UNINSTALL}" -eq 1 ]]; then
+  do_uninstall
+  exit 0
+fi
+
+require_root_if_live
+
+# Locate libhelios_vk_icd.so if not explicitly provided
+if [[ -z "${LIB_SRC}" ]]; then
+  for candidate in \
+    "${SCRIPT_DIR}/libhelios_vk_icd.so" \
+    "${SCRIPT_DIR}/../../target/release/libhelios_vk_icd.so" \
+    "${SCRIPT_DIR}/../../target/debug/libhelios_vk_icd.so"; do
+    if [[ -f "${candidate}" ]]; then
+      LIB_SRC="${candidate}"
+      break
+    fi
+  done
+fi
+
+if [[ -z "${LIB_SRC}" || ! -f "${LIB_SRC}" ]]; then
+  echo "ERROR: libhelios_vk_icd.so not found. Build with 'cargo build --release -p helios-vk-icd' or pass --lib <path>." >&2
+  exit 1
+fi
+
+# Install lightweight runtime dependencies on live systems
+if [[ "${NO_DEPS}" -eq 0 && -z "${DESTDIR}" ]]; then
+  echo "[helios] Installing Vulkan loader & Mesa Zink runtime packages..."
+  if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends \
+      libvulkan1 libgl1-mesa-dri mesa-vulkan-drivers vulkan-tools \
+      libwayland-client0 libxcb1 libxcb-shm0 || true
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q \
+      vulkan-loader mesa-dri-drivers mesa-vulkan-drivers vulkan-tools \
+      wayland-libs libxcb || true
+  elif command -v pacman >/dev/null 2>&1; then
+    pacman -Sy --noconfirm --needed \
+      vulkan-icd-loader mesa vulkan-tools wayland libxcb || true
+  else
+    echo "[helios] WARN: unknown package manager; ensure libvulkan1 and Mesa Zink are installed."
+  fi
+fi
+
+echo "[helios] Staging files into '${DESTDIR:-/}'..."
+install -d -m 0755 \
+  "${DESTDIR}${LIB_DIR}" \
+  "${DESTDIR}${ICD_DIR}" \
+  "${DESTDIR}/etc/udev/rules.d" \
+  "${DESTDIR}/etc/environment.d" \
+  "${DESTDIR}/etc/profile.d"
+
+install -m 0755 "${LIB_SRC}" "${DESTDIR}${LIB_DEST_PATH}"
+
+cat >"${DESTDIR}${ICD_JSON_PATH}" <<EOF
+{
+  "file_format_version": "1.0.1",
+  "ICD": {
+    "library_path": "${LIB_DEST_PATH}",
+    "api_version": "1.3.296",
+    "is_portability_driver": false
+  }
+}
+EOF
+chmod 0644 "${DESTDIR}${ICD_JSON_PATH}"
+
+# Non-root video/render group access to QEMU ivshmem-plain PCI BAR2 (1af4:1110)
+cat >"${DESTDIR}${UDEV_RULE_PATH}" <<'EOF'
+# Grant video group read+write access to QEMU ivshmem-plain PCI BAR2 (1af4:1110)
+# so unprivileged desktop users can mmap Helios zero-copy SHM without sudo.
+ACTION=="add|change", SUBSYSTEM=="pci", ATTR{vendor}=="0x1af4", ATTR{device}=="0x1110", \
+  RUN+="/bin/chgrp video /sys$devpath/resource2", \
+  RUN+="/bin/chmod 0660 /sys$devpath/resource2"
+EOF
+chmod 0644 "${DESTDIR}${UDEV_RULE_PATH}"
+
+# Systemd user session environment (/etc/environment.d/50-helios.conf)
+{
+  echo "VK_DRIVER_FILES=${ICD_JSON_PATH}"
+  echo "HELIOS_TRANSPORT=${TRANSPORT}"
+  echo "HELIOS_PRESENT_MODE=${PRESENT_MODE}"
+  if [[ "${ENABLE_ZINK}" -eq 1 ]]; then
+    echo "MESA_LOADER_DRIVER_OVERRIDE=zink"
+    echo "GALLIUM_DRIVER=zink"
+    echo "MESA_GL_VERSION_OVERRIDE=4.6"
+    echo "ZINK_DESCRIPTORS=lazy"
+  fi
+} >"${DESTDIR}${ENV_D_PATH}"
+chmod 0644 "${DESTDIR}${ENV_D_PATH}"
+
+# Login shell environment mirror (/etc/profile.d/helios.sh)
+{
+  echo "# Helios paravirtualized Vulkan 1.3 & Mesa Zink OpenGL 4.6 environment"
+  echo "export VK_DRIVER_FILES=\"${ICD_JSON_PATH}\""
+  echo "export HELIOS_TRANSPORT=\"${TRANSPORT}\""
+  echo "export HELIOS_PRESENT_MODE=\"${PRESENT_MODE}\""
+  if [[ "${ENABLE_ZINK}" -eq 1 ]]; then
+    echo "export MESA_LOADER_DRIVER_OVERRIDE=\"zink\""
+    echo "export GALLIUM_DRIVER=\"zink\""
+    echo "export MESA_GL_VERSION_OVERRIDE=\"4.6\""
+    echo "export ZINK_DESCRIPTORS=\"lazy\""
+  fi
+} >"${DESTDIR}${PROFILE_PATH}"
+chmod 0644 "${DESTDIR}${PROFILE_PATH}"
+
+if [[ -z "${DESTDIR}" ]]; then
+  if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules || true
+    udevadm trigger --subsystem-match=pci --attr-match=vendor=0x1af4 --attr-match=device=0x1110 || true
+  fi
+  if [[ -n "${TARGET_USER}" ]] && id "${TARGET_USER}" >/dev/null 2>&1; then
+    usermod -aG video "${TARGET_USER}" 2>/dev/null || true
+    if getent group render >/dev/null 2>&1; then
+      usermod -aG render "${TARGET_USER}" 2>/dev/null || true
+    fi
+  fi
+  if command -v ldconfig >/dev/null 2>&1; then
+    ldconfig || true
+  fi
+fi
+
+echo "[helios] Installed:"
+echo "  ICD library : ${DESTDIR}${LIB_DEST_PATH}"
+echo "  ICD manifest: ${DESTDIR}${ICD_JSON_PATH}"
+echo "  udev rule   : ${DESTDIR}${UDEV_RULE_PATH}"
+echo "  environment : ${DESTDIR}${ENV_D_PATH}"
+echo "  profile     : ${DESTDIR}${PROFILE_PATH}"
+echo "[helios] Done."

@@ -1,0 +1,25 @@
+[package]
+name = "helios-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+helios-shm.workspace = true
+helios-proto.workspace = true
+ash = { version = "0.38", features = ["loaded"] }
+bytemuck.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+parking_lot.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+hex.workspace = true
+log.workspace = true
+env_logger.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"

@@ -1,0 +1,22 @@
+[package]
+name = "helios-vk-icd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+helios-shm.workspace = true
+helios-proto.workspace = true
+ash.workspace = true
+bytemuck.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+log.workspace = true

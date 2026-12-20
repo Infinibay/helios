@@ -1,0 +1,377 @@
+use crate::*;
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+fn test_region(size: u64) -> ShmRegion {
+    #[cfg(target_os = "linux")]
+    {
+        ShmRegion::create_memfd("helios-shm-test", size).expect("create_memfd")
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let p = std::env::temp_dir().join(format!("helios-test-{}.shm", std::process::id()));
+        ShmRegion::create_file(&p, size).expect("create_file")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ShmRegion::create_anonymous(size).expect("create_anonymous")
+    }
+}
+
+#[test]
+fn crc32c_known_vector() {
+    // Standard Castagnoli (iSCSI) check vector for ASCII "123456789"
+    assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+    assert_eq!(crc32c(b""), 0x0000_0000);
+}
+
+#[test]
+fn canonical_geometry_256m_and_64m() {
+    let g256 = ComputedShmGeometry::compute(&ShmLayoutConfig::default()).expect("256M geometry");
+    assert_eq!(g256.status_block_offset, 0x1000);
+    assert_eq!(g256.queue_table_offset, 0x2000);
+    assert_eq!(g256.rings_offset, 0x3000);
+    assert_eq!(g256.bulk_arena_offset, 0x00A0_0000);
+    assert_eq!(g256.bulk_arena_size, 16 * 1024 * 1024 + BULK_ARENA_HEADER_SIZE as u64);
+    assert_eq!(g256.coherent_heap_offset, 0x01C0_0000);
+    assert_eq!(g256.coherent_heap_size, 228 * 1024 * 1024);
+    assert_eq!(g256.max_inline_packet_bytes, MAX_INLINE_PACKET_CAP);
+
+    let cfg64 = ShmLayoutConfig {
+        total_shm_size: SHM_MIN_SIZE,
+        ..ShmLayoutConfig::default()
+    };
+    let g64 = ComputedShmGeometry::compute(&cfg64).expect("64M geometry");
+    assert_eq!(g64.coherent_heap_offset, 0x01C0_0000);
+    assert_eq!(g64.coherent_heap_size, 36 * 1024 * 1024);
+}
+
+#[test]
+fn host_status_block_telemetry_and_fence_epoch_slots() {
+    let region = test_region(4 * 1024 * 1024);
+    let host = ShmHostSession::init(region.clone(), ShmLayoutConfig::compact_for_testing(2))
+        .expect("host init");
+    let sb = host.status_block();
+
+    assert!(!sb.is_device_lost());
+    sb.mirror_vram_telemetry(128 * 1024 * 1024, 256 * 1024 * 1024, 512 * 1024 * 1024, VRAM_PRESSURE_ELEVATED, 7);
+    assert_eq!(sb.vram_used_bytes.load(Ordering::Acquire), 128 * 1024 * 1024);
+    assert_eq!(sb.vram_pressure_level.load(Ordering::Acquire), VRAM_PRESSURE_ELEVATED);
+    assert_eq!(sb.vram_pressure_seq.load(Ordering::Acquire), 7);
+
+    // Monotonic fence_epoch slot verification (eliminates async vkResetFences ABA)
+    assert_eq!(sb.read_sync_slot(42), Some(0));
+    assert!(sb.write_sync_slot(42, 1));
+    assert_eq!(sb.read_sync_slot(42), Some(1));
+    assert!(sb.write_sync_slot(42, 2));
+    assert_eq!(sb.read_sync_slot(42), Some(2));
+    assert_eq!(sb.read_sync_slot(SYNC_SLOT_COUNT as u16), None);
+
+    sb.mirror_present_pacing(100, 999_999, 1, 144_000, 1_100, PACING_FLAG_CLIENT_VRR_ENABLED, -250_000);
+    assert_eq!(sb.last_present_complete_id.load(Ordering::Acquire), 100);
+    assert_eq!(sb.target_refresh_mhz.load(Ordering::Acquire), 144_000);
+    assert_eq!(sb.last_encode_us.load(Ordering::Acquire), 1_100);
+    assert_eq!(sb.pacing_flags.load(Ordering::Acquire), PACING_FLAG_CLIENT_VRR_ENABLED);
+    assert_eq!(sb.pacing_phase_offset_ns.load(Ordering::Acquire), -250_000);
+
+    sb.mirror_async_error(-2, 55, 1, 0x0150, true, 1);
+    assert_eq!(sb.first_async_error_vk_result.load(Ordering::Acquire), -2);
+    assert_eq!(sb.first_async_error_seq.load(Ordering::Acquire), 55);
+    assert_eq!(sb.first_async_error_queue_op.load(Ordering::Acquire), (1 << 16) | 0x0150);
+    assert_eq!(sb.async_error_count.load(Ordering::Acquire), 1);
+
+    sb.set_device_lost();
+    assert!(sb.is_device_lost());
+}
+
+#[test]
+fn handshake_and_spsc_wrap_around_exact_boundaries() {
+    let region = test_region(4 * 1024 * 1024);
+    let mut host = ShmHostSession::init(region.clone(), ShmLayoutConfig::compact_for_testing(2))
+        .expect("host init");
+
+    let guest_region = region.clone();
+    let guest_thread = thread::spawn(move || {
+        ShmGuestSession::attach(
+            guest_region,
+            FEAT_COHERENT_SHM | FEAT_MULTI_QUEUE | FEAT_BULK_ARENA,
+            2,
+            Duration::from_secs(2),
+        )
+        .expect("guest attach")
+    });
+
+    let active = host
+        .wait_guest_handshake(Duration::from_secs(2))
+        .expect("host handshake");
+    let mut guest = guest_thread.join().expect("guest join");
+    assert_eq!(active, guest.active_features());
+    assert_ne!(active & FEAT_BULK_ARENA, 0);
+
+    let mut hq = host.take_queue_channel(0, None).expect("host q0");
+    let mut gq = guest.take_queue_channel(0, None).expect("guest q0");
+    gq.cmd_tx.set_crc_enabled(true);
+    hq.cmd_rx.set_enforce_crc(true);
+
+    // Push packets of varied unaligned payload sizes across multiple full wraps of the 64 KiB ring
+    // to hit every wrap remainder (rem == 8, 16, 24, 32, ...) deterministically.
+    let mut rx_buf = Vec::new();
+    for i in 0..4000u64 {
+        let len = ((i * 37 + 1) % 513) as usize;
+        let payload: Vec<u8> = (0..len).map(|j| ((i as usize + j) & 0xFF) as u8).collect();
+        let seq = gq.cmd_tx.alloc_seq();
+        assert!(gq
+            .cmd_tx
+            .try_push(0x0128, FLAG_INLINE_CMD_BATCH, seq, 42, &payload)
+            .expect("try_push"));
+
+        let hdr = hq.cmd_rx.try_pop(&mut rx_buf).expect("try_pop").expect("some");
+        assert_eq!(hdr.opcode, 0x0128);
+        assert_eq!(hdr.flags, FLAG_INLINE_CMD_BATCH);
+        assert_eq!(hdr.seq_id, seq);
+        assert_eq!(hdr.context_id, 42);
+        assert_eq!(hdr.payload_len as usize, len);
+        assert_eq!(&rx_buf[HeliosPacketHeader::SIZE..], payload.as_slice());
+        hq.cmd_rx.publish_consumed_seq(seq);
+        assert_eq!(gq.cmd_tx.consumed_seq(), seq);
+    }
+}
+
+#[test]
+fn multithreaded_spsc_stress_with_backpressure_and_futex() {
+    let region = test_region(4 * 1024 * 1024);
+    let mut cfg = ShmLayoutConfig::compact_for_testing(2);
+    cfg.spin_budget_ns = 1_000; // Short spin to exercise Dekker futex sleep/wake transitions
+    let mut host = ShmHostSession::init(region.clone(), cfg).expect("host init");
+
+    let guest_region = region.clone();
+    let gt = thread::spawn(move || {
+        ShmGuestSession::attach(
+            guest_region,
+            FEAT_BULK_ARENA | FEAT_MULTI_QUEUE,
+            2,
+            Duration::from_secs(2),
+        )
+        .expect("attach")
+    });
+    host.wait_guest_handshake(Duration::from_secs(2)).expect("hs");
+    let mut guest = gt.join().unwrap();
+
+    let mut hq = host.take_queue_channel(1, None).unwrap();
+    let mut gq = guest.take_queue_channel(1, None).unwrap();
+
+    const COUNT: u64 = 20_000;
+    let host_worker = thread::spawn(move || {
+        let mut buf = Vec::with_capacity(4096);
+        let mut received = 0u64;
+        while received < COUNT {
+            let hdr = hq
+                .cmd_rx
+                .pop_blocking(&mut buf, Some(Duration::from_secs(5)))
+                .expect("valid packet")
+                .expect("not timed out");
+            received += 1;
+            assert_eq!(hdr.seq_id, received);
+            let body = &buf[HeliosPacketHeader::SIZE..];
+            assert_eq!(body.len(), (received as usize % 300) + 1);
+            assert_eq!(body[0], (received & 0xFF) as u8);
+            if (hdr.flags & FLAG_SYNC_REPLY) != 0 {
+                hq.comp_tx
+                    .push_blocking(hdr.opcode, 0, hdr.seq_id, hdr.context_id, &hdr.seq_id.to_le_bytes(), Some(Duration::from_secs(5)))
+                    .expect("comp reply");
+            }
+        }
+        hq.cmd_rx.publish_consumed_seq(received);
+    });
+
+    let mut comp_buf = Vec::with_capacity(256);
+    for i in 1..=COUNT {
+        let len = (i as usize % 300) + 1;
+        let payload = vec![(i & 0xFF) as u8; len];
+        let flags = if i % 500 == 0 { FLAG_SYNC_REPLY } else { 0 };
+        let seq = gq.cmd_tx.alloc_seq();
+        assert_eq!(seq, i);
+        gq.cmd_tx
+            .push_blocking(0x0200, flags, seq, 1, &payload, Some(Duration::from_secs(5)))
+            .expect("push_blocking");
+        if flags != 0 {
+            let reply = gq
+                .comp_rx
+                .pop_blocking(&mut comp_buf, Some(Duration::from_secs(5)))
+                .expect("comp pop")
+                .expect("comp some");
+            assert_eq!(reply.seq_id, seq);
+            assert_eq!(&comp_buf[HeliosPacketHeader::SIZE..], &seq.to_le_bytes());
+        }
+    }
+
+    host_worker.join().expect("host worker");
+    assert_eq!(gq.cmd_tx.consumed_seq(), COUNT);
+}
+
+#[test]
+fn bulk_arena_g2h_h2g_and_underflow_guard() {
+    let region = test_region(4 * 1024 * 1024);
+    let mut host = ShmHostSession::init(region.clone(), ShmLayoutConfig::compact_for_testing(1))
+        .expect("host init");
+    let guest_region = region.clone();
+    let gt = thread::spawn(move || {
+        ShmGuestSession::attach(guest_region, FEAT_BULK_ARENA, 1, Duration::from_secs(2))
+            .expect("attach")
+    });
+    host.wait_guest_handshake(Duration::from_secs(2)).expect("hs");
+    let mut guest = gt.join().unwrap();
+
+    let mut hq = host.take_queue_channel(0, None).unwrap();
+    let mut gq = guest.take_queue_channel(0, None).unwrap();
+    let mut g_bulk = gq.bulk_tx.take().unwrap();
+    let mut h_bulk = hq.bulk_rx.take().unwrap();
+
+    // Stress wrap-around across the 192 KiB G2H sub-arena
+    let mut out = Vec::new();
+    for i in 0..200u32 {
+        let len = 1024 + ((i as usize * 997) % 32768);
+        let data: Vec<u8> = (0..len).map(|j| ((i as usize + j * 3) & 0xFF) as u8).collect();
+        let r = g_bulk.try_write(&data).expect("write").expect("space");
+        h_bulk.read_copy_out(&r, &mut out).expect("read_copy_out");
+        assert_eq!(out, data);
+    }
+
+    // CRITICAL SECURITY TEST (Spec 02 §5.4 / §9.1 Step 5):
+    // Forge a BulkArenaRef when g2h.head == g2h.tail (used_g2h == 0).
+    // Must be rejected with InvalidArenaRef and MUST NOT advance local_tail past head!
+    let tail_before = h_bulk.local_tail();
+    let forged = BulkArenaRef {
+        offset: tail_before % h_bulk.capacity(),
+        len: 64,
+        arena_epoch: 0,
+        flags: 0,
+    };
+    assert_eq!(
+        h_bulk.read_copy_out(&forged, &mut out),
+        Err(ShmFault::InvalidArenaRef)
+    );
+    assert_eq!(h_bulk.local_tail(), tail_before);
+
+    // Forge non-zero flags / unaligned offset / out-of-bounds length
+    assert_eq!(
+        h_bulk.read_copy_out(
+            &BulkArenaRef {
+                offset: 0,
+                len: 64,
+                arena_epoch: 0,
+                flags: 1,
+            },
+            &mut out
+        ),
+        Err(ShmFault::InvalidArenaRef)
+    );
+    assert_eq!(
+        h_bulk.read_copy_out(
+            &BulkArenaRef {
+                offset: 8,
+                len: 64,
+                arena_epoch: 0,
+                flags: 0,
+            },
+            &mut out
+        ),
+        Err(ShmFault::InvalidArenaRef)
+    );
+}
+
+#[test]
+fn adversarial_corrupt_headers_and_toctou_mutator() {
+    let region = test_region(4 * 1024 * 1024);
+    let mut host = ShmHostSession::init(region.clone(), ShmLayoutConfig::compact_for_testing(1))
+        .expect("host init");
+    let geom = host.geometry().clone();
+    let mut hq = host.take_queue_channel(0, None).unwrap();
+    let mut buf = Vec::new();
+
+    // Pointer to Queue 0 control and ring buffer for adversarial injection
+    let ctrl_ptr = unsafe {
+        region
+            .base_ptr()
+            .add(geom.queue_table_offset as usize)
+            .cast::<QueuePairControl>()
+    };
+    let ring_ptr = unsafe { region.base_ptr().add(geom.queues[0].cmd_ring_offset as usize) };
+
+    // 1. Corrupt cmd_head > capacity
+    unsafe { (*ctrl_ptr).cmd_head.store(geom.queues[0].cmd_ring_capacity + 64, Ordering::Release) };
+    assert_eq!(hq.cmd_rx.try_pop(&mut buf), Err(ShmFault::CorruptCursor));
+
+    // 2. Forged OP_NOP_PAD with wrong total_len
+    unsafe {
+        let mut bad_pad = [0u8; 8];
+        bad_pad[0..4].copy_from_slice(&32u32.to_le_bytes()); // rem is 65536, not 32!
+        core::ptr::copy_nonoverlapping(bad_pad.as_ptr(), ring_ptr, 8);
+        (*ctrl_ptr).cmd_head.store(32, Ordering::Release);
+    }
+    assert_eq!(hq.cmd_rx.try_pop(&mut buf), Err(ShmFault::InvalidPadSentinel));
+
+    // 3. Forged header with payload_len = u32::MAX (checked u64 overflow guard)
+    unsafe {
+        let bad = HeliosPacketHeader {
+            total_len: 32,
+            opcode: 0x0100,
+            flags: 0,
+            seq_id: 1,
+            context_id: 0,
+            payload_len: u32::MAX,
+            crc32c: 0,
+        }
+        .to_le_bytes();
+        core::ptr::copy_nonoverlapping(bad.as_ptr(), ring_ptr, 32);
+        (*ctrl_ptr).cmd_head.store(32, Ordering::Release);
+    }
+    assert_eq!(hq.cmd_rx.try_pop(&mut buf), Err(ShmFault::MalformedPacket));
+
+    // 4. Forged FLAG_COMPRESSED on SHM ring
+    let cur_tail = hq.cmd_rx.local_tail();
+    let off = (cur_tail & (geom.queues[0].cmd_ring_capacity - 1)) as usize;
+    unsafe {
+        let bad = HeliosPacketHeader::new_shm(0x0100, FLAG_COMPRESSED, 2, 0, 0, 0).to_le_bytes();
+        core::ptr::copy_nonoverlapping(bad.as_ptr(), ring_ptr.add(off), 32);
+        (*ctrl_ptr).cmd_head.store(cur_tail + 32, Ordering::Release);
+    }
+    assert_eq!(
+        hq.cmd_rx.try_pop(&mut buf),
+        Err(ShmFault::ForbiddenCompressedOnShm)
+    );
+
+    // 5. Concurrent adversarial TOCTOU mutator thread flipping random bytes in cmd_ring
+    // while consumer pops — verifies ZERO panics and ZERO out-of-bounds memory access.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = stop.clone();
+    let reg_c = region.clone();
+    let cmd_off = geom.queues[0].cmd_ring_offset as usize;
+    let cmd_cap = geom.queues[0].cmd_ring_capacity as usize;
+    let q_off = geom.queue_table_offset as usize;
+
+    let attacker = thread::spawn(move || {
+        let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
+        let base = reg_c.base_ptr();
+        while !stop_c.load(Ordering::Relaxed) {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let idx = ((rng as usize) % (cmd_cap / 8)) * 8;
+            // SAFETY: `idx` is 8-byte aligned and `idx + 8 <= cmd_cap` inside valid SHM region.
+            unsafe {
+                core::ptr::write_volatile(base.add(cmd_off + idx).cast::<u64>(), rng);
+                let ctrl = &*base.add(q_off).cast::<QueuePairControl>();
+                let t = ctrl.cmd_tail.load(Ordering::Relaxed);
+                ctrl.cmd_head
+                    .store(t.wrapping_add(((rng >> 16) % 1024) * 8), Ordering::Release);
+            }
+        }
+    });
+
+    for _ in 0..5_000 {
+        let _ = hq.cmd_rx.try_pop(&mut buf);
+    }
+    stop.store(true, Ordering::Relaxed);
+    attacker.join().expect("attacker join");
+}

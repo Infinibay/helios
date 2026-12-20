@@ -1,0 +1,37 @@
+//! `helios-proto`: `#![forbid(unsafe_code)]` wire protocol, generational handles,
+//! zero-allocation `HCMD` binary command streams, `HPRS` present IPC, and Vulkan 1.3 codecs.
+
+#![forbid(unsafe_code)]
+
+pub mod cmd_stream;
+pub mod codec;
+pub mod events;
+pub mod handle;
+pub mod opcodes;
+pub mod present;
+pub mod stream;
+pub mod vulkan;
+
+#[cfg(test)]
+mod tests;
+
+pub use helios_shm::layout::{
+    BulkArenaRef, HeliosPacketHeader, FLAG_ASYNC_EVENT, FLAG_BULK_REF, FLAG_COMPRESSED,
+    FLAG_END_OF_FRAME, FLAG_ERROR, FLAG_INLINE_CMD_BATCH, FLAG_SYNC_REPLY, MAX_INLINE_PACKET_CAP,
+    MAX_STREAM_PACKET_LEN, PRE_AUTH_MAX_PACKET_LEN,
+};
+
+pub use cmd_stream::{
+    cmd_op, AlignedBuf, CmdRecordHeader, CmdRecordReader, CmdStreamHeader, CmdStreamReader,
+    CmdStreamWriter, HCMD_FLAG_DYNAMIC_RENDERING, HCMD_FLAG_SECONDARY, HCMD_MAGIC, HCMD_VERSION,
+};
+pub use codec::{BinReader, BinWriter, ProtoError};
+pub use events::{
+    AsyncErrorEventPayload, ErrorReplyPayload, HeliosCacheBlobHeader, PresentCompleteEvent,
+    VramPressureAck, VramPressureEvent, VramPressureLevel, ASYNC_ERR_SEVERITY_DEVICE_LOST,
+    ASYNC_ERR_SEVERITY_HANDLE_POISONED, HELIOS_CACHE_BLOB_ABI, HELIOS_CACHE_BLOB_MAGIC,
+};
+pub use handle::{handle_caps, HandleType, HeliosHandle};
+pub use opcodes::{HeliosErrorCode, WaitQueueSeqPayload};
+pub use present::PresentMode;
+pub use stream::{read_stream_packet, write_stream_packet, StreamReadError};

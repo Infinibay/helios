@@ -1,0 +1,298 @@
+//! Client-side generational 64-bit Vulkan handle allocator (`HeliosHandle`),
+//! quarantined slot recycling, `HostStatusBlock::sync_slots` allocation, and
+//! cross-queue `(origin_queue, origin_seq)` causal dependency tracking (Specs 02, 03, 04).
+
+use helios_proto::handle::{handle_caps, HandleType, HeliosHandle};
+use helios_shm::layout::SYNC_SLOT_COUNT;
+use std::collections::{HashMap, VecDeque};
+
+/// Per-type generational slab allocator on the guest ICD side.
+///
+/// Freed slots enter a FIFO quarantine tagged with `(origin_queue, destroy_seq)` and are
+/// only returned to `free_list` once `consumed_cmd_seq(origin_queue) >= destroy_seq`,
+/// guaranteeing the host always processes `Destroy*(slot, gen)` before `Create*(slot, gen+1)`.
+#[derive(Debug)]
+struct TypeAllocator {
+    ty: HandleType,
+    device_slot: u8,
+    max_slots: usize,
+    next_fresh: u32,
+    generations: Vec<u16>,
+    free_list: Vec<u32>,
+    quarantine: VecDeque<(u32, u16, u64)>, // (slot_index, origin_queue, destroy_seq)
+}
+
+impl TypeAllocator {
+    fn new(ty: HandleType, device_slot: u8, max_slots: usize) -> Self {
+        Self {
+            ty,
+            device_slot,
+            max_slots,
+            next_fresh: 0,
+            generations: Vec::new(),
+            free_list: Vec::new(),
+            quarantine: VecDeque::new(),
+        }
+    }
+
+    fn drain_quarantine(&mut self, mut consumed_fn: impl FnMut(u16) -> u64) {
+        while let Some(&(slot, q, destroy_seq)) = self.quarantine.front() {
+            if consumed_fn(q) >= destroy_seq {
+                self.quarantine.pop_front();
+                self.free_list.push(slot);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn alloc(&mut self, consumed_fn: impl FnMut(u16) -> u64) -> Option<HeliosHandle> {
+        self.drain_quarantine(consumed_fn);
+        if let Some(slot) = self.free_list.pop() {
+            let gen = self.generations[slot as usize];
+            return Some(HeliosHandle::pack(self.ty, self.device_slot, gen, slot));
+        }
+        let idx = self.next_fresh as usize;
+        if idx >= self.max_slots {
+            return None;
+        }
+        self.next_fresh += 1;
+        self.generations.push(1);
+        Some(HeliosHandle::pack(self.ty, self.device_slot, 1, idx as u32))
+    }
+
+    fn free_quarantined(&mut self, handle: HeliosHandle, origin_queue: u16, destroy_seq: u64) {
+        if let Ok((slot, gen)) = handle.validate(self.ty, self.device_slot) {
+            if let Some(cur) = self.generations.get_mut(slot as usize) {
+                if *cur == gen {
+                    *cur = HeliosHandle::next_generation(*cur);
+                    self.quarantine.push_back((slot, origin_queue, destroy_seq));
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn quarantined_len(&self) -> usize {
+        self.quarantine.len()
+    }
+}
+
+/// Causal dependency stamp recorded on a handle when mutated/created on `origin_queue` at `origin_seq`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OriginStamp {
+    pub origin_queue: u16,
+    pub origin_seq: u64,
+}
+
+/// Guest-side fence tracking state (monotonic `fence_epoch` prevents async `vkResetFences` ABA).
+#[derive(Clone, Copy, Debug)]
+pub struct FenceState {
+    pub sync_slot: u16,
+    pub expected_epoch: u64,
+    pub signaled_at_create: bool,
+    pub origin: OriginStamp,
+}
+
+/// Guest-side semaphore tracking state.
+#[derive(Clone, Copy, Debug)]
+pub struct SemaphoreState {
+    pub is_timeline: bool,
+    pub sync_slot: u16,
+    pub origin: OriginStamp,
+}
+
+/// Guest-side buffer metadata cached locally for Class A `vkGetBufferMemoryRequirements`
+/// and `vkBindBufferMemory`.
+#[derive(Clone, Copy, Debug)]
+pub struct BufferMeta {
+    pub size: u64,
+    pub usage: u32,
+    pub flags: u32,
+    pub bound_memory: HeliosHandle,
+    pub bound_offset: u64,
+    pub cached_device_address: Option<u64>,
+    pub origin: OriginStamp,
+}
+
+/// Guest-side image metadata cached locally.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageMeta {
+    pub format: i32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub mip_levels: u32,
+    pub array_layers: u32,
+    pub usage: u32,
+    pub tiling: i32,
+    pub cached_reqs: Option<(u64, u64, u32)>,
+    pub origin: OriginStamp,
+}
+
+/// Device-scoped handle, sync-slot, and causal-origin registry.
+pub struct DeviceHandleTable {
+    device_slot: u8,
+    allocators: HashMap<u8, TypeAllocator>,
+    /// Free indices in `HostStatusBlock::sync_slots[0..480]`.
+    /// Note: slots `0..384` are for guest-assigned fences/semaphores; slots `384..480` are
+    /// reserved for host-assigned swapchain `timeline_sync_slot` / `present_id_sync_slot`.
+    free_sync_slots: Vec<u16>,
+    pub fences: HashMap<u64, FenceState>,
+    pub semaphores: HashMap<u64, SemaphoreState>,
+    pub buffers: HashMap<u64, BufferMeta>,
+    pub images: HashMap<u64, ImageMeta>,
+    pub handle_origins: HashMap<u64, OriginStamp>,
+}
+
+/// Upper bound of guest-allocated sync slots (host swapchains allocate from `384..480`).
+pub const GUEST_SYNC_SLOT_LIMIT: u16 = 384;
+
+impl DeviceHandleTable {
+    pub fn new(device_slot: u8) -> Self {
+        let mut allocators = HashMap::new();
+        let specs: &[(HandleType, usize)] = &[
+            (HandleType::DeviceMemory, handle_caps::MAX_SHM_SUBALLOC_HANDLES + handle_caps::MAX_HOST_DEVICE_MEMORY),
+            (HandleType::Buffer, handle_caps::MAX_BUFFERS),
+            (HandleType::BufferView, handle_caps::MAX_BUFFER_VIEWS),
+            (HandleType::Image, handle_caps::MAX_IMAGES),
+            (HandleType::ImageView, handle_caps::MAX_IMAGE_VIEWS),
+            (HandleType::Sampler, handle_caps::MAX_SAMPLERS),
+            (HandleType::SamplerYcbcrConversion, handle_caps::MAX_SAMPLERS),
+            (HandleType::ShaderModule, handle_caps::MAX_SHADER_MODULES),
+            (HandleType::DescriptorSetLayout, handle_caps::MAX_DESCRIPTOR_SET_LAYOUTS),
+            (HandleType::DescriptorPool, handle_caps::MAX_DESCRIPTOR_POOLS),
+            (HandleType::DescriptorSet, handle_caps::MAX_DESCRIPTOR_SETS),
+            (HandleType::PipelineLayout, handle_caps::MAX_PIPELINE_LAYOUTS),
+            (HandleType::Pipeline, handle_caps::MAX_PIPELINES),
+            (HandleType::PipelineCache, handle_caps::MAX_PIPELINE_CACHES),
+            (HandleType::RenderPass, handle_caps::MAX_RENDER_PASSES),
+            (HandleType::Framebuffer, handle_caps::MAX_FRAMEBUFFERS),
+            (HandleType::Fence, handle_caps::MAX_FENCES),
+            (HandleType::Semaphore, handle_caps::MAX_SEMAPHORES),
+            (HandleType::Event, handle_caps::MAX_EVENTS),
+            (HandleType::QueryPool, handle_caps::MAX_QUERY_POOLS),
+            (HandleType::Swapchain, handle_caps::MAX_SWAPCHAINS),
+            (HandleType::CommandPool, handle_caps::MAX_COMMAND_POOLS),
+            (HandleType::CommandBuffer, handle_caps::MAX_COMMAND_BUFFERS),
+            (HandleType::DescriptorUpdateTmpl, 4_096),
+            (HandleType::PrivateDataSlot, 4_096),
+        ];
+        for &(ty, cap) in specs {
+            allocators.insert(ty as u8, TypeAllocator::new(ty, device_slot, cap));
+        }
+        let limit = (GUEST_SYNC_SLOT_LIMIT as usize).min(SYNC_SLOT_COUNT);
+        let free_sync_slots: Vec<u16> = (0..limit as u16).rev().collect();
+        Self {
+            device_slot,
+            allocators,
+            free_sync_slots,
+            fences: HashMap::new(),
+            semaphores: HashMap::new(),
+            buffers: HashMap::new(),
+            images: HashMap::new(),
+            handle_origins: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    pub fn device_slot(&self) -> u8 {
+        self.device_slot
+    }
+
+    pub fn alloc(&mut self, ty: HandleType, consumed_fn: impl FnMut(u16) -> u64) -> Option<HeliosHandle> {
+        self.allocators.get_mut(&(ty as u8))?.alloc(consumed_fn)
+    }
+
+    pub fn free_quarantined(
+        &mut self,
+        ty: HandleType,
+        handle: HeliosHandle,
+        origin_queue: u16,
+        destroy_seq: u64,
+    ) {
+        self.handle_origins.remove(&handle.raw());
+        if let Some(a) = self.allocators.get_mut(&(ty as u8)) {
+            a.free_quarantined(handle, origin_queue, destroy_seq);
+        }
+    }
+
+    pub fn alloc_sync_slot(&mut self) -> u16 {
+        self.free_sync_slots.pop().unwrap_or(u16::MAX)
+    }
+
+    pub fn free_sync_slot(&mut self, slot: u16) {
+        if slot < GUEST_SYNC_SLOT_LIMIT && !self.free_sync_slots.contains(&slot) {
+            self.free_sync_slots.push(slot);
+        }
+    }
+
+    pub fn stamp_origin(&mut self, handle: HeliosHandle, queue_id: u16, seq_id: u64) {
+        if !handle.is_null() {
+            let stamp = OriginStamp {
+                origin_queue: queue_id,
+                origin_seq: seq_id,
+            };
+            self.handle_origins.insert(handle.raw(), stamp);
+            if let Some(f) = self.fences.get_mut(&handle.raw()) {
+                f.origin = stamp;
+            }
+            if let Some(s) = self.semaphores.get_mut(&handle.raw()) {
+                s.origin = stamp;
+            }
+        }
+    }
+
+    pub fn origin_of(&self, handle: HeliosHandle) -> Option<OriginStamp> {
+        self.handle_origins.get(&handle.raw()).copied()
+    }
+
+    #[cfg(test)]
+    pub fn quarantined_count(&self, ty: HandleType) -> usize {
+        self.allocators
+            .get(&(ty as u8))
+            .map(|a| a.quarantined_len())
+            .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generational_handle_quarantine_and_recycling() {
+        let mut tbl = DeviceHandleTable::new(3);
+        let h1 = tbl.alloc(HandleType::Buffer, |_| 0).unwrap();
+        assert_eq!(h1.slot_index(), 0);
+        assert_eq!(h1.generation(), 1);
+        assert_eq!(h1.device_slot(), 3);
+        assert_eq!(h1.handle_type().unwrap(), HandleType::Buffer);
+
+        // Free at seq=10 on queue 0; host has only consumed up to seq=5.
+        tbl.free_quarantined(HandleType::Buffer, h1, 0, 10);
+        assert_eq!(tbl.quarantined_count(HandleType::Buffer), 1);
+
+        // Next alloc while consumed=5 MUST allocate fresh slot 1 (never reuse slot 0 early!).
+        let h2 = tbl.alloc(HandleType::Buffer, |_| 5).unwrap();
+        assert_eq!(h2.slot_index(), 1);
+        assert_eq!(h2.generation(), 1);
+
+        // Once host consumes seq=10, slot 0 is recycled with generation 2!
+        let h3 = tbl.alloc(HandleType::Buffer, |_| 10).unwrap();
+        assert_eq!(h3.slot_index(), 0);
+        assert_eq!(h3.generation(), 2);
+        assert_eq!(tbl.quarantined_count(HandleType::Buffer), 0);
+    }
+
+    #[test]
+    fn sync_slot_alloc_and_recycle() {
+        let mut tbl = DeviceHandleTable::new(0);
+        let s0 = tbl.alloc_sync_slot();
+        let s1 = tbl.alloc_sync_slot();
+        assert_eq!(s0, 0);
+        assert_eq!(s1, 1);
+        tbl.free_sync_slot(s0);
+        assert_eq!(tbl.alloc_sync_slot(), 0);
+    }
+}
