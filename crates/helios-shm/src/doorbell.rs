@@ -56,14 +56,12 @@ pub struct DoorbellConfig {
 impl Default for DoorbellConfig {
     fn default() -> Self {
         Self {
-            mode: if cfg!(target_os = "linux") {
-                DoorbellMode::Futex
-            } else {
-                DoorbellMode::SpinPoll
-            },
+            // C4 fix: Default to cross-VM safe adaptive SpinPoll (bounded 50 us..1 ms backoff
+            // or companion DoorbellKicker). Futex is opt-in for same-kernel local processes only.
+            mode: DoorbellMode::SpinPoll,
             spin_budget_ns: DEFAULT_SPIN_BUDGET_NS,
             yield_iters: 16,
-            max_poll_sleep_us: 2_000,
+            max_poll_sleep_us: 1_000,
         }
     }
 }
@@ -200,7 +198,7 @@ pub fn wait_for_data(
     }
 
     // Phase 3: Dekker-safe sleep loop (0.0% idle CPU)
-    let mut backoff_us = 100u64;
+    let mut backoff_us = 50u64;
     loop {
         if let Some(dl) = overall_deadline {
             if Instant::now() >= dl {
@@ -322,7 +320,7 @@ pub fn wait_for_space(
         }
     }
 
-    let mut backoff_us = 100u64;
+    let mut backoff_us = 50u64;
     loop {
         if let Some(dl) = overall_deadline {
             if Instant::now() >= dl {

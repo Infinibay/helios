@@ -1,20 +1,24 @@
-//! OS shared-memory mapping (`ShmRegion`) and safe Host/Guest session lifecycles
-//! (`ShmHostSession` / `ShmGuestSession`) enforcing strict single-SPSC queue ownership
-//! and host-private cached geometry (Spec 02 §2.2, §3.1, §7.2).
+//! OS shared-memory mapping (`ShmRegion`), cross-OS single-owner SHM lock (`ShmOwnerLock`),
+//! and aliasing-safe Host/Guest session lifecycles (`ShmHostSession` / `ShmGuestSession`)
+//! enforcing strict single-SPSC queue ownership and host-private cached geometry
+//! (Spec 02 §2.2, §3.1, §7.2; C5 & C6 fixes).
 
 use crate::arena::{BulkArenaConsumer, BulkArenaProducer};
 use crate::doorbell::{DoorbellConfig, DoorbellKicker, DoorbellMode};
 use crate::layout::{
     BulkArenaHeader, ComputedShmGeometry, HostStatusBlock, QueuePairControl, QueueRingGeometry,
-    ShmLayoutConfig, ShmSuperblock, BULK_ARENA_HEADER_SIZE, FEAT_BULK_ARENA, GUEST_OS_LINUX,
-    GUEST_OS_UNKNOWN, GUEST_OS_WINDOWS, GUEST_STATE_ACTIVE, GUEST_STATE_NEGOTIATING,
-    HELIOS_BULK_ARENA_MAGIC, HELIOS_PROTO_MAJOR, HELIOS_PROTO_VERSION, HELIOS_SHM_MAGIC,
-    HOST_STATE_ACTIVE, HOST_STATE_INIT, HOST_STATE_READY, MAX_INLINE_PACKET_CAP, MAX_QUEUES,
-    MIN_RING_CAPACITY, PAGE_SIZE, QUEUE_PAIR_CONTROL_STRIDE,
+    ShmLayoutConfig, ShmSuperblock, StatusBlockRef, SuperblockRef, BULK_ARENA_HEADER_SIZE,
+    FEAT_BULK_ARENA, GUEST_OS_LINUX, GUEST_OS_UNKNOWN, GUEST_OS_WINDOWS, GUEST_STATE_ACTIVE,
+    GUEST_STATE_NEGOTIATING, HELIOS_BULK_ARENA_MAGIC, HELIOS_PROTO_MAJOR, HELIOS_PROTO_VERSION,
+    HELIOS_SHM_MAGIC, HOST_STATE_ACTIVE, HOST_STATE_FAULTED, HOST_STATE_INIT, HOST_STATE_READY,
+    HOST_STATE_SHUTDOWN, MAX_INLINE_PACKET_CAP, MAX_QUEUES, MIN_RING_CAPACITY, PAGE_SIZE,
+    QUEUE_PAIR_CONTROL_STRIDE,
 };
 use crate::ring::{RingConsumer, RingDirection, RingProducer};
 use crate::ShmError;
+use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::Ordering;
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,20 +27,28 @@ use std::time::{Duration, Instant};
 // OS Shared-Memory Mapping Backing (`ShmBacking` + `ShmRegion`)
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "windows")]
+enum WinShmKind {
+    /// Standard Win32 `CreateFileMappingW` / `MapViewOfFile`
+    FileMapping { mapping_handle: isize },
+    /// WHQL-signed Red Hat `virtio-win` `ivshmem.sys` BAR2 mapping via `IOCTL_IVSHMEM_REQUEST_MMAP`
+    IvshmemDevice { device_handle: isize },
+}
+
 struct ShmBacking {
     base: *mut u8,
     len: usize,
     #[cfg(unix)]
     _fd: Option<std::os::fd::OwnedFd>,
     #[cfg(target_os = "windows")]
-    _mapping_handle: isize,
+    win_kind: WinShmKind,
 }
 
-// SAFETY: `ShmBacking` owns an OS-level `MAP_SHARED` / `MapViewOfFile` mapping whose virtual
-// address stays fixed until `Drop`; concurrent interior access is synchronized atomically
-// by SPSC rings, Bulk Arenas, and `HostStatusBlock`.
+// SAFETY: `ShmBacking` owns an OS-level `MAP_SHARED` / `MapViewOfFile` / `ivshmem.sys` mapping
+// whose virtual address stays fixed until `Drop`; concurrent interior access is synchronized
+// atomically by SPSC rings, Bulk Arenas, and `StatusBlockRef` without non-atomic `&T` aliasing.
 unsafe impl Send for ShmBacking {}
-// SAFETY: Shared references only lend atomic control structures or disjoint SPSC channels.
+// SAFETY: Shared references only lend raw-pointer atomic views or disjoint SPSC channels.
 unsafe impl Sync for ShmBacking {}
 
 impl Drop for ShmBacking {
@@ -50,17 +62,241 @@ impl Drop for ShmBacking {
         }
         #[cfg(target_os = "windows")]
         {
-            extern "system" {
-                fn UnmapViewOfFile(lp_base_address: *const core::ffi::c_void) -> i32;
-                fn CloseHandle(h_object: isize) -> i32;
-            }
-            // SAFETY: `self.base` and `self._mapping_handle` came from successful Win32 calls.
-            unsafe {
-                let _ = UnmapViewOfFile(self.base.cast());
-                if self._mapping_handle != 0 {
-                    let _ = CloseHandle(self._mapping_handle);
+            match self.win_kind {
+                WinShmKind::FileMapping { mapping_handle } => {
+                    // SAFETY: `self.base` and `mapping_handle` came from successful Win32 calls.
+                    unsafe {
+                        let _ = win_ffi::UnmapViewOfFile(self.base.cast());
+                        if mapping_handle != 0 {
+                            let _ = win_ffi::CloseHandle(mapping_handle);
+                        }
+                    }
+                }
+                WinShmKind::IvshmemDevice { device_handle } => {
+                    // SAFETY: Release BAR2 mapping via `IOCTL_IVSHMEM_RELEASE_MMAP` before closing.
+                    unsafe {
+                        let mut bytes_ret = 0u32;
+                        let _ = win_ffi::DeviceIoControl(
+                            device_handle,
+                            win_ffi::IOCTL_IVSHMEM_RELEASE_MMAP,
+                            core::ptr::null(),
+                            0,
+                            core::ptr::null_mut(),
+                            0,
+                            &mut bytes_ret,
+                            core::ptr::null_mut(),
+                        );
+                        if device_handle != 0 && device_handle != win_ffi::INVALID_HANDLE_VALUE {
+                            let _ = win_ffi::CloseHandle(device_handle);
+                        }
+                    }
                 }
             }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_ffi {
+    use core::ffi::c_void;
+
+    pub const INVALID_HANDLE_VALUE: isize = -1;
+    pub const PAGE_READWRITE: u32 = 0x04;
+    pub const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+    pub const GENERIC_READ: u32 = 0x8000_0000;
+    pub const GENERIC_WRITE: u32 = 0x4000_0000;
+    pub const OPEN_EXISTING: u32 = 3;
+    pub const FILE_SHARE_READ: u32 = 0x0000_0001;
+    pub const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    pub const DIGCF_PRESENT: u32 = 0x0000_0002;
+    pub const DIGCF_DEVICEINTERFACE: u32 = 0x0000_0010;
+    pub const ERROR_ALREADY_EXISTS: u32 = 183;
+
+    // Red Hat `virtio-win` `ivshmem.sys` IOCTL definitions (CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, fn, METHOD_BUFFERED=0, FILE_ANY_ACCESS=0)):
+    pub const IOCTL_IVSHMEM_REQUEST_MMAP: u32 = 0x0022_2008;
+    pub const IOCTL_IVSHMEM_RELEASE_MMAP: u32 = 0x0022_200C;
+    /// `IVSHMEM_CACHE_CACHED` (normal write-back cacheable mapping required for lock-free atomics).
+    pub const IVSHMEM_CACHE_CACHED: u8 = 1;
+
+    /// `GUID_DEVINTERFACE_IVSHMEM = {DF576976-569D-4672-95A0-F57E4EA0B210}`
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Guid {
+        pub data1: u32,
+        pub data2: u16,
+        pub data3: u16,
+        pub data4: [u8; 8],
+    }
+
+    pub const GUID_DEVINTERFACE_IVSHMEM: Guid = Guid {
+        data1: 0xDF57_6976,
+        data2: 0x569D,
+        data3: 0x4672,
+        data4: [0x95, 0xA0, 0xF5, 0x7E, 0x4E, 0xA0, 0xB2, 0x10],
+    };
+
+    #[repr(C)]
+    pub struct SpDeviceInterfaceData {
+        pub cb_size: u32,
+        pub interface_class_guid: Guid,
+        pub flags: u32,
+        pub reserved: usize,
+    }
+
+    #[repr(C)]
+    pub struct IvshmemMmapConfig {
+        pub cache_mode: u8,
+    }
+
+    #[repr(C)]
+    pub struct IvshmemMmap {
+        pub peer_id: u16,
+        pub vectors: u16,
+        pub ptr: *mut c_void,
+        pub size: u64,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn CreateFileMappingW(
+            h_file: isize,
+            lp_attributes: *const c_void,
+            fl_protect: u32,
+            dw_max_size_high: u32,
+            dw_max_size_low: u32,
+            lp_name: *const u16,
+        ) -> isize;
+        pub fn MapViewOfFile(
+            h_file_mapping: isize,
+            dw_desired_access: u32,
+            dw_offset_high: u32,
+            dw_offset_low: u32,
+            dw_bytes: usize,
+        ) -> *mut c_void;
+        pub fn UnmapViewOfFile(lp_base_address: *const c_void) -> i32;
+        pub fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: isize,
+        ) -> isize;
+        pub fn DeviceIoControl(
+            h_device: isize,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        pub fn CreateMutexW(
+            lp_mutex_attributes: *const c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> isize;
+        pub fn ReleaseMutex(h_mutex: isize) -> i32;
+        pub fn GetLastError() -> u32;
+        pub fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    #[link(name = "setupapi")]
+    extern "system" {
+        pub fn SetupDiGetClassDevsW(
+            class_guid: *const Guid,
+            enumerator: *const u16,
+            hwnd_parent: isize,
+            flags: u32,
+        ) -> isize;
+        pub fn SetupDiEnumDeviceInterfaces(
+            device_info_set: isize,
+            device_info_data: *const c_void,
+            interface_class_guid: *const Guid,
+            member_index: u32,
+            device_interface_data: *mut SpDeviceInterfaceData,
+        ) -> i32;
+        pub fn SetupDiGetDeviceInterfaceDetailW(
+            device_info_set: isize,
+            device_interface_data: *mut SpDeviceInterfaceData,
+            device_interface_detail_data: *mut c_void,
+            device_interface_detail_data_size: u32,
+            required_size: *mut u32,
+            device_info_data: *mut c_void,
+        ) -> i32;
+        pub fn SetupDiDestroyDeviceInfoList(device_info_set: isize) -> i32;
+    }
+}
+
+/// Exclusive OS-level guest SHM owner lock (`flock` on Unix, `Global\HeliosShmOwner` mutex on Windows)
+/// preventing two unbrokered guest processes from racing on the same SPSC `cmd_head` (Spec 02 §7.2).
+pub struct ShmOwnerLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+    #[cfg(target_os = "windows")]
+    handle: isize,
+}
+
+impl ShmOwnerLock {
+    /// Non-blocking exclusive lock acquisition on Unix (`flock(LOCK_EX | LOCK_NB)`).
+    /// Returns `Ok(Some(lock))` if acquired, `Ok(None)` if another process already holds it.
+    #[cfg(unix)]
+    pub fn try_acquire(lock_path: &Path) -> std::io::Result<Option<Self>> {
+        use std::os::fd::AsRawFd;
+        if let Some(parent) = lock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        // SAFETY: `file.as_raw_fd()` is a valid open file descriptor.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            Ok(Some(Self { _file: file }))
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    /// Non-blocking exclusive lock acquisition on Windows (`Global\HeliosShmOwner` named mutex).
+    /// Returns `Ok(Some(lock))` if this process created and owns the mutex, `Ok(None)` if already held.
+    #[cfg(target_os = "windows")]
+    pub fn try_acquire_global(name: &str) -> std::io::Result<Option<Self>> {
+        let wide: Vec<u16> = name.encode_utf16().chain(core::iter::once(0)).collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16.
+        unsafe {
+            let h = win_ffi::CreateMutexW(core::ptr::null(), 1, wide.as_ptr());
+            if h == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if win_ffi::GetLastError() == win_ffi::ERROR_ALREADY_EXISTS {
+                let _ = win_ffi::CloseHandle(h);
+                return Ok(None);
+            }
+            Ok(Some(Self { handle: h }))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ShmOwnerLock {
+    fn drop(&mut self) {
+        // SAFETY: `self.handle` is a valid owned Win32 mutex handle.
+        unsafe {
+            let _ = win_ffi::ReleaseMutex(self.handle);
+            let _ = win_ffi::CloseHandle(self.handle);
         }
     }
 }
@@ -159,7 +395,6 @@ impl ShmRegion {
         let raw_len = if meta_len > 0 {
             meta_len
         } else {
-            // Character devices such as `/dev/uio0` report size 0; read sysfs map0/size.
             let name = path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -219,30 +454,138 @@ impl ShmRegion {
         Self::map_fd(fd, len)
     }
 
+    /// Opens the WHQL-signed Red Hat `virtio-win` `ivshmem.sys` PCI BAR2 device on Windows
+    /// via `GUID_DEVINTERFACE_IVSHMEM` + `IOCTL_IVSHMEM_REQUEST_MMAP(IVSHMEM_CACHE_CACHED)` (C6 fix).
+    #[cfg(target_os = "windows")]
+    pub fn open_ivshmem() -> Result<Self, ShmError> {
+        // SAFETY: Standard Win32 SetupAPI device interface enumeration + DeviceIoControl.
+        unsafe {
+            let dev_info = win_ffi::SetupDiGetClassDevsW(
+                &win_ffi::GUID_DEVINTERFACE_IVSHMEM,
+                core::ptr::null(),
+                0,
+                win_ffi::DIGCF_PRESENT | win_ffi::DIGCF_DEVICEINTERFACE,
+            );
+            if dev_info == win_ffi::INVALID_HANDLE_VALUE || dev_info == 0 {
+                return Err(ShmError::Io(std::io::Error::last_os_error()));
+            }
+
+            let mut iface_data = win_ffi::SpDeviceInterfaceData {
+                cb_size: core::mem::size_of::<win_ffi::SpDeviceInterfaceData>() as u32,
+                interface_class_guid: win_ffi::GUID_DEVINTERFACE_IVSHMEM,
+                flags: 0,
+                reserved: 0,
+            };
+            if win_ffi::SetupDiEnumDeviceInterfaces(
+                dev_info,
+                core::ptr::null(),
+                &win_ffi::GUID_DEVINTERFACE_IVSHMEM,
+                0,
+                &mut iface_data,
+            ) == 0
+            {
+                let err = std::io::Error::last_os_error();
+                let _ = win_ffi::SetupDiDestroyDeviceInfoList(dev_info);
+                return Err(ShmError::Io(err));
+            }
+
+            let mut req_size = 0u32;
+            let _ = win_ffi::SetupDiGetDeviceInterfaceDetailW(
+                dev_info,
+                &mut iface_data,
+                core::ptr::null_mut(),
+                0,
+                &mut req_size,
+                core::ptr::null_mut(),
+            );
+            if req_size < 8 {
+                let err = std::io::Error::last_os_error();
+                let _ = win_ffi::SetupDiDestroyDeviceInfoList(dev_info);
+                return Err(ShmError::Io(err));
+            }
+
+            // SP_DEVICE_INTERFACE_DETAIL_DATA_W layout:
+            //   u32 cbSize = 8 on 64-bit Windows, 6 on 32-bit Windows (4 + sizeof(WCHAR))
+            //   WCHAR DevicePath[1] starts at byte offset 4.
+            let mut detail_buf = vec![0u8; req_size as usize];
+            let cb_size: u32 = if core::mem::size_of::<usize>() == 8 {
+                8
+            } else {
+                6
+            };
+            detail_buf[0..4].copy_from_slice(&cb_size.to_le_bytes());
+
+            if win_ffi::SetupDiGetDeviceInterfaceDetailW(
+                dev_info,
+                &mut iface_data,
+                detail_buf.as_mut_ptr().cast(),
+                req_size,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            ) == 0
+            {
+                let err = std::io::Error::last_os_error();
+                let _ = win_ffi::SetupDiDestroyDeviceInfoList(dev_info);
+                return Err(ShmError::Io(err));
+            }
+            let _ = win_ffi::SetupDiDestroyDeviceInfoList(dev_info);
+
+            let path_ptr = detail_buf.as_ptr().add(4).cast::<u16>();
+            let dev_handle = win_ffi::CreateFileW(
+                path_ptr,
+                win_ffi::GENERIC_READ | win_ffi::GENERIC_WRITE,
+                win_ffi::FILE_SHARE_READ | win_ffi::FILE_SHARE_WRITE,
+                core::ptr::null(),
+                win_ffi::OPEN_EXISTING,
+                0,
+                0,
+            );
+            if dev_handle == win_ffi::INVALID_HANDLE_VALUE || dev_handle == 0 {
+                return Err(ShmError::Io(std::io::Error::last_os_error()));
+            }
+
+            let cfg = win_ffi::IvshmemMmapConfig {
+                cache_mode: win_ffi::IVSHMEM_CACHE_CACHED,
+            };
+            let mut out = win_ffi::IvshmemMmap {
+                peer_id: 0,
+                vectors: 0,
+                ptr: core::ptr::null_mut(),
+                size: 0,
+            };
+            let mut returned = 0u32;
+            let ok = win_ffi::DeviceIoControl(
+                dev_handle,
+                win_ffi::IOCTL_IVSHMEM_REQUEST_MMAP,
+                (&cfg as *const win_ffi::IvshmemMmapConfig).cast(),
+                core::mem::size_of::<win_ffi::IvshmemMmapConfig>() as u32,
+                (&mut out as *mut win_ffi::IvshmemMmap).cast(),
+                core::mem::size_of::<win_ffi::IvshmemMmap>() as u32,
+                &mut returned,
+                core::ptr::null_mut(),
+            );
+            if ok == 0 || out.ptr.is_null() || out.size < (PAGE_SIZE * 4) as u64 {
+                let err = std::io::Error::last_os_error();
+                let _ = win_ffi::CloseHandle(dev_handle);
+                return Err(ShmError::Io(err));
+            }
+            let len = usize::try_from(out.size & !(PAGE_SIZE as u64 - 1))
+                .map_err(|_| ShmError::InvalidConfig("ivshmem BAR2 exceeds address space".into()))?;
+            Ok(Self {
+                backing: Arc::new(ShmBacking {
+                    base: out.ptr.cast::<u8>(),
+                    len,
+                    win_kind: WinShmKind::IvshmemDevice {
+                        device_handle: dev_handle,
+                    },
+                }),
+            })
+        }
+    }
+
     /// Creates an anonymous Windows pagefile-backed shared memory region for tests/local IPC.
     #[cfg(target_os = "windows")]
     pub fn create_anonymous(size: u64) -> Result<Self, ShmError> {
-        extern "system" {
-            fn CreateFileMappingW(
-                h_file: isize,
-                lp_attributes: *const core::ffi::c_void,
-                fl_protect: u32,
-                dw_max_size_high: u32,
-                dw_max_size_low: u32,
-                lp_name: *const u16,
-            ) -> isize;
-            fn MapViewOfFile(
-                h_file_mapping: isize,
-                dw_desired_access: u32,
-                dw_offset_high: u32,
-                dw_offset_low: u32,
-                dw_bytes: usize,
-            ) -> *mut core::ffi::c_void;
-            fn CloseHandle(h_object: isize) -> i32;
-        }
-        const INVALID_HANDLE_VALUE: isize = -1;
-        const PAGE_READWRITE: u32 = 0x04;
-        const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
         if !size.is_multiple_of(PAGE_SIZE as u64) || size < (PAGE_SIZE * 4) as u64 {
             return Err(ShmError::InvalidConfig(format!("invalid SHM size {size}")));
         }
@@ -250,10 +593,10 @@ impl ShmRegion {
             .map_err(|_| ShmError::InvalidConfig("size exceeds address space".into()))?;
         // SAFETY: Standard Win32 anonymous file mapping creation & view mapping.
         unsafe {
-            let handle = CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
+            let handle = win_ffi::CreateFileMappingW(
+                win_ffi::INVALID_HANDLE_VALUE,
                 core::ptr::null(),
-                PAGE_READWRITE,
+                win_ffi::PAGE_READWRITE,
                 (size >> 32) as u32,
                 size as u32,
                 core::ptr::null(),
@@ -261,37 +604,38 @@ impl ShmRegion {
             if handle == 0 {
                 return Err(ShmError::Io(std::io::Error::last_os_error()));
             }
-            let ptr = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, len);
+            let ptr = win_ffi::MapViewOfFile(handle, win_ffi::FILE_MAP_ALL_ACCESS, 0, 0, len);
             if ptr.is_null() {
                 let err = std::io::Error::last_os_error();
-                let _ = CloseHandle(handle);
+                let _ = win_ffi::CloseHandle(handle);
                 return Err(ShmError::Io(err));
             }
             Ok(Self {
                 backing: Arc::new(ShmBacking {
                     base: ptr.cast::<u8>(),
                     len,
-                    _mapping_handle: handle,
+                    win_kind: WinShmKind::FileMapping {
+                        mapping_handle: handle,
+                    },
                 }),
             })
         }
     }
 
-    /// Helper: returns `&ShmSuperblock` at offset `0x0000`.
+    /// Aliasing-safe view over `ShmSuperblock` at offset `0x0000` (never forms `&ShmSuperblock`, C5 fix).
     #[inline]
-    pub fn superblock(&self) -> &ShmSuperblock {
+    pub fn superblock(&self) -> SuperblockRef<'_> {
         debug_assert!(self.backing.len >= 0x2000);
-        // SAFETY: `base` is page-aligned (`>= 4096` from OS `mmap`/`MapViewOfFile`) and
-        // `len >= 16 KiB` covers `[0x0000 .. 0x1000)`.
-        unsafe { &*self.backing.base.cast::<ShmSuperblock>() }
+        // SAFETY: `base` is page-aligned (`>= 4096`) and `len >= 16 KiB` covers `[0x0000..0x1000)`.
+        unsafe { SuperblockRef::from_raw(self.backing.base.cast::<ShmSuperblock>()) }
     }
 
-    /// Helper: returns `&HostStatusBlock` at offset `0x1000`.
+    /// Aliasing-safe view over `HostStatusBlock` at offset `0x1000` (never forms `&HostStatusBlock`, C5 fix).
     #[inline]
-    pub fn status_block(&self) -> &HostStatusBlock {
+    pub fn status_block(&self) -> StatusBlockRef<'_> {
         debug_assert!(self.backing.len >= 0x2000);
         // SAFETY: `base + 0x1000` is 4 KiB aligned and within `self.backing.len`.
-        unsafe { &*self.backing.base.add(0x1000).cast::<HostStatusBlock>() }
+        unsafe { StatusBlockRef::from_raw(self.backing.base.add(0x1000).cast::<HostStatusBlock>()) }
     }
 }
 
@@ -328,9 +672,9 @@ pub struct ShmHostSession {
 }
 
 impl ShmHostSession {
-    /// Zero-initializes SHM control blocks, writes immutable geometry to `ShmSuperblock`,
-    /// `QueuePairControl[0..N]`, and `BulkArenaHeader`, caches `ComputedShmGeometry` privately,
-    /// and publishes `HOST_STATE_READY` with `Release` ordering.
+    /// Zero-initializes SHM control blocks via raw volatile writes (zero `&mut T` over MAP_SHARED),
+    /// writes immutable geometry to `ShmSuperblock`, `QueuePairControl[0..N]`, and `BulkArenaHeader`,
+    /// caches `ComputedShmGeometry` privately, and publishes `HOST_STATE_READY` with `Release`.
     pub fn init(region: ShmRegion, mut cfg: ShmLayoutConfig) -> Result<Self, ShmError> {
         cfg.total_shm_size = region.len() as u64;
         let geom = ComputedShmGeometry::compute(&cfg)?;
@@ -349,43 +693,49 @@ impl ShmHostSession {
             }
         }
 
-        // Write immutable QueuePairControl geometry.
+        // Write immutable QueuePairControl geometry using raw volatile writes (C5 fix).
         for q in &geom.queues {
             let off = geom.queue_table_offset as usize
                 + (q.queue_id as usize) * QUEUE_PAIR_CONTROL_STRIDE as usize;
             // SAFETY: `off + 512 <= queue_table_offset + queue_table_size <= region.len()` and 64 B aligned.
-            let ctrl = unsafe { &mut *region.base_ptr().add(off).cast::<QueuePairControl>() };
-            ctrl.queue_id = q.queue_id;
-            ctrl.queue_role = q.queue_role;
-            ctrl.cmd_ring_offset = q.cmd_ring_offset;
-            ctrl.cmd_ring_capacity = q.cmd_ring_capacity;
-            ctrl.comp_ring_offset = q.comp_ring_offset;
-            ctrl.comp_ring_capacity = q.comp_ring_capacity;
-            ctrl.host_doorbell_vector = q.queue_id;
-            ctrl.guest_doorbell_vector = q.queue_id;
+            unsafe {
+                let ctrl = region.base_ptr().add(off).cast::<QueuePairControl>();
+                write_volatile(addr_of_mut!((*ctrl).queue_id), q.queue_id);
+                write_volatile(addr_of_mut!((*ctrl).queue_role), q.queue_role);
+                write_volatile(addr_of_mut!((*ctrl).cmd_ring_offset), q.cmd_ring_offset);
+                write_volatile(addr_of_mut!((*ctrl).cmd_ring_capacity), q.cmd_ring_capacity);
+                write_volatile(addr_of_mut!((*ctrl).comp_ring_offset), q.comp_ring_offset);
+                write_volatile(addr_of_mut!((*ctrl).comp_ring_capacity), q.comp_ring_capacity);
+                write_volatile(addr_of_mut!((*ctrl).host_doorbell_vector), q.queue_id);
+                write_volatile(addr_of_mut!((*ctrl).guest_doorbell_vector), q.queue_id);
+            }
         }
 
-        // Write immutable BulkArenaHeader if enabled.
+        // Write immutable BulkArenaHeader if enabled (raw volatile writes, C5 fix).
         if geom.bulk_arena_size > 0 {
             // SAFETY: `bulk_arena_offset` is 4 KiB aligned and `bulk_arena_offset + 0x5000 <= len`.
-            let hdr = unsafe {
-                &mut *region
+            unsafe {
+                let hdr = region
                     .base_ptr()
                     .add(geom.bulk_arena_offset as usize)
-                    .cast::<BulkArenaHeader>()
-            };
-            hdr.magic = HELIOS_BULK_ARENA_MAGIC;
-            hdr.version = HELIOS_PROTO_VERSION;
-            hdr.queue_count = geom.queue_count;
-            hdr.max_slice_divisor = 2;
-            hdr.total_arena_size = geom.bulk_arena_size;
-            hdr.data_offset_rel = BULK_ARENA_HEADER_SIZE as u64;
-            for q in &geom.queues {
-                let slot = &mut hdr.queues[q.queue_id as usize];
-                slot.g2h.offset = q.g2h_arena_offset;
-                slot.g2h.capacity = q.g2h_arena_capacity;
-                slot.h2g.offset = q.h2g_arena_offset;
-                slot.h2g.capacity = q.h2g_arena_capacity;
+                    .cast::<BulkArenaHeader>();
+                write_volatile(addr_of_mut!((*hdr).magic), HELIOS_BULK_ARENA_MAGIC);
+                write_volatile(addr_of_mut!((*hdr).version), HELIOS_PROTO_VERSION);
+                write_volatile(addr_of_mut!((*hdr).queue_count), geom.queue_count);
+                write_volatile(addr_of_mut!((*hdr).max_slice_divisor), 2);
+                write_volatile(addr_of_mut!((*hdr).total_arena_size), geom.bulk_arena_size);
+                write_volatile(
+                    addr_of_mut!((*hdr).data_offset_rel),
+                    BULK_ARENA_HEADER_SIZE as u64,
+                );
+                let queues_base = addr_of_mut!((*hdr).queues).cast::<crate::layout::BulkQueueControl>();
+                for q in &geom.queues {
+                    let slot = queues_base.add(q.queue_id as usize);
+                    write_volatile(addr_of_mut!((*slot).g2h.offset), q.g2h_arena_offset);
+                    write_volatile(addr_of_mut!((*slot).g2h.capacity), q.g2h_arena_capacity);
+                    write_volatile(addr_of_mut!((*slot).h2g.offset), q.h2g_arena_offset);
+                    write_volatile(addr_of_mut!((*slot).h2g.capacity), q.h2g_arena_capacity);
+                }
             }
         }
 
@@ -401,35 +751,43 @@ impl ShmHostSession {
                 0
             });
 
-        // Write immutable ShmSuperblock geometry before publishing STATE_READY.
-        // SAFETY: Host has exclusive init ownership before setting `HOST_STATE_READY`.
-        let sb = unsafe { &mut *region.base_ptr().cast::<ShmSuperblock>() };
-        sb.magic = HELIOS_SHM_MAGIC;
-        sb.version = HELIOS_PROTO_VERSION;
-        sb.total_shm_size = geom.total_shm_size;
-        sb.host_features = effective_host_features;
-        sb.queue_count = geom.queue_count;
-        sb.queue_ctrl_stride = QUEUE_PAIR_CONTROL_STRIDE;
-        sb.status_block_offset = geom.status_block_offset;
-        sb.status_block_size = geom.status_block_size;
-        sb.queue_table_offset = geom.queue_table_offset;
-        sb.queue_table_size = geom.queue_table_size;
-        sb.rings_offset = geom.rings_offset;
-        sb.rings_size = geom.rings_size;
-        sb.bulk_arena_offset = geom.bulk_arena_offset;
-        sb.bulk_arena_size = geom.bulk_arena_size;
-        sb.coherent_heap_offset = geom.coherent_heap_offset;
-        sb.coherent_heap_size = geom.coherent_heap_size;
-        sb.coherent_heap_align = geom.coherent_heap_align;
-        sb.max_inline_packet_bytes = geom.max_inline_packet_bytes;
-        sb.session_epoch = cfg.session_epoch;
-        sb.host_doorbell_mode
+        // Write immutable ShmSuperblock geometry via raw volatile writes (C5 fix) before READY.
+        // SAFETY: `base_ptr` is 4 KiB aligned and valid for `size_of::<ShmSuperblock>()`.
+        unsafe {
+            let sb = region.base_ptr().cast::<ShmSuperblock>();
+            write_volatile(addr_of_mut!((*sb).magic), HELIOS_SHM_MAGIC);
+            write_volatile(addr_of_mut!((*sb).version), HELIOS_PROTO_VERSION);
+            write_volatile(addr_of_mut!((*sb).total_shm_size), geom.total_shm_size);
+            write_volatile(addr_of_mut!((*sb).host_features), effective_host_features);
+            write_volatile(addr_of_mut!((*sb).queue_count), geom.queue_count);
+            write_volatile(addr_of_mut!((*sb).queue_ctrl_stride), QUEUE_PAIR_CONTROL_STRIDE);
+            write_volatile(addr_of_mut!((*sb).status_block_offset), geom.status_block_offset);
+            write_volatile(addr_of_mut!((*sb).status_block_size), geom.status_block_size);
+            write_volatile(addr_of_mut!((*sb).queue_table_offset), geom.queue_table_offset);
+            write_volatile(addr_of_mut!((*sb).queue_table_size), geom.queue_table_size);
+            write_volatile(addr_of_mut!((*sb).rings_offset), geom.rings_offset);
+            write_volatile(addr_of_mut!((*sb).rings_size), geom.rings_size);
+            write_volatile(addr_of_mut!((*sb).bulk_arena_offset), geom.bulk_arena_offset);
+            write_volatile(addr_of_mut!((*sb).bulk_arena_size), geom.bulk_arena_size);
+            write_volatile(addr_of_mut!((*sb).coherent_heap_offset), geom.coherent_heap_offset);
+            write_volatile(addr_of_mut!((*sb).coherent_heap_size), geom.coherent_heap_size);
+            write_volatile(addr_of_mut!((*sb).coherent_heap_align), geom.coherent_heap_align);
+            write_volatile(
+                addr_of_mut!((*sb).max_inline_packet_bytes),
+                geom.max_inline_packet_bytes,
+            );
+            write_volatile(addr_of_mut!((*sb).session_epoch), cfg.session_epoch);
+        }
+        let sb_ref = region.superblock();
+        sb_ref
+            .host_doorbell_mode()
             .store(cfg.doorbell_mode, Ordering::Relaxed);
-        sb.host_spin_budget_ns
+        sb_ref
+            .host_spin_budget_ns()
             .store(cfg.spin_budget_ns, Ordering::Relaxed);
-        sb.host_state.store(HOST_STATE_INIT, Ordering::Relaxed);
+        sb_ref.host_state().store(HOST_STATE_INIT, Ordering::Relaxed);
         // Publish READY with Release so all geometry fields happen-before guest Acquire load.
-        sb.host_state.store(HOST_STATE_READY, Ordering::Release);
+        sb_ref.host_state().store(HOST_STATE_READY, Ordering::Release);
 
         let doorbell_cfg = DoorbellConfig {
             mode: DoorbellMode::from_raw(cfg.doorbell_mode),
@@ -458,12 +816,12 @@ impl ShmHostSession {
     }
 
     #[inline]
-    pub fn status_block(&self) -> &HostStatusBlock {
+    pub fn status_block(&self) -> StatusBlockRef<'_> {
         self.region.status_block()
     }
 
     #[inline]
-    pub fn superblock(&self) -> &ShmSuperblock {
+    pub fn superblock(&self) -> SuperblockRef<'_> {
         self.region.superblock()
     }
 
@@ -490,14 +848,14 @@ impl ShmHostSession {
     /// and transitions `host_state -> HOST_STATE_ACTIVE`.
     pub fn poll_guest_handshake(&self) -> Option<u64> {
         let sb = self.region.superblock();
-        let gstate = sb.guest_state.load(Ordering::Acquire);
+        let gstate = sb.guest_state().load(Ordering::Acquire);
         if gstate != GUEST_STATE_NEGOTIATING && gstate != GUEST_STATE_ACTIVE {
             return None;
         }
-        let guest_feats = sb.guest_features.load(Ordering::Acquire);
+        let guest_feats = sb.guest_features().load(Ordering::Acquire);
         let active = self.host_features & guest_feats;
-        sb.active_features.store(active, Ordering::Relaxed);
-        sb.host_state.store(HOST_STATE_ACTIVE, Ordering::Release);
+        sb.active_features().store(active, Ordering::Relaxed);
+        sb.host_state().store(HOST_STATE_ACTIVE, Ordering::Release);
         Some(active)
     }
 
@@ -553,7 +911,7 @@ impl ShmHostSession {
                 RingDirection::Cmd,
                 self.doorbell_cfg,
                 kicker.clone(),
-            );
+            )?;
             let comp_tx = RingProducer::new(
                 keepalive.clone(),
                 ctrl,
@@ -569,17 +927,19 @@ impl ShmHostSession {
                 let arena_hdr = base
                     .add(self.geometry.bulk_arena_offset as usize)
                     .cast::<BulkArenaHeader>();
-                let q_ctrl = &(*arena_hdr).queues[idx];
+                let q_ptr = addr_of!((*arena_hdr).queues)
+                    .cast::<crate::layout::BulkQueueControl>()
+                    .add(idx);
                 (
                     Some(BulkArenaConsumer::new(
                         keepalive.clone(),
-                        &q_ctrl.g2h,
+                        addr_of!((*q_ptr).g2h),
                         base.add(qg.g2h_arena_offset as usize),
                         qg.g2h_arena_capacity,
                     )),
                     Some(BulkArenaProducer::new(
                         keepalive,
-                        &q_ctrl.h2g,
+                        addr_of!((*q_ptr).h2g),
                         base.add(qg.h2g_arena_offset as usize),
                         qg.h2g_arena_capacity,
                     )),
@@ -614,6 +974,10 @@ pub struct ShmGuestSession {
 impl ShmGuestSession {
     /// Attaches to an already-initialized host SHM region, validates every geometry offset against
     /// `region.len()`, and executes the Spec 02 §3.1 `Acquire`/`Release` feature handshake.
+    ///
+    /// If the host is already in `HOST_STATE_ACTIVE` (e.g., a second sequential guest process
+    /// attaching after an earlier guest process exited on `ivshmem-plain`), re-attaches cleanly
+    /// without resetting `guest_state` back to `GUEST_STATE_NEGOTIATING`.
     pub fn attach(
         region: ShmRegion,
         requested_features: u64,
@@ -622,51 +986,62 @@ impl ShmGuestSession {
     ) -> Result<Self, ShmError> {
         let start = Instant::now();
         let sb = region.superblock();
-        loop {
-            let st = sb.host_state.load(Ordering::Acquire);
+        let initial_host_state = loop {
+            let st = sb.host_state().load(Ordering::Acquire);
             if st == HOST_STATE_READY || st == HOST_STATE_ACTIVE {
-                break;
+                break st;
+            }
+            if st == HOST_STATE_FAULTED || st == HOST_STATE_SHUTDOWN {
+                return Err(ShmError::InvalidState(st));
             }
             if start.elapsed() >= timeout {
                 return Err(ShmError::Timeout);
             }
             std::thread::sleep(Duration::from_micros(100));
-        }
+        };
 
         let geom = Self::parse_and_validate_geometry(&region)?;
-        let req_q = requested_queues.clamp(1, geom.queue_count);
-        sb.guest_requested_queues.store(req_q, Ordering::Relaxed);
-        sb.guest_features
-            .store(requested_features, Ordering::Relaxed);
-        sb.guest_pid_hash
+        sb.guest_pid_hash()
             .store(std::process::id() as u64, Ordering::Relaxed);
-        let os_kind = if cfg!(target_os = "linux") {
-            GUEST_OS_LINUX
-        } else if cfg!(target_os = "windows") {
-            GUEST_OS_WINDOWS
-        } else {
-            GUEST_OS_UNKNOWN
-        };
-        sb.guest_os_kind.store(os_kind, Ordering::Relaxed);
-        sb.guest_state
-            .store(GUEST_STATE_NEGOTIATING, Ordering::Release);
 
-        loop {
-            if sb.host_state.load(Ordering::Acquire) == HOST_STATE_ACTIVE {
-                break;
+        if initial_host_state == HOST_STATE_READY {
+            let req_q = requested_queues.clamp(1, geom.queue_count);
+            sb.guest_requested_queues().store(req_q, Ordering::Relaxed);
+            sb.guest_features()
+                .store(requested_features, Ordering::Relaxed);
+            let os_kind = if cfg!(target_os = "linux") {
+                GUEST_OS_LINUX
+            } else if cfg!(target_os = "windows") {
+                GUEST_OS_WINDOWS
+            } else {
+                GUEST_OS_UNKNOWN
+            };
+            sb.guest_os_kind().store(os_kind, Ordering::Relaxed);
+            sb.guest_state()
+                .store(GUEST_STATE_NEGOTIATING, Ordering::Release);
+
+            loop {
+                let st = sb.host_state().load(Ordering::Acquire);
+                if st == HOST_STATE_ACTIVE {
+                    break;
+                }
+                if st == HOST_STATE_FAULTED || st == HOST_STATE_SHUTDOWN {
+                    return Err(ShmError::InvalidState(st));
+                }
+                if start.elapsed() >= timeout {
+                    return Err(ShmError::Timeout);
+                }
+                std::thread::sleep(Duration::from_micros(100));
             }
-            if start.elapsed() >= timeout {
-                return Err(ShmError::Timeout);
-            }
-            std::thread::sleep(Duration::from_micros(100));
         }
 
-        let active_features = sb.active_features.load(Ordering::Acquire);
-        sb.guest_state.store(GUEST_STATE_ACTIVE, Ordering::Release);
+        let active_features = sb.active_features().load(Ordering::Acquire);
+        sb.guest_state()
+            .store(GUEST_STATE_ACTIVE, Ordering::Release);
 
         let doorbell_cfg = DoorbellConfig {
-            mode: DoorbellMode::from_raw(sb.host_doorbell_mode.load(Ordering::Acquire)),
-            spin_budget_ns: sb.host_spin_budget_ns.load(Ordering::Acquire),
+            mode: DoorbellMode::from_raw(sb.host_doorbell_mode().load(Ordering::Acquire)),
+            spin_budget_ns: sb.host_spin_budget_ns().load(Ordering::Acquire),
             ..DoorbellConfig::default()
         };
 
@@ -680,15 +1055,19 @@ impl ShmGuestSession {
         })
     }
 
-    /// Attaches to an already-active SHM region without re-running the global handshake
-    /// (for leased multi-process guest workers after `helios-guest-agent` negotiation).
+    /// Attaches to an already-active SHM region without re-running the global handshake.
+    /// Returns `Err(ShmError::InvalidState)` if `host_state != HOST_STATE_ACTIVE`.
     pub fn attach_existing(region: ShmRegion) -> Result<Self, ShmError> {
-        let geom = Self::parse_and_validate_geometry(&region)?;
         let sb = region.superblock();
-        let active_features = sb.active_features.load(Ordering::Acquire);
+        let st = sb.host_state().load(Ordering::Acquire);
+        if st != HOST_STATE_ACTIVE {
+            return Err(ShmError::InvalidState(st));
+        }
+        let geom = Self::parse_and_validate_geometry(&region)?;
+        let active_features = sb.active_features().load(Ordering::Acquire);
         let doorbell_cfg = DoorbellConfig {
-            mode: DoorbellMode::from_raw(sb.host_doorbell_mode.load(Ordering::Acquire)),
-            spin_budget_ns: sb.host_spin_budget_ns.load(Ordering::Acquire),
+            mode: DoorbellMode::from_raw(sb.host_doorbell_mode().load(Ordering::Acquire)),
+            spin_budget_ns: sb.host_spin_budget_ns().load(Ordering::Acquire),
             ..DoorbellConfig::default()
         };
         let queue_count = geom.queue_count as usize;
@@ -703,122 +1082,169 @@ impl ShmGuestSession {
 
     fn parse_and_validate_geometry(region: &ShmRegion) -> Result<ComputedShmGeometry, ShmError> {
         let len = region.len() as u64;
-        let sb = region.superblock();
-        if sb.magic != HELIOS_SHM_MAGIC {
-            return Err(ShmError::InvalidSuperblock("bad SHM magic (expected HLOS)".into()));
+        let base = region.base_ptr();
+        let sb = base.cast::<ShmSuperblock>();
+
+        // SAFETY: `base` is page-aligned and `len >= 16 KiB`; read every non-atomic field
+        // strictly via `read_volatile` on raw pointers (never forms `&ShmSuperblock`, C5 fix).
+        let (
+            magic,
+            version,
+            total_shm_size,
+            queue_count,
+            queue_ctrl_stride,
+            status_block_offset,
+            status_block_size,
+            queue_table_offset,
+            queue_table_size,
+            rings_offset,
+            rings_size,
+            bulk_arena_offset,
+            bulk_arena_size,
+            coherent_heap_offset,
+            coherent_heap_size,
+            coherent_heap_align,
+            max_inline_packet_bytes,
+        ) = unsafe {
+            (
+                read_volatile(addr_of!((*sb).magic)),
+                read_volatile(addr_of!((*sb).version)),
+                read_volatile(addr_of!((*sb).total_shm_size)),
+                read_volatile(addr_of!((*sb).queue_count)),
+                read_volatile(addr_of!((*sb).queue_ctrl_stride)),
+                read_volatile(addr_of!((*sb).status_block_offset)),
+                read_volatile(addr_of!((*sb).status_block_size)),
+                read_volatile(addr_of!((*sb).queue_table_offset)),
+                read_volatile(addr_of!((*sb).queue_table_size)),
+                read_volatile(addr_of!((*sb).rings_offset)),
+                read_volatile(addr_of!((*sb).rings_size)),
+                read_volatile(addr_of!((*sb).bulk_arena_offset)),
+                read_volatile(addr_of!((*sb).bulk_arena_size)),
+                read_volatile(addr_of!((*sb).coherent_heap_offset)),
+                read_volatile(addr_of!((*sb).coherent_heap_size)),
+                read_volatile(addr_of!((*sb).coherent_heap_align)),
+                read_volatile(addr_of!((*sb).max_inline_packet_bytes)),
+            )
+        };
+
+        if magic != HELIOS_SHM_MAGIC {
+            return Err(ShmError::InvalidSuperblock(
+                "bad SHM magic (expected HLOS)".into(),
+            ));
         }
-        if (sb.version >> 16) as u16 != HELIOS_PROTO_MAJOR {
+        if (version >> 16) as u16 != HELIOS_PROTO_MAJOR {
             return Err(ShmError::InvalidSuperblock(format!(
-                "unsupported protocol version {:#x}",
-                sb.version
+                "unsupported protocol version {version:#x}"
             )));
         }
-        if sb.total_shm_size == 0 || sb.total_shm_size > len {
+        if total_shm_size == 0 || total_shm_size > len {
             return Err(ShmError::InvalidSuperblock(format!(
-                "superblock total_shm_size {} exceeds mapped len {len}",
-                sb.total_shm_size
+                "superblock total_shm_size {total_shm_size} exceeds mapped len {len}"
             )));
         }
-        if sb.queue_count == 0
-            || sb.queue_count > MAX_QUEUES
-            || sb.queue_ctrl_stride != QUEUE_PAIR_CONTROL_STRIDE
-        {
-            return Err(ShmError::InvalidSuperblock("invalid queue_count or stride".into()));
+        if queue_count == 0 || queue_count > MAX_QUEUES || queue_ctrl_stride != QUEUE_PAIR_CONTROL_STRIDE {
+            return Err(ShmError::InvalidSuperblock(
+                "invalid queue_count or stride".into(),
+            ));
         }
-        let qt_end = sb
-            .queue_table_offset
-            .checked_add(sb.queue_table_size)
+        let qt_end = queue_table_offset
+            .checked_add(queue_table_size)
             .ok_or_else(|| ShmError::InvalidSuperblock("queue table overflow".into()))?;
-        if sb.queue_table_offset != 0x2000 || qt_end > len {
-            return Err(ShmError::InvalidSuperblock("queue table out of bounds".into()));
+        if queue_table_offset != 0x2000 || qt_end > len {
+            return Err(ShmError::InvalidSuperblock(
+                "queue table out of bounds".into(),
+            ));
         }
 
-        let bulk_enabled = sb.bulk_arena_size > 0;
+        let bulk_enabled = bulk_arena_size > 0;
         if bulk_enabled {
-            let ba_end = sb
-                .bulk_arena_offset
-                .checked_add(sb.bulk_arena_size)
+            let ba_end = bulk_arena_offset
+                .checked_add(bulk_arena_size)
                 .ok_or_else(|| ShmError::InvalidSuperblock("bulk arena overflow".into()))?;
-            if !sb.bulk_arena_offset.is_multiple_of(PAGE_SIZE as u64)
-                || sb.bulk_arena_size < BULK_ARENA_HEADER_SIZE as u64
+            if !bulk_arena_offset.is_multiple_of(PAGE_SIZE as u64)
+                || bulk_arena_size < BULK_ARENA_HEADER_SIZE as u64
                 || ba_end > len
             {
-                return Err(ShmError::InvalidSuperblock("bulk arena out of bounds".into()));
+                return Err(ShmError::InvalidSuperblock(
+                    "bulk arena out of bounds".into(),
+                ));
             }
-            // SAFETY: Bounds and 4 KiB alignment checked above.
-            let bh = unsafe {
-                &*region
-                    .base_ptr()
-                    .add(sb.bulk_arena_offset as usize)
-                    .cast::<BulkArenaHeader>()
+            // SAFETY: Bounds and 4 KiB alignment checked above; volatile read only (C5).
+            let ba_magic = unsafe {
+                let bh = base.add(bulk_arena_offset as usize).cast::<BulkArenaHeader>();
+                read_volatile(addr_of!((*bh).magic))
             };
-            if bh.magic != HELIOS_BULK_ARENA_MAGIC {
+            if ba_magic != HELIOS_BULK_ARENA_MAGIC {
                 return Err(ShmError::InvalidSuperblock(
                     "bad BulkArenaHeader magic (expected HLBA)".into(),
                 ));
             }
         }
 
-        let mut queues = Vec::with_capacity(sb.queue_count as usize);
-        for q in 0..sb.queue_count {
-            let off = sb.queue_table_offset as usize + (q as usize) * QUEUE_PAIR_CONTROL_STRIDE as usize;
-            // SAFETY: `off + 512 <= qt_end <= len` and 64 B aligned.
-            let qc = unsafe { &*region.base_ptr().add(off).cast::<QueuePairControl>() };
-            if !qc.cmd_ring_capacity.is_power_of_two()
-                || qc.cmd_ring_capacity < MIN_RING_CAPACITY
-                || !qc.comp_ring_capacity.is_power_of_two()
-                || qc.comp_ring_capacity < MIN_RING_CAPACITY
+        let mut queues = Vec::with_capacity(queue_count as usize);
+        for q in 0..queue_count {
+            let off = queue_table_offset as usize + (q as usize) * QUEUE_PAIR_CONTROL_STRIDE as usize;
+            // SAFETY: `off + 512 <= qt_end <= len` and 64 B aligned; volatile reads only (C5).
+            let (queue_role, cmd_off, cmd_cap, comp_off, comp_cap) = unsafe {
+                let qc = base.add(off).cast::<QueuePairControl>();
+                (
+                    read_volatile(addr_of!((*qc).queue_role)),
+                    read_volatile(addr_of!((*qc).cmd_ring_offset)),
+                    read_volatile(addr_of!((*qc).cmd_ring_capacity)),
+                    read_volatile(addr_of!((*qc).comp_ring_offset)),
+                    read_volatile(addr_of!((*qc).comp_ring_capacity)),
+                )
+            };
+            if !cmd_cap.is_power_of_two()
+                || cmd_cap < MIN_RING_CAPACITY
+                || !comp_cap.is_power_of_two()
+                || comp_cap < MIN_RING_CAPACITY
             {
                 return Err(ShmError::InvalidSuperblock("invalid ring capacity".into()));
             }
-            if qc
-                .cmd_ring_offset
-                .checked_add(qc.cmd_ring_capacity)
-                .is_none_or(|e| e > len)
-                || qc
-                    .comp_ring_offset
-                    .checked_add(qc.comp_ring_capacity)
-                    .is_none_or(|e| e > len)
+            if cmd_off.checked_add(cmd_cap).is_none_or(|e| e > len)
+                || comp_off.checked_add(comp_cap).is_none_or(|e| e > len)
             {
-                return Err(ShmError::InvalidSuperblock("ring buffer out of bounds".into()));
+                return Err(ShmError::InvalidSuperblock(
+                    "ring buffer out of bounds".into(),
+                ));
             }
 
             let (g2h_off, g2h_cap, h2g_off, h2g_cap) = if bulk_enabled {
-                // SAFETY: Validated `BulkArenaHeader` above.
-                let bh = unsafe {
-                    &*region
-                        .base_ptr()
-                        .add(sb.bulk_arena_offset as usize)
-                        .cast::<BulkArenaHeader>()
+                // SAFETY: Validated `BulkArenaHeader` above; volatile reads only (C5).
+                let (go, gc, ho, hc) = unsafe {
+                    let bh = base.add(bulk_arena_offset as usize).cast::<BulkArenaHeader>();
+                    let bq = addr_of!((*bh).queues)
+                        .cast::<crate::layout::BulkQueueControl>()
+                        .add(q as usize);
+                    (
+                        read_volatile(addr_of!((*bq).g2h.offset)),
+                        read_volatile(addr_of!((*bq).g2h.capacity)),
+                        read_volatile(addr_of!((*bq).h2g.offset)),
+                        read_volatile(addr_of!((*bq).h2g.capacity)),
+                    )
                 };
-                let bq = &bh.queues[q as usize];
-                if bq.g2h.capacity < 8192
-                    || bq.h2g.capacity < 8192
-                    || bq
-                        .g2h
-                        .offset
-                        .checked_add(bq.g2h.capacity)
-                        .is_none_or(|e| e > len)
-                    || bq
-                        .h2g
-                        .offset
-                        .checked_add(bq.h2g.capacity)
-                        .is_none_or(|e| e > len)
+                if gc < 8192
+                    || hc < 8192
+                    || go.checked_add(gc).is_none_or(|e| e > len)
+                    || ho.checked_add(hc).is_none_or(|e| e > len)
                 {
-                    return Err(ShmError::InvalidSuperblock("bulk sub-arena out of bounds".into()));
+                    return Err(ShmError::InvalidSuperblock(
+                        "bulk sub-arena out of bounds".into(),
+                    ));
                 }
-                (bq.g2h.offset, bq.g2h.capacity, bq.h2g.offset, bq.h2g.capacity)
+                (go, gc, ho, hc)
             } else {
                 (0, 0, 0, 0)
             };
 
             queues.push(QueueRingGeometry {
                 queue_id: q,
-                queue_role: qc.queue_role,
-                cmd_ring_offset: qc.cmd_ring_offset,
-                cmd_ring_capacity: qc.cmd_ring_capacity,
-                comp_ring_offset: qc.comp_ring_offset,
-                comp_ring_capacity: qc.comp_ring_capacity,
+                queue_role,
+                cmd_ring_offset: cmd_off,
+                cmd_ring_capacity: cmd_cap,
+                comp_ring_offset: comp_off,
+                comp_ring_capacity: comp_cap,
                 g2h_arena_offset: g2h_off,
                 g2h_arena_capacity: g2h_cap,
                 h2g_arena_offset: h2g_off,
@@ -826,10 +1252,9 @@ impl ShmGuestSession {
             });
         }
 
-        if sb.coherent_heap_size > 0
-            && sb
-                .coherent_heap_offset
-                .checked_add(sb.coherent_heap_size)
+        if coherent_heap_size > 0
+            && coherent_heap_offset
+                .checked_add(coherent_heap_size)
                 .is_none_or(|e| e > len)
         {
             return Err(ShmError::InvalidSuperblock(
@@ -838,20 +1263,20 @@ impl ShmGuestSession {
         }
 
         Ok(ComputedShmGeometry {
-            total_shm_size: sb.total_shm_size,
-            queue_count: sb.queue_count,
-            status_block_offset: sb.status_block_offset,
-            status_block_size: sb.status_block_size,
-            queue_table_offset: sb.queue_table_offset,
-            queue_table_size: sb.queue_table_size,
-            rings_offset: sb.rings_offset,
-            rings_size: sb.rings_size,
-            bulk_arena_offset: sb.bulk_arena_offset,
-            bulk_arena_size: sb.bulk_arena_size,
-            coherent_heap_offset: sb.coherent_heap_offset,
-            coherent_heap_size: sb.coherent_heap_size,
-            coherent_heap_align: sb.coherent_heap_align,
-            max_inline_packet_bytes: sb.max_inline_packet_bytes,
+            total_shm_size,
+            queue_count,
+            status_block_offset,
+            status_block_size,
+            queue_table_offset,
+            queue_table_size,
+            rings_offset,
+            rings_size,
+            bulk_arena_offset,
+            bulk_arena_size,
+            coherent_heap_offset,
+            coherent_heap_size,
+            coherent_heap_align,
+            max_inline_packet_bytes,
             queues,
         })
     }
@@ -872,12 +1297,12 @@ impl ShmGuestSession {
     }
 
     #[inline]
-    pub fn status_block(&self) -> &HostStatusBlock {
+    pub fn status_block(&self) -> StatusBlockRef<'_> {
         self.region.status_block()
     }
 
     #[inline]
-    pub fn superblock(&self) -> &ShmSuperblock {
+    pub fn superblock(&self) -> SuperblockRef<'_> {
         self.region.superblock()
     }
 
@@ -949,22 +1374,24 @@ impl ShmGuestSession {
                 RingDirection::Comp,
                 self.doorbell_cfg,
                 kicker,
-            );
+            )?;
             let (bulk_tx, bulk_rx) = if self.geometry.bulk_arena_size > 0 {
                 let arena_hdr = base
                     .add(self.geometry.bulk_arena_offset as usize)
                     .cast::<BulkArenaHeader>();
-                let q_ctrl = &(*arena_hdr).queues[idx];
+                let q_ptr = addr_of!((*arena_hdr).queues)
+                    .cast::<crate::layout::BulkQueueControl>()
+                    .add(idx);
                 (
                     Some(BulkArenaProducer::new(
                         keepalive.clone(),
-                        &q_ctrl.g2h,
+                        addr_of!((*q_ptr).g2h),
                         base.add(qg.g2h_arena_offset as usize),
                         qg.g2h_arena_capacity,
                     )),
                     Some(BulkArenaConsumer::new(
                         keepalive,
-                        &q_ctrl.h2g,
+                        addr_of!((*q_ptr).h2g),
                         base.add(qg.h2g_arena_offset as usize),
                         qg.h2g_arena_capacity,
                     )),

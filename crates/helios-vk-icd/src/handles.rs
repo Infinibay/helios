@@ -85,13 +85,34 @@ pub struct OriginStamp {
     pub origin_seq: u64,
 }
 
-/// Guest-side fence tracking state (monotonic `fence_epoch` prevents async `vkResetFences` ABA).
+/// Guest-side fence tracking state (monotonic `fence_epoch` prevents async `vkResetFences`
+/// and `sync_slot` reuse ABA).
 #[derive(Clone, Copy, Debug)]
 pub struct FenceState {
     pub sync_slot: u16,
     pub expected_epoch: u64,
     pub signaled_at_create: bool,
     pub origin: OriginStamp,
+}
+
+impl FenceState {
+    /// Initializes a fence state whose `expected_epoch` is strictly greater than the current
+    /// value stored in `HostStatusBlock::sync_slots[sync_slot]`, eliminating ABA races when
+    /// a freed `sync_slot` is recycled for a new fence (H3 fix).
+    #[inline]
+    pub fn new(
+        sync_slot: u16,
+        current_slot_val: u64,
+        signaled_at_create: bool,
+        origin: OriginStamp,
+    ) -> Self {
+        Self {
+            sync_slot,
+            expected_epoch: current_slot_val.saturating_add(1),
+            signaled_at_create,
+            origin,
+        }
+    }
 }
 
 /// Guest-side semaphore tracking state.
@@ -143,6 +164,9 @@ pub struct DeviceHandleTable {
     pub buffers: HashMap<u64, BufferMeta>,
     pub images: HashMap<u64, ImageMeta>,
     pub handle_origins: HashMap<u64, OriginStamp>,
+    /// Tracks raw `*mut IcdCommandBuffer` addresses owned by each `VkCommandPool` so
+    /// `vkResetCommandPool` and `vkDestroyCommandPool` reset/free them without leaking (M2 fix).
+    pub pool_command_buffers: HashMap<u64, Vec<usize>>,
 }
 
 /// Upper bound of guest-allocated sync slots (host swapchains allocate from `384..480`).
@@ -152,7 +176,7 @@ impl DeviceHandleTable {
     pub fn new(device_slot: u8) -> Self {
         let mut allocators = HashMap::new();
         let specs: &[(HandleType, usize)] = &[
-            (HandleType::DeviceMemory, handle_caps::MAX_SHM_SUBALLOC_HANDLES + handle_caps::MAX_HOST_DEVICE_MEMORY),
+            (HandleType::DeviceMemory, handle_caps::MAX_DEVICE_MEMORY),
             (HandleType::Buffer, handle_caps::MAX_BUFFERS),
             (HandleType::BufferView, handle_caps::MAX_BUFFER_VIEWS),
             (HandleType::Image, handle_caps::MAX_IMAGES),
@@ -192,6 +216,7 @@ impl DeviceHandleTable {
             buffers: HashMap::new(),
             images: HashMap::new(),
             handle_origins: HashMap::new(),
+            pool_command_buffers: HashMap::new(),
         }
     }
 
@@ -287,12 +312,32 @@ mod tests {
 
     #[test]
     fn sync_slot_alloc_and_recycle() {
-        let mut tbl = DeviceHandleTable::new(0);
+        let mut tbl = DeviceHandleTable::new(1);
         let s0 = tbl.alloc_sync_slot();
         let s1 = tbl.alloc_sync_slot();
         assert_eq!(s0, 0);
         assert_eq!(s1, 1);
         tbl.free_sync_slot(s0);
         assert_eq!(tbl.alloc_sync_slot(), 0);
+    }
+
+    #[test]
+    fn fence_reused_sync_slot_advances_epoch_past_stale_value() {
+        // Simulates a destroyed fence that left `sync_slot = 7` at value 5 in SHM.
+        let st = FenceState::new(7, 5, false, OriginStamp::default());
+        assert_eq!(st.sync_slot, 7);
+        assert_eq!(st.expected_epoch, 6);
+        assert!(!st.signaled_at_create);
+    }
+
+    #[test]
+    fn device_memory_handle_cap_matches_canonical_limit() {
+        let mut tbl = DeviceHandleTable::new(1);
+        let h = tbl.alloc(HandleType::DeviceMemory, |_| 0).unwrap();
+        assert_eq!(h.device_slot(), 1);
+        assert_eq!(
+            tbl.allocators.get(&(HandleType::DeviceMemory as u8)).unwrap().max_slots,
+            handle_caps::MAX_DEVICE_MEMORY
+        );
     }
 }

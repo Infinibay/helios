@@ -1,6 +1,7 @@
 //! `helios-host` out-of-process multi-VM Vulkan 1.3 GPU daemon.
 
 use helios_host::capabilities::SandboxMode;
+use helios_host::control_api::{spawn_control_api_server, VmRegistry};
 use helios_host::server::{
     create_shm_host_session, run_shm_session, spawn_tcp_listener, HostConfig, HostServices,
 };
@@ -19,6 +20,8 @@ fn print_usage() {
          \x20 --queues <N>                  SPSC queue pairs (1..=8, default 4)\n\
          \x20 --tcp-bind <HOST:PORT>        Fallback TCP listener (default 127.0.0.1:9456; 'none' to disable)\n\
          \x20 --vsock-port <PORT>           Linux AF_VSOCK port (default 9455; 'none' to disable)\n\
+         \x20 --control-bind <HOST:PORT>    HTTP Control API bind (default 127.0.0.1:9454; 'none' to disable)\n\
+         \x20 --worker-vm <ID>              Run as an isolated process-per-vm worker for a single VM\n\
          \x20 --sandbox-mode <MODE>         'in-process' (default) or 'process-per-vm'\n\
          \x20 --multi-tenant                Enforce strict multi-tenant BDA isolation policy\n\
          \x20 --gpu-index <IDX>             Host GPU index (default 0, discrete GPUs sorted first)\n\
@@ -62,7 +65,31 @@ fn parse_config() -> Result<Option<HostConfig>, String> {
             cfg.tls_key_path = Some(PathBuf::from(v));
         }
     }
-    if let Ok(v) = std::env::var("HELIOS_AUTH_SECRET") {
+    if let Ok(v) = std::env::var("HELIOS_CONTROL_BIND") {
+        cfg.control_bind = if v.eq_ignore_ascii_case("none") || v.is_empty() {
+            None
+        } else {
+            Some(v)
+        };
+    }
+    if let Ok(v) = std::env::var("HELIOS_PRESENT_SOCK") {
+        cfg.present_sock_path = if v.eq_ignore_ascii_case("none") || v.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(v))
+        };
+    }
+    if let Ok(v) = std::env::var("HELIOS_PIPELINE_CACHE_DIR") {
+        if !v.is_empty() {
+            cfg.cache_root = Some(PathBuf::from(v));
+        }
+    }
+    if let Ok(v) = std::env::var("HELIOS_SANDBOX_MODE") {
+        if !v.is_empty() {
+            cfg.sandbox_mode = SandboxMode::parse(&v)?;
+        }
+    }
+    if let Ok(v) = std::env::var("HELIOS_AUTH_SECRET").or_else(|_| std::env::var("HELIOS_SECRET")) {
         if !v.is_empty() {
             cfg.auth_secret = Some(v.into_bytes());
         }
@@ -110,6 +137,20 @@ fn parse_config() -> Result<Option<HostConfig>, String> {
                 } else {
                     Some(v.parse().map_err(|_| "invalid --vsock-port")?)
                 };
+            }
+            "--control-bind" => {
+                let v = args.next().ok_or("--control-bind requires a value")?;
+                cfg.control_bind = if v.eq_ignore_ascii_case("none") {
+                    None
+                } else {
+                    Some(v)
+                };
+            }
+            "--worker-vm" => {
+                let id = args.next().ok_or("--worker-vm requires a value")?;
+                cfg.vm_id = id.clone();
+                cfg.worker_vm = Some(id);
+                cfg.sandbox_mode = SandboxMode::ProcessPerVm;
             }
             "--sandbox-mode" => {
                 let v = args.next().ok_or("--sandbox-mode requires a value")?;
@@ -174,7 +215,9 @@ fn main() {
     };
 
     #[cfg(target_os = "linux")]
-    if cfg.sandbox_mode == SandboxMode::ProcessPerVm {
+    if cfg.worker_vm.is_some() {
+        // Apply `PR_SET_NO_NEW_PRIVS` strictly inside the isolated per-VM worker process
+        // (leaving the supervisor process able to spawn additional VM workers).
         helios_host::server::apply_process_sandbox_hardening();
     }
 
@@ -188,37 +231,57 @@ fn main() {
 
     let gpu = services.vk_instance.select_gpu(cfg.gpu_index);
     log::info!(
-        "helios-host initialized on GPU[{}]: {} (vendor={:?}, ext_mem_host={}, robustness2={}, bda_allowed={})",
+        "helios-host initialized on GPU[{}]: {} (vendor={:?}, ext_mem_host={}, robustness2={}, bda_allowed={}, worker_vm={:?})",
         gpu.gpu_index,
         gpu.device_name,
         gpu.vendor,
         gpu.supports_external_memory_host,
         gpu.supports_robustness2,
-        gpu.bda_allowed(cfg.sandbox_mode, cfg.multi_tenant)
+        gpu.bda_allowed(cfg.sandbox_mode, cfg.multi_tenant),
+        cfg.worker_vm
     );
 
     let stop = Arc::new(AtomicBool::new(false));
     let mut threads = Vec::new();
+    let registry = Arc::new(VmRegistry::new());
 
-    if let Some(ref bind) = cfg.tcp_bind {
-        match spawn_tcp_listener(bind, Arc::clone(&services), Arc::clone(&stop)) {
-            Ok(h) => threads.push(h),
-            Err(e) => {
-                eprintln!("TCP listener error: {e}");
-                std::process::exit(1);
+    // Isolated `--worker-vm` mode skips network listeners and runs ONLY its assigned SHM VM!
+    if cfg.worker_vm.is_none() {
+        if let Some(ref bind) = cfg.control_bind {
+            match spawn_control_api_server(
+                bind,
+                Arc::clone(&services),
+                Arc::clone(&registry),
+                Arc::clone(&stop),
+            ) {
+                Ok((_, h)) => threads.push(h),
+                Err(e) => {
+                    eprintln!("HTTP Control API error: {e}");
+                    std::process::exit(1);
+                }
             }
         }
-    }
 
-    #[cfg(target_os = "linux")]
-    if let Some(port) = cfg.vsock_port {
-        match helios_host::server::spawn_vsock_listener(
-            port,
-            Arc::clone(&services),
-            Arc::clone(&stop),
-        ) {
-            Ok(h) => threads.push(h),
-            Err(e) => log::info!("AF_VSOCK skipped ({e})"),
+        if let Some(ref bind) = cfg.tcp_bind {
+            match spawn_tcp_listener(bind, Arc::clone(&services), Arc::clone(&stop)) {
+                Ok(h) => threads.push(h),
+                Err(e) => {
+                    eprintln!("TCP listener error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(port) = cfg.vsock_port {
+            match helios_host::server::spawn_vsock_listener(
+                port,
+                Arc::clone(&services),
+                Arc::clone(&stop),
+            ) {
+                Ok(h) => threads.push(h),
+                Err(e) => log::info!("AF_VSOCK skipped ({e})"),
+            }
         }
     }
 

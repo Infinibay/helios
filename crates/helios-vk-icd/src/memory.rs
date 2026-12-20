@@ -591,33 +591,89 @@ impl GuestMemoryManager {
         }
     }
 
-    /// Returns a direct slice into a `COHERENT_SHM` allocation for zero-copy WSI `ReadbackShm` blits.
+    /// Collects all currently mapped `HostShadow` ranges so persistent `HOST_COHERENT` mappings
+    /// (which may never call `vkFlushMappedMemoryRanges` or `vkUnmapMemory`) are synchronized
+    /// to the host before `vkQueueSubmit` / `vkQueueSubmit2` (H8 fix).
+    pub fn flush_all_mapped_shadows(&self) -> Vec<(HeliosHandle, u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        for (&raw_handle, backing) in &self.allocations {
+            if let GuestMemoryBacking::HostShadow {
+                shadow: Some(buf),
+                mapped_offset,
+                mapped_size,
+                ..
+            } = backing
+            {
+                if *mapped_size > 0 {
+                    let start = *mapped_offset as usize;
+                    let end = start.saturating_add(*mapped_size as usize);
+                    if let Some(slice) = buf.get(start..end) {
+                        out.push((HeliosHandle(raw_handle), *mapped_offset, slice.to_vec()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Copies bytes out of a `COHERENT_SHM` allocation into a guest-private buffer using
+    /// raw `read_volatile` loads (never forms `&[u8]` over `MAP_SHARED`, L4 fix).
     ///
     /// # Safety
-    /// Caller must ensure host GPU writes to `[offset .. offset + len)` have completed before reading.
-    pub unsafe fn coherent_shm_slice(
+    /// Caller must ensure host GPU writes to `[offset .. offset + dst.len())` have completed.
+    pub unsafe fn copy_from_coherent_shm(
         &self,
         handle: HeliosHandle,
         offset: u64,
-        len: usize,
-    ) -> Option<&[u8]> {
-        let GuestMemoryBacking::CoherentShm {
+        dst: &mut [u8],
+    ) -> bool {
+        let Some(GuestMemoryBacking::CoherentShm {
             heap_offset,
             size: alloc_size,
             ..
-        } = self.allocations.get(&handle.raw())?
+        }) = self.allocations.get(&handle.raw())
         else {
-            return None;
+            return false;
         };
-        if offset.checked_add(len as u64)? > *alloc_size {
-            return None;
+        let len = dst.len();
+        if offset.checked_add(len as u64).is_none_or(|end| end > *alloc_size) {
+            return false;
         }
-        let start = heap_offset.checked_add(offset)? as usize;
-        if start.checked_add(len)? > self.heap_len || self.heap_base.is_null() {
-            return None;
+        let Some(start) = heap_offset.checked_add(offset) else {
+            return false;
+        };
+        let Ok(start_usize) = usize::try_from(start) else {
+            return false;
+        };
+        if start_usize.checked_add(len).is_none_or(|end| end > self.heap_len)
+            || self.heap_base.is_null()
+        {
+            return false;
         }
-        // SAFETY: Bounds validated against `self.heap_len` and caller ensures GPU writes completed.
-        Some(unsafe { core::slice::from_raw_parts(self.heap_base.add(start), len) })
+        // SAFETY: Bounds `[start_usize .. start_usize + len)` verified against `self.heap_len`,
+        // and volatile raw-pointer reads never form a Rust reference over `MAP_SHARED` memory.
+        unsafe {
+            let mut src = self.heap_base.add(start_usize) as *const u8;
+            let mut i = 0usize;
+            // Fast 8-byte volatile copy when source pointer is 8-byte aligned.
+            if (src as usize).is_multiple_of(8) {
+                let words = len / 8;
+                let mut src64 = src.cast::<u64>();
+                for _ in 0..words {
+                    let w = core::ptr::read_volatile(src64).to_ne_bytes();
+                    dst[i..i + 8].copy_from_slice(&w);
+                    src64 = src64.add(1);
+                    i += 8;
+                }
+                src = src64.cast::<u8>();
+            }
+            while i < len {
+                dst[i] = core::ptr::read_volatile(src);
+                src = src.add(1);
+                i += 1;
+            }
+        }
+        true
     }
 
     /// Frees `handle`, placing `COHERENT_SHM` blocks in `consumed_cmd_seq` quarantine before reuse.
@@ -715,5 +771,48 @@ mod tests {
         // Drain quarantine with consumed_seq = 50 -> full coalescing back to 2 x 16 MiB
         mgr.drain_quarantine(|_| 50);
         assert!(mgr.is_fully_coalesced());
+    }
+
+    #[test]
+    fn volatile_shm_read_and_persistent_shadow_flush() {
+        let mut backing = vec![0u8; 16 * 1024 * 1024];
+        let mut mgr = GuestMemoryManager::new(
+            Some((backing.as_mut_ptr(), backing.len())),
+            true,
+            1,
+            16 * 1024 * 1024,
+            1,
+            256,
+            64,
+        );
+        let h_shm = HeliosHandle::pack(HandleType::DeviceMemory, 1, 1, 0);
+        let (_, _) = mgr.try_alloc_shm(h_shm, 64, |_| 0).unwrap();
+        let (ptr, is_shm) = mgr.map_memory(h_shm, 0, 64).unwrap();
+        assert!(is_shm);
+        // SAFETY: `ptr` points into `backing[0..64]`.
+        unsafe {
+            for i in 0..64usize {
+                core::ptr::write_volatile(ptr.add(i), (i as u8).wrapping_mul(3));
+            }
+        }
+        let mut copy = vec![0u8; 64];
+        // SAFETY: Test-local buffer writes completed above.
+        assert!(unsafe { mgr.copy_from_coherent_shm(h_shm, 0, &mut copy) });
+        for (i, &b) in copy.iter().enumerate() {
+            assert_eq!(b, (i as u8).wrapping_mul(3));
+        }
+
+        // Persistent HostShadow mapping flushes without calling vkUnmapMemory
+        let h_shadow = HeliosHandle::pack(HandleType::DeviceMemory, 1, 1, 1);
+        mgr.register_host_alloc(h_shadow, 128, 2, true);
+        let (sptr, is_shm2) = mgr.map_memory(h_shadow, 16, 32).unwrap();
+        assert!(!is_shm2);
+        // SAFETY: `sptr` points to 32 valid bytes in the shadow buffer.
+        unsafe { core::ptr::write_bytes(sptr, 0x5A, 32) };
+        let flushes = mgr.flush_all_mapped_shadows();
+        assert_eq!(flushes.len(), 1);
+        assert_eq!(flushes[0].0, h_shadow);
+        assert_eq!(flushes[0].1, 16);
+        assert_eq!(flushes[0].2, vec![0x5Au8; 32]);
     }
 }

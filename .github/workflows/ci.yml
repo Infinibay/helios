@@ -1,0 +1,166 @@
+name: Helios CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  linux-x64:
+    name: Linux x64 (Test, Clippy, Release & Packaging)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libvulkan-dev \
+            vulkan-tools \
+            jq
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Run strict Clippy audit
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release workspace binaries
+        run: cargo build --release --workspace
+
+      - name: Verify Linux ICD exported symbols & zero GUI link dependencies
+        run: |
+          set -euo pipefail
+          ICD="target/release/libhelios_vk_icd.so"
+          test -f "$ICD"
+          nm -D --defined-only "$ICD" | grep -q "vk_icdNegotiateLoaderICDInterfaceVersion"
+          nm -D --defined-only "$ICD" | grep -q "vk_icdGetInstanceProcAddr"
+          nm -D --defined-only "$ICD" | grep -q "vk_icdGetPhysicalDeviceProcAddr"
+          if ldd "$ICD" | grep -E "libX11|libxcb|libwayland|libvulkan"; then
+            echo "ERROR: libhelios_vk_icd.so must not hard-link GUI or Vulkan loader libraries"
+            exit 1
+          fi
+
+      - name: Run helios-bench quick smoke test
+        run: target/release/helios-bench all --quick --json /tmp/helios-bench-ci.json && jq -e '.ring and .arena and .hcmd and .gpu' /tmp/helios-bench-ci.json > /dev/null
+
+      - name: Validate Linux guest installer & ICD manifests
+        run: |
+          set -euo pipefail
+          bash -n packaging/guest/install-helios-guest.sh
+          jq empty packaging/guest/helios_icd.json
+          jq empty packaging/guest/helios_icd_windows.json
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          DESTDIR="$STAGE" packaging/guest/install-helios-guest.sh \
+            --icd-binary target/release/libhelios_vk_icd.so
+          test -f "$STAGE/usr/share/vulkan/icd.d/helios_icd.json"
+          DESTDIR="$STAGE" packaging/guest/install-helios-guest.sh --uninstall
+
+      - name: Upload Linux x64 release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: helios-linux-x64
+          path: |
+            target/release/helios-host
+            target/release/libhelios_vk_icd.so
+            target/release/helios-guest-agent
+            target/release/helios-bench
+            packaging/guest/helios_icd.json
+            packaging/guest/install-helios-guest.sh
+
+  windows-x64-x86:
+    name: Windows x64 & x86 WOW64 (ICD DLLs, Guest Agent & PowerShell)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (x64 + x86 WOW64 targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check & clippy Windows crates (x64)
+        shell: pwsh
+        run: |
+          cargo clippy -p helios-shm -p helios-proto -p helios-vk-icd -p helios-guest-agent --all-targets -- -D warnings
+          cargo test -p helios-shm -p helios-proto -p helios-vk-icd -p helios-guest-agent
+
+      - name: Build Windows x64 ICD DLL & Guest Agent
+        shell: pwsh
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc -p helios-vk-icd -p helios-guest-agent
+          if (-not (Test-Path "target/x86_64-pc-windows-msvc/release/helios_vk_icd.dll")) {
+            throw "Missing x64 helios_vk_icd.dll"
+          }
+          if (-not (Test-Path "target/x86_64-pc-windows-msvc/release/helios-guest-agent.exe")) {
+            throw "Missing x64 helios-guest-agent.exe"
+          }
+
+      - name: Build Windows x86 WOW64 ICD DLL (undecorated .def exports)
+        shell: pwsh
+        run: |
+          $defPath = Join-Path $PWD "target/helios_vk_icd_x86.def"
+          New-Item -ItemType Directory -Force -Path (Split-Path $defPath) | Out-Null
+          @"
+          LIBRARY helios_vk_icd_x86
+          EXPORTS
+              vk_icdNegotiateLoaderICDInterfaceVersion
+              vk_icdGetInstanceProcAddr
+              vk_icdGetPhysicalDeviceProcAddr
+              vk_icdEnumerateAdapterPhysicalDevices
+          "@ | Set-Content -Path $defPath -Encoding Ascii
+
+          $env:RUSTFLAGS = "-C link-arg=/DEF:$defPath"
+          cargo build --release --target i686-pc-windows-msvc -p helios-vk-icd
+          Copy-Item -Force `
+            "target/i686-pc-windows-msvc/release/helios_vk_icd.dll" `
+            "target/i686-pc-windows-msvc/release/helios_vk_icd_x86.dll"
+
+      - name: Validate Windows installer PowerShell syntax & JSON manifest
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "packaging/guest/install-helios-guest.ps1").Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            throw "PowerShell syntax validation failed"
+          }
+          Get-Content "packaging/guest/helios_icd_windows.json" -Raw | ConvertFrom-Json | Out-Null
+
+      - name: Upload Windows x64 & x86 release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: helios-windows-x64-x86
+          path: |
+            target/x86_64-pc-windows-msvc/release/helios_vk_icd.dll
+            target/i686-pc-windows-msvc/release/helios_vk_icd_x86.dll
+            target/x86_64-pc-windows-msvc/release/helios-guest-agent.exe
+            packaging/guest/helios_icd_windows.json
+            packaging/guest/install-helios-guest.ps1

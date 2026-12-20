@@ -11,6 +11,7 @@ pub mod cmd_recorder;
 pub mod handles;
 pub mod memory;
 pub mod transport;
+mod vk13;
 pub mod wsi;
 
 use ash::vk::{self, Handle};
@@ -57,7 +58,28 @@ pub const MAX_ICD_LOADER_INTERFACE_VERSION: u32 = 7;
 /// Minimum Loader-ICD interface version supported by Helios.
 pub const MIN_ICD_LOADER_INTERFACE_VERSION: u32 = 5;
 
-static NEXT_DEVICE_SLOT: AtomicU8 = AtomicU8::new(0);
+/// Device slots are strictly `1..=255` (`0` is reserved as invalid/unassigned, C1 fix).
+static NEXT_DEVICE_SLOT: AtomicU8 = AtomicU8::new(1);
+
+fn alloc_device_slot() -> u8 {
+    let mut cur = NEXT_DEVICE_SLOT.load(Ordering::Relaxed);
+    loop {
+        let slot = if cur == 0 { 1 } else { cur };
+        let next = if slot == u8::MAX { 1 } else { slot + 1 };
+        match NEXT_DEVICE_SLOT.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return slot,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// Hard cycle-guard bound for Vulkan `pNext` linked-list traversal (H4 fix).
+const MAX_PNEXT_NODES: usize = 64;
 
 // ---------------------------------------------------------------------------
 // FFI panic guard & shared crate helpers
@@ -70,7 +92,7 @@ pub(crate) fn ffi_guard<T>(default: T, f: impl FnOnce() -> T) -> T {
 }
 
 #[inline]
-unsafe fn cstr_to_string(ptr: *const c_char, default: &str) -> String {
+pub(crate) unsafe fn cstr_to_string(ptr: *const c_char, default: &str) -> String {
     if ptr.is_null() {
         return default.to_owned();
     }
@@ -81,19 +103,29 @@ unsafe fn cstr_to_string(ptr: *const c_char, default: &str) -> String {
         .unwrap_or_else(|_| default.to_owned())
 }
 
-/// Walks a const `pNext` chain looking for the first structure matching `target`.
+/// Walks a const `pNext` chain looking for the first structure matching `target`
+/// with alignment validation and a 64-node cycle cap (H4 fix).
 ///
 /// # Safety
-/// Every link in `p_next` must be a valid Vulkan `BaseInStructure`-prefixed struct.
-pub(crate) unsafe fn find_pnext_const<T>(
+/// Every link in `p_next` must be a valid Vulkan `BaseInStructure`-prefixed struct
+/// alive for at least `'a`.
+pub(crate) unsafe fn find_pnext_const<'a, T>(
     mut p_next: *const c_void,
     target: vk::StructureType,
-) -> Option<&'static T> {
-    while !p_next.is_null() {
-        // SAFETY: Valid Vulkan `pNext` node header.
+) -> Option<&'a T> {
+    let base_align = core::mem::align_of::<vk::BaseInStructure<'_>>();
+    let target_align = core::mem::align_of::<T>();
+    for _ in 0..MAX_PNEXT_NODES {
+        if p_next.is_null() || !(p_next as usize).is_multiple_of(base_align) {
+            return None;
+        }
+        // SAFETY: Alignment verified above and caller guarantees valid `BaseInStructure` prefix.
         let base = unsafe { &*p_next.cast::<vk::BaseInStructure<'_>>() };
         if base.s_type == target {
-            // SAFETY: `s_type == target` guarantees node layout matches `T`.
+            if !(p_next as usize).is_multiple_of(target_align) {
+                return None;
+            }
+            // SAFETY: `s_type == target` and `target_align` verified above.
             return Some(unsafe { &*p_next.cast::<T>() });
         }
         p_next = base.p_next.cast::<c_void>();
@@ -101,19 +133,29 @@ pub(crate) unsafe fn find_pnext_const<T>(
     None
 }
 
-/// Walks a mutable `pNext` chain looking for the first structure matching `target`.
+/// Walks a mutable `pNext` chain looking for the first structure matching `target`
+/// with alignment validation and a 64-node cycle cap (H4 fix).
 ///
 /// # Safety
-/// Every link in `p_next` must be a valid, uniquely accessible Vulkan `BaseOutStructure`-prefixed struct.
-unsafe fn find_pnext_mut<T>(
+/// Every link in `p_next` must be a valid, uniquely accessible Vulkan `BaseOutStructure`-prefixed
+/// struct alive for at least `'a`.
+unsafe fn find_pnext_mut<'a, T>(
     mut p_next: *mut c_void,
     target: vk::StructureType,
-) -> Option<&'static mut T> {
-    while !p_next.is_null() {
-        // SAFETY: Valid Vulkan `pNext` node header.
+) -> Option<&'a mut T> {
+    let base_align = core::mem::align_of::<vk::BaseOutStructure<'_>>();
+    let target_align = core::mem::align_of::<T>();
+    for _ in 0..MAX_PNEXT_NODES {
+        if p_next.is_null() || !(p_next as usize).is_multiple_of(base_align) {
+            return None;
+        }
+        // SAFETY: Alignment verified above and caller guarantees valid `BaseOutStructure` prefix.
         let base = unsafe { &mut *p_next.cast::<vk::BaseOutStructure<'_>>() };
         if base.s_type == target {
-            // SAFETY: `s_type == target` guarantees node layout matches `T`.
+            if !(p_next as usize).is_multiple_of(target_align) {
+                return None;
+            }
+            // SAFETY: `s_type == target` and `target_align` verified above.
             return Some(unsafe { &mut *p_next.cast::<T>() });
         }
         p_next = base.p_next.cast::<c_void>();
@@ -160,6 +202,7 @@ pub(crate) struct IcdDeviceInner {
     pub(crate) buffer_req_table: BufferMemoryReqTable,
     pub(crate) handles: Mutex<DeviceHandleTable>,
     pub(crate) memory: Mutex<GuestMemoryManager>,
+    pub(crate) private_data: Mutex<HashMap<(u64, i32, u64), u64>>,
     pub(crate) started_at: Instant,
 }
 
@@ -191,13 +234,13 @@ pub struct IcdCommandBuffer {
     pub loader_magic: usize,
     dev: Arc<IcdDeviceInner>,
     pool_handle: HeliosHandle,
-    recorder: Mutex<CmdRecorder>,
+    pub(crate) recorder: Mutex<CmdRecorder>,
 }
 
 /// # Safety
 /// `device` must be `VK_NULL_HANDLE` or a valid `IcdDevice` pointer created by `vkCreateDevice`.
 pub(crate) unsafe fn device_inner_from_vk(device: vk::Device) -> Option<Arc<IcdDeviceInner>> {
-    let raw = device.as_raw() as *const IcdDevice;
+    let raw = device.as_raw() as usize as *const IcdDevice;
     if raw.is_null() {
         None
     } else {
@@ -209,7 +252,7 @@ pub(crate) unsafe fn device_inner_from_vk(device: vk::Device) -> Option<Arc<IcdD
 /// # Safety
 /// `queue` must be `VK_NULL_HANDLE` or a valid `IcdQueue` pointer created by `vkGetDeviceQueue`.
 pub(crate) unsafe fn queue_ref_from_vk(queue: vk::Queue) -> Option<(Arc<IcdDeviceInner>, u32, u32)> {
-    let raw = queue.as_raw() as *const IcdQueue;
+    let raw = queue.as_raw() as usize as *const IcdQueue;
     if raw.is_null() {
         None
     } else {
@@ -222,7 +265,7 @@ pub(crate) unsafe fn queue_ref_from_vk(queue: vk::Queue) -> Option<(Arc<IcdDevic
 /// # Safety
 /// `phys` must be `VK_NULL_HANDLE` or a valid `IcdPhysicalDevice` pointer.
 pub(crate) unsafe fn physical_device_queue_family_count(phys: vk::PhysicalDevice) -> u32 {
-    let raw = phys.as_raw() as *const IcdPhysicalDevice;
+    let raw = phys.as_raw() as usize as *const IcdPhysicalDevice;
     if raw.is_null() {
         0
     } else {
@@ -352,11 +395,20 @@ pub unsafe extern "system" fn vk_icdGetPhysicalDeviceProcAddr(
     })
 }
 
+/// Windows `LUID` ABI layout for `vk_icdEnumerateAdapterPhysicalDevices` (C6 fix).
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WinLuid {
+    pub low_part: u32,
+    pub high_part: i32,
+}
+
 #[cfg(target_os = "windows")]
 #[no_mangle]
 pub unsafe extern "system" fn vk_icdEnumerateAdapterPhysicalDevices(
     instance: vk::Instance,
-    _adapter_luid: vk::LUID,
+    _adapter_luid: WinLuid,
     p_physical_device_count: *mut u32,
     p_physical_devices: *mut vk::PhysicalDevice,
 ) -> vk::Result {
@@ -417,6 +469,21 @@ fn resolve_physical_device_proc_addr(name: &str) -> *mut c_void {
             vk_enumerate_device_extension_properties as *mut c_void
         }
         "vkEnumerateDeviceLayerProperties" => vk_enumerate_device_layer_properties as *mut c_void,
+        "vkGetPhysicalDeviceToolProperties" | "vkGetPhysicalDeviceToolPropertiesEXT" => {
+            vk_get_physical_device_tool_properties as *mut c_void
+        }
+        "vkGetPhysicalDeviceExternalBufferProperties"
+        | "vkGetPhysicalDeviceExternalBufferPropertiesKHR" => {
+            vk_get_physical_device_external_buffer_properties as *mut c_void
+        }
+        "vkGetPhysicalDeviceExternalSemaphoreProperties"
+        | "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR" => {
+            vk_get_physical_device_external_semaphore_properties as *mut c_void
+        }
+        "vkGetPhysicalDeviceExternalFenceProperties"
+        | "vkGetPhysicalDeviceExternalFencePropertiesKHR" => {
+            vk_get_physical_device_external_fence_properties as *mut c_void
+        }
         "vkCreateDevice" => vk_create_device as *mut c_void,
         _ => ptr::null_mut(),
     }
@@ -453,6 +520,10 @@ fn resolve_device_proc_addr(name: &str) -> *mut c_void {
     let wsi_ptr = wsi::get_device_proc_addr(name);
     if !wsi_ptr.is_null() {
         return wsi_ptr;
+    }
+    let vk13_ptr = vk13::get_device_proc_addr(name);
+    if !vk13_ptr.is_null() {
+        return vk13_ptr;
     }
     match name {
         "vkGetDeviceProcAddr" => vk_get_device_proc_addr as *mut c_void,
@@ -662,7 +733,7 @@ unsafe extern "system" fn vk_destroy_instance(
     _p_allocator: *const vk::AllocationCallbacks<'_>,
 ) {
     ffi_guard((), || {
-        let raw = instance.as_raw() as *mut IcdInstance;
+        let raw = instance.as_raw() as usize as *mut IcdInstance;
         if raw.is_null() {
             return;
         }
@@ -685,7 +756,7 @@ unsafe extern "system" fn vk_enumerate_physical_devices(
     p_physical_devices: *mut vk::PhysicalDevice,
 ) -> vk::Result {
     ffi_guard(vk::Result::ERROR_INITIALIZATION_FAILED, || {
-        let raw = instance.as_raw() as *const IcdInstance;
+        let raw = instance.as_raw() as usize as *const IcdInstance;
         if raw.is_null() || p_physical_device_count.is_null() {
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
@@ -707,7 +778,7 @@ unsafe extern "system" fn vk_enumerate_physical_device_groups(
     p_group_properties: *mut vk::PhysicalDeviceGroupProperties<'_>,
 ) -> vk::Result {
     ffi_guard(vk::Result::ERROR_INITIALIZATION_FAILED, || {
-        let raw = instance.as_raw() as *const IcdInstance;
+        let raw = instance.as_raw() as usize as *const IcdInstance;
         if raw.is_null() || p_group_count.is_null() {
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
@@ -799,7 +870,7 @@ unsafe extern "system" fn vk_get_physical_device_properties(
     p_properties: *mut vk::PhysicalDeviceProperties,
 ) {
     ffi_guard((), || {
-        let raw = physical_device.as_raw() as *const IcdPhysicalDevice;
+        let raw = physical_device.as_raw() as usize as *const IcdPhysicalDevice;
         if raw.is_null() || p_properties.is_null() {
             return;
         }
@@ -816,7 +887,7 @@ unsafe extern "system" fn vk_get_physical_device_properties2(
     p_properties: *mut vk::PhysicalDeviceProperties2<'_>,
 ) {
     ffi_guard((), || {
-        let raw = physical_device.as_raw() as *const IcdPhysicalDevice;
+        let raw = physical_device.as_raw() as usize as *const IcdPhysicalDevice;
         if raw.is_null() || p_properties.is_null() {
             return;
         }
@@ -887,7 +958,16 @@ unsafe extern "system" fn vk_get_physical_device_properties2(
                     | vk::SubgroupFeatureFlags::VOTE
                     | vk::SubgroupFeatureFlags::ARITHMETIC
                     | vk::SubgroupFeatureFlags::BALLOT
-                    | vk::SubgroupFeatureFlags::SHUFFLE;
+                    | vk::SubgroupFeatureFlags::SHUFFLE
+                    | vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE
+                    | vk::SubgroupFeatureFlags::CLUSTERED
+                    | vk::SubgroupFeatureFlags::QUAD;
+                p11.subgroup_quad_operations_in_all_stages = vk::TRUE;
+                p11.point_clipping_behavior = vk::PointClippingBehavior::ALL_CLIP_PLANES;
+                p11.max_multiview_view_count = 32;
+                p11.max_multiview_instance_index = i32::MAX as u32;
+                p11.max_per_set_descriptors = 1024;
+                p11.max_memory_allocation_size = 4 * 1024 * 1024 * 1024;
             }
             if let Some(p12) = find_pnext_mut::<vk::PhysicalDeviceVulkan12Properties<'_>>(
                 p2.p_next,
@@ -902,6 +982,45 @@ unsafe extern "system" fn vk_get_physical_device_properties2(
                     subminor: pd.snapshot.conformance_version[2],
                     patch: pd.snapshot.conformance_version[3],
                 };
+                p12.denorm_behavior_independence = vk::ShaderFloatControlsIndependence::ALL;
+                p12.rounding_mode_independence = vk::ShaderFloatControlsIndependence::ALL;
+                p12.max_update_after_bind_descriptors_in_all_pools = 1_048_576;
+                p12.shader_uniform_buffer_array_non_uniform_indexing_native = vk::TRUE;
+                p12.shader_sampled_image_array_non_uniform_indexing_native = vk::TRUE;
+                p12.shader_storage_buffer_array_non_uniform_indexing_native = vk::TRUE;
+                p12.shader_storage_image_array_non_uniform_indexing_native = vk::TRUE;
+                p12.shader_input_attachment_array_non_uniform_indexing_native = vk::TRUE;
+                p12.robust_buffer_access_update_after_bind = vk::TRUE;
+                p12.quad_divergent_implicit_lod = vk::TRUE;
+                p12.max_per_stage_descriptor_update_after_bind_samplers = 500_000;
+                p12.max_per_stage_descriptor_update_after_bind_uniform_buffers = 500_000;
+                p12.max_per_stage_descriptor_update_after_bind_storage_buffers = 500_000;
+                p12.max_per_stage_descriptor_update_after_bind_sampled_images = 500_000;
+                p12.max_per_stage_descriptor_update_after_bind_storage_images = 500_000;
+                p12.max_per_stage_descriptor_update_after_bind_input_attachments = 500_000;
+                p12.max_per_stage_update_after_bind_resources = 1_048_576;
+                p12.max_descriptor_set_update_after_bind_samplers = 500_000;
+                p12.max_descriptor_set_update_after_bind_uniform_buffers = 500_000;
+                p12.max_descriptor_set_update_after_bind_uniform_buffers_dynamic = 16;
+                p12.max_descriptor_set_update_after_bind_storage_buffers = 500_000;
+                p12.max_descriptor_set_update_after_bind_storage_buffers_dynamic = 16;
+                p12.max_descriptor_set_update_after_bind_sampled_images = 500_000;
+                p12.max_descriptor_set_update_after_bind_storage_images = 500_000;
+                p12.max_descriptor_set_update_after_bind_input_attachments = 500_000;
+                p12.supported_depth_resolve_modes = vk::ResolveModeFlags::SAMPLE_ZERO
+                    | vk::ResolveModeFlags::AVERAGE
+                    | vk::ResolveModeFlags::MIN
+                    | vk::ResolveModeFlags::MAX;
+                p12.supported_stencil_resolve_modes = vk::ResolveModeFlags::SAMPLE_ZERO
+                    | vk::ResolveModeFlags::MIN
+                    | vk::ResolveModeFlags::MAX;
+                p12.independent_resolve_none = vk::TRUE;
+                p12.independent_resolve = vk::TRUE;
+                p12.filter_minmax_single_component_formats = vk::TRUE;
+                p12.filter_minmax_image_component_mapping = vk::TRUE;
+                p12.max_timeline_semaphore_value_difference = i64::MAX as u64;
+                p12.framebuffer_integer_color_sample_counts =
+                    vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4;
             }
             if let Some(p13) = find_pnext_mut::<vk::PhysicalDeviceVulkan13Properties<'_>>(
                 p2.p_next,
@@ -910,7 +1029,205 @@ unsafe extern "system" fn vk_get_physical_device_properties2(
                 p13.min_subgroup_size = pd.snapshot.subgroup_size.max(32);
                 p13.max_subgroup_size = pd.snapshot.subgroup_size.max(32);
                 p13.max_compute_workgroup_subgroups = 32;
+                p13.required_subgroup_size_stages = vk::ShaderStageFlags::ALL;
+                p13.max_inline_uniform_block_size = 256;
+                p13.max_per_stage_descriptor_inline_uniform_blocks = 32;
+                p13.max_per_stage_descriptor_update_after_bind_inline_uniform_blocks = 32;
+                p13.max_descriptor_set_inline_uniform_blocks = 32;
+                p13.max_descriptor_set_update_after_bind_inline_uniform_blocks = 32;
+                p13.max_inline_uniform_total_size = 3584;
+                p13.storage_texel_buffer_offset_alignment_bytes = 16;
+                p13.storage_texel_buffer_offset_single_texel_alignment = vk::TRUE;
+                p13.uniform_texel_buffer_offset_alignment_bytes = 16;
+                p13.uniform_texel_buffer_offset_single_texel_alignment = vk::TRUE;
                 p13.max_buffer_size = u32::MAX as u64;
+            }
+            if let Some(m3) = find_pnext_mut::<vk::PhysicalDeviceMaintenance3Properties<'_>>(
+                p2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES,
+            ) {
+                m3.max_per_set_descriptors = 1024;
+                m3.max_memory_allocation_size = 4 * 1024 * 1024 * 1024;
+            }
+            if let Some(m4) = find_pnext_mut::<vk::PhysicalDeviceMaintenance4Properties<'_>>(
+                p2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES,
+            ) {
+                m4.max_buffer_size = u32::MAX as u64;
+            }
+            if let Some(mv) = find_pnext_mut::<vk::PhysicalDeviceMultiviewProperties<'_>>(
+                p2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES,
+            ) {
+                mv.max_multiview_view_count = 32;
+                mv.max_multiview_instance_index = i32::MAX as u32;
+            }
+            if let Some(dsr) =
+                find_pnext_mut::<vk::PhysicalDeviceDepthStencilResolveProperties<'_>>(
+                    p2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES,
+                )
+            {
+                dsr.supported_depth_resolve_modes = vk::ResolveModeFlags::SAMPLE_ZERO
+                    | vk::ResolveModeFlags::AVERAGE
+                    | vk::ResolveModeFlags::MIN
+                    | vk::ResolveModeFlags::MAX;
+                dsr.supported_stencil_resolve_modes = vk::ResolveModeFlags::SAMPLE_ZERO
+                    | vk::ResolveModeFlags::MIN
+                    | vk::ResolveModeFlags::MAX;
+                dsr.independent_resolve_none = vk::TRUE;
+                dsr.independent_resolve = vk::TRUE;
+            }
+            if let Some(tl) = find_pnext_mut::<vk::PhysicalDeviceTimelineSemaphoreProperties<'_>>(
+                p2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES,
+            ) {
+                tl.max_timeline_semaphore_value_difference = i64::MAX as u64;
+            }
+            if let Some(di) =
+                find_pnext_mut::<vk::PhysicalDeviceDescriptorIndexingProperties<'_>>(
+                    p2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES,
+                )
+            {
+                di.max_update_after_bind_descriptors_in_all_pools = 1_048_576;
+                di.max_per_stage_descriptor_update_after_bind_samplers = 500_000;
+                di.max_per_stage_descriptor_update_after_bind_uniform_buffers = 500_000;
+                di.max_per_stage_descriptor_update_after_bind_storage_buffers = 500_000;
+                di.max_per_stage_descriptor_update_after_bind_sampled_images = 500_000;
+                di.max_per_stage_descriptor_update_after_bind_storage_images = 500_000;
+                di.max_per_stage_descriptor_update_after_bind_input_attachments = 500_000;
+                di.max_per_stage_update_after_bind_resources = 1_048_576;
+                di.max_descriptor_set_update_after_bind_samplers = 500_000;
+                di.max_descriptor_set_update_after_bind_uniform_buffers = 500_000;
+                di.max_descriptor_set_update_after_bind_uniform_buffers_dynamic = 16;
+                di.max_descriptor_set_update_after_bind_storage_buffers = 500_000;
+                di.max_descriptor_set_update_after_bind_storage_buffers_dynamic = 16;
+                di.max_descriptor_set_update_after_bind_sampled_images = 500_000;
+                di.max_descriptor_set_update_after_bind_storage_images = 500_000;
+                di.max_descriptor_set_update_after_bind_input_attachments = 500_000;
+            }
+            if let Some(iub) =
+                find_pnext_mut::<vk::PhysicalDeviceInlineUniformBlockProperties<'_>>(
+                    p2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_PROPERTIES,
+                )
+            {
+                iub.max_inline_uniform_block_size = 256;
+                iub.max_per_stage_descriptor_inline_uniform_blocks = 32;
+                iub.max_per_stage_descriptor_update_after_bind_inline_uniform_blocks = 32;
+                iub.max_descriptor_set_inline_uniform_blocks = 32;
+                iub.max_descriptor_set_update_after_bind_inline_uniform_blocks = 32;
+            }
+            if let Some(ssc) =
+                find_pnext_mut::<vk::PhysicalDeviceSubgroupSizeControlProperties<'_>>(
+                    p2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
+                )
+            {
+                ssc.min_subgroup_size = pd.snapshot.subgroup_size.max(32);
+                ssc.max_subgroup_size = pd.snapshot.subgroup_size.max(32);
+                ssc.max_compute_workgroup_subgroups = 32;
+                ssc.required_subgroup_size_stages = vk::ShaderStageFlags::ALL;
+            }
+            if let Some(pc) = find_pnext_mut::<vk::PhysicalDevicePointClippingProperties<'_>>(
+                p2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES,
+            ) {
+                pc.point_clipping_behavior = vk::PointClippingBehavior::ALL_CLIP_PLANES;
+            }
+            if let Some(vad) =
+                find_pnext_mut::<vk::PhysicalDeviceVertexAttributeDivisorPropertiesEXT<'_>>(
+                    p2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT,
+                )
+            {
+                vad.max_vertex_attrib_divisor = u32::MAX;
+            }
+            if let Some(cbc) =
+                find_pnext_mut::<vk::PhysicalDeviceCustomBorderColorPropertiesEXT<'_>>(
+                    p2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT,
+                )
+            {
+                cbc.max_custom_border_color_samplers = 4000;
+            }
+            if let Some(pv) =
+                find_pnext_mut::<vk::PhysicalDeviceProvokingVertexPropertiesEXT<'_>>(
+                    p2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT,
+                )
+            {
+                pv.provoking_vertex_mode_per_pipeline = vk::TRUE;
+                pv.transform_feedback_preserves_triangle_fan_provoking_vertex = vk::TRUE;
+            }
+            if let Some(lr) =
+                find_pnext_mut::<vk::PhysicalDeviceLineRasterizationPropertiesEXT<'_>>(
+                    p2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES_EXT,
+                )
+            {
+                lr.line_sub_pixel_precision_bits = 8;
+            }
+            if let Some(tf) =
+                find_pnext_mut::<vk::PhysicalDeviceTransformFeedbackPropertiesEXT<'_>>(
+                    p2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT,
+                )
+            {
+                tf.max_transform_feedback_streams = 4;
+                tf.max_transform_feedback_buffers = 4;
+                tf.max_transform_feedback_buffer_size = u32::MAX as u64;
+                tf.max_transform_feedback_stream_data_size = 2048;
+                tf.max_transform_feedback_buffer_data_size = 512;
+                tf.max_transform_feedback_buffer_data_stride = 2048;
+                tf.transform_feedback_queries = vk::TRUE;
+                tf.transform_feedback_streams_lines_triangles = vk::TRUE;
+                tf.transform_feedback_rasterization_stream_select = vk::TRUE;
+                tf.transform_feedback_draw = vk::TRUE;
+            }
+            if let Some(eds3) =
+                find_pnext_mut::<vk::PhysicalDeviceExtendedDynamicState3PropertiesEXT<'_>>(
+                    p2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT,
+                )
+            {
+                eds3.dynamic_primitive_topology_unrestricted = vk::TRUE;
+            }
+            if let Some(pd_push) =
+                find_pnext_mut::<vk::PhysicalDevicePushDescriptorPropertiesKHR<'_>>(
+                    p2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR,
+                )
+            {
+                pd_push.max_push_descriptors = 32;
+            }
+            if let Some(r2p) = find_pnext_mut::<vk::PhysicalDeviceRobustness2PropertiesEXT<'_>>(
+                p2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT,
+            ) {
+                r2p.robust_storage_buffer_access_size_alignment = 1;
+                r2p.robust_uniform_buffer_access_size_alignment = 256;
+            }
+            if let Some(gplp) =
+                find_pnext_mut::<vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT<'_>>(
+                    p2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT,
+                )
+            {
+                gplp.graphics_pipeline_library_fast_linking = vk::TRUE;
+                gplp.graphics_pipeline_library_independent_interpolation_decoration = vk::TRUE;
+            }
+            if let Some(m5p) = find_pnext_mut::<vk::PhysicalDeviceMaintenance5PropertiesKHR<'_>>(
+                p2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR,
+            ) {
+                m5p.early_fragment_multisample_coverage_after_sample_counting = vk::TRUE;
+                m5p.early_fragment_sample_mask_test_before_sample_counting = vk::TRUE;
+                m5p.depth_stencil_swizzle_one_support = vk::TRUE;
+                m5p.polygon_mode_point_size = vk::TRUE;
+                m5p.non_strict_single_pixel_wide_lines_use_parallelogram = vk::FALSE;
+                m5p.non_strict_wide_lines_use_parallelogram = vk::FALSE;
             }
         }
     });
@@ -920,14 +1237,47 @@ fn fill_physical_device_features() -> vk::PhysicalDeviceFeatures {
     vk::PhysicalDeviceFeatures {
         robust_buffer_access: vk::TRUE,
         full_draw_index_uint32: vk::TRUE,
+        image_cube_array: vk::TRUE,
         independent_blend: vk::TRUE,
-        sampler_anisotropy: vk::TRUE,
-        fragment_stores_and_atomics: vk::TRUE,
-        shader_int64: vk::TRUE,
-        shader_int16: vk::TRUE,
+        geometry_shader: vk::TRUE,
+        tessellation_shader: vk::TRUE,
+        sample_rate_shading: vk::TRUE,
+        dual_src_blend: vk::TRUE,
+        logic_op: vk::TRUE,
         multi_draw_indirect: vk::TRUE,
         draw_indirect_first_instance: vk::TRUE,
+        depth_clamp: vk::TRUE,
+        depth_bias_clamp: vk::TRUE,
         fill_mode_non_solid: vk::TRUE,
+        depth_bounds: vk::TRUE,
+        wide_lines: vk::TRUE,
+        large_points: vk::TRUE,
+        alpha_to_one: vk::TRUE,
+        multi_viewport: vk::TRUE,
+        sampler_anisotropy: vk::TRUE,
+        texture_compression_bc: vk::TRUE,
+        occlusion_query_precise: vk::TRUE,
+        pipeline_statistics_query: vk::TRUE,
+        vertex_pipeline_stores_and_atomics: vk::TRUE,
+        fragment_stores_and_atomics: vk::TRUE,
+        shader_tessellation_and_geometry_point_size: vk::TRUE,
+        shader_image_gather_extended: vk::TRUE,
+        shader_storage_image_extended_formats: vk::TRUE,
+        shader_storage_image_multisample: vk::TRUE,
+        shader_storage_image_read_without_format: vk::TRUE,
+        shader_storage_image_write_without_format: vk::TRUE,
+        shader_uniform_buffer_array_dynamic_indexing: vk::TRUE,
+        shader_sampled_image_array_dynamic_indexing: vk::TRUE,
+        shader_storage_buffer_array_dynamic_indexing: vk::TRUE,
+        shader_storage_image_array_dynamic_indexing: vk::TRUE,
+        shader_clip_distance: vk::TRUE,
+        shader_cull_distance: vk::TRUE,
+        shader_float64: vk::TRUE,
+        shader_int64: vk::TRUE,
+        shader_int16: vk::TRUE,
+        shader_resource_min_lod: vk::TRUE,
+        variable_multisample_rate: vk::TRUE,
+        inherited_queries: vk::TRUE,
         ..Default::default()
     }
 }
@@ -952,7 +1302,7 @@ unsafe extern "system" fn vk_get_physical_device_features2(
     p_features: *mut vk::PhysicalDeviceFeatures2<'_>,
 ) {
     ffi_guard((), || {
-        let raw = physical_device.as_raw() as *const IcdPhysicalDevice;
+        let raw = physical_device.as_raw() as usize as *const IcdPhysicalDevice;
         if raw.is_null() || p_features.is_null() {
             return;
         }
@@ -960,44 +1310,358 @@ unsafe extern "system" fn vk_get_physical_device_features2(
         let pd = unsafe { &*raw };
         let f2 = unsafe { &mut *p_features };
         f2.features = fill_physical_device_features();
+        let bda_flag = if pd.snapshot.bda_supported {
+            vk::TRUE
+        } else {
+            vk::FALSE
+        };
+        let r2_flag = if pd.snapshot.robustness2_enabled {
+            vk::TRUE
+        } else {
+            vk::FALSE
+        };
 
         // SAFETY: Valid Vulkan `pNext` output chain.
         unsafe {
+            if let Some(f11) = find_pnext_mut::<vk::PhysicalDeviceVulkan11Features<'_>>(
+                f2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+            ) {
+                f11.storage_buffer16_bit_access = vk::TRUE;
+                f11.uniform_and_storage_buffer16_bit_access = vk::TRUE;
+                f11.storage_push_constant16 = vk::TRUE;
+                f11.multiview = vk::TRUE;
+                f11.multiview_geometry_shader = vk::TRUE;
+                f11.multiview_tessellation_shader = vk::TRUE;
+                f11.variable_pointers_storage_buffer = vk::TRUE;
+                f11.variable_pointers = vk::TRUE;
+                f11.sampler_ycbcr_conversion = vk::TRUE;
+                f11.shader_draw_parameters = vk::TRUE;
+            }
             if let Some(f12) = find_pnext_mut::<vk::PhysicalDeviceVulkan12Features<'_>>(
                 f2.p_next,
                 vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
             ) {
-                f12.timeline_semaphore = vk::TRUE;
-                f12.scalar_block_layout = vk::TRUE;
-                f12.uniform_buffer_standard_layout = vk::TRUE;
-                f12.host_query_reset = vk::TRUE;
+                f12.sampler_mirror_clamp_to_edge = vk::TRUE;
+                f12.draw_indirect_count = vk::TRUE;
+                f12.storage_buffer8_bit_access = vk::TRUE;
+                f12.uniform_and_storage_buffer8_bit_access = vk::TRUE;
+                f12.storage_push_constant8 = vk::TRUE;
+                f12.shader_int8 = vk::TRUE;
                 f12.descriptor_indexing = vk::TRUE;
-                f12.buffer_device_address = if pd.snapshot.bda_supported {
-                    vk::TRUE
-                } else {
-                    vk::FALSE
-                };
+                f12.shader_input_attachment_array_dynamic_indexing = vk::TRUE;
+                f12.shader_uniform_texel_buffer_array_dynamic_indexing = vk::TRUE;
+                f12.shader_storage_texel_buffer_array_dynamic_indexing = vk::TRUE;
+                f12.shader_uniform_buffer_array_non_uniform_indexing = vk::TRUE;
+                f12.shader_sampled_image_array_non_uniform_indexing = vk::TRUE;
+                f12.shader_storage_buffer_array_non_uniform_indexing = vk::TRUE;
+                f12.shader_storage_image_array_non_uniform_indexing = vk::TRUE;
+                f12.shader_input_attachment_array_non_uniform_indexing = vk::TRUE;
+                f12.shader_uniform_texel_buffer_array_non_uniform_indexing = vk::TRUE;
+                f12.shader_storage_texel_buffer_array_non_uniform_indexing = vk::TRUE;
+                f12.descriptor_binding_sampled_image_update_after_bind = vk::TRUE;
+                f12.descriptor_binding_storage_image_update_after_bind = vk::TRUE;
+                f12.descriptor_binding_storage_buffer_update_after_bind = vk::TRUE;
+                f12.descriptor_binding_uniform_texel_buffer_update_after_bind = vk::TRUE;
+                f12.descriptor_binding_storage_texel_buffer_update_after_bind = vk::TRUE;
+                f12.descriptor_binding_update_unused_while_pending = vk::TRUE;
+                f12.descriptor_binding_partially_bound = vk::TRUE;
+                f12.descriptor_binding_variable_descriptor_count = vk::TRUE;
+                f12.runtime_descriptor_array = vk::TRUE;
+                f12.sampler_filter_minmax = vk::TRUE;
+                f12.scalar_block_layout = vk::TRUE;
+                f12.imageless_framebuffer = vk::TRUE;
+                f12.uniform_buffer_standard_layout = vk::TRUE;
+                f12.shader_subgroup_extended_types = vk::TRUE;
+                f12.separate_depth_stencil_layouts = vk::TRUE;
+                f12.host_query_reset = vk::TRUE;
+                f12.timeline_semaphore = vk::TRUE;
+                f12.buffer_device_address = bda_flag;
+                f12.vulkan_memory_model = vk::TRUE;
+                f12.vulkan_memory_model_device_scope = vk::TRUE;
+                f12.shader_output_viewport_index = vk::TRUE;
+                f12.shader_output_layer = vk::TRUE;
+                f12.subgroup_broadcast_dynamic_id = vk::TRUE;
             }
             if let Some(f13) = find_pnext_mut::<vk::PhysicalDeviceVulkan13Features<'_>>(
                 f2.p_next,
                 vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
             ) {
+                f13.robust_image_access = vk::TRUE;
+                f13.inline_uniform_block = vk::TRUE;
+                f13.descriptor_binding_inline_uniform_block_update_after_bind = vk::TRUE;
+                f13.pipeline_creation_cache_control = vk::TRUE;
+                f13.private_data = vk::TRUE;
+                f13.shader_demote_to_helper_invocation = vk::TRUE;
+                f13.shader_terminate_invocation = vk::TRUE;
+                f13.subgroup_size_control = vk::TRUE;
+                f13.compute_full_subgroups = vk::TRUE;
                 f13.synchronization2 = vk::TRUE;
+                f13.shader_zero_initialize_workgroup_memory = vk::TRUE;
                 f13.dynamic_rendering = vk::TRUE;
+                f13.shader_integer_dot_product = vk::TRUE;
                 f13.maintenance4 = vk::TRUE;
+            }
+            // Standalone KHR/EXT feature structs queried directly by Mesa Zink, DXVK, and VKD3D:
+            if let Some(im) = find_pnext_mut::<vk::PhysicalDeviceImagelessFramebufferFeatures<'_>>(
+                f2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES,
+            ) {
+                im.imageless_framebuffer = vk::TRUE;
+            }
+            if let Some(tl) = find_pnext_mut::<vk::PhysicalDeviceTimelineSemaphoreFeatures<'_>>(
+                f2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+            ) {
+                tl.timeline_semaphore = vk::TRUE;
+            }
+            if let Some(dr) = find_pnext_mut::<vk::PhysicalDeviceDynamicRenderingFeatures<'_>>(
+                f2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+            ) {
+                dr.dynamic_rendering = vk::TRUE;
+            }
+            if let Some(s2) = find_pnext_mut::<vk::PhysicalDeviceSynchronization2Features<'_>>(
+                f2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+            ) {
+                s2.synchronization2 = vk::TRUE;
+            }
+            if let Some(m4) = find_pnext_mut::<vk::PhysicalDeviceMaintenance4Features<'_>>(
+                f2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES,
+            ) {
+                m4.maintenance4 = vk::TRUE;
+            }
+            if let Some(sbl) = find_pnext_mut::<vk::PhysicalDeviceScalarBlockLayoutFeatures<'_>>(
+                f2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES,
+            ) {
+                sbl.scalar_block_layout = vk::TRUE;
+            }
+            if let Some(sdsl) =
+                find_pnext_mut::<vk::PhysicalDeviceSeparateDepthStencilLayoutsFeatures<'_>>(
+                    f2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES,
+                )
+            {
+                sdsl.separate_depth_stencil_layouts = vk::TRUE;
+            }
+            if let Some(hqr) = find_pnext_mut::<vk::PhysicalDeviceHostQueryResetFeatures<'_>>(
+                f2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES,
+            ) {
+                hqr.host_query_reset = vk::TRUE;
+            }
+            if let Some(sdp) =
+                find_pnext_mut::<vk::PhysicalDeviceShaderDrawParametersFeatures<'_>>(
+                    f2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES,
+                )
+            {
+                sdp.shader_draw_parameters = vk::TRUE;
+            }
+            if let Some(mv) = find_pnext_mut::<vk::PhysicalDeviceMultiviewFeatures<'_>>(
+                f2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
+            ) {
+                mv.multiview = vk::TRUE;
+                mv.multiview_geometry_shader = vk::TRUE;
+                mv.multiview_tessellation_shader = vk::TRUE;
+            }
+            if let Some(di) = find_pnext_mut::<vk::PhysicalDeviceDescriptorIndexingFeatures<'_>>(
+                f2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,
+            ) {
+                di.shader_input_attachment_array_dynamic_indexing = vk::TRUE;
+                di.shader_uniform_texel_buffer_array_dynamic_indexing = vk::TRUE;
+                di.shader_storage_texel_buffer_array_dynamic_indexing = vk::TRUE;
+                di.shader_uniform_buffer_array_non_uniform_indexing = vk::TRUE;
+                di.shader_sampled_image_array_non_uniform_indexing = vk::TRUE;
+                di.shader_storage_buffer_array_non_uniform_indexing = vk::TRUE;
+                di.shader_storage_image_array_non_uniform_indexing = vk::TRUE;
+                di.shader_input_attachment_array_non_uniform_indexing = vk::TRUE;
+                di.shader_uniform_texel_buffer_array_non_uniform_indexing = vk::TRUE;
+                di.shader_storage_texel_buffer_array_non_uniform_indexing = vk::TRUE;
+                di.descriptor_binding_sampled_image_update_after_bind = vk::TRUE;
+                di.descriptor_binding_storage_image_update_after_bind = vk::TRUE;
+                di.descriptor_binding_storage_buffer_update_after_bind = vk::TRUE;
+                di.descriptor_binding_uniform_texel_buffer_update_after_bind = vk::TRUE;
+                di.descriptor_binding_storage_texel_buffer_update_after_bind = vk::TRUE;
+                di.descriptor_binding_update_unused_while_pending = vk::TRUE;
+                di.descriptor_binding_partially_bound = vk::TRUE;
+                di.descriptor_binding_variable_descriptor_count = vk::TRUE;
+                di.runtime_descriptor_array = vk::TRUE;
+            }
+            if let Some(ub) =
+                find_pnext_mut::<vk::PhysicalDeviceUniformBufferStandardLayoutFeatures<'_>>(
+                    f2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES,
+                )
+            {
+                ub.uniform_buffer_standard_layout = vk::TRUE;
+            }
+            if let Some(bda) =
+                find_pnext_mut::<vk::PhysicalDeviceBufferDeviceAddressFeatures<'_>>(
+                    f2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+                )
+            {
+                bda.buffer_device_address = bda_flag;
+            }
+            if let Some(iub) = find_pnext_mut::<vk::PhysicalDeviceInlineUniformBlockFeatures<'_>>(
+                f2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES,
+            ) {
+                iub.inline_uniform_block = vk::TRUE;
+                iub.descriptor_binding_inline_uniform_block_update_after_bind = vk::TRUE;
+            }
+            if let Some(pd_f) = find_pnext_mut::<vk::PhysicalDevicePrivateDataFeatures<'_>>(
+                f2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES,
+            ) {
+                pd_f.private_data = vk::TRUE;
+            }
+            if let Some(pcc) =
+                find_pnext_mut::<vk::PhysicalDevicePipelineCreationCacheControlFeatures<'_>>(
+                    f2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES,
+                )
+            {
+                pcc.pipeline_creation_cache_control = vk::TRUE;
+            }
+            if let Some(ssc) =
+                find_pnext_mut::<vk::PhysicalDeviceSubgroupSizeControlFeatures<'_>>(
+                    f2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
+                )
+            {
+                ssc.subgroup_size_control = vk::TRUE;
+                ssc.compute_full_subgroups = vk::TRUE;
+            }
+            if let Some(dem) =
+                find_pnext_mut::<vk::PhysicalDeviceShaderDemoteToHelperInvocationFeatures<'_>>(
+                    f2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES,
+                )
+            {
+                dem.shader_demote_to_helper_invocation = vk::TRUE;
+            }
+            if let Some(eds1) =
+                find_pnext_mut::<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'_>>(
+                    f2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT,
+                )
+            {
+                eds1.extended_dynamic_state = vk::TRUE;
+            }
+            if let Some(eds2) =
+                find_pnext_mut::<vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT<'_>>(
+                    f2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT,
+                )
+            {
+                eds2.extended_dynamic_state2 = vk::TRUE;
+                eds2.extended_dynamic_state2_logic_op = vk::TRUE;
+                eds2.extended_dynamic_state2_patch_control_points = vk::TRUE;
+            }
+            if let Some(eds3) =
+                find_pnext_mut::<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'_>>(
+                    f2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
+                )
+            {
+                eds3.extended_dynamic_state3_polygon_mode = vk::TRUE;
+                eds3.extended_dynamic_state3_rasterization_samples = vk::TRUE;
+                eds3.extended_dynamic_state3_sample_mask = vk::TRUE;
+                eds3.extended_dynamic_state3_alpha_to_coverage_enable = vk::TRUE;
+                eds3.extended_dynamic_state3_alpha_to_one_enable = vk::TRUE;
+                eds3.extended_dynamic_state3_logic_op_enable = vk::TRUE;
+                eds3.extended_dynamic_state3_color_blend_enable = vk::TRUE;
+                eds3.extended_dynamic_state3_color_blend_equation = vk::TRUE;
+                eds3.extended_dynamic_state3_color_write_mask = vk::TRUE;
+                eds3.extended_dynamic_state3_depth_clamp_enable = vk::TRUE;
+                eds3.extended_dynamic_state3_depth_clip_enable = vk::TRUE;
+                eds3.extended_dynamic_state3_provoking_vertex_mode = vk::TRUE;
+                eds3.extended_dynamic_state3_line_rasterization_mode = vk::TRUE;
+            }
+            if let Some(cwe) = find_pnext_mut::<vk::PhysicalDeviceColorWriteEnableFeaturesEXT<'_>>(
+                f2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT,
+            ) {
+                cwe.color_write_enable = vk::TRUE;
+            }
+            if let Some(cbc) =
+                find_pnext_mut::<vk::PhysicalDeviceCustomBorderColorFeaturesEXT<'_>>(
+                    f2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT,
+                )
+            {
+                cbc.custom_border_colors = vk::TRUE;
+                cbc.custom_border_color_without_format = vk::TRUE;
+            }
+            if let Some(vad) =
+                find_pnext_mut::<vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT<'_>>(
+                    f2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT,
+                )
+            {
+                vad.vertex_attribute_instance_rate_divisor = vk::TRUE;
+                vad.vertex_attribute_instance_rate_zero_divisor = vk::TRUE;
+            }
+            if let Some(pv) = find_pnext_mut::<vk::PhysicalDeviceProvokingVertexFeaturesEXT<'_>>(
+                f2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
+            ) {
+                pv.provoking_vertex_last = vk::TRUE;
+                pv.transform_feedback_preserves_provoking_vertex = vk::TRUE;
+            }
+            if let Some(lr) =
+                find_pnext_mut::<vk::PhysicalDeviceLineRasterizationFeaturesEXT<'_>>(
+                    f2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT,
+                )
+            {
+                lr.rectangular_lines = vk::TRUE;
+                lr.bresenham_lines = vk::TRUE;
+                lr.smooth_lines = vk::TRUE;
+                lr.stippled_rectangular_lines = vk::TRUE;
+                lr.stippled_bresenham_lines = vk::TRUE;
+                lr.stippled_smooth_lines = vk::TRUE;
+            }
+            if let Some(tf) =
+                find_pnext_mut::<vk::PhysicalDeviceTransformFeedbackFeaturesEXT<'_>>(
+                    f2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
+                )
+            {
+                tf.transform_feedback = vk::TRUE;
+                tf.geometry_streams = vk::TRUE;
+            }
+            if let Some(dce) =
+                find_pnext_mut::<vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'_>>(
+                    f2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT,
+                )
+            {
+                dce.depth_clip_enable = vk::TRUE;
+            }
+            if let Some(cr) =
+                find_pnext_mut::<vk::PhysicalDeviceConditionalRenderingFeaturesEXT<'_>>(
+                    f2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT,
+                )
+            {
+                cr.conditional_rendering = vk::TRUE;
+                cr.inherited_conditional_rendering = vk::TRUE;
             }
             if let Some(r2) = find_pnext_mut::<vk::PhysicalDeviceRobustness2FeaturesEXT<'_>>(
                 f2.p_next,
                 vk::StructureType::PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
             ) {
-                let flag = if pd.snapshot.robustness2_enabled {
-                    vk::TRUE
-                } else {
-                    vk::FALSE
-                };
-                r2.robust_buffer_access2 = flag;
-                r2.robust_image_access2 = flag;
-                r2.null_descriptor = flag;
+                r2.robust_buffer_access2 = r2_flag;
+                r2.robust_image_access2 = r2_flag;
+                r2.null_descriptor = r2_flag;
             }
             if let Some(pid) = find_pnext_mut::<vk::PhysicalDevicePresentIdFeaturesKHR<'_>>(
                 f2.p_next,
@@ -1010,6 +1674,20 @@ unsafe extern "system" fn vk_get_physical_device_features2(
                 vk::StructureType::PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR,
             ) {
                 pw.present_wait = vk::TRUE;
+            }
+            if let Some(m5) = find_pnext_mut::<vk::PhysicalDeviceMaintenance5FeaturesKHR<'_>>(
+                f2.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR,
+            ) {
+                m5.maintenance5 = vk::TRUE;
+            }
+            if let Some(gpl) =
+                find_pnext_mut::<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT<'_>>(
+                    f2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
+                )
+            {
+                gpl.graphics_pipeline_library = vk::TRUE;
             }
         }
     });
@@ -1051,7 +1729,7 @@ unsafe extern "system" fn vk_get_physical_device_queue_family_properties(
     p_props: *mut vk::QueueFamilyProperties,
 ) {
     ffi_guard((), || {
-        let raw = physical_device.as_raw() as *const IcdPhysicalDevice;
+        let raw = physical_device.as_raw() as usize as *const IcdPhysicalDevice;
         if raw.is_null() {
             return;
         }
@@ -1069,7 +1747,7 @@ unsafe extern "system" fn vk_get_physical_device_queue_family_properties2(
     p_props: *mut vk::QueueFamilyProperties2<'_>,
 ) {
     ffi_guard((), || {
-        let raw = physical_device.as_raw() as *const IcdPhysicalDevice;
+        let raw = physical_device.as_raw() as usize as *const IcdPhysicalDevice;
         if raw.is_null() || p_count.is_null() {
             return;
         }
@@ -1123,7 +1801,7 @@ unsafe extern "system" fn vk_get_physical_device_memory_properties(
     p_memory_properties: *mut vk::PhysicalDeviceMemoryProperties,
 ) {
     ffi_guard((), || {
-        let raw = physical_device.as_raw() as *const IcdPhysicalDevice;
+        let raw = physical_device.as_raw() as usize as *const IcdPhysicalDevice;
         if raw.is_null() || p_memory_properties.is_null() {
             return;
         }
@@ -1140,7 +1818,7 @@ unsafe extern "system" fn vk_get_physical_device_memory_properties2(
     p_memory_properties: *mut vk::PhysicalDeviceMemoryProperties2<'_>,
 ) {
     ffi_guard((), || {
-        let raw = physical_device.as_raw() as *const IcdPhysicalDevice;
+        let raw = physical_device.as_raw() as usize as *const IcdPhysicalDevice;
         if raw.is_null() || p_memory_properties.is_null() {
             return;
         }
@@ -1192,7 +1870,7 @@ unsafe extern "system" fn vk_get_physical_device_format_properties(
     p_format_properties: *mut vk::FormatProperties,
 ) {
     ffi_guard((), || {
-        let raw = physical_device.as_raw() as *const IcdPhysicalDevice;
+        let raw = physical_device.as_raw() as usize as *const IcdPhysicalDevice;
         if raw.is_null() || p_format_properties.is_null() {
             return;
         }
@@ -1215,7 +1893,7 @@ unsafe extern "system" fn vk_get_physical_device_format_properties2(
     p_format_properties: *mut vk::FormatProperties2<'_>,
 ) {
     ffi_guard((), || {
-        let raw = physical_device.as_raw() as *const IcdPhysicalDevice;
+        let raw = physical_device.as_raw() as usize as *const IcdPhysicalDevice;
         if raw.is_null() || p_format_properties.is_null() {
             return;
         }
@@ -1227,7 +1905,19 @@ unsafe extern "system" fn vk_get_physical_device_format_properties2(
             .copied()
             .unwrap_or_default();
         unsafe {
-            (*p_format_properties).format_properties = fp;
+            let out = &mut *p_format_properties;
+            out.format_properties = fp;
+            if let Some(fp3) = find_pnext_mut::<vk::FormatProperties3<'_>>(
+                out.p_next,
+                vk::StructureType::FORMAT_PROPERTIES_3,
+            ) {
+                fp3.linear_tiling_features =
+                    vk::FormatFeatureFlags2::from_raw(fp.linear_tiling_features.as_raw() as u64);
+                fp3.optimal_tiling_features =
+                    vk::FormatFeatureFlags2::from_raw(fp.optimal_tiling_features.as_raw() as u64);
+                fp3.buffer_features =
+                    vk::FormatFeatureFlags2::from_raw(fp.buffer_features.as_raw() as u64);
+            }
         }
     });
 }
@@ -1242,7 +1932,7 @@ unsafe extern "system" fn vk_get_physical_device_image_format_properties(
     p_props: *mut vk::ImageFormatProperties,
 ) -> vk::Result {
     ffi_guard(vk::Result::ERROR_FORMAT_NOT_SUPPORTED, || {
-        let raw = physical_device.as_raw() as *const IcdPhysicalDevice;
+        let raw = physical_device.as_raw() as usize as *const IcdPhysicalDevice;
         if raw.is_null() || p_props.is_null() {
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
@@ -1344,6 +2034,75 @@ unsafe extern "system" fn vk_get_physical_device_sparse_image_format_properties2
     });
 }
 
+unsafe extern "system" fn vk_get_physical_device_external_buffer_properties(
+    _physical_device: vk::PhysicalDevice,
+    _p_external_buffer_info: *const vk::PhysicalDeviceExternalBufferInfo<'_>,
+    p_external_buffer_properties: *mut vk::ExternalBufferProperties<'_>,
+) {
+    ffi_guard((), || {
+        if !p_external_buffer_properties.is_null() {
+            // SAFETY: `p_external_buffer_properties` checked non-null above.
+            unsafe {
+                (*p_external_buffer_properties).external_memory_properties =
+                    vk::ExternalMemoryProperties::default();
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn vk_get_physical_device_external_semaphore_properties(
+    _physical_device: vk::PhysicalDevice,
+    _p_external_semaphore_info: *const vk::PhysicalDeviceExternalSemaphoreInfo<'_>,
+    p_external_semaphore_properties: *mut vk::ExternalSemaphoreProperties<'_>,
+) {
+    ffi_guard((), || {
+        if !p_external_semaphore_properties.is_null() {
+            // SAFETY: `p_external_semaphore_properties` checked non-null above.
+            unsafe {
+                let p = &mut *p_external_semaphore_properties;
+                p.export_from_imported_handle_types = vk::ExternalSemaphoreHandleTypeFlags::empty();
+                p.compatible_handle_types = vk::ExternalSemaphoreHandleTypeFlags::empty();
+                p.external_semaphore_features = vk::ExternalSemaphoreFeatureFlags::empty();
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn vk_get_physical_device_external_fence_properties(
+    _physical_device: vk::PhysicalDevice,
+    _p_external_fence_info: *const vk::PhysicalDeviceExternalFenceInfo<'_>,
+    p_external_fence_properties: *mut vk::ExternalFenceProperties<'_>,
+) {
+    ffi_guard((), || {
+        if !p_external_fence_properties.is_null() {
+            // SAFETY: `p_external_fence_properties` checked non-null above.
+            unsafe {
+                let p = &mut *p_external_fence_properties;
+                p.export_from_imported_handle_types = vk::ExternalFenceHandleTypeFlags::empty();
+                p.compatible_handle_types = vk::ExternalFenceHandleTypeFlags::empty();
+                p.external_fence_features = vk::ExternalFenceFeatureFlags::empty();
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn vk_get_physical_device_tool_properties(
+    _physical_device: vk::PhysicalDevice,
+    p_tool_count: *mut u32,
+    _p_tool_properties: *mut vk::PhysicalDeviceToolProperties<'_>,
+) -> vk::Result {
+    ffi_guard(vk::Result::ERROR_INITIALIZATION_FAILED, || {
+        if p_tool_count.is_null() {
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        }
+        // SAFETY: `p_tool_count` checked non-null above.
+        unsafe {
+            *p_tool_count = 0;
+        }
+        vk::Result::SUCCESS
+    })
+}
+
 unsafe extern "system" fn vk_enumerate_device_layer_properties(
     _physical_device: vk::PhysicalDevice,
     p_property_count: *mut u32,
@@ -1371,7 +2130,7 @@ unsafe extern "system" fn vk_enumerate_device_extension_properties(
         if !p_layer_name.is_null() {
             return vk::Result::ERROR_LAYER_NOT_PRESENT;
         }
-        let raw = physical_device.as_raw() as *const IcdPhysicalDevice;
+        let raw = physical_device.as_raw() as usize as *const IcdPhysicalDevice;
         if raw.is_null() {
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
@@ -1397,6 +2156,28 @@ unsafe extern "system" fn vk_enumerate_device_extension_properties(
                 exts.push(ep);
             }
         }
+        // `VK_KHR_descriptor_update_template` is required by Mesa 25.2.x Zink (all 4
+        // entrypoints are implemented client-side in `vk13.rs`).
+        if pd.snapshot.api_version >= vk::API_VERSION_1_1
+            && seen.insert("VK_KHR_descriptor_update_template".to_owned())
+        {
+            let mut ep = vk::ExtensionProperties::default();
+            write_vk_cstr(&mut ep.extension_name, "VK_KHR_descriptor_update_template");
+            ep.spec_version = 1;
+            exts.push(ep);
+        }
+        // `VK_KHR_maintenance5` is required by Mesa 26.3+ Zink; advertise it if the host
+        // supports Vulkan 1.3+ (the ICD emulates inline `VkShaderModuleCreateInfo`,
+        // `vkCmdBindIndexBuffer2KHR`, `vkGetRenderingAreaGranularityKHR`, and
+        // `vkGetDeviceImageSubresourceLayoutKHR`).
+        if pd.snapshot.api_version >= vk::API_VERSION_1_3
+            && seen.insert("VK_KHR_maintenance5".to_owned())
+        {
+            let mut ep = vk::ExtensionProperties::default();
+            write_vk_cstr(&mut ep.extension_name, "VK_KHR_maintenance5");
+            ep.spec_version = 1;
+            exts.push(ep);
+        }
         // SAFETY: Output pointers validated by `enumerate_slice`.
         unsafe { wsi::enumerate_slice(&exts, p_property_count, p_properties) }
     })
@@ -1413,7 +2194,7 @@ unsafe extern "system" fn vk_create_device(
     p_device: *mut vk::Device,
 ) -> vk::Result {
     ffi_guard(vk::Result::ERROR_INITIALIZATION_FAILED, || {
-        let raw = physical_device.as_raw() as *const IcdPhysicalDevice;
+        let raw = physical_device.as_raw() as usize as *const IcdPhysicalDevice;
         if raw.is_null() || p_create_info.is_null() || p_device.is_null() {
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
@@ -1448,8 +2229,20 @@ unsafe extern "system" fn vk_create_device(
 
         let request_bda = enabled_extensions
             .iter()
-            .any(|e| e == "VK_KHR_buffer_device_address");
-        let device_slot = NEXT_DEVICE_SLOT.fetch_add(1, Ordering::Relaxed);
+            .any(|e| e == "VK_KHR_buffer_device_address")
+            || unsafe {
+                find_pnext_const::<vk::PhysicalDeviceVulkan12Features<'_>>(
+                    ci.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                )
+                .is_some_and(|f| f.buffer_device_address != vk::FALSE)
+                    || find_pnext_const::<vk::PhysicalDeviceBufferDeviceAddressFeatures<'_>>(
+                        ci.p_next,
+                        vk::StructureType::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+                    )
+                    .is_some_and(|f| f.buffer_device_address != vk::FALSE)
+            };
+        let device_slot = alloc_device_slot();
         let device_handle = HeliosHandle::pack(HandleType::Device, device_slot, 1, 0);
 
         let req = CreateDeviceReq {
@@ -1481,12 +2274,34 @@ unsafe extern "system" fn vk_create_device(
             return vk_res;
         }
 
-        let mem_mgr = GuestMemoryManager::new(
+        // If `helios-guest-agent` leased a disjoint super-slab sub-range, constrain this
+        // device's `COHERENT_SHM` allocator strictly to that sub-range.
+        let (heap_raw_effective, eff_slab_count) = match (
             pd.transport.coherent_heap_raw(),
+            pd.transport.leased_slab_range(),
+        ) {
+            (Some((base, len)), Some((slab_start, leased_cnt)))
+                if resp.super_slab_size > 0 && leased_cnt > 0 =>
+            {
+                let start_off = (slab_start as u64).saturating_mul(resp.super_slab_size);
+                let slice_len = (leased_cnt as u64).saturating_mul(resp.super_slab_size);
+                if start_off.saturating_add(slice_len) <= len as u64 {
+                    // SAFETY: `start_off + slice_len <= len` verified above.
+                    let ptr = unsafe { base.add(start_off as usize) };
+                    (Some((ptr, slice_len as usize)), leased_cnt)
+                } else {
+                    (None, 0)
+                }
+            }
+            (heap, _) => (heap, resp.super_slab_count),
+        };
+
+        let mem_mgr = GuestMemoryManager::new(
+            heap_raw_effective,
             resp.coherent_shm_active,
             pd.snapshot.coherent_shm_memory_type_index,
             resp.super_slab_size,
-            resp.super_slab_count,
+            eff_slab_count,
             resp.buffer_req_table.max_coherent_buffer_alignment,
             resp.buffer_req_table.min_memory_map_alignment,
         );
@@ -1499,6 +2314,7 @@ unsafe extern "system" fn vk_create_device(
             buffer_req_table: resp.buffer_req_table,
             handles: Mutex::new(DeviceHandleTable::new(device_slot)),
             memory: Mutex::new(mem_mgr),
+            private_data: Mutex::new(HashMap::new()),
             started_at: Instant::now(),
         });
 
@@ -1520,7 +2336,7 @@ unsafe extern "system" fn vk_destroy_device(
     _p_allocator: *const vk::AllocationCallbacks<'_>,
 ) {
     ffi_guard((), || {
-        let raw = device.as_raw() as *mut IcdDevice;
+        let raw = device.as_raw() as usize as *mut IcdDevice;
         if raw.is_null() {
             return;
         }
@@ -1549,7 +2365,7 @@ unsafe extern "system" fn vk_get_device_queue(
     p_queue: *mut vk::Queue,
 ) {
     ffi_guard((), || {
-        let raw = device.as_raw() as *const IcdDevice;
+        let raw = device.as_raw() as usize as *const IcdDevice;
         if raw.is_null() || p_queue.is_null() {
             return;
         }
@@ -1626,11 +2442,26 @@ unsafe extern "system" fn vk_allocate_memory(
             .unwrap_or(false);
 
         // Fast path: `COHERENT_SHM` sub-allocation inside pre-imported super-slabs (0 host allocs!).
+        // Route ANY `HOST_VISIBLE` memory type on the `COHERENT_SHM` heap (e.g. both Type 1
+        // uncached and Type 2 cached) into `COHERENT_SHM` so DXVK/VKD3D/Zink staging buffers
+        // hit zero-copy BAR2 memory (H8 fix).
         let shm_suballoc = {
             let mut mem = dev.memory.lock();
-            if mem.is_coherent_shm_active()
-                && ai.memory_type_index == mem.coherent_memory_type_index()
-            {
+            let coherent_heap_idx = dev
+                .snapshot
+                .memory_types
+                .get(mem.coherent_memory_type_index() as usize)
+                .map(|m| m.heap_index);
+            let req_heap_idx = dev
+                .snapshot
+                .memory_types
+                .get(ai.memory_type_index as usize)
+                .map(|m| m.heap_index);
+            let eligible_for_shm = ai.memory_type_index == mem.coherent_memory_type_index()
+                || (host_visible
+                    && coherent_heap_idx.is_some()
+                    && req_heap_idx == coherent_heap_idx);
+            if mem.is_coherent_shm_active() && eligible_for_shm {
                 mem.try_alloc_shm(mem_h, ai.allocation_size, |q| {
                     dev.transport.consumed_cmd_seq(q)
                 })
@@ -2598,18 +3429,22 @@ unsafe extern "system" fn vk_create_fence(
         else {
             return vk::Result::ERROR_DEVICE_LOST;
         };
+        // H3 fix: read the current value of `sync_slot` in `HostStatusBlock` and start
+        // `expected_epoch` strictly above it (`cur + 1`) so recycling a previously signaled
+        // `sync_slot` can never cause a stale ABA false-positive in `vkGetFenceStatus`.
+        let current_slot_val = dev.transport.read_sync_slot(sync_slot).unwrap_or(0);
         let mut h = dev.handles.lock();
         h.fences.insert(
             fence_h.raw(),
-            FenceState {
+            FenceState::new(
                 sync_slot,
-                expected_epoch: 1,
-                signaled_at_create: signaled,
-                origin: OriginStamp {
+                current_slot_val,
+                signaled,
+                OriginStamp {
                     origin_queue: q,
                     origin_seq: seq,
                 },
-            },
+            ),
         );
         h.stamp_origin(fence_h, q, seq);
         // SAFETY: `p_fence` checked non-null above.
@@ -3019,6 +3854,28 @@ fn submit_batch(
         return vk::Result::ERROR_DEVICE_LOST;
     }
     let q = dev.transport.select_thread_queue();
+    // H8 fix: flush any persistently mapped `HostShadow` fallback allocations before submitting
+    // so `HOST_COHERENT` writes are visible to the host GPU even when `vkUnmapMemory` /
+    // `vkFlushMappedMemoryRanges` was not called. (`COHERENT_SHM` returns empty = 0 overhead!)
+    let shadow_flushes = dev.memory.lock().flush_all_mapped_shadows();
+    for (mem_h, offset, data) in shadow_flushes {
+        let mut fw = BinWriter::with_capacity(32 + data.len());
+        let wreq = WriteMemoryRangeReq {
+            memory_handle: mem_h,
+            offset,
+            data,
+        };
+        if wreq.encode(&mut fw).is_ok() {
+            let _ = dev.transport.send_async_on_queue(
+                q,
+                OP_VK_WRITE_MEMORY_RANGE,
+                0,
+                dev.context_id,
+                fw.as_slice(),
+            );
+        }
+    }
+
     let fence_h = HeliosHandle(fence.as_raw());
     let fence_signal_epoch = {
         let h = dev.handles.lock();
@@ -3103,6 +3960,39 @@ unsafe extern "system" fn vk_queue_submit(
         // SAFETY: Caller supplies `submit_count` submit infos.
         let submits = unsafe { slice::from_raw_parts(p_submits, submit_count as usize) };
         for (idx, si) in submits.iter().enumerate() {
+            // M2 fix: parse optional `VkTimelineSemaphoreSubmitInfo` from `si.p_next`.
+            // SAFETY: `si.p_next` is a valid Vulkan `pNext` chain.
+            let (wait_vals, sig_vals): (&[u64], &[u64]) = unsafe {
+                find_pnext_const::<vk::TimelineSemaphoreSubmitInfo<'_>>(
+                    si.p_next,
+                    vk::StructureType::TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                )
+                .map(|tl| {
+                    let wv = if tl.wait_semaphore_value_count > 0
+                        && !tl.p_wait_semaphore_values.is_null()
+                    {
+                        slice::from_raw_parts(
+                            tl.p_wait_semaphore_values,
+                            tl.wait_semaphore_value_count as usize,
+                        )
+                    } else {
+                        &[]
+                    };
+                    let sv = if tl.signal_semaphore_value_count > 0
+                        && !tl.p_signal_semaphore_values.is_null()
+                    {
+                        slice::from_raw_parts(
+                            tl.p_signal_semaphore_values,
+                            tl.signal_semaphore_value_count as usize,
+                        )
+                    } else {
+                        &[]
+                    };
+                    (wv, sv)
+                })
+                .unwrap_or((&[], &[]))
+            };
+
             let mut wait_sems = Vec::new();
             if si.wait_semaphore_count > 0 && !si.p_wait_semaphores.is_null() {
                 // SAFETY: Caller supplies `wait_semaphore_count` elements.
@@ -3122,7 +4012,7 @@ unsafe extern "system" fn vk_queue_submit(
                 for (i, &s) in sems.iter().enumerate() {
                     wait_sems.push(SemaphoreSubmitDesc {
                         semaphore_handle: HeliosHandle(s.as_raw()),
-                        value: 0,
+                        value: wait_vals.get(i).copied().unwrap_or(0),
                         stage_mask: stages
                             .get(i)
                             .map(|m| m.as_raw() as u64)
@@ -3139,10 +4029,10 @@ unsafe extern "system" fn vk_queue_submit(
                         si.signal_semaphore_count as usize,
                     )
                 };
-                for &s in sems {
+                for (i, &s) in sems.iter().enumerate() {
                     signal_sems.push(SemaphoreSubmitDesc {
                         semaphore_handle: HeliosHandle(s.as_raw()),
-                        value: 0,
+                        value: sig_vals.get(i).copied().unwrap_or(0),
                         stage_mask: vk::PipelineStageFlags2::ALL_COMMANDS.as_raw(),
                     });
                 }
@@ -3154,7 +4044,7 @@ unsafe extern "system" fn vk_queue_submit(
                     slice::from_raw_parts(si.p_command_buffers, si.command_buffer_count as usize)
                 };
                 for &cb in cbs {
-                    let raw_cb = cb.as_raw() as *const IcdCommandBuffer;
+                    let raw_cb = cb.as_raw() as usize as *const IcdCommandBuffer;
                     if !raw_cb.is_null() {
                         let rec = unsafe { &*raw_cb }.recorder.lock();
                         cmd_streams.push(rec.finalized_bytes.clone());
@@ -3248,7 +4138,7 @@ unsafe extern "system" fn vk_queue_submit2(
                     )
                 };
                 for cbi in infos {
-                    let raw_cb = cbi.command_buffer.as_raw() as *const IcdCommandBuffer;
+                    let raw_cb = cbi.command_buffer.as_raw() as usize as *const IcdCommandBuffer;
                     if !raw_cb.is_null() {
                         let rec = unsafe { &*raw_cb }.recorder.lock();
                         cmd_streams.push(rec.finalized_bytes.clone());
@@ -3359,21 +4249,52 @@ unsafe extern "system" fn vk_destroy_command_pool(
         let Some(dev) = (unsafe { device_inner_from_vk(device) }) else {
             return;
         };
-        dev.handles.lock().free_quarantined(
-            HandleType::CommandPool,
-            HeliosHandle(command_pool.as_raw()),
-            0,
-            0,
-        );
+        let pool_h = HeliosHandle(command_pool.as_raw());
+        // M2 fix: free all `IcdCommandBuffer` allocations still owned by this pool.
+        let owned_cbs = {
+            let mut h = dev.handles.lock();
+            let cbs = h.pool_command_buffers.remove(&pool_h.raw()).unwrap_or_default();
+            h.free_quarantined(HandleType::CommandPool, pool_h, 0, 0);
+            cbs
+        };
+        for raw_addr in owned_cbs {
+            let ptr = raw_addr as *mut IcdCommandBuffer;
+            if !ptr.is_null() {
+                // SAFETY: Each tracked address came from `Box::into_raw` in `vk_allocate_command_buffers`
+                // and was not previously freed by `vk_free_command_buffers`.
+                let _ = unsafe { Box::from_raw(ptr) };
+            }
+        }
     });
 }
 
 unsafe extern "system" fn vk_reset_command_pool(
-    _device: vk::Device,
-    _command_pool: vk::CommandPool,
+    device: vk::Device,
+    command_pool: vk::CommandPool,
     _flags: vk::CommandPoolResetFlags,
 ) -> vk::Result {
-    ffi_guard(vk::Result::ERROR_DEVICE_LOST, || vk::Result::SUCCESS)
+    ffi_guard(vk::Result::ERROR_DEVICE_LOST, || {
+        // SAFETY: `device` is a valid dispatchable `IcdDevice`.
+        let Some(dev) = (unsafe { device_inner_from_vk(device) }) else {
+            return vk::Result::ERROR_DEVICE_LOST;
+        };
+        // M2 fix: reset every live `IcdCommandBuffer` belonging to `command_pool`.
+        let tracked = dev
+            .handles
+            .lock()
+            .pool_command_buffers
+            .get(&command_pool.as_raw())
+            .cloned()
+            .unwrap_or_default();
+        for raw_addr in tracked {
+            let ptr = raw_addr as *const IcdCommandBuffer;
+            if !ptr.is_null() {
+                // SAFETY: Tracked live `IcdCommandBuffer` owned by `command_pool`.
+                unsafe { &*ptr }.recorder.lock().reset();
+            }
+        }
+        vk::Result::SUCCESS
+    })
 }
 
 unsafe extern "system" fn vk_allocate_command_buffers(
@@ -3392,6 +4313,7 @@ unsafe extern "system" fn vk_allocate_command_buffers(
         // SAFETY: `p_allocate_info` checked non-null above.
         let ai = unsafe { &*p_allocate_info };
         let pool_h = HeliosHandle(ai.command_pool.as_raw());
+        let mut newly_allocated = Vec::with_capacity(ai.command_buffer_count as usize);
         for i in 0..ai.command_buffer_count as usize {
             let cb = Box::new(IcdCommandBuffer {
                 loader_magic: ICD_LOADER_MAGIC,
@@ -3399,19 +4321,26 @@ unsafe extern "system" fn vk_allocate_command_buffers(
                 pool_handle: pool_h,
                 recorder: Mutex::new(CmdRecorder::new(ai.level)),
             });
+            let addr = Box::into_raw(cb) as usize;
+            newly_allocated.push(addr);
             // SAFETY: Caller supplies space for `command_buffer_count` entries.
             unsafe {
-                *p_command_buffers.add(i) =
-                    vk::CommandBuffer::from_raw(Box::into_raw(cb) as usize as u64);
+                *p_command_buffers.add(i) = vk::CommandBuffer::from_raw(addr as u64);
             }
         }
+        dev.handles
+            .lock()
+            .pool_command_buffers
+            .entry(pool_h.raw())
+            .or_default()
+            .extend(newly_allocated);
         vk::Result::SUCCESS
     })
 }
 
 unsafe extern "system" fn vk_free_command_buffers(
-    _device: vk::Device,
-    _command_pool: vk::CommandPool,
+    device: vk::Device,
+    command_pool: vk::CommandPool,
     command_buffer_count: u32,
     p_command_buffers: *const vk::CommandBuffer,
 ) {
@@ -3421,8 +4350,19 @@ unsafe extern "system" fn vk_free_command_buffers(
         }
         // SAFETY: Caller supplies `command_buffer_count` handles allocated by `vk_allocate_command_buffers`.
         let cbs = unsafe { slice::from_raw_parts(p_command_buffers, command_buffer_count as usize) };
+        if let Some(dev) = unsafe { device_inner_from_vk(device) } {
+            let mut h = dev.handles.lock();
+            if let Some(list) = h.pool_command_buffers.get_mut(&command_pool.as_raw()) {
+                for &cb in cbs {
+                    let addr = cb.as_raw() as usize;
+                    if let Some(pos) = list.iter().position(|&p| p == addr) {
+                        list.swap_remove(pos);
+                    }
+                }
+            }
+        }
         for &cb in cbs {
-            let raw = cb.as_raw() as *mut IcdCommandBuffer;
+            let raw = cb.as_raw() as usize as *mut IcdCommandBuffer;
             if !raw.is_null() {
                 let _ = unsafe { Box::from_raw(raw) };
             }
@@ -3431,8 +4371,8 @@ unsafe extern "system" fn vk_free_command_buffers(
 }
 
 #[inline]
-unsafe fn cb_ref<'a>(cb: vk::CommandBuffer) -> Option<&'a IcdCommandBuffer> {
-    let raw = cb.as_raw() as *const IcdCommandBuffer;
+pub(crate) unsafe fn cb_ref<'a>(cb: vk::CommandBuffer) -> Option<&'a IcdCommandBuffer> {
+    let raw = cb.as_raw() as usize as *const IcdCommandBuffer;
     if raw.is_null() {
         None
     } else {
@@ -3647,8 +4587,18 @@ unsafe extern "system" fn vk_cmd_copy_buffer(
         }
         // SAFETY: `cb` valid and caller supplies `region_count` regions.
         if let Some(cmd) = unsafe { cb_ref(cb) } {
-            let regs = unsafe { slice::from_raw_parts(p_regions, region_count as usize) };
-            cmd.recorder.lock().cmd_copy_buffer(src_buffer, dst_buffer, regs);
+            let regs: Vec<helios_proto::cmd_stream::CmdBufferCopyRegion> =
+                unsafe { slice::from_raw_parts(p_regions, region_count as usize) }
+                    .iter()
+                    .map(|r| helios_proto::cmd_stream::CmdBufferCopyRegion {
+                        src_offset: r.src_offset,
+                        dst_offset: r.dst_offset,
+                        size: r.size,
+                    })
+                    .collect();
+            cmd.recorder
+                .lock()
+                .cmd_copy_buffer(src_buffer, dst_buffer, &regs);
         }
     });
 }
@@ -3881,9 +4831,52 @@ unsafe extern "system" fn vk_cmd_begin_rendering(
         // SAFETY: `cb` and `p_rendering_info` checked non-null.
         if let Some(cmd) = unsafe { cb_ref(cb) } {
             let ri = unsafe { &*p_rendering_info };
-            cmd.recorder
-                .lock()
-                .cmd_begin_rendering(ri.render_area, ri.layer_count, ri.view_mask);
+            let cvt_att = |a: &vk::RenderingAttachmentInfo<'_>| {
+                helios_proto::cmd_stream::CmdRenderingAttachmentPod {
+                    image_view: HeliosHandle(a.image_view.as_raw()),
+                    resolve_image_view: HeliosHandle(a.resolve_image_view.as_raw()),
+                    image_layout: a.image_layout.as_raw(),
+                    resolve_mode: a.resolve_mode.as_raw(),
+                    resolve_image_layout: a.resolve_image_layout.as_raw(),
+                    load_op: a.load_op.as_raw(),
+                    store_op: a.store_op.as_raw(),
+                    _pad: 0,
+                    clear_value: cmd_recorder::clear_value_to_pod(&a.clear_value),
+                }
+            };
+            let color_atts: Vec<_> =
+                if ri.color_attachment_count > 0 && !ri.p_color_attachments.is_null() {
+                    unsafe {
+                        slice::from_raw_parts(
+                            ri.p_color_attachments,
+                            ri.color_attachment_count as usize,
+                        )
+                    }
+                    .iter()
+                    .map(cvt_att)
+                    .collect()
+                } else {
+                    Vec::new()
+                };
+            let depth_att = if !ri.p_depth_attachment.is_null() {
+                Some(cvt_att(unsafe { &*ri.p_depth_attachment }))
+            } else {
+                None
+            };
+            let stencil_att = if !ri.p_stencil_attachment.is_null() {
+                Some(cvt_att(unsafe { &*ri.p_stencil_attachment }))
+            } else {
+                None
+            };
+            cmd.recorder.lock().cmd_begin_rendering(
+                ri.flags.as_raw(),
+                ri.render_area,
+                ri.layer_count,
+                ri.view_mask,
+                &color_atts,
+                depth_att,
+                stencil_att,
+            );
         }
     });
 }
@@ -3994,6 +4987,90 @@ mod tests {
         );
         unsafe { vk_destroy_instance(vk::Instance::null(), ptr::null()) };
         unsafe { vk_destroy_device(vk::Device::null(), ptr::null()) };
+    }
+
+    #[test]
+    fn device_slot_never_allocates_zero_and_pnext_guards_cycles() {
+        // C1 fix: verify device_slot wraps 255 -> 1 and never returns 0.
+        for _ in 0..300 {
+            let slot = alloc_device_slot();
+            assert_ne!(slot, 0, "device_slot must stay in 1..=255");
+        }
+
+        // H4 fix: cyclic pNext chain must terminate safely at MAX_PNEXT_NODES instead of hanging.
+        let mut node = vk::BaseInStructure {
+            s_type: vk::StructureType::APPLICATION_INFO,
+            p_next: ptr::null(),
+            _marker: core::marker::PhantomData,
+        };
+        node.p_next = (&node as *const vk::BaseInStructure<'_>).cast();
+        // SAFETY: Valid self-referential test node checking cycle cap.
+        let found = unsafe {
+            find_pnext_const::<vk::TimelineSemaphoreSubmitInfo<'_>>(
+                (&node as *const vk::BaseInStructure<'_>).cast::<c_void>(),
+                vk::StructureType::TIMELINE_SEMAPHORE_SUBMIT_INFO,
+            )
+        };
+        assert!(found.is_none());
+
+        // C7 fix: verify all core Vulkan 1.3 device entrypoints resolve non-null.
+        for name in [
+            "vkCreateImageView",
+            "vkCreateBufferView",
+            "vkCreateSampler",
+            "vkGetImageSubresourceLayout",
+            "vkCreateDescriptorSetLayout",
+            "vkCreateDescriptorPool",
+            "vkResetDescriptorPool",
+            "vkAllocateDescriptorSets",
+            "vkFreeDescriptorSets",
+            "vkUpdateDescriptorSets",
+            "vkCreatePipelineLayout",
+            "vkCreatePipelineCache",
+            "vkGetPipelineCacheData",
+            "vkMergePipelineCaches",
+            "vkCreateGraphicsPipelines",
+            "vkCreateComputePipelines",
+            "vkDestroyPipeline",
+            "vkCreateRenderPass",
+            "vkCreateRenderPass2",
+            "vkCreateFramebuffer",
+            "vkCreateQueryPool",
+            "vkResetQueryPool",
+            "vkGetQueryPoolResults",
+            "vkCreateEvent",
+            "vkSetEvent",
+            "vkResetEvent",
+            "vkGetEventStatus",
+            "vkSignalSemaphore",
+            "vkWaitSemaphores",
+            "vkGetBufferDeviceAddress",
+            "vkCmdBeginRenderPass",
+            "vkCmdBeginRenderPass2",
+            "vkCmdCopyImage",
+            "vkCmdCopyBufferToImage",
+            "vkCmdCopyImageToBuffer",
+            "vkCmdBlitImage",
+            "vkCmdResolveImage",
+            "vkCmdClearColorImage",
+            "vkCmdClearAttachments",
+            "vkCmdUpdateBuffer",
+            "vkCmdDrawIndirect",
+            "vkCmdDrawIndexedIndirect",
+            "vkCmdDispatchIndirect",
+            "vkCmdPushDescriptorSetKHR",
+            "vkCmdBeginQuery",
+            "vkCmdEndQuery",
+            "vkCmdResetQueryPool",
+            "vkCmdSetBlendConstants",
+            "vkCmdSetCullMode",
+            "vkCmdSetPolygonModeEXT",
+        ] {
+            assert!(
+                !resolve_device_proc_addr(name).is_null(),
+                "missing Vulkan 1.3 entrypoint {name}"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

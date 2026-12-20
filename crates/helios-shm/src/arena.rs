@@ -5,6 +5,7 @@
 use crate::layout::{BulkArenaRef, BulkSubArenaControl};
 use crate::ring::{volatile_copy_in, volatile_copy_out};
 use crate::{align_up_64_u64, ShmError, ShmFault};
+use core::ptr::addr_of;
 use core::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,12 +37,12 @@ impl BulkArenaProducer {
         capacity: u64,
     ) -> Self {
         debug_assert!(capacity >= 8192 && capacity.is_multiple_of(4096));
-        // SAFETY: `ctrl` is valid per constructor safety contract.
+        // SAFETY: `ctrl` is valid per constructor safety contract; project only individual
+        // `AtomicU64` fields via `addr_of!` without ever forming `&BulkSubArenaControl` (C5 fix).
         let (head, tail) = unsafe {
-            let c = &*ctrl;
             (
-                c.head.load(Ordering::Acquire),
-                c.tail.load(Ordering::Acquire),
+                (*addr_of!((*ctrl).head)).load(Ordering::Acquire),
+                (*addr_of!((*ctrl).tail)).load(Ordering::Acquire),
             )
         };
         Self {
@@ -92,11 +93,16 @@ impl BulkArenaProducer {
             (off, alloc_len)
         };
 
-        // SAFETY: `self.ctrl` is valid for lifetime of `self._keepalive`.
-        let ctrl = unsafe { &*self.ctrl };
+        // SAFETY: `self.ctrl` is valid for lifetime of `self._keepalive`; project atomic fields only.
+        let (head_a, tail_a) = unsafe {
+            (
+                &*addr_of!((*self.ctrl).head),
+                &*addr_of!((*self.ctrl).tail),
+            )
+        };
         let used = self.local_head.wrapping_sub(self.cached_tail);
         if used > self.capacity || (self.capacity - used) < needed {
-            self.cached_tail = ctrl.tail.load(Ordering::Acquire);
+            self.cached_tail = tail_a.load(Ordering::Acquire);
             let used2 = self.local_head.wrapping_sub(self.cached_tail);
             if used2 > self.capacity {
                 return Err(ShmError::Fault(ShmFault::CorruptArenaCursor));
@@ -115,7 +121,7 @@ impl BulkArenaProducer {
         let new_head = self.local_head.wrapping_add(needed);
         let epoch = (new_head / self.capacity) as u16;
         self.local_head = new_head;
-        ctrl.head.store(new_head, Ordering::Release);
+        head_a.store(new_head, Ordering::Release);
 
         Ok(Some(BulkArenaRef {
             offset: write_off,
@@ -179,8 +185,8 @@ impl BulkArenaConsumer {
         capacity: u64,
     ) -> Self {
         debug_assert!(capacity >= 8192 && capacity.is_multiple_of(4096));
-        // SAFETY: `ctrl` is valid per constructor safety contract.
-        let tail = unsafe { (&*ctrl).tail.load(Ordering::Acquire) };
+        // SAFETY: `ctrl` is valid per constructor safety contract; project atomic field only (C5).
+        let tail = unsafe { (*addr_of!((*ctrl).tail)).load(Ordering::Acquire) };
         Self {
             _keepalive: keepalive,
             ctrl,
@@ -227,9 +233,14 @@ impl BulkArenaConsumer {
         }
 
         // Step 1: Snapshot `obs_head` ONCE with Acquire ordering and check `used <= capacity`.
-        // SAFETY: `self.ctrl` is valid for lifetime of `self._keepalive`.
-        let ctrl = unsafe { &*self.ctrl };
-        let obs_head = ctrl.head.load(Ordering::Acquire);
+        // SAFETY: `self.ctrl` is valid for lifetime of `self._keepalive`; project atomic fields only (C5).
+        let (head_a, tail_a) = unsafe {
+            (
+                &*addr_of!((*self.ctrl).head),
+                &*addr_of!((*self.ctrl).tail),
+            )
+        };
+        let obs_head = head_a.load(Ordering::Acquire);
         let used = obs_head.wrapping_sub(self.local_tail);
         if used > self.capacity {
             return Err(ShmFault::CorruptArenaCursor);
@@ -250,6 +261,13 @@ impl BulkArenaConsumer {
             return Err(ShmFault::InvalidArenaRef);
         }
 
+        // Step 3b (L2 fix): Verify `arena_epoch` matches expected FIFO wrap epoch.
+        let new_tail = self.local_tail.wrapping_add(advance_bytes);
+        let expected_epoch = (new_tail / self.capacity) as u16;
+        if arena_ref.arena_epoch != expected_epoch {
+            return Err(ShmFault::InvalidArenaRef);
+        }
+
         // Step 4: Single volatile copy-out into private `out_buf`.
         out_buf.clear();
         out_buf.resize(arena_ref.len as usize, 0);
@@ -260,8 +278,8 @@ impl BulkArenaConsumer {
         }
 
         // Step 5: Advance host-private `local_tail` and publish `tail` with Release ordering.
-        self.local_tail = self.local_tail.wrapping_add(advance_bytes);
-        ctrl.tail.store(self.local_tail, Ordering::Release);
+        self.local_tail = new_tail;
+        tail_a.store(self.local_tail, Ordering::Release);
         Ok(())
     }
 }

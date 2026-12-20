@@ -1052,6 +1052,7 @@ struct IcdSwapchain {
     policy: PresentPolicy,
     target: SurfaceTarget,
     readback_shm: Option<ReadbackShmBuffer>,
+    readback_staging: Mutex<Vec<u8>>,
     pacer: Mutex<FramePacer>,
     hybrid: Mutex<HybridPromoteState>,
     presenter: Mutex<PlatformPresenter>,
@@ -1375,6 +1376,7 @@ unsafe extern "system" fn vk_create_swapchain_khr(
             policy,
             target,
             readback_shm,
+            readback_staging: Mutex::new(Vec::new()),
             pacer: Mutex::new(FramePacer::new(
                 image_count,
                 ci.present_mode,
@@ -1823,22 +1825,30 @@ unsafe extern "system" fn vk_queue_present_khr(
                                                 PresentMode::DirectZeroCopy => vk::Result::SUCCESS,
                                                 PresentMode::ReadbackShm => {
                                                     if let Some(ref rb) = sc.readback_shm {
-                                                        let mem = dev.memory.lock();
-                                                        // SAFETY: Sync `OP_WSI_PRESENT` reply guarantees host
-                                                        // `vkCmdCopyImageToBuffer` finished writing `rb`.
-                                                        if let Some(pixels) = unsafe {
-                                                            mem.coherent_shm_slice(
-                                                                rb.memory_handle,
-                                                                0,
-                                                                rb.byte_len,
-                                                            )
-                                                        } {
+                                                        let mut staging = sc.readback_staging.lock();
+                                                        if staging.len() != rb.byte_len {
+                                                            staging.resize(rb.byte_len, 0);
+                                                        }
+                                                        let copied = {
+                                                            let mem = dev.memory.lock();
+                                                            // SAFETY: Sync `OP_WSI_PRESENT` reply guarantees host
+                                                            // `vkCmdCopyImageToBuffer` finished writing `rb`.
+                                                            // Volatile copy never forms `&[u8]` over `MAP_SHARED` (L4 fix).
+                                                            unsafe {
+                                                                mem.copy_from_coherent_shm(
+                                                                    rb.memory_handle,
+                                                                    0,
+                                                                    &mut staging,
+                                                                )
+                                                            }
+                                                        };
+                                                        if copied {
                                                             sc.presenter.lock().present(
                                                                 sc.width,
                                                                 sc.height,
                                                                 sc.width * 4,
                                                                 sc.vk_format,
-                                                                pixels,
+                                                                &staging,
                                                             )
                                                         } else {
                                                             vk::Result::ERROR_SURFACE_LOST_KHR
@@ -2048,6 +2058,7 @@ mod linux_wayland {
     use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
     use std::ptr;
     use std::slice;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::OnceLock;
 
     const WL_DISPLAY_GET_REGISTRY: u32 = 1;
@@ -2084,9 +2095,28 @@ mod linux_wayland {
         global_remove: unsafe extern "C" fn(data: *mut c_void, registry: *mut c_void, name: u32),
     }
 
+    #[repr(C)]
+    struct WlBufferListener {
+        release: unsafe extern "C" fn(data: *mut c_void, wl_buffer: *mut c_void),
+    }
+
+    static WL_BUFFER_LISTENER: WlBufferListener = WlBufferListener {
+        release: on_buffer_release,
+    };
+
+    unsafe extern "C" fn on_buffer_release(data: *mut c_void, _wl_buffer: *mut c_void) {
+        if !data.is_null() {
+            // SAFETY: `data` points to a heap-pinned `AtomicBool` owned by `ShmSlot`
+            // whose lifetime outlives the Wayland `wl_buffer` proxy (M4 fix).
+            let busy = unsafe { &*(data.cast::<AtomicBool>()) };
+            busy.store(false, Ordering::Release);
+        }
+    }
+
     struct WaylandApi {
         _lib: usize,
         display_create_queue: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        display_dispatch_queue_pending: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
         display_roundtrip_queue: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
         display_flush: unsafe extern "C" fn(*mut c_void) -> c_int,
         display_get_error: unsafe extern "C" fn(*mut c_void) -> c_int,
@@ -2141,6 +2171,10 @@ mod linux_wayland {
                 Some(WaylandApi {
                     _lib: lib as usize,
                     display_create_queue: linux_dl::sym(lib, b"wl_display_create_queue\0")?,
+                    display_dispatch_queue_pending: linux_dl::sym(
+                        lib,
+                        b"wl_display_dispatch_queue_pending\0",
+                    )?,
                     display_roundtrip_queue: linux_dl::sym(lib, b"wl_display_roundtrip_queue\0")?,
                     display_flush: linux_dl::sym(lib, b"wl_display_flush\0")?,
                     display_get_error: linux_dl::sym(lib, b"wl_display_get_error\0")?,
@@ -2228,6 +2262,8 @@ mod linux_wayland {
         width: u32,
         height: u32,
         wl_buffer: *mut c_void,
+        /// Heap-pinned compositor-in-use flag cleared by `wl_buffer.release` (M4 fix).
+        busy: Box<AtomicBool>,
     }
 
     // SAFETY: `ShmSlot` is only accessed under `IcdSwapchain::presenter` mutex.
@@ -2236,6 +2272,8 @@ mod linux_wayland {
     impl ShmSlot {
         fn destroy(&mut self, wl: &WaylandApi) {
             // SAFETY: Valid handles created by `ShmSlot::create`.
+            // Destroying `wl_buffer` BEFORE `self.busy` drops guarantees `on_buffer_release`
+            // can never dereference freed memory.
             unsafe {
                 if !self.wl_buffer.is_null() {
                     let mut args: [WlArgument; 0] = [];
@@ -2260,7 +2298,7 @@ mod linux_wayland {
         surface: usize,
         queue: usize,
         shm: usize,
-        slots: [Option<ShmSlot>; 2],
+        slots: [Option<ShmSlot>; 3],
         next_slot: usize,
     }
 
@@ -2271,7 +2309,7 @@ mod linux_wayland {
                 surface,
                 queue: 0,
                 shm: 0,
-                slots: [None, None],
+                slots: [None, None, None],
                 next_slot: 0,
             }
         }
@@ -2357,8 +2395,38 @@ mod linux_wayland {
             let Some(byte_len) = tight_stride.checked_mul(height as usize) else {
                 return vk::Result::ERROR_SURFACE_LOST_KHR;
             };
-            let slot_idx = self.next_slot;
-            self.next_slot ^= 1;
+            let dpy = self.display as *mut c_void;
+            let queue = self.queue as *mut c_void;
+            // Pump pending `wl_buffer.release` events on our private queue (M4 fix).
+            // SAFETY: `dpy` and `queue` validated in `ensure_shm`.
+            unsafe {
+                let _ = (wl.display_dispatch_queue_pending)(dpy, queue);
+            }
+
+            // Pick a non-busy slot; if all 3 slots are still held by the compositor, wait
+            // once via `wl_display_roundtrip_queue` to collect pending release events.
+            let find_free_slot = |slots: &[Option<ShmSlot>; 3], start: usize| -> Option<usize> {
+                for step in 0..slots.len() {
+                    let i = (start + step) % slots.len();
+                    match &slots[i] {
+                        None => return Some(i),
+                        Some(s) if !s.busy.load(Ordering::Acquire) => return Some(i),
+                        Some(_) => {}
+                    }
+                }
+                None
+            };
+            let slot_idx = match find_free_slot(&self.slots, self.next_slot) {
+                Some(i) => i,
+                None => {
+                    // SAFETY: Private Wayland event queue roundtrip waits for compositor release.
+                    unsafe {
+                        let _ = (wl.display_roundtrip_queue)(dpy, queue);
+                    }
+                    find_free_slot(&self.slots, self.next_slot).unwrap_or(self.next_slot)
+                }
+            };
+            self.next_slot = (slot_idx + 1) % self.slots.len();
 
             let need_recreate = match &self.slots[slot_idx] {
                 Some(s) => s.width != width || s.height != height || s.len < byte_len,
@@ -2366,6 +2434,12 @@ mod linux_wayland {
             };
             if need_recreate {
                 if let Some(mut old) = self.slots[slot_idx].take() {
+                    if old.busy.load(Ordering::Acquire) {
+                        // SAFETY: Wait for compositor release before destroying an active buffer.
+                        unsafe {
+                            let _ = (wl.display_roundtrip_queue)(dpy, queue);
+                        }
+                    }
                     old.destroy(wl);
                 }
                 // SAFETY: `memfd_create` + `ftruncate` + `mmap` + `wl_shm::create_pool`.
@@ -2435,6 +2509,14 @@ mod linux_wayland {
                         libc::close(fd);
                         return vk::Result::ERROR_SURFACE_LOST_KHR;
                     }
+                    let busy = Box::new(AtomicBool::new(false));
+                    let busy_ptr = (&*busy as *const AtomicBool) as *mut c_void;
+                    (wl.proxy_set_queue)(wl_buf, queue);
+                    (wl.proxy_add_listener)(
+                        wl_buf,
+                        (&WL_BUFFER_LISTENER as *const WlBufferListener).cast::<c_void>(),
+                        busy_ptr,
+                    );
                     ShmSlot {
                         fd,
                         ptr: ptr.cast::<u8>(),
@@ -2442,6 +2524,7 @@ mod linux_wayland {
                         width,
                         height,
                         wl_buffer: wl_buf,
+                        busy,
                     }
                 };
                 self.slots[slot_idx] = Some(created);
@@ -2450,7 +2533,7 @@ mod linux_wayland {
             let Some(slot) = self.slots[slot_idx].as_mut() else {
                 return vk::Result::ERROR_SURFACE_LOST_KHR;
             };
-            // SAFETY: `slot.ptr` is mapped for `slot.len >= byte_len` bytes.
+            // SAFETY: `slot.ptr` is mapped for `slot.len >= byte_len` bytes and not busy.
             let dst = unsafe { slice::from_raw_parts_mut(slot.ptr, byte_len) };
             if !copy_rows_to_bgra(
                 pixels,
@@ -2465,7 +2548,8 @@ mod linux_wayland {
             }
 
             let surface = self.surface as *mut c_void;
-            let dpy = self.display as *mut c_void;
+            // Mark busy BEFORE commit so the compositor's `wl_buffer.release` clears it (M4 fix).
+            slot.busy.store(true, Ordering::Release);
             // SAFETY: Attaching valid `wl_buffer` to `wl_surface` and committing.
             unsafe {
                 let mut attach_args = [
@@ -2484,6 +2568,7 @@ mod linux_wayland {
                 let mut commit_args: [WlArgument; 0] = [];
                 (wl.proxy_marshal_array)(surface, WL_SURFACE_COMMIT, commit_args.as_mut_ptr());
                 if (wl.display_flush)(dpy) < 0 {
+                    slot.busy.store(false, Ordering::Release);
                     return vk::Result::ERROR_SURFACE_LOST_KHR;
                 }
             }

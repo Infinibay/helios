@@ -14,7 +14,9 @@
 //!   `device_lost == true`; pre-imported `COHERENT_SHM` freed at Stage 19 before `munmap` at Stage 22).
 
 use crate::cache::{DriverCachePartition, PipelineCas, SpirvCas};
-use crate::capabilities::{HostGpuCapabilities, HostVulkanInstance, SandboxMode};
+use crate::capabilities::{
+    HostGpuCapabilities, HostVulkanInstance, SandboxMode, GUEST_ALLOWED_DEVICE_EXTENSIONS,
+};
 use crate::coherent_shm::CoherentShmImporter;
 use crate::present::{
     build_present_slot_msg, build_register_swapchain_msg, monotonic_ns, HostSwapchainEntry,
@@ -24,12 +26,7 @@ use crate::scheduler::{AdmitDecision, DrrScheduler};
 use crate::slab::{GenSlab, SlabError};
 use crate::vram_ledger::{HeliosVramLedger, VramError};
 use ash::vk;
-use helios_proto::cmd_stream::{
-    cmd_op, AlignedBuf, CmdBindDescriptorSetsHeader, CmdBindIndexBufferArgs, CmdBindPipelineArgs,
-    CmdBufferBarrier2Pod, CmdBufferCopyRegion, CmdCopyBufferHeader, CmdDispatchArgs, CmdDrawArgs,
-    CmdDrawIndexedArgs, CmdFillBufferArgs, CmdImageBarrier2Pod, CmdMemoryBarrier2Pod,
-    CmdPushConstantsHeader, CmdRect2DPod, CmdStreamReader, CmdViewportPod, CmdWriteTimestamp2Args,
-};
+use helios_proto::cmd_stream::AlignedBuf;
 use helios_proto::codec::{BinReader, BinWriter};
 use helios_proto::events::{
     AsyncErrorEventPayload, ErrorReplyPayload, ASYNC_ERR_SEVERITY_DEVICE_LOST,
@@ -40,20 +37,29 @@ use helios_proto::opcodes::{self as op, HeliosErrorCode};
 use helios_proto::present::{
     PresentMode, WsiAcquireSyncReq, WsiCreateSwapchainReq, WsiCreateSwapchainResp,
     WsiDestroySwapchainReq, WsiPresentReq, WsiPresentResp, WsiWaitForPresentReq,
+    PRESENT_ACK_STATUS_FALLBACK_STAGING,
 };
 use helios_proto::vulkan::{
-    AllocateMemoryReq, BindMemoryBatchReq, BufferMemoryReqEntry, BufferMemoryReqTable,
-    CreateBufferReq, CreateDeviceResp, CreateFenceReq, CreateImageReq,
-    CreateSemaphoreReq, CreateShaderModuleReq, DestroyHandleReq, MemoryRequirementsResp,
-    QueueSubmit2Req, ReadMemoryRangeReq, ReadMemoryRangeResp, RegisterShmMemoryReq, ResetFencesReq,
-    VkResultResp, WaitForFencesReq, WriteMemoryRangeReq,
+    AllocateDescriptorSetsReq, AllocateMemoryReq, BindMemoryBatchReq, BufferMemoryReqEntry,
+    BufferMemoryReqTable, CreateBufferReq, CreateBufferViewReq, CreateComputePipelinesReq,
+    CreateDescriptorPoolReq, CreateDescriptorSetLayoutReq, CreateDeviceResp, CreateEventReq,
+    CreateFenceReq, CreateFramebufferReq, CreateGraphicsPipelinesReq, CreateImageReq,
+    CreateImageViewReq, CreatePipelineCacheReq, CreatePipelineLayoutReq, CreateQueryPoolReq,
+    CreateRenderPassReq, CreateSamplerReq, CreateSemaphoreReq, CreateShaderModuleByHashReq,
+    CreateShaderModuleReq, DestroyHandleReq, FreeDescriptorSetsReq, GetBufferDeviceAddressReq,
+    GetBufferDeviceAddressResp, GetEventStatusReq, GetImageSubresourceLayoutReq,
+    GetPipelineCacheDataReq, GetQueryPoolResultsReq, GetSemaphoreCounterReq,
+    MemoryRequirementsResp, MergePipelineCachesReq, QueueSubmit2Req, ReadMemoryRangeReq,
+    ReadMemoryRangeResp, RegisterShmMemoryReq, ResetDescriptorPoolReq, ResetEventReq,
+    ResetFencesReq, ResetQueryPoolReq, SetEventReq, SignalSemaphoreReq, UpdateDescriptorSetsReq,
+    VkResultResp, WaitForFencesReq, WaitSemaphoresReq, WriteMemoryRangeReq,
 };
-use helios_shm::{
-    HostStatusBlock, ShmRegion, FLAG_ERROR, FLAG_SYNC_REPLY, SYNC_SLOT_COUNT,
-};
-use std::collections::HashMap;
-use std::ffi::CString;
+use helios_shm::{ShmRegion, StatusBlockRef, FLAG_ERROR, FLAG_SYNC_REPLY, SYNC_SLOT_COUNT};
+use parking_lot::{Condvar, Mutex};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{CStr, CString};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 const CMD_RING_SLOTS: usize = 64;
 
@@ -66,21 +72,21 @@ pub struct DispatchOutcome {
 }
 
 impl DispatchOutcome {
-    fn none() -> Self {
+    pub(crate) fn none() -> Self {
         Self {
             reply: None,
             async_event: None,
         }
     }
 
-    fn ok_reply(payload: Vec<u8>) -> Self {
+    pub(crate) fn ok_reply(payload: Vec<u8>) -> Self {
         Self {
             reply: Some((0, payload)),
             async_event: None,
         }
     }
 
-    fn err_reply(vk_result: i32, code: HeliosErrorCode, msg: impl Into<String>) -> Self {
+    pub(crate) fn err_reply(vk_result: i32, code: HeliosErrorCode, msg: impl Into<String>) -> Self {
         let mut w = BinWriter::new();
         let err = ErrorReplyPayload {
             vk_result,
@@ -111,52 +117,188 @@ enum MemoryBacking {
     CoherentShm {
         super_slab_id: u16,
         slab_offset: u64,
-        _size: u64,
+        size: u64,
     },
 }
 
-struct BufferEntry {
+pub(crate) struct BufferEntry {
     flags: u32,
     size: u64,
     usage: u32,
     sharing_mode: u32,
-    vk_buffer: Option<vk::Buffer>,
+    pub(crate) vk_buffer: Option<vk::Buffer>,
     bound_to_shm: bool,
 }
 
-struct ImageEntry {
-    vk_image: vk::Image,
+pub(crate) struct ImageEntry {
+    pub(crate) vk_image: vk::Image,
     owned_by_swapchain: bool,
+    bound: bool,
 }
 
-struct ShaderEntry {
-    vk_module: vk::ShaderModule,
+pub(crate) struct ShaderEntry {
+    pub(crate) vk_module: vk::ShaderModule,
     _blake3_hash: [u8; 32],
 }
 
 /// Host descriptor pool with transparent overflow pool chaining (Spec 03 §1.2 Class B).
-struct HostDescriptorPoolEntry {
-    flags: vk::DescriptorPoolCreateFlags,
-    max_sets: u32,
-    pool_sizes: Vec<vk::DescriptorPoolSize>,
-    pools: Vec<vk::DescriptorPool>,
+pub(crate) struct HostDescriptorPoolEntry {
+    pub(crate) flags: vk::DescriptorPoolCreateFlags,
+    pub(crate) max_sets: u32,
+    pub(crate) pool_sizes: Vec<vk::DescriptorPoolSize>,
+    pub(crate) pools: Vec<vk::DescriptorPool>,
 }
 
-struct DescriptorSetEntry {
-    vk_set: vk::DescriptorSet,
-    _pool_handle: HeliosHandle,
+pub(crate) struct DescriptorSetEntry {
+    pub(crate) vk_set: vk::DescriptorSet,
+    pub(crate) pool_handle: HeliosHandle,
+    pub(crate) actual_vk_pool: vk::DescriptorPool,
 }
 
-struct FenceEntry {
-    vk_fence: vk::Fence,
-    sync_slot_idx: Option<u16>,
-    pending_epoch: u64,
+pub(crate) struct FenceEntry {
+    pub(crate) vk_fence: vk::Fence,
+    pub(crate) sync_slot_idx: Option<u16>,
+    pub(crate) pending_epoch: u64,
 }
 
-struct SemaphoreEntry {
-    vk_semaphore: vk::Semaphore,
-    is_timeline: bool,
-    sync_slot_idx: Option<u16>,
+pub(crate) struct SemaphoreEntry {
+    pub(crate) vk_semaphore: vk::Semaphore,
+    pub(crate) is_timeline: bool,
+    pub(crate) sync_slot_idx: Option<u16>,
+}
+
+/// Deferred GPU job retirement tracked asynchronously by `RetirePoller` (H2).
+struct PendingRetire {
+    recycle_sem: vk::Semaphore,
+    retire_val: u64,
+    fence_slot: Option<(u16, u64)>,
+    timeline_updates: Vec<(u16, u64)>,
+    ts_query: Option<(vk::QueryPool, u32)>,
+    provisional_ns: u64,
+}
+
+struct RetirePollerState {
+    stop: bool,
+    pending: VecDeque<PendingRetire>,
+}
+
+/// Background completion poller ensuring GPU jobs taking `> 50 µs` always mirror
+/// `fence_epoch` / timeline semaphore values into `HostStatusBlock::sync_slots` and
+/// report real GPU timestamps to `DrrScheduler` (H2).
+struct RetirePoller {
+    shared: Arc<(Mutex<RetirePollerState>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl RetirePoller {
+    fn spawn(
+        vm_id: String,
+        device: Arc<ash::Device>,
+        shm: Option<ShmRegion>,
+        scheduler: Arc<DrrScheduler>,
+        timestamp_period: f32,
+    ) -> Self {
+        let shared = Arc::new((
+            Mutex::new(RetirePollerState {
+                stop: false,
+                pending: VecDeque::new(),
+            }),
+            Condvar::new(),
+        ));
+        let shared_bg = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name(format!("helios-retire-{vm_id}"))
+            .spawn(move || {
+                let (lock, cvar) = &*shared_bg;
+                loop {
+                    let item = {
+                        let mut g = lock.lock();
+                        while g.pending.is_empty() && !g.stop {
+                            cvar.wait(&mut g);
+                        }
+                        if g.stop {
+                            break;
+                        }
+                        g.pending.pop_front()
+                    };
+                    let Some(job) = item else {
+                        continue;
+                    };
+                    let wi = vk::SemaphoreWaitInfo::default()
+                        .semaphores(std::slice::from_ref(&job.recycle_sem))
+                        .values(std::slice::from_ref(&job.retire_val));
+                    loop {
+                        if lock.lock().stop {
+                            return;
+                        }
+                        // SAFETY: `job.recycle_sem` belongs to `device` and stays alive until
+                        // `RetirePoller::stop_and_join()` completes in Stage 0 of `destroy()`.
+                        match unsafe { device.wait_semaphores(&wi, 25_000_000) } {
+                            Ok(()) => {
+                                if let Some(ref region) = shm {
+                                    let sb = region.status_block();
+                                    if let Some((slot, epoch)) = job.fence_slot {
+                                        sb.write_sync_slot(slot, epoch);
+                                    }
+                                    for &(slot, val) in &job.timeline_updates {
+                                        sb.write_sync_slot(slot, val);
+                                    }
+                                }
+                                if let Some((ts_pool, ts_base)) = job.ts_query {
+                                    let mut ticks = [0u64; 2];
+                                    // SAFETY: `ts_pool` completed via `job.recycle_sem` and has 2 queries at `ts_base`.
+                                    if unsafe {
+                                        device.get_query_pool_results(
+                                            ts_pool,
+                                            ts_base,
+                                            &mut ticks,
+                                            vk::QueryResultFlags::TYPE_64,
+                                        )
+                                    }
+                                    .is_ok()
+                                    {
+                                        let delta = ticks[1].saturating_sub(ticks[0]);
+                                        let gpu_ns = (delta as f64 * timestamp_period as f64) as u64;
+                                        scheduler.record_gpu_time(
+                                            &vm_id,
+                                            job.provisional_ns,
+                                            gpu_ns,
+                                        );
+                                    }
+                                }
+                                break;
+                            }
+                            Err(vk::Result::TIMEOUT) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self { shared, thread }
+    }
+
+    fn enqueue(&self, job: PendingRetire) {
+        let (lock, cvar) = &*self.shared;
+        let mut g = lock.lock();
+        if !g.stop {
+            g.pending.push_back(job);
+            cvar.notify_one();
+        }
+    }
+
+    fn stop_and_join(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut g = lock.lock();
+            g.stop = true;
+            g.pending.clear();
+            cvar.notify_all();
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 struct QueueState {
@@ -166,47 +308,52 @@ struct QueueState {
     cmd_ring: Vec<(vk::CommandBuffer, u64)>,
     next_slot: usize,
     next_retire_val: u64,
-    /// Optional 2-slot timestamp query pool for DRR GPU time accounting.
+    /// Optional `2 * CMD_RING_SLOTS` per-slot timestamp query pool for DRR GPU time accounting (H2).
     ts_query_pool: vk::QueryPool,
 }
 
 /// Pre-allocated scratch buffers cleared between `HCMD` records (0 heap allocs per command).
 #[derive(Default)]
-struct ReplayScratch {
-    aligned_stream: AlignedBuf,
-    vk_buffers: Vec<vk::Buffer>,
-    vk_offsets: Vec<vk::DeviceSize>,
-    vk_desc_sets: Vec<vk::DescriptorSet>,
-    mem_barriers: Vec<vk::MemoryBarrier2<'static>>,
-    buf_barriers: Vec<vk::BufferMemoryBarrier2<'static>>,
-    img_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
-    viewports: Vec<vk::Viewport>,
-    scissors: Vec<vk::Rect2D>,
-    wait_sem_infos: Vec<vk::SemaphoreSubmitInfo<'static>>,
-    signal_sem_infos: Vec<vk::SemaphoreSubmitInfo<'static>>,
+pub(crate) struct ReplayScratch {
+    pub(crate) aligned_stream: AlignedBuf,
+    pub(crate) vk_buffers: Vec<vk::Buffer>,
+    pub(crate) vk_offsets: Vec<vk::DeviceSize>,
+    pub(crate) vk_desc_sets: Vec<vk::DescriptorSet>,
+    pub(crate) mem_barriers: Vec<vk::MemoryBarrier2<'static>>,
+    pub(crate) buf_barriers: Vec<vk::BufferMemoryBarrier2<'static>>,
+    pub(crate) img_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
+    pub(crate) viewports: Vec<vk::Viewport>,
+    pub(crate) scissors: Vec<vk::Rect2D>,
+    pub(crate) wait_sem_infos: Vec<vk::SemaphoreSubmitInfo<'static>>,
+    pub(crate) signal_sem_infos: Vec<vk::SemaphoreSubmitInfo<'static>>,
 }
 
 /// Per-VM isolated Vulkan 1.3 device state.
 pub struct VmVkDevice {
-    vm_id: String,
+    pub(crate) vm_id: String,
     device_slot: u8,
     vk_instance: Arc<HostVulkanInstance>,
-    caps: HostGpuCapabilities,
-    device: ash::Device,
+    pub(crate) caps: HostGpuCapabilities,
+    pub(crate) device: Arc<ash::Device>,
+    pub(crate) push_descriptor_ext: Option<ash::khr::push_descriptor::Device>,
+    pub(crate) eds2_ext: Option<ash::ext::extended_dynamic_state2::Device>,
+    pub(crate) eds3_ext: Option<ash::ext::extended_dynamic_state3::Device>,
+    device_fault_ext: Option<ash::ext::device_fault::Device>,
     bda_active: bool,
     robustness2_active: bool,
-    supports_sync2: bool,
-    supports_timeline_sem: bool,
-    supports_dynamic_rendering: bool,
+    pub(crate) supports_sync2: bool,
+    pub(crate) supports_timeline_sem: bool,
+    pub(crate) supports_dynamic_rendering: bool,
     device_lost: bool,
     destroyed: bool,
     async_error_count: u32,
+    retire_poller: Option<RetirePoller>,
 
     // Host shared services
     vram_ledger: Arc<HeliosVramLedger>,
     scheduler: Arc<DrrScheduler>,
     spirv_cas: Arc<SpirvCas>,
-    pipeline_cas: Arc<PipelineCas>,
+    pub(crate) pipeline_cas: Arc<PipelineCas>,
     present_ipc: PresentIpcClient,
 
     // Pre-imported COHERENT_SHM super-slabs (Stage 19 freed BEFORE Stage 22 SHM drop!)
@@ -221,36 +368,37 @@ pub struct VmVkDevice {
     // Queues & per-queue recycled command pools
     primary_queue_family: u32,
     queues: HashMap<(u32, u32), QueueState>,
-    scratch: ReplayScratch,
+    pub(crate) scratch: ReplayScratch,
 
     // Shared read-only host pipeline cache handle (VM-private wrapper)
-    shared_pipeline_cache: vk::PipelineCache,
+    pub(crate) shared_pipeline_cache: vk::PipelineCache,
 
-    // Sync-slot allocator for swapchain timeline / present_id slots (top of 0..480)
+    // Sync-slot allocator for swapchain timeline / present_id slots (top of 0..480) + recycle pool (M2)
     next_wsi_sync_slot: u16,
+    free_wsi_sync_slots: Vec<(u16, u16)>,
     next_surface_id: u64,
 
     // Bounded chunked generational handle tables (canonical caps from 00-SPEC-REVIEW-SIGN-OFF.md)
     memories: GenSlab<MemoryBacking>,
-    buffers: GenSlab<BufferEntry>,
-    buffer_views: GenSlab<vk::BufferView>,
-    images: GenSlab<ImageEntry>,
-    image_views: GenSlab<vk::ImageView>,
-    samplers: GenSlab<vk::Sampler>,
+    pub(crate) buffers: GenSlab<BufferEntry>,
+    pub(crate) buffer_views: GenSlab<vk::BufferView>,
+    pub(crate) images: GenSlab<ImageEntry>,
+    pub(crate) image_views: GenSlab<vk::ImageView>,
+    pub(crate) samplers: GenSlab<vk::Sampler>,
     ycbcr_conversions: GenSlab<vk::SamplerYcbcrConversion>,
-    shader_modules: GenSlab<ShaderEntry>,
-    descriptor_set_layouts: GenSlab<vk::DescriptorSetLayout>,
-    descriptor_pools: GenSlab<HostDescriptorPoolEntry>,
-    descriptor_sets: GenSlab<DescriptorSetEntry>,
-    pipeline_layouts: GenSlab<vk::PipelineLayout>,
-    pipeline_caches: GenSlab<vk::PipelineCache>,
-    pipelines: GenSlab<vk::Pipeline>,
-    render_passes: GenSlab<vk::RenderPass>,
-    framebuffers: GenSlab<vk::Framebuffer>,
-    fences: GenSlab<FenceEntry>,
-    semaphores: GenSlab<SemaphoreEntry>,
-    events: GenSlab<vk::Event>,
-    query_pools: GenSlab<vk::QueryPool>,
+    pub(crate) shader_modules: GenSlab<ShaderEntry>,
+    pub(crate) descriptor_set_layouts: GenSlab<vk::DescriptorSetLayout>,
+    pub(crate) descriptor_pools: GenSlab<HostDescriptorPoolEntry>,
+    pub(crate) descriptor_sets: GenSlab<DescriptorSetEntry>,
+    pub(crate) pipeline_layouts: GenSlab<vk::PipelineLayout>,
+    pub(crate) pipeline_caches: GenSlab<vk::PipelineCache>,
+    pub(crate) pipelines: GenSlab<vk::Pipeline>,
+    pub(crate) render_passes: GenSlab<vk::RenderPass>,
+    pub(crate) framebuffers: GenSlab<vk::Framebuffer>,
+    pub(crate) fences: GenSlab<FenceEntry>,
+    pub(crate) semaphores: GenSlab<SemaphoreEntry>,
+    pub(crate) events: GenSlab<vk::Event>,
+    pub(crate) query_pools: GenSlab<vk::QueryPool>,
     swapchains: GenSlab<HostSwapchainEntry>,
 }
 
@@ -271,6 +419,45 @@ impl VmVkDevice {
         present_ipc: PresentIpcClient,
         shm_attachment: Option<(ShmRegion, u64, u64)>,
     ) -> Result<Self, vk::Result> {
+        Self::new_with_extensions(
+            vm_id,
+            device_slot,
+            vk_instance,
+            gpu_index,
+            sandbox_mode,
+            multi_tenant,
+            request_bda,
+            &[],
+            vram_ledger,
+            scheduler,
+            spirv_cas,
+            pipeline_cas,
+            present_ipc,
+            shm_attachment,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_extensions(
+        vm_id: impl Into<String>,
+        device_slot: u8,
+        vk_instance: Arc<HostVulkanInstance>,
+        gpu_index: u32,
+        sandbox_mode: SandboxMode,
+        multi_tenant: bool,
+        request_bda: bool,
+        requested_extensions: &[String],
+        vram_ledger: Arc<HeliosVramLedger>,
+        scheduler: Arc<DrrScheduler>,
+        spirv_cas: Arc<SpirvCas>,
+        pipeline_cas: Arc<PipelineCas>,
+        present_ipc: PresentIpcClient,
+        shm_attachment: Option<(ShmRegion, u64, u64)>,
+    ) -> Result<Self, vk::Result> {
+        // C1: Slot 0 is reserved for instance/null handles; logical devices MUST use 1..=255.
+        if device_slot == 0 {
+            return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+        }
         let vm_id = vm_id.into();
         let caps = vk_instance.select_gpu(gpu_index).clone();
         let instance = vk_instance.instance();
@@ -286,20 +473,39 @@ impl VmVkDevice {
             );
         }
 
-        // Collect host device extensions to enable.
-        let mut ext_names: Vec<CString> = Vec::new();
+        // Collect host device extensions: host-required + allowlisted guest-requested intersection (M1).
+        let guest_allow: HashSet<&str> = GUEST_ALLOWED_DEVICE_EXTENSIONS.iter().copied().collect();
+        let mut enabled_ext_set: HashSet<String> = HashSet::new();
         for ext in [
             "VK_KHR_swapchain",
             "VK_EXT_external_memory_host",
             "VK_EXT_robustness2",
+            "VK_EXT_device_fault",
             "VK_KHR_external_memory_fd",
             "VK_KHR_external_semaphore_fd",
+            "VK_EXT_external_memory_dma_buf",
+            "VK_EXT_image_drm_format_modifier",
             "VK_EXT_memory_budget",
+            "VK_KHR_push_descriptor",
+            "VK_EXT_extended_dynamic_state2",
+            "VK_EXT_extended_dynamic_state3",
         ] {
             if caps.host_extensions.contains(ext) {
-                ext_names.push(CString::new(ext).expect("valid CStr"));
+                enabled_ext_set.insert(ext.to_owned());
             }
         }
+        for req_ext in requested_extensions {
+            if req_ext == "VK_KHR_buffer_device_address" && !bda_active {
+                continue;
+            }
+            if guest_allow.contains(req_ext.as_str()) && caps.host_extensions.contains(req_ext) {
+                enabled_ext_set.insert(req_ext.clone());
+            }
+        }
+        let ext_names: Vec<CString> = enabled_ext_set
+            .iter()
+            .filter_map(|s| CString::new(s.as_str()).ok())
+            .collect();
         let ext_ptrs: Vec<*const std::ffi::c_char> = ext_names.iter().map(|s| s.as_ptr()).collect();
 
         // Build queue create infos (up to 4 queues per non-empty queue family).
@@ -337,38 +543,97 @@ impl VmVkDevice {
             .map(|(i, _)| i as u32)
             .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
 
-        // Feature chains: unconditionally enable VK_EXT_robustness2 when supported!
-        let f10 = vk::PhysicalDeviceFeatures {
-            robust_buffer_access: vk::TRUE,
-            ..Default::default()
-        };
+        // Feature chains: strictly gate every feature bit on queried host GPU support (M1 + Zink)!
+        // Enable all host-supported Vulkan 1.0 features except sparse residency (not virtualized).
+        let mut f10 = caps.supported_features10;
+        f10.sparse_binding = 0;
+        f10.sparse_residency_buffer = 0;
+        f10.sparse_residency_image2_d = 0;
+        f10.sparse_residency_image3_d = 0;
+        f10.sparse_residency2_samples = 0;
+        f10.sparse_residency4_samples = 0;
+        f10.sparse_residency8_samples = 0;
+        f10.sparse_residency16_samples = 0;
+        f10.sparse_residency_aliased = 0;
+
+        let sf11 = caps.supported_features11;
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
+        if supports_1_2 {
+            f11.shader_draw_parameters = vk::Bool32::from(sf11.shader_draw_parameters);
+            f11.multiview = vk::Bool32::from(sf11.multiview);
+            f11.storage_buffer16_bit_access = vk::Bool32::from(sf11.storage_buffer16_bit_access);
+            f11.variable_pointers = vk::Bool32::from(sf11.variable_pointers);
+            f11.variable_pointers_storage_buffer =
+                vk::Bool32::from(sf11.variable_pointers_storage_buffer);
+        }
+        let sf12 = caps.supported_features12;
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
         if supports_1_2 {
-            f12.timeline_semaphore = vk::Bool32::from(caps.supports_timeline_semaphore);
-            f12.buffer_device_address = vk::Bool32::from(bda_active);
-            f12.host_query_reset = vk::TRUE;
+            f12.timeline_semaphore = vk::Bool32::from(sf12.timeline_semaphore);
+            f12.buffer_device_address = vk::Bool32::from(bda_active && sf12.buffer_device_address);
+            f12.descriptor_indexing = vk::Bool32::from(sf12.descriptor_indexing);
+            f12.descriptor_binding_partially_bound =
+                vk::Bool32::from(sf12.descriptor_binding_partially_bound);
+            f12.descriptor_binding_update_unused_while_pending =
+                vk::Bool32::from(sf12.descriptor_binding_update_unused_while_pending);
+            f12.descriptor_binding_variable_descriptor_count =
+                vk::Bool32::from(sf12.descriptor_binding_variable_descriptor_count);
+            f12.runtime_descriptor_array = vk::Bool32::from(sf12.runtime_descriptor_array);
+            f12.shader_sampled_image_array_non_uniform_indexing =
+                vk::Bool32::from(sf12.shader_sampled_image_array_non_uniform_indexing);
+            f12.shader_storage_buffer_array_non_uniform_indexing =
+                vk::Bool32::from(sf12.shader_storage_buffer_array_non_uniform_indexing);
+            f12.shader_storage_image_array_non_uniform_indexing =
+                vk::Bool32::from(sf12.shader_storage_image_array_non_uniform_indexing);
+            f12.scalar_block_layout = vk::Bool32::from(sf12.scalar_block_layout);
+            f12.uniform_buffer_standard_layout =
+                vk::Bool32::from(sf12.uniform_buffer_standard_layout);
+            f12.host_query_reset = vk::Bool32::from(sf12.host_query_reset);
+            f12.draw_indirect_count = vk::Bool32::from(sf12.draw_indirect_count);
+            f12.separate_depth_stencil_layouts =
+                vk::Bool32::from(sf12.separate_depth_stencil_layouts);
+            f12.imageless_framebuffer = vk::Bool32::from(sf12.imageless_framebuffer);
+            f12.sampler_mirror_clamp_to_edge = vk::Bool32::from(sf12.sampler_mirror_clamp_to_edge);
+            f12.shader_float16 = vk::Bool32::from(sf12.shader_float16);
+            f12.shader_int8 = vk::Bool32::from(sf12.shader_int8);
+            f12.storage_buffer8_bit_access = vk::Bool32::from(sf12.storage_buffer_8bit_access);
+            f12.storage_push_constant8 = vk::Bool32::from(sf12.storage_push_constant_8);
         }
+        let sf13 = caps.supported_features13;
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
         if supports_1_3 {
-            f13.synchronization2 = vk::Bool32::from(caps.supports_synchronization2);
-            f13.dynamic_rendering = vk::Bool32::from(caps.supports_dynamic_rendering);
-            f13.maintenance4 = vk::TRUE;
+            f13.synchronization2 = vk::Bool32::from(sf13.synchronization2);
+            f13.dynamic_rendering = vk::Bool32::from(sf13.dynamic_rendering);
+            f13.maintenance4 = vk::Bool32::from(sf13.maintenance4);
+            f13.inline_uniform_block = vk::Bool32::from(sf13.inline_uniform_block);
+            f13.pipeline_creation_cache_control =
+                vk::Bool32::from(sf13.pipeline_creation_cache_control);
+            f13.subgroup_size_control = vk::Bool32::from(sf13.subgroup_size_control);
+            f13.shader_demote_to_helper_invocation =
+                vk::Bool32::from(sf13.shader_demote_to_helper_invocation);
+            f13.private_data = vk::Bool32::from(sf13.private_data);
         }
         let robustness2_active = caps.supports_robustness2;
         let mut rob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
             .robust_buffer_access2(caps.robust_buffer_access2)
             .robust_image_access2(caps.robust_image_access2)
             .null_descriptor(caps.null_descriptor);
+        let device_fault_active =
+            enabled_ext_set.contains("VK_EXT_device_fault") && caps.supports_device_fault_feature;
+        let mut fault_feats = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
 
         let mut features2 = vk::PhysicalDeviceFeatures2::default().features(f10);
         if supports_1_2 {
-            features2 = features2.push_next(&mut f12);
+            features2 = features2.push_next(&mut f11).push_next(&mut f12);
         }
         if supports_1_3 {
             features2 = features2.push_next(&mut f13);
         }
         if robustness2_active {
             features2 = features2.push_next(&mut rob2);
+        }
+        if device_fault_active {
+            features2 = features2.push_next(&mut fault_feats);
         }
 
         let dev_ci = vk::DeviceCreateInfo::default()
@@ -377,11 +642,27 @@ impl VmVkDevice {
             .push_next(&mut features2);
 
         // SAFETY: All feature/extension pointers live on the stack for `create_device`.
-        let device = unsafe { instance.create_device(caps.physical_device, &dev_ci, None)? };
+        let device = Arc::new(unsafe { instance.create_device(caps.physical_device, &dev_ci, None)? });
+
+        let push_descriptor_ext = enabled_ext_set
+            .contains("VK_KHR_push_descriptor")
+            .then(|| ash::khr::push_descriptor::Device::new(instance, &device));
+        let eds2_ext = enabled_ext_set
+            .contains("VK_EXT_extended_dynamic_state2")
+            .then(|| ash::ext::extended_dynamic_state2::Device::new(instance, &device));
+        let eds3_ext = enabled_ext_set
+            .contains("VK_EXT_extended_dynamic_state3")
+            .then(|| ash::ext::extended_dynamic_state3::Device::new(instance, &device));
+        let device_fault_ext = device_fault_active
+            .then(|| ash::ext::device_fault::Device::new(instance, &device));
 
         // Create per-queue 64-slot recycled command buffer rings + internal timeline semaphores.
         let mut queues = HashMap::new();
         for &(qfi, cnt) in &created_families {
+            let ts_supported = caps
+                .queue_families
+                .get(qfi as usize)
+                .is_some_and(|qf| qf.timestamp_valid_bits > 0);
             for qi in 0..cnt {
                 // SAFETY: `(qfi, qi)` was requested in `q_infos`.
                 let queue = unsafe { device.get_device_queue(qfi, qi) };
@@ -412,12 +693,17 @@ impl VmVkDevice {
                 // SAFETY: `device` is valid.
                 let recycle_sem = unsafe { device.create_semaphore(&sem_ci, None)? };
 
-                let ts_ci = vk::QueryPoolCreateInfo::default()
-                    .query_type(vk::QueryType::TIMESTAMP)
-                    .query_count(2);
-                // SAFETY: `device` is valid.
-                let ts_query_pool = unsafe { device.create_query_pool(&ts_ci, None) }
-                    .unwrap_or(vk::QueryPool::null());
+                // H2: Allocate `2 * CMD_RING_SLOTS` per-slot timestamps gated on `timestamp_valid_bits > 0`.
+                let ts_query_pool = if ts_supported {
+                    let ts_ci = vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count((CMD_RING_SLOTS * 2) as u32);
+                    // SAFETY: `device` is valid.
+                    unsafe { device.create_query_pool(&ts_ci, None) }
+                        .unwrap_or(vk::QueryPool::null())
+                } else {
+                    vk::QueryPool::null()
+                };
 
                 queues.insert(
                     (qfi, qi),
@@ -474,12 +760,22 @@ impl VmVkDevice {
         let max_host_device_memory = caps
             .max_memory_allocation_count
             .min(handle_caps::MAX_HOST_DEVICE_MEMORY as u32);
-        // Memory GenSlab accommodates both host allocations and COHERENT_SHM suballoc handles.
-        let mem_slab_cap = handle_caps::MAX_SHM_SUBALLOC_HANDLES as u32;
+        // H7: Use canonical `handle_caps::MAX_DEVICE_MEMORY` (16_384) for memory slab cap.
+        let mem_slab_cap = handle_caps::MAX_DEVICE_MEMORY as u32;
 
         let supports_sync2 = supports_1_3 && caps.supports_synchronization2;
         let supports_timeline_sem = supports_1_2 && caps.supports_timeline_semaphore;
         let supports_dynamic_rendering = supports_1_3 && caps.supports_dynamic_rendering;
+
+        let retire_poller = supports_timeline_sem.then(|| {
+            RetirePoller::spawn(
+                vm_id.clone(),
+                Arc::clone(&device),
+                shm_keepalive.clone(),
+                Arc::clone(&scheduler),
+                caps.timestamp_period,
+            )
+        });
 
         Ok(Self {
             vm_id,
@@ -487,6 +783,10 @@ impl VmVkDevice {
             vk_instance,
             caps,
             device,
+            push_descriptor_ext,
+            eds2_ext,
+            eds3_ext,
+            device_fault_ext,
             bda_active,
             robustness2_active,
             supports_sync2,
@@ -495,6 +795,7 @@ impl VmVkDevice {
             device_lost: false,
             destroyed: false,
             async_error_count: 0,
+            retire_poller,
             vram_ledger,
             scheduler,
             spirv_cas,
@@ -512,6 +813,7 @@ impl VmVkDevice {
             scratch: ReplayScratch::default(),
             shared_pipeline_cache,
             next_wsi_sync_slot: (SYNC_SLOT_COUNT as u16).saturating_sub(2),
+            free_wsi_sync_slots: Vec::new(),
             next_surface_id: 1,
             memories: GenSlab::new(HandleType::DeviceMemory, device_slot, mem_slab_cap),
             buffers: GenSlab::new(
@@ -654,15 +956,47 @@ impl VmVkDevice {
         self.device_lost
     }
 
-    /// Marks the device lost (e.g. on TDR / `VK_ERROR_DEVICE_LOST`) and latches `HostStatusBlock`.
+    /// Marks the device lost (e.g. on TDR / `VK_ERROR_DEVICE_LOST`), logs `VK_EXT_device_fault`
+    /// diagnostics if supported, and latches `HostStatusBlock`.
     pub fn mark_device_lost(
         &mut self,
         cmd_seq: u64,
         queue_id: u16,
         opcode: u16,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> (u16, Vec<u8>) {
         self.device_lost = true;
+        if let Some(ref fault_ext) = self.device_fault_ext {
+            let mut counts = vk::DeviceFaultCountsEXT::default();
+            // SAFETY: `counts` is a valid stack struct and `VK_EXT_device_fault` is enabled.
+            if unsafe {
+                (fault_ext.fp().get_device_fault_info_ext)(
+                    self.device.handle(),
+                    &mut counts,
+                    core::ptr::null_mut(),
+                )
+            } == vk::Result::SUCCESS
+            {
+                let mut info = vk::DeviceFaultInfoEXT::default();
+                // SAFETY: `counts` and `info` are valid stack structs (zeroing pointer fields retrieves description).
+                let _ = unsafe {
+                    (fault_ext.fp().get_device_fault_info_ext)(
+                        self.device.handle(),
+                        &mut counts,
+                        &mut info,
+                    )
+                };
+                // SAFETY: Vulkan guarantees `info.description` is a NUL-terminated fixed C string.
+                let desc = unsafe { CStr::from_ptr(info.description.as_ptr()) }.to_string_lossy();
+                log::error!(
+                    "VM '{}' VK_EXT_device_fault: desc='{}' addr_infos={} vendor_infos={}",
+                    self.vm_id,
+                    desc,
+                    counts.address_info_count,
+                    counts.vendor_info_count
+                );
+            }
+        }
         let is_first = self.async_error_count == 0;
         self.async_error_count = self.async_error_count.saturating_add(1);
         if let Some(sb) = status_block {
@@ -765,13 +1099,14 @@ impl VmVkDevice {
             )
             .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
 
-        let ds = self.allocate_descriptor_set_with_chaining(dp_handle, dsl)?;
+        let (ds, actual_pool) = self.allocate_descriptor_set_with_chaining_opt_var(dp_handle, dsl, None)?;
         self.descriptor_sets
             .insert(
                 ds_handle,
                 DescriptorSetEntry {
                     vk_set: ds,
-                    _pool_handle: dp_handle,
+                    pool_handle: dp_handle,
+                    actual_vk_pool: actual_pool,
                 },
             )
             .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
@@ -805,6 +1140,16 @@ impl VmVkDevice {
         pool_handle: HeliosHandle,
         layout: vk::DescriptorSetLayout,
     ) -> Result<vk::DescriptorSet, vk::Result> {
+        self.allocate_descriptor_set_with_chaining_opt_var(pool_handle, layout, None)
+            .map(|(ds, _)| ds)
+    }
+
+    pub(crate) fn allocate_descriptor_set_with_chaining_opt_var(
+        &mut self,
+        pool_handle: HeliosHandle,
+        layout: vk::DescriptorSetLayout,
+        variable_descriptor_count: Option<u32>,
+    ) -> Result<(vk::DescriptorSet, vk::DescriptorPool), vk::Result> {
         let entry = self
             .descriptor_pools
             .get_mut(pool_handle)
@@ -814,12 +1159,23 @@ impl VmVkDevice {
             .pools
             .last()
             .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
-        let ai = vk::DescriptorSetAllocateInfo::default()
+        let var_counts = [variable_descriptor_count.unwrap_or(0)];
+        let mut var_ci = vk::DescriptorSetVariableDescriptorCountAllocateInfo::default()
+            .descriptor_counts(&var_counts);
+        let mut ai = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(active_pool)
             .set_layouts(std::slice::from_ref(&layout));
+        if variable_descriptor_count.is_some()
+            && self
+                .caps
+                .supported_features12
+                .descriptor_binding_variable_descriptor_count
+        {
+            ai = ai.push_next(&mut var_ci);
+        }
         // SAFETY: `active_pool` and `layout` belong to `self.device`.
         match unsafe { self.device.allocate_descriptor_sets(&ai) } {
-            Ok(mut sets) => Ok(sets.remove(0)),
+            Ok(mut sets) => Ok((sets.remove(0), active_pool)),
             Err(vk::Result::ERROR_FRAGMENTED_POOL | vk::Result::ERROR_OUT_OF_POOL_MEMORY) => {
                 // Cap chained overflow pools per handle to prevent abuse.
                 if entry.pools.len() >= 16 {
@@ -832,12 +1188,22 @@ impl VmVkDevice {
                 // SAFETY: `ci` borrows valid `entry.pool_sizes`.
                 let overflow_pool = unsafe { self.device.create_descriptor_pool(&ci, None)? };
                 entry.pools.push(overflow_pool);
-                let retry_ai = vk::DescriptorSetAllocateInfo::default()
+                let mut var_ci2 = vk::DescriptorSetVariableDescriptorCountAllocateInfo::default()
+                    .descriptor_counts(&var_counts);
+                let mut retry_ai = vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(overflow_pool)
                     .set_layouts(std::slice::from_ref(&layout));
+                if variable_descriptor_count.is_some()
+                    && self
+                        .caps
+                        .supported_features12
+                        .descriptor_binding_variable_descriptor_count
+                {
+                    retry_ai = retry_ai.push_next(&mut var_ci2);
+                }
                 // SAFETY: `overflow_pool` and `layout` belong to `self.device`.
                 let mut sets = unsafe { self.device.allocate_descriptor_sets(&retry_ai)? };
-                Ok(sets.remove(0))
+                Ok((sets.remove(0), overflow_pool))
             }
             Err(e) => Err(e),
         }
@@ -856,9 +1222,44 @@ impl VmVkDevice {
         queue_id: u16,
         payload: &[u8],
         bulk_data: Option<&[u8]>,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        self.dispatch_packet_with_drr(
+            opcode,
+            flags,
+            seq_id,
+            queue_id,
+            payload,
+            bulk_data,
+            status_block,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_packet_with_drr(
+        &mut self,
+        opcode: u16,
+        flags: u16,
+        seq_id: u64,
+        queue_id: u16,
+        payload: &[u8],
+        bulk_data: Option<&[u8]>,
+        status_block: Option<StatusBlockRef<'_>>,
+        pre_admitted_drr_ns: Option<u64>,
     ) -> DispatchOutcome {
         let wants_reply = (flags & FLAG_SYNC_REPLY) != 0;
+        // L3: Reject all calls immediately if this device has already been destroyed!
+        if self.destroyed {
+            if wants_reply {
+                return DispatchOutcome::err_reply(
+                    vk::Result::ERROR_DEVICE_LOST.as_raw(),
+                    HeliosErrorCode::DeviceLost,
+                    "device destroyed",
+                );
+            }
+            return DispatchOutcome::none();
+        }
         if self.device_lost && opcode != op::OP_VK_DESTROY_DEVICE {
             if wants_reply {
                 return DispatchOutcome::err_reply(
@@ -928,10 +1329,28 @@ impl VmVkDevice {
                 self.handle_bind_buffer_memory2(req, wants_reply, seq_id, queue_id, status_block)
             }
             op::OP_VK_GET_BUFFER_DEVICE_ADDRESS => {
+                let Ok(req) = GetBufferDeviceAddressReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_get_buffer_device_address(req.buffer_handle)
+            }
+            op::OP_VK_CREATE_BUFFER_VIEW => {
+                let Ok(req) = CreateBufferViewReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_create_buffer_view(req, wants_reply, seq_id, queue_id, status_block)
+            }
+            op::OP_VK_DESTROY_BUFFER_VIEW => {
                 let Ok(req) = DestroyHandleReq::decode(&mut r) else {
                     return self.malformed(wants_reply);
                 };
-                self.handle_get_buffer_device_address(req.handle)
+                if let Ok(Some(bv)) = self.buffer_views.remove(req.handle) {
+                    // SAFETY: `bv` belongs to `self.device`.
+                    unsafe {
+                        self.device.destroy_buffer_view(bv, None);
+                    }
+                }
+                self.ok_if_sync(wants_reply)
             }
             op::OP_VK_CREATE_IMAGE => {
                 let Ok(req) = CreateImageReq::decode(&mut r) else {
@@ -951,21 +1370,81 @@ impl VmVkDevice {
                 };
                 self.handle_get_image_mem_reqs(req.handle)
             }
+            op::OP_VK_GET_IMAGE_SUBRESOURCE_LAYOUT => {
+                let Ok(req) = GetImageSubresourceLayoutReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_get_image_subresource_layout(req)
+            }
             op::OP_VK_BIND_IMAGE_MEMORY2 => {
                 let Ok(req) = BindMemoryBatchReq::decode(&mut r) else {
                     return self.malformed(wants_reply);
                 };
                 self.handle_bind_image_memory2(req, wants_reply, seq_id, queue_id, status_block)
             }
-            op::OP_VK_CREATE_SHADER_MODULE | op::OP_VK_CREATE_SHADER_MODULE_BY_HASH => {
+            op::OP_VK_CREATE_IMAGE_VIEW => {
+                let Ok(req) = CreateImageViewReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_create_image_view(req, wants_reply, seq_id, queue_id, status_block)
+            }
+            op::OP_VK_DESTROY_IMAGE_VIEW => {
+                let Ok(req) = DestroyHandleReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                if let Ok(Some(iv)) = self.image_views.remove(req.handle) {
+                    // SAFETY: `iv` belongs to `self.device`.
+                    unsafe {
+                        self.device.destroy_image_view(iv, None);
+                    }
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            op::OP_VK_CREATE_SAMPLER => {
+                let Ok(req) = CreateSamplerReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_create_sampler(req, wants_reply, seq_id, queue_id, status_block)
+            }
+            op::OP_VK_DESTROY_SAMPLER => {
+                let Ok(req) = DestroyHandleReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                if let Ok(Some(s)) = self.samplers.remove(req.handle) {
+                    // SAFETY: `s` belongs to `self.device`.
+                    unsafe {
+                        self.device.destroy_sampler(s, None);
+                    }
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            op::OP_VK_CREATE_SHADER_MODULE => {
                 let Ok(req) = CreateShaderModuleReq::decode(&mut r) else {
                     return self.malformed(wants_reply);
                 };
-                let by_hash = opcode == op::OP_VK_CREATE_SHADER_MODULE_BY_HASH;
                 self.handle_create_shader_module(
                     req,
                     bulk_data,
-                    by_hash,
+                    false,
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    status_block,
+                )
+            }
+            op::OP_VK_CREATE_SHADER_MODULE_BY_HASH => {
+                let Ok(req_h) = CreateShaderModuleByHashReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                let req = CreateShaderModuleReq {
+                    shader_handle: req_h.shader_handle,
+                    blake3_hash: req_h.blake3_hash,
+                    spirv_bytes: Vec::new(),
+                };
+                self.handle_create_shader_module(
+                    req,
+                    None,
+                    true,
                     wants_reply,
                     seq_id,
                     queue_id,
@@ -980,6 +1459,188 @@ impl VmVkDevice {
                     // SAFETY: `sh.vk_module` belongs to `self.device`.
                     unsafe {
                         self.device.destroy_shader_module(sh.vk_module, None);
+                    }
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            op::OP_VK_CREATE_DESC_SET_LAYOUT => {
+                let Ok(req) = CreateDescriptorSetLayoutReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_create_desc_set_layout(req, wants_reply, seq_id, queue_id, status_block)
+            }
+            op::OP_VK_DESTROY_DESC_SET_LAYOUT => {
+                let Ok(req) = DestroyHandleReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                if let Ok(Some(dsl)) = self.descriptor_set_layouts.remove(req.handle) {
+                    // SAFETY: `dsl` belongs to `self.device`.
+                    unsafe {
+                        self.device.destroy_descriptor_set_layout(dsl, None);
+                    }
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            op::OP_VK_CREATE_DESC_POOL => {
+                let Ok(req) = CreateDescriptorPoolReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_create_desc_pool(req, wants_reply, seq_id, queue_id, status_block)
+            }
+            op::OP_VK_DESTROY_DESC_POOL => {
+                let Ok(req) = DestroyHandleReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                if let Ok(Some(dp)) = self.descriptor_pools.remove(req.handle) {
+                    for pool in dp.pools {
+                        // SAFETY: `pool` belongs to `self.device`.
+                        unsafe {
+                            self.device.destroy_descriptor_pool(pool, None);
+                        }
+                    }
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            op::OP_VK_RESET_DESC_POOL => {
+                let Ok(req) = ResetDescriptorPoolReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_reset_desc_pool(req, wants_reply)
+            }
+            op::OP_VK_ALLOCATE_DESC_SETS => {
+                let Ok(req) = AllocateDescriptorSetsReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_allocate_desc_sets(req, wants_reply, seq_id, queue_id, status_block)
+            }
+            op::OP_VK_FREE_DESC_SETS => {
+                let Ok(req) = FreeDescriptorSetsReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_free_desc_sets(req, wants_reply)
+            }
+            op::OP_VK_UPDATE_DESC_SETS => {
+                let Ok(req) = UpdateDescriptorSetsReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_update_desc_sets(req, wants_reply)
+            }
+            op::OP_VK_CREATE_PIPELINE_LAYOUT => {
+                let Ok(req) = CreatePipelineLayoutReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_create_pipeline_layout(req, wants_reply, seq_id, queue_id, status_block)
+            }
+            op::OP_VK_DESTROY_PIPELINE_LAYOUT => {
+                let Ok(req) = DestroyHandleReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                if let Ok(Some(pl)) = self.pipeline_layouts.remove(req.handle) {
+                    // SAFETY: `pl` belongs to `self.device`.
+                    unsafe {
+                        self.device.destroy_pipeline_layout(pl, None);
+                    }
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            op::OP_VK_CREATE_PIPELINE_CACHE => {
+                let Ok(req) = CreatePipelineCacheReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_create_pipeline_cache(req, wants_reply, seq_id, queue_id, status_block)
+            }
+            op::OP_VK_DESTROY_PIPELINE_CACHE => {
+                let Ok(req) = DestroyHandleReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                if let Ok(Some(pc)) = self.pipeline_caches.remove(req.handle) {
+                    // SAFETY: `pc` belongs to `self.device`.
+                    unsafe {
+                        self.device.destroy_pipeline_cache(pc, None);
+                    }
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            op::OP_VK_MERGE_PIPELINE_CACHES => {
+                let Ok(req) = MergePipelineCachesReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_merge_pipeline_caches(req, wants_reply)
+            }
+            op::OP_VK_GET_PIPELINE_CACHE_DATA => {
+                let Ok(req) = GetPipelineCacheDataReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_get_pipeline_cache_data(req)
+            }
+            op::OP_VK_CREATE_GRAPHICS_PIPELINES => {
+                let Ok(req) = CreateGraphicsPipelinesReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_create_graphics_pipelines(
+                    req,
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    status_block,
+                )
+            }
+            op::OP_VK_CREATE_COMPUTE_PIPELINES => {
+                let Ok(req) = CreateComputePipelinesReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_create_compute_pipelines(
+                    req,
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    status_block,
+                )
+            }
+            op::OP_VK_DESTROY_PIPELINE => {
+                let Ok(req) = DestroyHandleReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                if let Ok(Some(p)) = self.pipelines.remove(req.handle) {
+                    // SAFETY: `p` belongs to `self.device`.
+                    unsafe {
+                        self.device.destroy_pipeline(p, None);
+                    }
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            op::OP_VK_CREATE_RENDER_PASS2 => {
+                let Ok(req) = CreateRenderPassReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_create_render_pass2(req, wants_reply, seq_id, queue_id, status_block)
+            }
+            op::OP_VK_DESTROY_RENDER_PASS => {
+                let Ok(req) = DestroyHandleReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                if let Ok(Some(rp)) = self.render_passes.remove(req.handle) {
+                    // SAFETY: `rp` belongs to `self.device`.
+                    unsafe {
+                        self.device.destroy_render_pass(rp, None);
+                    }
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            op::OP_VK_CREATE_FRAMEBUFFER => {
+                let Ok(req) = CreateFramebufferReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_create_framebuffer(req, wants_reply, seq_id, queue_id, status_block)
+            }
+            op::OP_VK_DESTROY_FRAMEBUFFER => {
+                let Ok(req) = DestroyHandleReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                if let Ok(Some(fb)) = self.framebuffers.remove(req.handle) {
+                    // SAFETY: `fb` belongs to `self.device`.
+                    unsafe {
+                        self.device.destroy_framebuffer(fb, None);
                     }
                 }
                 self.ok_if_sync(wants_reply)
@@ -1038,11 +1699,103 @@ impl VmVkDevice {
                 }
                 self.ok_if_sync(wants_reply)
             }
+            op::OP_VK_SIGNAL_SEMAPHORE => {
+                let Ok(req) = SignalSemaphoreReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_signal_semaphore(req, wants_reply, status_block)
+            }
+            op::OP_VK_WAIT_SEMAPHORES => {
+                let Ok(req) = WaitSemaphoresReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_wait_semaphores(req, status_block)
+            }
+            op::OP_VK_GET_SEMAPHORE_COUNTER => {
+                let Ok(req) = GetSemaphoreCounterReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_get_semaphore_counter(req, status_block)
+            }
+            op::OP_VK_CREATE_EVENT => {
+                let Ok(req) = CreateEventReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_create_event(req, wants_reply, seq_id, queue_id, status_block)
+            }
+            op::OP_VK_DESTROY_EVENT => {
+                let Ok(req) = DestroyHandleReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                if let Ok(Some(ev)) = self.events.remove(req.handle) {
+                    // SAFETY: `ev` belongs to `self.device`.
+                    unsafe {
+                        self.device.destroy_event(ev, None);
+                    }
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            op::OP_VK_SET_EVENT => {
+                let Ok(req) = SetEventReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_set_event(req, wants_reply)
+            }
+            op::OP_VK_RESET_EVENT => {
+                let Ok(req) = ResetEventReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_reset_event(req, wants_reply)
+            }
+            op::OP_VK_GET_EVENT_STATUS => {
+                let Ok(req) = GetEventStatusReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_get_event_status(req)
+            }
+            op::OP_VK_CREATE_QUERY_POOL => {
+                let Ok(req) = CreateQueryPoolReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_create_query_pool(req, wants_reply, seq_id, queue_id, status_block)
+            }
+            op::OP_VK_DESTROY_QUERY_POOL => {
+                let Ok(req) = DestroyHandleReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                if let Ok(Some(qp)) = self.query_pools.remove(req.handle) {
+                    // SAFETY: `qp` belongs to `self.device`.
+                    unsafe {
+                        self.device.destroy_query_pool(qp, None);
+                    }
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            op::OP_VK_RESET_QUERY_POOL => {
+                let Ok(req) = ResetQueryPoolReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_reset_query_pool(req, wants_reply)
+            }
+            op::OP_VK_GET_QUERY_POOL_RESULTS => {
+                let Ok(req) = GetQueryPoolResultsReq::decode(&mut r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_get_query_pool_results(req)
+            }
             op::OP_VK_QUEUE_SUBMIT2 => {
                 let Ok(req) = QueueSubmit2Req::decode(&mut r) else {
                     return self.malformed(wants_reply);
                 };
-                self.handle_queue_submit2(req, bulk_data, wants_reply, seq_id, queue_id, status_block)
+                self.handle_queue_submit2(
+                    req,
+                    bulk_data,
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    status_block,
+                    pre_admitted_drr_ns,
+                )
             }
             op::OP_VK_QUEUE_WAIT_IDLE => {
                 let qfi = r.read_u32().unwrap_or(self.primary_queue_family);
@@ -1106,7 +1859,7 @@ impl VmVkDevice {
         }
     }
 
-    fn malformed(&self, wants_reply: bool) -> DispatchOutcome {
+    pub(crate) fn malformed(&self, wants_reply: bool) -> DispatchOutcome {
         if wants_reply {
             DispatchOutcome::err_reply(
                 vk::Result::ERROR_INITIALIZATION_FAILED.as_raw(),
@@ -1118,7 +1871,7 @@ impl VmVkDevice {
         }
     }
 
-    fn ok_if_sync(&self, wants_reply: bool) -> DispatchOutcome {
+    pub(crate) fn ok_if_sync(&self, wants_reply: bool) -> DispatchOutcome {
         if wants_reply {
             let mut w = BinWriter::new();
             VkResultResp { vk_result: 0 }.encode(&mut w);
@@ -1134,7 +1887,7 @@ impl VmVkDevice {
         seq_id: u64,
         queue_id: u16,
         opcode: u16,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
         match res {
             Ok(()) => self.ok_if_sync(true),
@@ -1159,14 +1912,14 @@ impl VmVkDevice {
         }
     }
 
-    fn record_async_poison(
+    pub(crate) fn record_async_poison(
         &mut self,
         seq_id: u64,
         queue_id: u16,
         opcode: u16,
         handle: HeliosHandle,
         vk_result: i32,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> (u16, Vec<u8>) {
         let is_first = self.async_error_count == 0;
         self.async_error_count = self.async_error_count.saturating_add(1);
@@ -1202,7 +1955,7 @@ impl VmVkDevice {
         wants_reply: bool,
         seq_id: u64,
         queue_id: u16,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
         if req.allocation_size == 0 || self.host_device_memory_count >= self.max_host_device_memory
         {
@@ -1274,13 +2027,44 @@ impl VmVkDevice {
             }
         }
 
-        let mut flags_info = vk::MemoryAllocateFlagsInfo::default()
-            .flags(vk::MemoryAllocateFlags::from_raw(req.allocate_flags));
+        // M2: Mask guest allocate_flags strictly to allowed bits (`DEVICE_ADDRESS` iff BDA active)
+        // and wire `dedicated_image` / `dedicated_buffer` via `VkMemoryDedicatedAllocateInfo`.
+        let allowed_mask = if self.bda_active {
+            vk::MemoryAllocateFlags::DEVICE_ADDRESS
+        } else {
+            vk::MemoryAllocateFlags::empty()
+        };
+        let sanitized_flags = vk::MemoryAllocateFlags::from_raw(req.allocate_flags) & allowed_mask;
+        let mut flags_info = vk::MemoryAllocateFlagsInfo::default().flags(sanitized_flags);
+
+        let ded_img = if !req.dedicated_image.is_null() {
+            self.images.get(req.dedicated_image).ok().map(|i| i.vk_image)
+        } else {
+            None
+        };
+        let ded_buf = if !req.dedicated_buffer.is_null() {
+            self.buffers
+                .get(req.dedicated_buffer)
+                .ok()
+                .and_then(|b| b.vk_buffer)
+        } else {
+            None
+        };
+        let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default();
+        if let Some(img) = ded_img {
+            dedicated_info = dedicated_info.image(img);
+        } else if let Some(buf) = ded_buf {
+            dedicated_info = dedicated_info.buffer(buf);
+        }
+
         let mut alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(req.allocation_size)
             .memory_type_index(host_mem_type);
-        if req.allocate_flags != 0 && self.bda_active {
+        if !sanitized_flags.is_empty() {
             alloc_info = alloc_info.push_next(&mut flags_info);
+        }
+        if ded_img.is_some() || ded_buf.is_some() {
+            alloc_info = alloc_info.push_next(&mut dedicated_info);
         }
 
         // SAFETY: `alloc_info` references valid stack structs.
@@ -1349,7 +2133,7 @@ impl VmVkDevice {
         wants_reply: bool,
         seq_id: u64,
         queue_id: u16,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
         let valid_bounds = self
             .coherent_shm
@@ -1389,7 +2173,7 @@ impl VmVkDevice {
         let backing = MemoryBacking::CoherentShm {
             super_slab_id: req.super_slab_id,
             slab_offset: req.slab_offset,
-            _size: req.size,
+            size: req.size,
         };
         if let Err(e) = self.memories.insert(req.memory_handle, backing) {
             if wants_reply {
@@ -1407,7 +2191,7 @@ impl VmVkDevice {
         &mut self,
         handle: HeliosHandle,
         wants_reply: bool,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
         if let Ok(Some(backing)) = self.memories.remove(handle) {
             match backing {
@@ -1548,7 +2332,7 @@ impl VmVkDevice {
         wants_reply: bool,
         seq_id: u64,
         queue_id: u16,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
         // Lazy VkBuffer materialization at BindBufferMemory2 (Spec 03 §2.1.3).
         let entry = BufferEntry {
@@ -1637,17 +2421,60 @@ impl VmVkDevice {
         wants_reply: bool,
         seq_id: u64,
         queue_id: u16,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
         for bind in req.binds {
+            // H7: Reject double-bind and validate checked offsets against backing allocation bounds!
+            let buf_size = match self.buffers.get(bind.resource_handle) {
+                Ok(b) => {
+                    if b.vk_buffer.is_some() {
+                        let err = vk::Result::ERROR_INITIALIZATION_FAILED.as_raw();
+                        return self.fail_or_poison(
+                            wants_reply,
+                            seq_id,
+                            queue_id,
+                            op::OP_VK_BIND_BUFFER_MEMORY2,
+                            bind.resource_handle,
+                            err,
+                            HeliosErrorCode::InvalidHandle,
+                            "buffer is already bound to memory",
+                            status_block,
+                        );
+                    }
+                    b.size
+                }
+                Err(_) => continue,
+            };
+
             let mem_info = match self.memories.get(bind.memory_handle) {
-                Ok(MemoryBacking::HostAllocated { vk_memory, .. }) => {
+                Ok(MemoryBacking::HostAllocated {
+                    vk_memory, size, ..
+                }) => {
+                    let in_bounds = bind
+                        .memory_offset
+                        .checked_add(buf_size)
+                        .is_some_and(|end| end <= *size);
+                    if !in_bounds {
+                        let err = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.as_raw();
+                        let _ = self.buffers.insert_poisoned(bind.resource_handle, err);
+                        return self.fail_or_poison(
+                            wants_reply,
+                            seq_id,
+                            queue_id,
+                            op::OP_VK_BIND_BUFFER_MEMORY2,
+                            bind.resource_handle,
+                            err,
+                            HeliosErrorCode::InvalidArenaRef,
+                            "BindBufferMemory offset + size exceeds allocation bounds",
+                            status_block,
+                        );
+                    }
                     (*vk_memory, bind.memory_offset, false)
                 }
                 Ok(MemoryBacking::CoherentShm {
                     super_slab_id,
                     slab_offset,
-                    ..
+                    size,
                 }) => {
                     let Some(slab) = self
                         .coherent_shm
@@ -1658,7 +2485,30 @@ impl VmVkDevice {
                         let _ = self.buffers.insert_poisoned(bind.resource_handle, err);
                         continue;
                     };
-                    (slab.vk_memory, *slab_offset + bind.memory_offset, true)
+                    let real_offset = slab_offset.checked_add(bind.memory_offset);
+                    let in_alloc = bind
+                        .memory_offset
+                        .checked_add(buf_size)
+                        .is_some_and(|end| end <= *size);
+                    let in_slab = real_offset
+                        .and_then(|ro| ro.checked_add(buf_size))
+                        .is_some_and(|end| end <= slab.size);
+                    let Some(ro) = real_offset.filter(|_| in_alloc && in_slab) else {
+                        let err = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.as_raw();
+                        let _ = self.buffers.insert_poisoned(bind.resource_handle, err);
+                        return self.fail_or_poison(
+                            wants_reply,
+                            seq_id,
+                            queue_id,
+                            op::OP_VK_BIND_BUFFER_MEMORY2,
+                            bind.resource_handle,
+                            err,
+                            HeliosErrorCode::InvalidArenaRef,
+                            "BindBufferMemory COHERENT_SHM offset + size out of bounds",
+                            status_block,
+                        );
+                    };
+                    (slab.vk_memory, ro, true)
                 }
                 Err(SlabError::Poisoned(err)) => {
                     let _ = self.buffers.insert_poisoned(bind.resource_handle, err);
@@ -1772,8 +2622,11 @@ impl VmVkDevice {
         // SAFETY: `vk_buf` is bound and BDA was enabled on `self.device`.
         let addr = unsafe { self.device.get_buffer_device_address(&info) };
         let mut w = BinWriter::new();
-        w.write_i32(0);
-        w.write_u64(addr);
+        GetBufferDeviceAddressResp {
+            vk_result: 0,
+            device_address: addr,
+        }
+        .encode(&mut w);
         DispatchOutcome::ok_reply(w.into_vec())
     }
 
@@ -1783,7 +2636,7 @@ impl VmVkDevice {
         wants_reply: bool,
         seq_id: u64,
         queue_id: u16,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
         let ici = vk::ImageCreateInfo::default()
             .flags(vk::ImageCreateFlags::from_raw(req.flags))
@@ -1808,6 +2661,7 @@ impl VmVkDevice {
                     ImageEntry {
                         vk_image,
                         owned_by_swapchain: false,
+                        bound: false,
                     },
                 ) {
                     // SAFETY: Free unused image on slab insert error.
@@ -1888,22 +2742,52 @@ impl VmVkDevice {
         wants_reply: bool,
         seq_id: u64,
         queue_id: u16,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
         for bind in req.binds {
-            let Ok(MemoryBacking::HostAllocated { vk_memory, .. }) =
-                self.memories.get(bind.memory_handle)
+            let Ok(MemoryBacking::HostAllocated {
+                vk_memory, size, ..
+            }) = self.memories.get(bind.memory_handle)
             else {
                 continue;
             };
-            let vk_mem = *vk_memory;
-            let Ok(img) = self.images.get(bind.resource_handle) else {
+            let (vk_mem, mem_size) = (*vk_memory, *size);
+            if bind.memory_offset >= mem_size {
+                let err = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.as_raw();
+                return self.fail_or_poison(
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    op::OP_VK_BIND_IMAGE_MEMORY2,
+                    bind.resource_handle,
+                    err,
+                    HeliosErrorCode::InvalidArenaRef,
+                    "BindImageMemory offset exceeds allocation size",
+                    status_block,
+                );
+            }
+            let Ok(img) = self.images.get_mut(bind.resource_handle) else {
                 continue;
             };
-            // SAFETY: `img.vk_image` and `vk_mem` belong to `self.device`.
+            if img.bound {
+                let err = vk::Result::ERROR_INITIALIZATION_FAILED.as_raw();
+                return self.fail_or_poison(
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    op::OP_VK_BIND_IMAGE_MEMORY2,
+                    bind.resource_handle,
+                    err,
+                    HeliosErrorCode::InvalidHandle,
+                    "image is already bound to memory",
+                    status_block,
+                );
+            }
+            let vk_image = img.vk_image;
+            // SAFETY: `vk_image` and `vk_mem` belong to `self.device`.
             if let Err(e) = unsafe {
                 self.device
-                    .bind_image_memory(img.vk_image, vk_mem, bind.memory_offset)
+                    .bind_image_memory(vk_image, vk_mem, bind.memory_offset)
             } {
                 if wants_reply {
                     return DispatchOutcome::err_reply(
@@ -1924,6 +2808,9 @@ impl VmVkDevice {
                     )),
                 };
             }
+            if let Ok(img) = self.images.get_mut(bind.resource_handle) {
+                img.bound = true;
+            }
         }
         self.ok_if_sync(wants_reply)
     }
@@ -1937,7 +2824,7 @@ impl VmVkDevice {
         wants_reply: bool,
         seq_id: u64,
         queue_id: u16,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
         let validated = if by_hash {
             self.spirv_cas
@@ -2033,7 +2920,7 @@ impl VmVkDevice {
         &mut self,
         req: CreateFenceReq,
         wants_reply: bool,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
         let mut fci = vk::FenceCreateInfo::default();
         if req.signaled {
@@ -2044,17 +2931,30 @@ impl VmVkDevice {
             Ok(vk_fence) => {
                 let sync_slot_idx =
                     ((req.sync_slot_idx as usize) < SYNC_SLOT_COUNT).then_some(req.sync_slot_idx);
-                if let (Some(slot), Some(sb)) = (sync_slot_idx, status_block) {
-                    sb.write_sync_slot(slot, u64::from(req.signaled));
-                }
-                let _ = self.fences.insert(
+                if let Err(e) = self.fences.insert(
                     req.fence_handle,
                     FenceEntry {
                         vk_fence,
                         sync_slot_idx,
                         pending_epoch: u64::from(req.signaled),
                     },
-                );
+                ) {
+                    // SAFETY: Clean up fence on slab insert failure (M2).
+                    unsafe {
+                        self.device.destroy_fence(vk_fence, None);
+                    }
+                    if wants_reply {
+                        return DispatchOutcome::err_reply(
+                            e.vk_result(),
+                            HeliosErrorCode::InvalidHandle,
+                            format!("CreateFence slab insert failed: {e:?}"),
+                        );
+                    }
+                    return DispatchOutcome::none();
+                }
+                if let (Some(slot), Some(sb)) = (sync_slot_idx, status_block) {
+                    sb.write_sync_slot(slot, u64::from(req.signaled));
+                }
                 self.ok_if_sync(wants_reply)
             }
             Err(e) => {
@@ -2093,7 +2993,7 @@ impl VmVkDevice {
     fn handle_wait_for_fences(
         &mut self,
         req: WaitForFencesReq,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
         let mut vk_fences = Vec::with_capacity(req.fences.len());
         let mut handles_used = Vec::with_capacity(req.fences.len());
@@ -2140,7 +3040,7 @@ impl VmVkDevice {
     fn handle_get_fence_status(
         &self,
         handle: HeliosHandle,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
         let Ok(f) = self.fences.get(handle) else {
             return DispatchOutcome::err_reply(
@@ -2170,7 +3070,7 @@ impl VmVkDevice {
         &mut self,
         req: CreateSemaphoreReq,
         wants_reply: bool,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
         let mut type_ci = vk::SemaphoreTypeCreateInfo::default()
             .semaphore_type(vk::SemaphoreType::TIMELINE)
@@ -2184,19 +3084,32 @@ impl VmVkDevice {
             Ok(vk_semaphore) => {
                 let sync_slot_idx =
                     ((req.sync_slot_idx as usize) < SYNC_SLOT_COUNT).then_some(req.sync_slot_idx);
-                if req.is_timeline {
-                    if let (Some(slot), Some(sb)) = (sync_slot_idx, status_block) {
-                        sb.write_sync_slot(slot, req.initial_value);
-                    }
-                }
-                let _ = self.semaphores.insert(
+                if let Err(e) = self.semaphores.insert(
                     req.semaphore_handle,
                     SemaphoreEntry {
                         vk_semaphore,
                         is_timeline: req.is_timeline,
                         sync_slot_idx,
                     },
-                );
+                ) {
+                    // SAFETY: Clean up semaphore on slab insert failure (M2).
+                    unsafe {
+                        self.device.destroy_semaphore(vk_semaphore, None);
+                    }
+                    if wants_reply {
+                        return DispatchOutcome::err_reply(
+                            e.vk_result(),
+                            HeliosErrorCode::InvalidHandle,
+                            format!("CreateSemaphore slab insert failed: {e:?}"),
+                        );
+                    }
+                    return DispatchOutcome::none();
+                }
+                if req.is_timeline {
+                    if let (Some(slot), Some(sb)) = (sync_slot_idx, status_block) {
+                        sb.write_sync_slot(slot, req.initial_value);
+                    }
+                }
                 self.ok_if_sync(wants_reply)
             }
             Err(e) => {
@@ -2235,6 +3148,7 @@ impl VmVkDevice {
         self.queues[&key].queue
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_queue_submit2(
         &mut self,
         req: QueueSubmit2Req,
@@ -2242,16 +3156,24 @@ impl VmVkDevice {
         wants_reply: bool,
         seq_id: u64,
         queue_id: u16,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
+        pre_admitted_drr_ns: Option<u64>,
     ) -> DispatchOutcome {
-        // Work-conserving DRR admission check (Spec 05 §2.3).
-        let (decision, provisional_ns) = self.scheduler.admit_submission(&self.vm_id);
-        if let AdmitDecision::Throttle(delay) = decision {
-            std::thread::sleep(delay);
-        }
+        // H5: If caller already performed lock-free DRR admission/sleep outside `VmSession` mutex,
+        // reuse `pre_admitted_drr_ns`; otherwise run admission directly (single-device tests).
+        let provisional_ns = match pre_admitted_drr_ns {
+            Some(ns) => ns,
+            None => {
+                let (decision, prov) = self.scheduler.admit_submission(&self.vm_id);
+                if let AdmitDecision::Throttle(delay) = decision {
+                    std::thread::sleep(delay);
+                }
+                prov
+            }
+        };
 
         let qkey = self.resolve_queue_key(req.queue_family_index, req.queue_index);
-        let (cmd_buf, retire_val, queue_handle, recycle_sem, ts_pool) = {
+        let (slot_idx, cmd_buf, retire_val, queue_handle, recycle_sem, ts_pool) = {
             let qs = self.queues.get_mut(&qkey).expect("primary queue exists");
             // Reclaim command buffer ring slot using internal timeline semaphore.
             let slot_idx = qs.next_slot % qs.cmd_ring.len();
@@ -2277,26 +3199,35 @@ impl VmVkDevice {
             qs.next_retire_val = qs.next_retire_val.wrapping_add(1).max(1);
             qs.cmd_ring[slot_idx] = (cb, rv);
             qs.next_slot = qs.next_slot.wrapping_add(1);
-            (cb, rv, qs.queue, qs.recycle_sem, qs.ts_query_pool)
+            (slot_idx, cb, rv, qs.queue, qs.recycle_sem, qs.ts_query_pool)
         };
 
         let begin_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: `cmd_buf` was just reset.
         if let Err(e) = unsafe { self.device.begin_command_buffer(cmd_buf, &begin_info) } {
-            return self.sync_vk_result(Err(e), seq_id, queue_id, op::OP_VK_QUEUE_SUBMIT2, status_block);
+            return self.sync_vk_result(
+                Err(e),
+                seq_id,
+                queue_id,
+                op::OP_VK_QUEUE_SUBMIT2,
+                status_block,
+            );
         }
 
+        // H2: Per-slot timestamp query pair `[ts_base, ts_base + 1]` so concurrent in-flight slots never stomp!
+        let ts_base = (slot_idx as u32) * 2;
         let record_ts = ts_pool != vk::QueryPool::null() && self.supports_sync2;
         if record_ts {
-            // SAFETY: `ts_pool` has 2 timestamp queries.
+            // SAFETY: `ts_pool` has `2 * CMD_RING_SLOTS` timestamp queries and `slot_idx < CMD_RING_SLOTS`.
             unsafe {
-                self.device.cmd_reset_query_pool(cmd_buf, ts_pool, 0, 2);
+                self.device
+                    .cmd_reset_query_pool(cmd_buf, ts_pool, ts_base, 2);
                 self.device.cmd_write_timestamp2(
                     cmd_buf,
                     vk::PipelineStageFlags2::TOP_OF_PIPE,
                     ts_pool,
-                    0,
+                    ts_base,
                 );
             }
         }
@@ -2310,20 +3241,26 @@ impl VmVkDevice {
         }
 
         if record_ts {
-            // SAFETY: `ts_pool` has 2 timestamp queries.
+            // SAFETY: `ts_pool` has `2 * CMD_RING_SLOTS` timestamp queries.
             unsafe {
                 self.device.cmd_write_timestamp2(
                     cmd_buf,
                     vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
                     ts_pool,
-                    1,
+                    ts_base + 1,
                 );
             }
         }
 
         // SAFETY: `cmd_buf` is recording.
         if let Err(e) = unsafe { self.device.end_command_buffer(cmd_buf) } {
-            return self.sync_vk_result(Err(e), seq_id, queue_id, op::OP_VK_QUEUE_SUBMIT2, status_block);
+            return self.sync_vk_result(
+                Err(e),
+                seq_id,
+                queue_id,
+                op::OP_VK_QUEUE_SUBMIT2,
+                status_block,
+            );
         }
 
         // Resolve optional fence + stamp monotonic fence_signal_epoch!
@@ -2384,12 +3321,18 @@ impl VmVkDevice {
                 .command_buffer_infos(std::slice::from_ref(&cb_info))
                 .signal_semaphore_infos(&self.scratch.signal_sem_infos);
             // SAFETY: All handles belong to `self.device` and structs stay live for `queue_submit2`.
-            unsafe { self.device.queue_submit2(queue_handle, &[submit_info], vk_fence) }
+            unsafe {
+                self.device
+                    .queue_submit2(queue_handle, &[submit_info], vk_fence)
+            }
         } else {
             let submit_info =
                 vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd_buf));
             // SAFETY: `cmd_buf` and `vk_fence` belong to `self.device`.
-            unsafe { self.device.queue_submit(queue_handle, &[submit_info], vk_fence) }
+            unsafe {
+                self.device
+                    .queue_submit(queue_handle, &[submit_info], vk_fence)
+            }
         };
 
         if let Err(e) = submit_res {
@@ -2422,33 +3365,31 @@ impl VmVkDevice {
             return DispatchOutcome::none();
         }
 
-        // If a fence/timeline SHM sync_slot or DRR timestamp is attached and GPU finishes rapidly
-        // (or on wait_for_fences), mirror completion into HostStatusBlock.sync_slots.
+        // H2: Fast 50 µs inline poll for sub-50µs jobs; hand off longer GPU jobs to async `RetirePoller`
+        // so `HostStatusBlock::sync_slots` and `DrrScheduler` ALWAYS complete without blocking dispatch!
         if (fence_slot.is_some() || !timeline_updates.is_empty() || record_ts)
             && self.supports_timeline_sem
         {
             let wi = vk::SemaphoreWaitInfo::default()
                 .semaphores(std::slice::from_ref(&recycle_sem))
                 .values(std::slice::from_ref(&retire_val));
-            // Quick 200 us poll: if GPU finished inline (common for small compute/draw), update
-            // sync_slots + DRR immediately so guest sees 15 ns 0-RTT completion without blocking long jobs!
             // SAFETY: `recycle_sem` is a valid timeline semaphore on `self.device`.
-            if unsafe { self.device.wait_semaphores(&wi, 200_000) }.is_ok() {
+            if unsafe { self.device.wait_semaphores(&wi, 50_000) }.is_ok() {
                 if let Some(sb) = status_block {
                     if let Some(slot) = fence_slot {
                         sb.write_sync_slot(slot, fence_epoch);
                     }
-                    for (slot, val) in timeline_updates {
+                    for &(slot, val) in &timeline_updates {
                         sb.write_sync_slot(slot, val);
                     }
                 }
                 if record_ts {
                     let mut ticks = [0u64; 2];
-                    // SAFETY: `ts_pool` completed via `recycle_sem`.
+                    // SAFETY: `ts_pool` completed via `recycle_sem` and owns `[ts_base..ts_base+2]`.
                     if unsafe {
                         self.device.get_query_pool_results(
                             ts_pool,
-                            0,
+                            ts_base,
                             &mut ticks,
                             vk::QueryResultFlags::TYPE_64,
                         )
@@ -2461,368 +3402,19 @@ impl VmVkDevice {
                             .record_gpu_time(&self.vm_id, provisional_ns, gpu_ns);
                     }
                 }
+            } else if let Some(ref poller) = self.retire_poller {
+                poller.enqueue(PendingRetire {
+                    recycle_sem,
+                    retire_val,
+                    fence_slot: fence_slot.map(|s| (s, fence_epoch)),
+                    timeline_updates,
+                    ts_query: record_ts.then_some((ts_pool, ts_base)),
+                    provisional_ns,
+                });
             }
         }
 
         self.ok_if_sync(wants_reply)
-    }
-
-    /// Replays an `HCMD` binary command stream into `cmd_buf` with **zero per-command heap allocations**.
-    pub fn replay_hcmd_stream(
-        &mut self,
-        cmd_buf: vk::CommandBuffer,
-        stream_bytes: &[u8],
-    ) -> Result<u32, String> {
-        if stream_bytes.is_empty() {
-            return Ok(0);
-        }
-        // Single copy into reusable 8-byte-aligned host-private `AlignedBuf` (TOCTOU safe!).
-        self.scratch.aligned_stream.copy_from_slice(stream_bytes);
-        let mut reader = CmdStreamReader::new(self.scratch.aligned_stream.as_bytes())
-            .map_err(|e| format!("HCMD header invalid: {e}"))?;
-        let mut count = 0u32;
-
-        while let Some((rec_hdr, mut rec)) = reader
-            .next_record()
-            .map_err(|e| format!("HCMD record invalid: {e}"))?
-        {
-            count += 1;
-            match rec_hdr.opcode {
-                cmd_op::DRAW => {
-                    let a: &CmdDrawArgs = rec.read_pod().map_err(|e| e.to_string())?;
-                    // SAFETY: `cmd_buf` is recording.
-                    unsafe {
-                        self.device.cmd_draw(
-                            cmd_buf,
-                            a.vertex_count,
-                            a.instance_count,
-                            a.first_vertex,
-                            a.first_instance,
-                        );
-                    }
-                }
-                cmd_op::DRAW_INDEXED => {
-                    let a: &CmdDrawIndexedArgs = rec.read_pod().map_err(|e| e.to_string())?;
-                    // SAFETY: `cmd_buf` is recording.
-                    unsafe {
-                        self.device.cmd_draw_indexed(
-                            cmd_buf,
-                            a.index_count,
-                            a.instance_count,
-                            a.first_index,
-                            a.vertex_offset,
-                            a.first_instance,
-                        );
-                    }
-                }
-                cmd_op::DISPATCH => {
-                    let a: &CmdDispatchArgs = rec.read_pod().map_err(|e| e.to_string())?;
-                    // SAFETY: `cmd_buf` is recording.
-                    unsafe {
-                        self.device.cmd_dispatch(
-                            cmd_buf,
-                            a.group_count_x,
-                            a.group_count_y,
-                            a.group_count_z,
-                        );
-                    }
-                }
-                cmd_op::BIND_PIPELINE => {
-                    let a: &CmdBindPipelineArgs = rec.read_pod().map_err(|e| e.to_string())?;
-                    if let Ok(&pipe) = self.pipelines.get(a.pipeline) {
-                        // SAFETY: `pipe` belongs to `self.device`.
-                        unsafe {
-                            self.device.cmd_bind_pipeline(
-                                cmd_buf,
-                                vk::PipelineBindPoint::from_raw(a.bind_point as i32),
-                                pipe,
-                            );
-                        }
-                    }
-                }
-                cmd_op::BIND_DESCRIPTOR_SETS => {
-                    let h: &CmdBindDescriptorSetsHeader =
-                        rec.read_pod().map_err(|e| e.to_string())?;
-                    let set_handles: &[HeliosHandle] =
-                        rec.read_pod_slice(64).map_err(|e| e.to_string())?;
-                    let dyn_offsets: &[u32] =
-                        rec.read_pod_slice(256).map_err(|e| e.to_string())?;
-                    if let Ok(&layout) = self.pipeline_layouts.get(h.layout) {
-                        self.scratch.vk_desc_sets.clear();
-                        for &sh in set_handles {
-                            if let Ok(entry) = self.descriptor_sets.get(sh) {
-                                self.scratch.vk_desc_sets.push(entry.vk_set);
-                            }
-                        }
-                        if !self.scratch.vk_desc_sets.is_empty() {
-                            // SAFETY: `layout` and `vk_desc_sets` belong to `self.device`.
-                            unsafe {
-                                self.device.cmd_bind_descriptor_sets(
-                                    cmd_buf,
-                                    vk::PipelineBindPoint::from_raw(h.bind_point as i32),
-                                    layout,
-                                    h.first_set,
-                                    &self.scratch.vk_desc_sets,
-                                    dyn_offsets,
-                                );
-                            }
-                        }
-                    }
-                }
-                cmd_op::PUSH_CONSTANTS => {
-                    let h: &CmdPushConstantsHeader = rec.read_pod().map_err(|e| e.to_string())?;
-                    let data = rec.read_bytes(256).map_err(|e| e.to_string())?;
-                    if let Ok(&layout) = self.pipeline_layouts.get(h.layout) {
-                        // SAFETY: `layout` belongs to `self.device`.
-                        unsafe {
-                            self.device.cmd_push_constants(
-                                cmd_buf,
-                                layout,
-                                vk::ShaderStageFlags::from_raw(h.stage_flags),
-                                h.offset,
-                                data,
-                            );
-                        }
-                    }
-                }
-                cmd_op::BIND_VERTEX_BUFFERS => {
-                    let first_binding = rec.read_pod::<u32>().map_err(|e| e.to_string())?;
-                    let _pad = rec.read_pod::<u32>().map_err(|e| e.to_string())?;
-                    let handles: &[HeliosHandle] =
-                        rec.read_pod_slice(32).map_err(|e| e.to_string())?;
-                    let offsets: &[u64] = rec.read_pod_slice(32).map_err(|e| e.to_string())?;
-                    self.scratch.vk_buffers.clear();
-                    self.scratch.vk_offsets.clear();
-                    for (&bh, &off) in handles.iter().zip(offsets.iter()) {
-                        if let Some(vb) = self.buffers.get(bh).ok().and_then(|b| b.vk_buffer) {
-                            self.scratch.vk_buffers.push(vb);
-                            self.scratch.vk_offsets.push(off);
-                        }
-                    }
-                    if !self.scratch.vk_buffers.is_empty() {
-                        // SAFETY: All bound buffers belong to `self.device`.
-                        unsafe {
-                            self.device.cmd_bind_vertex_buffers(
-                                cmd_buf,
-                                *first_binding,
-                                &self.scratch.vk_buffers,
-                                &self.scratch.vk_offsets,
-                            );
-                        }
-                    }
-                }
-                cmd_op::BIND_INDEX_BUFFER => {
-                    let a: &CmdBindIndexBufferArgs = rec.read_pod().map_err(|e| e.to_string())?;
-                    if let Some(vb) = self.buffers.get(a.buffer).ok().and_then(|b| b.vk_buffer) {
-                        // SAFETY: `vb` belongs to `self.device`.
-                        unsafe {
-                            self.device.cmd_bind_index_buffer(
-                                cmd_buf,
-                                vb,
-                                a.offset,
-                                vk::IndexType::from_raw(a.index_type as i32),
-                            );
-                        }
-                    }
-                }
-                cmd_op::COPY_BUFFER2 => {
-                    let h: &CmdCopyBufferHeader = rec.read_pod().map_err(|e| e.to_string())?;
-                    let regions: &[CmdBufferCopyRegion] =
-                        rec.read_pod_slice(4096).map_err(|e| e.to_string())?;
-                    if let (Some(src), Some(dst)) = (
-                        self.buffers.get(h.src_buffer).ok().and_then(|b| b.vk_buffer),
-                        self.buffers.get(h.dst_buffer).ok().and_then(|b| b.vk_buffer),
-                    ) {
-                        for reg in regions {
-                            let c = vk::BufferCopy {
-                                src_offset: reg.src_offset,
-                                dst_offset: reg.dst_offset,
-                                size: reg.size,
-                            };
-                            // SAFETY: `src` and `dst` belong to `self.device`.
-                            unsafe {
-                                self.device.cmd_copy_buffer(cmd_buf, src, dst, &[c]);
-                            }
-                        }
-                    }
-                }
-                cmd_op::FILL_BUFFER => {
-                    let a: &CmdFillBufferArgs = rec.read_pod().map_err(|e| e.to_string())?;
-                    if let Some(dst) = self
-                        .buffers
-                        .get(a.dst_buffer)
-                        .ok()
-                        .and_then(|b| b.vk_buffer)
-                    {
-                        // SAFETY: `dst` belongs to `self.device`.
-                        unsafe {
-                            self.device
-                                .cmd_fill_buffer(cmd_buf, dst, a.dst_offset, a.size, a.data);
-                        }
-                    }
-                }
-                cmd_op::PIPELINE_BARRIER2 => {
-                    let mems: &[CmdMemoryBarrier2Pod] =
-                        rec.read_pod_slice(64).map_err(|e| e.to_string())?;
-                    let bufs: &[CmdBufferBarrier2Pod] =
-                        rec.read_pod_slice(256).map_err(|e| e.to_string())?;
-                    let imgs: &[CmdImageBarrier2Pod] =
-                        rec.read_pod_slice(256).map_err(|e| e.to_string())?;
-                    self.scratch.mem_barriers.clear();
-                    for m in mems {
-                        self.scratch.mem_barriers.push(
-                            vk::MemoryBarrier2::default()
-                                .src_stage_mask(vk::PipelineStageFlags2::from_raw(m.src_stage_mask))
-                                .src_access_mask(vk::AccessFlags2::from_raw(m.src_access_mask))
-                                .dst_stage_mask(vk::PipelineStageFlags2::from_raw(m.dst_stage_mask))
-                                .dst_access_mask(vk::AccessFlags2::from_raw(m.dst_access_mask)),
-                        );
-                    }
-                    self.scratch.buf_barriers.clear();
-                    for b in bufs {
-                        if let Some(vb) = self.buffers.get(b.buffer).ok().and_then(|x| x.vk_buffer)
-                        {
-                            self.scratch.buf_barriers.push(
-                                vk::BufferMemoryBarrier2::default()
-                                    .src_stage_mask(vk::PipelineStageFlags2::from_raw(
-                                        b.src_stage_mask,
-                                    ))
-                                    .src_access_mask(vk::AccessFlags2::from_raw(b.src_access_mask))
-                                    .dst_stage_mask(vk::PipelineStageFlags2::from_raw(
-                                        b.dst_stage_mask,
-                                    ))
-                                    .dst_access_mask(vk::AccessFlags2::from_raw(b.dst_access_mask))
-                                    .src_queue_family_index(b.src_queue_family)
-                                    .dst_queue_family_index(b.dst_queue_family)
-                                    .buffer(vb)
-                                    .offset(b.offset)
-                                    .size(b.size),
-                            );
-                        }
-                    }
-                    self.scratch.img_barriers.clear();
-                    for im in imgs {
-                        if let Ok(ie) = self.images.get(im.image) {
-                            self.scratch.img_barriers.push(
-                                vk::ImageMemoryBarrier2::default()
-                                    .src_stage_mask(vk::PipelineStageFlags2::from_raw(
-                                        im.src_stage_mask,
-                                    ))
-                                    .src_access_mask(vk::AccessFlags2::from_raw(im.src_access_mask))
-                                    .dst_stage_mask(vk::PipelineStageFlags2::from_raw(
-                                        im.dst_stage_mask,
-                                    ))
-                                    .dst_access_mask(vk::AccessFlags2::from_raw(im.dst_access_mask))
-                                    .old_layout(vk::ImageLayout::from_raw(im.old_layout))
-                                    .new_layout(vk::ImageLayout::from_raw(im.new_layout))
-                                    .src_queue_family_index(im.src_queue_family)
-                                    .dst_queue_family_index(im.dst_queue_family)
-                                    .image(ie.vk_image)
-                                    .subresource_range(vk::ImageSubresourceRange {
-                                        aspect_mask: vk::ImageAspectFlags::from_raw(im.aspect_mask),
-                                        base_mip_level: im.base_mip_level,
-                                        level_count: im.level_count,
-                                        base_array_layer: im.base_array_layer,
-                                        layer_count: im.layer_count,
-                                    }),
-                            );
-                        }
-                    }
-                    if self.supports_sync2 {
-                        let dep = vk::DependencyInfo::default()
-                            .memory_barriers(&self.scratch.mem_barriers)
-                            .buffer_memory_barriers(&self.scratch.buf_barriers)
-                            .image_memory_barriers(&self.scratch.img_barriers);
-                        // SAFETY: All handles belong to `self.device`.
-                        unsafe {
-                            self.device.cmd_pipeline_barrier2(cmd_buf, &dep);
-                        }
-                    }
-                }
-                cmd_op::SET_VIEWPORT_WITH_COUNT => {
-                    let vps: &[CmdViewportPod] =
-                        rec.read_pod_slice(16).map_err(|e| e.to_string())?;
-                    self.scratch.viewports.clear();
-                    for vp in vps {
-                        self.scratch.viewports.push(vk::Viewport {
-                            x: vp.x,
-                            y: vp.y,
-                            width: vp.width,
-                            height: vp.height,
-                            min_depth: vp.min_depth,
-                            max_depth: vp.max_depth,
-                        });
-                    }
-                    if !self.scratch.viewports.is_empty() {
-                        // SAFETY: `cmd_buf` is recording.
-                        unsafe {
-                            self.device
-                                .cmd_set_viewport(cmd_buf, 0, &self.scratch.viewports);
-                        }
-                    }
-                }
-                cmd_op::SET_SCISSOR_WITH_COUNT => {
-                    let scs: &[CmdRect2DPod] =
-                        rec.read_pod_slice(16).map_err(|e| e.to_string())?;
-                    self.scratch.scissors.clear();
-                    for sc in scs {
-                        self.scratch.scissors.push(vk::Rect2D {
-                            offset: vk::Offset2D { x: sc.x, y: sc.y },
-                            extent: vk::Extent2D {
-                                width: sc.width,
-                                height: sc.height,
-                            },
-                        });
-                    }
-                    if !self.scratch.scissors.is_empty() {
-                        // SAFETY: `cmd_buf` is recording.
-                        unsafe {
-                            self.device
-                                .cmd_set_scissor(cmd_buf, 0, &self.scratch.scissors);
-                        }
-                    }
-                }
-                cmd_op::END_RENDERING => {
-                    if self.supports_dynamic_rendering {
-                        // SAFETY: `cmd_buf` is inside dynamic rendering.
-                        unsafe {
-                            self.device.cmd_end_rendering(cmd_buf);
-                        }
-                    }
-                }
-                cmd_op::END_RENDER_PASS2 => {
-                    // SAFETY: `cmd_buf` is inside a render pass.
-                    unsafe {
-                        self.device.cmd_end_render_pass(cmd_buf);
-                    }
-                }
-                cmd_op::WRITE_TIMESTAMP2 => {
-                    let a: &CmdWriteTimestamp2Args = rec.read_pod().map_err(|e| e.to_string())?;
-                    if let Ok(&qp) = self.query_pools.get(a.query_pool) {
-                        if self.supports_sync2 {
-                            // SAFETY: `qp` belongs to `self.device`.
-                            unsafe {
-                                self.device.cmd_write_timestamp2(
-                                    cmd_buf,
-                                    vk::PipelineStageFlags2::from_raw(a.stage_mask),
-                                    qp,
-                                    a.query,
-                                );
-                            }
-                        }
-                    }
-                }
-                cmd_op::BEGIN_DEBUG_UTILS_LABEL
-                | cmd_op::END_DEBUG_UTILS_LABEL
-                | cmd_op::INSERT_DEBUG_UTILS_LABEL => {
-                    // No-op when debug utils disabled on host.
-                }
-                _ => {
-                    // Forward-compatible ignore of unimplemented optional dynamic-state records.
-                }
-            }
-        }
-        Ok(count)
     }
 
     // -----------------------------------------------------------------------
@@ -2830,6 +3422,9 @@ impl VmVkDevice {
     // -----------------------------------------------------------------------
 
     fn alloc_wsi_sync_slot_pair(&mut self) -> (u16, u16) {
+        if let Some(pair) = self.free_wsi_sync_slots.pop() {
+            return pair;
+        }
         let base = self.next_wsi_sync_slot.max(400);
         self.next_wsi_sync_slot = base.saturating_sub(2).max(400);
         (base, base + 1)
@@ -2838,7 +3433,7 @@ impl VmVkDevice {
     fn handle_wsi_create_swapchain(
         &mut self,
         req: WsiCreateSwapchainReq,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
         if req.width == 0
             || req.height == 0
@@ -2857,9 +3452,19 @@ impl VmVkDevice {
         let surface_id = self.next_surface_id;
         self.next_surface_id += 1;
         let (timeline_sync_slot, present_id_sync_slot) = self.alloc_wsi_sync_slot_pair();
-        let export_opaque = req.helios_present_mode == PresentMode::DirectZeroCopy
+        let use_dma_buf = req.helios_present_mode == PresentMode::DirectZeroCopy
+            && self.caps.vendor != crate::capabilities::GpuVendor::Nvidia
+            && self.caps.supports_external_memory_dma_buf
             && self.caps.supports_external_memory_fd
             && self.present_ipc.is_connected();
+        let export_mem = req.helios_present_mode == PresentMode::DirectZeroCopy
+            && self.caps.supports_external_memory_fd
+            && self.present_ipc.is_connected();
+        let export_handle_type = if use_dma_buf {
+            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT
+        } else {
+            vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
+        };
 
         // Create per-swapchain timeline semaphore (optionally exportable via OPAQUE_FD).
         let mut sem_type = vk::SemaphoreTypeCreateInfo::default()
@@ -2871,13 +3476,15 @@ impl VmVkDevice {
         if self.supports_timeline_sem {
             sem_ci = sem_ci.push_next(&mut sem_type);
         }
-        if export_opaque && self.caps.supports_external_semaphore_fd {
+        if export_mem && self.caps.supports_external_semaphore_fd {
             sem_ci = sem_ci.push_next(&mut ext_sem_ci);
         }
         // SAFETY: `sem_ci` references valid stack data.
         let timeline_sem = match unsafe { self.device.create_semaphore(&sem_ci, None) } {
             Ok(s) => s,
             Err(e) => {
+                self.free_wsi_sync_slots
+                    .push((timeline_sync_slot, present_id_sync_slot));
                 return DispatchOutcome::err_reply(
                     e.as_raw(),
                     HeliosErrorCode::InternalError,
@@ -2886,7 +3493,7 @@ impl VmVkDevice {
             }
         };
 
-        let exported_sem_fd = if export_opaque && self.caps.supports_external_semaphore_fd {
+        let exported_sem_fd = if export_mem && self.caps.supports_external_semaphore_fd {
             let ext_sem = ash::khr::external_semaphore_fd::Device::new(
                 self.vk_instance.instance(),
                 &self.device,
@@ -2900,13 +3507,15 @@ impl VmVkDevice {
             None
         };
 
-        let mut images = Vec::with_capacity(req.image_handles.len());
+        // M2: Rollback helper destroys any partially created images/memory/FDs/semaphore on error!
+        let mut images: Vec<SwapchainImageEntry> = Vec::with_capacity(req.image_handles.len());
         let bpp = HostSwapchainEntry::bytes_per_pixel(req.vk_format);
-        let tight_stride = req.width * bpp;
+        let tight_stride = req.width.saturating_mul(bpp);
 
+        let mut fail_err: Option<(i32, HeliosErrorCode, String)> = None;
         for (slot_idx, &img_handle) in req.image_handles.iter().enumerate() {
-            let mut ext_img_ci = vk::ExternalMemoryImageCreateInfo::default()
-                .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+            let mut ext_img_ci =
+                vk::ExternalMemoryImageCreateInfo::default().handle_types(export_handle_type);
             let mut ici = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
                 .format(vk::Format::from_raw(req.vk_format))
@@ -2926,7 +3535,7 @@ impl VmVkDevice {
                         | vk::ImageUsageFlags::COLOR_ATTACHMENT,
                 )
                 .initial_layout(vk::ImageLayout::UNDEFINED);
-            if export_opaque {
+            if export_mem {
                 ici = ici.push_next(&mut ext_img_ci);
             }
 
@@ -2934,11 +3543,12 @@ impl VmVkDevice {
             let vk_image = match unsafe { self.device.create_image(&ici, None) } {
                 Ok(img) => img,
                 Err(e) => {
-                    return DispatchOutcome::err_reply(
+                    fail_err = Some((
                         e.as_raw(),
                         HeliosErrorCode::InternalError,
                         format!("swapchain image create failed: {e:?}"),
-                    );
+                    ));
+                    break;
                 }
             };
             // SAFETY: `vk_image` belongs to `self.device`.
@@ -2951,20 +3561,21 @@ impl VmVkDevice {
                 unsafe {
                     self.device.destroy_image(vk_image, None);
                 }
-                return DispatchOutcome::err_reply(
+                fail_err = Some((
                     vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.as_raw(),
                     HeliosErrorCode::VramQuotaExceeded,
                     format!("swapchain VRAM quota exceeded: {e}"),
-                );
+                ));
+                break;
             }
 
-            let mut export_alloc = vk::ExportMemoryAllocateInfo::default()
-                .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+            let mut export_alloc =
+                vk::ExportMemoryAllocateInfo::default().handle_types(export_handle_type);
             let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(vk_image);
             let mut ai = vk::MemoryAllocateInfo::default()
                 .allocation_size(mr.size)
                 .memory_type_index(self.host_device_local_mem_type);
-            if export_opaque {
+            if export_mem {
                 ai = ai.push_next(&mut export_alloc).push_next(&mut dedicated);
             }
 
@@ -2977,11 +3588,12 @@ impl VmVkDevice {
                     unsafe {
                         self.device.destroy_image(vk_image, None);
                     }
-                    return DispatchOutcome::err_reply(
+                    fail_err = Some((
                         e.as_raw(),
                         HeliosErrorCode::VramQuotaExceeded,
                         format!("swapchain memory alloc failed: {e:?}"),
-                    );
+                    ));
+                    break;
                 }
             };
             // SAFETY: `vk_image` and `vk_memory` belong to `self.device`.
@@ -2992,22 +3604,23 @@ impl VmVkDevice {
                     self.device.destroy_image(vk_image, None);
                     self.device.free_memory(vk_memory, None);
                 }
-                return DispatchOutcome::err_reply(
+                fail_err = Some((
                     e.as_raw(),
                     HeliosErrorCode::InternalError,
                     format!("swapchain bind failed: {e:?}"),
-                );
+                ));
+                break;
             }
 
-            let exported_mem_fd = if export_opaque {
+            let exported_mem_fd = if export_mem {
                 let ext_mem = ash::khr::external_memory_fd::Device::new(
                     self.vk_instance.instance(),
                     &self.device,
                 );
                 let info = vk::MemoryGetFdInfoKHR::default()
                     .memory(vk_memory)
-                    .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-                // SAFETY: `vk_memory` was created with `OPAQUE_FD` export handle type.
+                    .handle_type(export_handle_type);
+                // SAFETY: `vk_memory` was created with matching `export_handle_type`.
                 unsafe { ext_mem.get_memory_fd(&info) }.ok()
             } else {
                 None
@@ -3026,26 +3639,72 @@ impl VmVkDevice {
                     self.host_device_local_mem_type,
                     self.caps.gpu_index,
                     exported_sem_fd.is_some(),
+                    0,
+                    use_dma_buf,
                 );
                 let _ = self
                     .present_ipc
                     .register_swapchain_image(&reg_msg, mfd, exported_sem_fd);
             }
 
-            let _ = self.images.insert(
+            if let Err(e) = self.images.insert(
                 img_handle,
                 ImageEntry {
                     vk_image,
                     owned_by_swapchain: true,
+                    bound: true,
                 },
-            );
+            ) {
+                #[cfg(unix)]
+                if let Some(fd) = exported_mem_fd {
+                    // SAFETY: `fd` was just exported and is not stored anywhere.
+                    unsafe {
+                        libc::close(fd);
+                    }
+                }
+                self.vram_ledger.release(&self.vm_id, mr.size, status_block);
+                // SAFETY: Clean up image and memory on slab insert failure.
+                unsafe {
+                    self.device.destroy_image(vk_image, None);
+                    self.device.free_memory(vk_memory, None);
+                }
+                fail_err = Some((
+                    e.vk_result(),
+                    HeliosErrorCode::InvalidHandle,
+                    format!("swapchain image handle rejected: {e:?}"),
+                ));
+                break;
+            }
             images.push(SwapchainImageEntry {
                 image_handle: img_handle,
                 vk_image,
                 vk_memory,
                 memory_size: mr.size,
                 exported_mem_fd,
+                initialized: false,
             });
+        }
+
+        if let Some((vk_res, code, msg)) = fail_err {
+            let partial = HostSwapchainEntry {
+                surface_id,
+                width: req.width,
+                height: req.height,
+                vk_format: req.vk_format,
+                mode: req.helios_present_mode,
+                timeline_sync_slot,
+                present_id_sync_slot,
+                timeline_sem,
+                exported_sem_fd,
+                timeline_counter: 0,
+                last_completed_present_id: 0,
+                images,
+                stream_staging_buf: vk::Buffer::null(),
+                stream_staging_mem: vk::DeviceMemory::null(),
+                stream_staging_size: 0,
+            };
+            self.destroy_swapchain_entry(partial, status_block);
+            return DispatchOutcome::err_reply(vk_res, code, msg);
         }
 
         if let Some(sb) = status_block {
@@ -3094,7 +3753,7 @@ impl VmVkDevice {
         &mut self,
         handle: HeliosHandle,
         wants_reply: bool,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
         if let Ok(Some(sc)) = self.swapchains.remove(handle) {
             self.destroy_swapchain_entry(sc, status_block);
@@ -3105,8 +3764,10 @@ impl VmVkDevice {
     fn destroy_swapchain_entry(
         &mut self,
         sc: HostSwapchainEntry,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) {
+        self.free_wsi_sync_slots
+            .push((sc.timeline_sync_slot, sc.present_id_sync_slot));
         self.present_ipc
             .unregister_surface(crate::present::hash_vm_id(&self.vm_id), sc.surface_id);
         if sc.stream_staging_buf != vk::Buffer::null() {
@@ -3150,9 +3811,9 @@ impl VmVkDevice {
         &mut self,
         req: WsiAcquireSyncReq,
         wants_reply: bool,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
-        // Signal acquire binary semaphore & fence cleanly via an empty queue_submit2 on primary queue.
+        // Signal acquire binary semaphore & fence cleanly via an empty queue_submit on primary queue.
         let vk_sem = if !req.semaphore_handle.is_null() {
             self.semaphores
                 .get(req.semaphore_handle)
@@ -3196,9 +3857,21 @@ impl VmVkDevice {
         &mut self,
         req: WsiPresentReq,
         wants_reply: bool,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
-        let (surface_id, width, height, vk_format, vk_image, timeline_sync_slot, present_id_sync_slot, render_done_val, encode_done_val, timeline_sem) = {
+        let (
+            surface_id,
+            width,
+            height,
+            vk_format,
+            vk_image,
+            timeline_sync_slot,
+            present_id_sync_slot,
+            render_done_val,
+            encode_done_val,
+            timeline_sem,
+            active_mode,
+        ) = {
             let Ok(sc) = self.swapchains.get_mut(req.swapchain_handle) else {
                 return DispatchOutcome::err_reply(
                     vk::Result::ERROR_OUT_OF_DATE_KHR.as_raw(),
@@ -3206,15 +3879,24 @@ impl VmVkDevice {
                     "unknown swapchain handle",
                 );
             };
-            let Some(img) = sc.images.get(req.image_index as usize) else {
+            let Some(img) = sc.images.get_mut(req.image_index as usize) else {
                 return DispatchOutcome::err_reply(
                     vk::Result::ERROR_OUT_OF_DATE_KHR.as_raw(),
                     HeliosErrorCode::MalformedPayload,
                     "swapchain image index out of bounds",
                 );
             };
+            img.initialized = true;
             sc.timeline_counter += 1;
             let k = sc.timeline_counter;
+            // Honor downgrade if host HPRS previously requested fallback staging (H1).
+            let effective_mode = if sc.mode != PresentMode::DirectZeroCopy
+                && req.mode == PresentMode::DirectZeroCopy
+            {
+                sc.mode
+            } else {
+                req.mode
+            };
             (
                 sc.surface_id,
                 sc.width,
@@ -3226,28 +3908,60 @@ impl VmVkDevice {
                 2 * k - 1,
                 2 * k,
                 sc.timeline_sem,
+                effective_mode,
             )
         };
 
         let bpp = HostSwapchainEntry::bytes_per_pixel(vk_format);
-        let stride = width * bpp;
-        let frame_bytes = (stride as u64) * (height as u64);
+        let Some(stride) = width.checked_mul(bpp) else {
+            return self.malformed(true);
+        };
+        let Some(frame_bytes) = (stride as u64).checked_mul(height as u64) else {
+            return self.malformed(true);
+        };
         let qkey = self.resolve_queue_key(req.queue_family_index, req.queue_index);
         let q_handle = self.queues[&qkey].queue;
 
+        // H1: Resolve all guest `wait_semaphores` before executing present or readback copy!
+        let mut wait_sems: Vec<vk::Semaphore> = Vec::with_capacity(req.wait_semaphores.len());
+        let mut wait_stages: Vec<vk::PipelineStageFlags> =
+            Vec::with_capacity(req.wait_semaphores.len());
+        let mut wait_sem_infos2: Vec<vk::SemaphoreSubmitInfo<'static>> =
+            Vec::with_capacity(req.wait_semaphores.len());
+        for &wh in &req.wait_semaphores {
+            if let Ok(s) = self.semaphores.get(wh) {
+                wait_sems.push(s.vk_semaphore);
+                wait_stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
+                wait_sem_infos2.push(
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(s.vk_semaphore)
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+                );
+            }
+        }
+
         let mut stream_pixels = Vec::new();
-        match req.mode {
+        let mut ack_pacing = (monotonic_ns(), 0u32, 60_000u32, 500u32, 0u32);
+
+        match active_mode {
             PresentMode::DirectZeroCopy => {
-                // Signal render_done_val on swapchain timeline semaphore and notify HPRS IPC if connected.
+                // Signal render_done_val on swapchain timeline semaphore AFTER waiting on `wait_semaphores`!
                 if self.supports_sync2 && self.supports_timeline_sem {
                     let sig = vk::SemaphoreSubmitInfo::default()
                         .semaphore(timeline_sem)
                         .value(render_done_val)
                         .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
                     let si = vk::SubmitInfo2::default()
+                        .wait_semaphore_infos(&wait_sem_infos2)
                         .signal_semaphore_infos(std::slice::from_ref(&sig));
-                    // SAFETY: `q_handle` and `timeline_sem` belong to `self.device`.
+                    // SAFETY: `q_handle`, `wait_sem_infos2`, and `timeline_sem` belong to `self.device`.
                     let _ = unsafe { self.device.queue_submit2(q_handle, &[si], vk::Fence::null()) };
+                } else if !wait_sems.is_empty() {
+                    let si = vk::SubmitInfo::default()
+                        .wait_semaphores(&wait_sems)
+                        .wait_dst_stage_mask(&wait_stages);
+                    // SAFETY: `q_handle` and `wait_sems` belong to `self.device`.
+                    let _ = unsafe { self.device.queue_submit(q_handle, &[si], vk::Fence::null()) };
                 }
                 if self.present_ipc.is_connected() {
                     let msg = build_present_slot_msg(
@@ -3260,17 +3974,49 @@ impl VmVkDevice {
                         encode_done_val,
                         req.guest_submit_ns,
                     );
-                    let _ = self.present_ipc.send_present_slot(&msg);
+                    // H1: Inspect `PresentAck` for live pacing telemetry and staging fallback downgrade!
+                    if let Ok(Some(ack)) = self.present_ipc.send_present_slot(&msg) {
+                        let now_ns = monotonic_ns();
+                        let complete_ns = if ack.encode_complete_ns != 0 {
+                            ack.encode_complete_ns
+                        } else {
+                            now_ns
+                        };
+                        let encode_us = complete_ns
+                            .saturating_sub(req.guest_submit_ns)
+                            .min(100_000_000)
+                            / 1000;
+                        ack_pacing = (
+                            complete_ns,
+                            ack.encoder_queue_depth,
+                            if ack.target_refresh_mhz != 0 {
+                                ack.target_refresh_mhz
+                            } else {
+                                60_000
+                            },
+                            encode_us as u32,
+                            ack.reserved,
+                        );
+                        if ack.status == PRESENT_ACK_STATUS_FALLBACK_STAGING {
+                            if let Ok(sc) = self.swapchains.get_mut(req.swapchain_handle) {
+                                sc.mode = if !req.readback_buffer_handle.is_null() {
+                                    PresentMode::ReadbackShm
+                                } else {
+                                    PresentMode::ReadbackStream
+                                };
+                            }
+                        }
+                    }
                 }
             }
             PresentMode::ReadbackShm => {
                 // Zero host memcpy: vkCmdCopyImageToBuffer(bufferRowLength=0) directly into guest's
-                // COHERENT_SHM VkBuffer handle (Spec 04 §2.6 & 00-SPEC-REVIEW-SIGN-OFF.md F14)!
-                let Some(dst_buf) = self
+                // COHERENT_SHM VkBuffer handle (Spec 04 §2.6 & H1 buffer size validation)!
+                let Some((dst_buf, buf_size)) = self
                     .buffers
                     .get(req.readback_buffer_handle)
                     .ok()
-                    .and_then(|b| b.vk_buffer)
+                    .and_then(|b| b.vk_buffer.map(|vb| (vb, b.size)))
                 else {
                     return DispatchOutcome::err_reply(
                         vk::Result::ERROR_INITIALIZATION_FAILED.as_raw(),
@@ -3278,8 +4024,24 @@ impl VmVkDevice {
                         "ReadbackShm requires bound COHERENT_SHM readback_buffer_handle",
                     );
                 };
-                if let Err(e) = self.copy_image_to_buffer_sync(qkey, vk_image, dst_buf, width, height)
-                {
+                if buf_size < frame_bytes {
+                    return DispatchOutcome::err_reply(
+                        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.as_raw(),
+                        HeliosErrorCode::InvalidArenaRef,
+                        format!(
+                            "ReadbackShm buffer too small: buf_size={buf_size} < frame_bytes={frame_bytes}"
+                        ),
+                    );
+                }
+                if let Err(e) = self.copy_image_to_buffer_sync(
+                    qkey,
+                    vk_image,
+                    dst_buf,
+                    width,
+                    height,
+                    &wait_sems,
+                    &wait_stages,
+                ) {
                     return DispatchOutcome::err_reply(
                         e.as_raw(),
                         HeliosErrorCode::InternalError,
@@ -3289,7 +4051,16 @@ impl VmVkDevice {
             }
             PresentMode::ReadbackStream => {
                 // Fallback tight-stride staging copy for AF_VSOCK/TCP+TLS without COHERENT_SHM.
-                match self.readback_image_to_vec(req.swapchain_handle, qkey, vk_image, width, height, frame_bytes) {
+                match self.readback_image_to_vec(
+                    req.swapchain_handle,
+                    qkey,
+                    vk_image,
+                    width,
+                    height,
+                    frame_bytes,
+                    &wait_sems,
+                    &wait_stages,
+                ) {
                     Ok(px) => stream_pixels = px,
                     Err(e) => {
                         return DispatchOutcome::err_reply(
@@ -3309,10 +4080,18 @@ impl VmVkDevice {
         if let Some(sb) = status_block {
             sb.write_sync_slot(timeline_sync_slot, encode_done_val);
             sb.write_sync_slot(present_id_sync_slot, req.present_id);
-            sb.mirror_present_pacing(req.present_id, monotonic_ns(), 0, 60_000, 500, 0, 0);
+            sb.mirror_present_pacing(
+                req.present_id,
+                ack_pacing.0,
+                ack_pacing.1,
+                ack_pacing.2,
+                ack_pacing.3,
+                ack_pacing.4,
+                0,
+            );
         }
 
-        if wants_reply || req.mode != PresentMode::DirectZeroCopy {
+        if wants_reply || active_mode != PresentMode::DirectZeroCopy {
             let mut w = BinWriter::new();
             let resp = WsiPresentResp {
                 vk_result: 0,
@@ -3328,6 +4107,7 @@ impl VmVkDevice {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn copy_image_to_buffer_sync(
         &mut self,
         qkey: (u32, u32),
@@ -3335,12 +4115,31 @@ impl VmVkDevice {
         dst_buf: vk::Buffer,
         width: u32,
         height: u32,
+        wait_sems: &[vk::Semaphore],
+        wait_stages: &[vk::PipelineStageFlags],
     ) -> Result<(), vk::Result> {
-        let qs = self.queues.get_mut(&qkey).expect("queue exists");
-        let cb = qs.cmd_ring[qs.next_slot % qs.cmd_ring.len()].0;
-        qs.next_slot = qs.next_slot.wrapping_add(1);
-        let q = qs.queue;
-        // SAFETY: `cb` belongs to `qs.cmd_pool` with `RESET_COMMAND_BUFFER`.
+        // H1: Reclaim ring slot via `recycle_sem` BEFORE resetting command buffer!
+        let (cb, q) = {
+            let qs = self.queues.get_mut(&qkey).expect("queue exists");
+            let slot_idx = qs.next_slot % qs.cmd_ring.len();
+            let (cb, prev_retire) = qs.cmd_ring[slot_idx];
+            if prev_retire > 0 && self.supports_timeline_sem {
+                // SAFETY: `qs.recycle_sem` belongs to `self.device`.
+                let completed = unsafe { self.device.get_semaphore_counter_value(qs.recycle_sem) }
+                    .unwrap_or(prev_retire);
+                if completed < prev_retire {
+                    let wi = vk::SemaphoreWaitInfo::default()
+                        .semaphores(std::slice::from_ref(&qs.recycle_sem))
+                        .values(std::slice::from_ref(&prev_retire));
+                    // SAFETY: `qs.recycle_sem` is a valid timeline semaphore.
+                    let _ = unsafe { self.device.wait_semaphores(&wi, 5_000_000_000) };
+                }
+            }
+            qs.cmd_ring[slot_idx] = (cb, 0);
+            qs.next_slot = qs.next_slot.wrapping_add(1);
+            (cb, qs.queue)
+        };
+        // SAFETY: `cb` is retired and belongs to a pool with `RESET_COMMAND_BUFFER`.
         unsafe {
             self.device
                 .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
@@ -3348,10 +4147,11 @@ impl VmVkDevice {
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             self.device.begin_command_buffer(cb, &bi)?;
 
+            // H1: Transition from `PRESENT_SRC_KHR` (NOT `UNDEFINED`!) to preserve rendered pixels.
             let to_src = vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::UNDEFINED)
+                .old_layout(vk::ImageLayout::PRESENT_SRC_KHR)
                 .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
                 .image(src_image)
                 .subresource_range(vk::ImageSubresourceRange {
@@ -3418,13 +4218,19 @@ impl VmVkDevice {
             );
             self.device.end_command_buffer(cb)?;
 
-            let si = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cb));
+            let mut si = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cb));
+            if !wait_sems.is_empty() {
+                si = si
+                    .wait_semaphores(wait_sems)
+                    .wait_dst_stage_mask(wait_stages);
+            }
             self.device.queue_submit(q, &[si], vk::Fence::null())?;
             self.device.queue_wait_idle(q)?;
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn readback_image_to_vec(
         &mut self,
         sc_handle: HeliosHandle,
@@ -3433,6 +4239,8 @@ impl VmVkDevice {
         width: u32,
         height: u32,
         frame_bytes: u64,
+        wait_sems: &[vk::Semaphore],
+        wait_stages: &[vk::PipelineStageFlags],
     ) -> Result<Vec<u8>, vk::Result> {
         // Ensure lazy HOST_CACHED staging buffer exists for ReadbackStream.
         let (staging_buf, staging_mem) = {
@@ -3471,7 +4279,15 @@ impl VmVkDevice {
             (sc.stream_staging_buf, sc.stream_staging_mem)
         };
 
-        self.copy_image_to_buffer_sync(qkey, vk_image, staging_buf, width, height)?;
+        self.copy_image_to_buffer_sync(
+            qkey,
+            vk_image,
+            staging_buf,
+            width,
+            height,
+            wait_sems,
+            wait_stages,
+        )?;
 
         let mut out = vec![0u8; frame_bytes as usize];
         // SAFETY: `staging_mem` is HOST_VISIBLE and sized >= `frame_bytes`.
@@ -3505,15 +4321,20 @@ impl VmVkDevice {
 
     /// Executes the exact 22-stage reverse-order Vulkan teardown. Idempotent.
     ///
+    /// - Stage 0 stops and joins the async `RetirePoller` thread BEFORE any semaphores/pools are freed!
     /// - Stage 1 skips `device_wait_idle()` when `self.device_lost == true` (Spec 03 §5.1 / Spec 05 §2.4).
     /// - Stage 19 frees all pre-imported `COHERENT_SHM` super-slab `VkDeviceMemory` handles
     ///   **BEFORE** Stage 22 drops `shm_keepalive` (`VUID-vkFreeMemory-memory-00677`)!
-    pub fn destroy(&mut self, status_block: Option<&HostStatusBlock>) {
+    pub fn destroy(&mut self, status_block: Option<StatusBlockRef<'_>>) {
         if self.destroyed {
             return;
         }
-        // Stage 0: Mark destroyed so no new work is accepted.
+        // Stage 0: Mark destroyed and stop/join background RetirePoller before touching Vulkan handles.
         self.destroyed = true;
+        if let Some(ref mut poller) = self.retire_poller {
+            poller.stop_and_join();
+        }
+        self.retire_poller = None;
 
         // Stage 1: Wait for host GPU idle ONLY if device is not already lost.
         if !self.device_lost {
@@ -3766,20 +4587,23 @@ impl Drop for VmVkDevice {
 // ---------------------------------------------------------------------------
 
 fn select_host_memory_types(mem_props: &vk::PhysicalDeviceMemoryProperties) -> (u32, u32) {
-    let mut device_local = 0u32;
-    let mut host_cached = 0u32;
-    let mut host_coherent = None;
+    // M1: Use `Option<u32>` (never `== 0`) so Intel iGPUs and llvmpipe where type 0 is
+    // `DEVICE_LOCAL | HOST_VISIBLE` select exact indices cleanly.
+    let mut device_local: Option<u32> = None;
+    let mut host_cached: Option<u32> = None;
+    let mut host_coherent: Option<u32> = None;
     for i in 0..mem_props.memory_type_count {
         let flags = mem_props.memory_types[i as usize].property_flags;
-        if flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) && device_local == 0 {
-            device_local = i;
+        if flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) && device_local.is_none() {
+            device_local = Some(i);
         }
         if flags.contains(
             vk::MemoryPropertyFlags::HOST_VISIBLE
                 | vk::MemoryPropertyFlags::HOST_COHERENT
                 | vk::MemoryPropertyFlags::HOST_CACHED,
-        ) {
-            host_cached = i;
+        ) && host_cached.is_none()
+        {
+            host_cached = Some(i);
         } else if flags
             .contains(vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
             && host_coherent.is_none()
@@ -3787,12 +4611,9 @@ fn select_host_memory_types(mem_props: &vk::PhysicalDeviceMemoryProperties) -> (
             host_coherent = Some(i);
         }
     }
-    if host_cached == 0 {
-        if let Some(hc) = host_coherent {
-            host_cached = hc;
-        }
-    }
-    (device_local, host_cached)
+    let dl = device_local.unwrap_or(0);
+    let hc = host_cached.or(host_coherent).unwrap_or(0);
+    (dl, hc)
 }
 
 /// Probes canonical buffer usage classes at BOTH `size = 1` AND `size = 4097` (Spec 03 §2.1.3 & F12),

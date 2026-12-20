@@ -94,7 +94,9 @@ pub const GUEST_ALLOWED_DEVICE_EXTENSIONS: &[&str] = &[
     "VK_KHR_get_memory_requirements2",
     "VK_KHR_bind_memory2",
     "VK_KHR_dedicated_allocation",
+    "VK_KHR_descriptor_update_template",
     "VK_KHR_image_format_list",
+    "VK_KHR_imageless_framebuffer",
     "VK_KHR_sampler_mirror_clamp_to_edge",
     "VK_KHR_variable_pointers",
     "VK_KHR_multiview",
@@ -118,6 +120,55 @@ pub const GUEST_ALLOWED_DEVICE_EXTENSIONS: &[&str] = &[
     "VK_KHR_present_wait",
     "VK_GOOGLE_display_timing",
 ];
+
+/// Queried host Vulkan 1.1 feature support flags (plain POD, no lifetime pointers).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SupportedVulkan11Features {
+    pub shader_draw_parameters: bool,
+    pub multiview: bool,
+    pub storage_buffer16_bit_access: bool,
+    pub variable_pointers: bool,
+    pub variable_pointers_storage_buffer: bool,
+}
+
+/// Queried host Vulkan 1.2 feature support flags (plain POD, no lifetime pointers).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SupportedVulkan12Features {
+    pub timeline_semaphore: bool,
+    pub buffer_device_address: bool,
+    pub descriptor_indexing: bool,
+    pub descriptor_binding_partially_bound: bool,
+    pub descriptor_binding_update_unused_while_pending: bool,
+    pub descriptor_binding_variable_descriptor_count: bool,
+    pub runtime_descriptor_array: bool,
+    pub shader_sampled_image_array_non_uniform_indexing: bool,
+    pub shader_storage_buffer_array_non_uniform_indexing: bool,
+    pub shader_storage_image_array_non_uniform_indexing: bool,
+    pub scalar_block_layout: bool,
+    pub uniform_buffer_standard_layout: bool,
+    pub host_query_reset: bool,
+    pub draw_indirect_count: bool,
+    pub separate_depth_stencil_layouts: bool,
+    pub imageless_framebuffer: bool,
+    pub sampler_mirror_clamp_to_edge: bool,
+    pub shader_float16: bool,
+    pub shader_int8: bool,
+    pub storage_buffer_8bit_access: bool,
+    pub storage_push_constant_8: bool,
+}
+
+/// Queried host Vulkan 1.3 feature support flags (plain POD, no lifetime pointers).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SupportedVulkan13Features {
+    pub dynamic_rendering: bool,
+    pub synchronization2: bool,
+    pub maintenance4: bool,
+    pub inline_uniform_block: bool,
+    pub pipeline_creation_cache_control: bool,
+    pub subgroup_size_control: bool,
+    pub shader_demote_to_helper_invocation: bool,
+    pub private_data: bool,
+}
 
 /// Runtime-probed physical GPU capabilities (multi-vendor, zero hardcoded assumptions).
 #[derive(Clone, Debug)]
@@ -162,9 +213,21 @@ pub struct HostGpuCapabilities {
     pub supports_bda: bool,
     pub supports_video_encode_queue: bool,
     pub supports_drm_format_modifier: bool,
+    pub supports_external_memory_dma_buf: bool,
     pub supports_external_memory_fd: bool,
     pub supports_external_semaphore_fd: bool,
     pub supports_swapchain: bool,
+    pub supports_push_descriptor: bool,
+    pub supports_extended_dynamic_state: bool,
+    pub supports_extended_dynamic_state2: bool,
+    pub supports_extended_dynamic_state3: bool,
+    pub supports_custom_border_color: bool,
+    pub supports_transform_feedback: bool,
+    pub supports_device_fault_feature: bool,
+    pub supported_features10: vk::PhysicalDeviceFeatures,
+    pub supported_features11: SupportedVulkan11Features,
+    pub supported_features12: SupportedVulkan12Features,
+    pub supported_features13: SupportedVulkan13Features,
 
     pub host_extensions: HashSet<String>,
     pub host_extension_versions: Vec<(String, u32)>,
@@ -482,9 +545,20 @@ fn probe_physical_device(
     let supports_device_fault = host_extensions.contains("VK_EXT_device_fault");
     let supports_video_encode_queue = host_extensions.contains("VK_KHR_video_encode_queue");
     let supports_drm_format_modifier = host_extensions.contains("VK_EXT_image_drm_format_modifier");
+    let supports_external_memory_dma_buf =
+        host_extensions.contains("VK_EXT_external_memory_dma_buf");
     let supports_external_memory_fd = host_extensions.contains("VK_KHR_external_memory_fd");
     let supports_external_semaphore_fd = host_extensions.contains("VK_KHR_external_semaphore_fd");
     let supports_swapchain = host_extensions.contains("VK_KHR_swapchain");
+    let supports_push_descriptor = host_extensions.contains("VK_KHR_push_descriptor");
+    let supports_extended_dynamic_state =
+        host_extensions.contains("VK_EXT_extended_dynamic_state");
+    let supports_extended_dynamic_state2 =
+        host_extensions.contains("VK_EXT_extended_dynamic_state2");
+    let supports_extended_dynamic_state3 =
+        host_extensions.contains("VK_EXT_extended_dynamic_state3");
+    let supports_custom_border_color = host_extensions.contains("VK_EXT_custom_border_color");
+    let supports_transform_feedback = host_extensions.contains("VK_EXT_transform_feedback");
 
     // Query extended properties2 chain.
     let mut id_props = vk::PhysicalDeviceIDProperties::default();
@@ -511,12 +585,14 @@ fn probe_physical_device(
     }
 
     // Query extended features2 chain.
+    let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
     let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
     let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
     let mut rob2_feats = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+    let mut fault_feats = vk::PhysicalDeviceFaultFeaturesEXT::default();
     let mut features2 = vk::PhysicalDeviceFeatures2::default();
     if supports_1_2 {
-        features2 = features2.push_next(&mut f12);
+        features2 = features2.push_next(&mut f11).push_next(&mut f12);
     }
     if supports_1_3 {
         features2 = features2.push_next(&mut f13);
@@ -524,10 +600,63 @@ fn probe_physical_device(
     if supports_robustness2 {
         features2 = features2.push_next(&mut rob2_feats);
     }
+    if supports_device_fault {
+        features2 = features2.push_next(&mut fault_feats);
+    }
     // SAFETY: All feature structs live on the stack for the duration of the call.
     unsafe {
         instance.get_physical_device_features2(pdev, &mut features2);
     }
+    let supported_features10 = features2.features;
+
+    let supported_features11 = SupportedVulkan11Features {
+        shader_draw_parameters: supports_1_2 && f11.shader_draw_parameters != 0,
+        multiview: supports_1_2 && f11.multiview != 0,
+        storage_buffer16_bit_access: supports_1_2 && f11.storage_buffer16_bit_access != 0,
+        variable_pointers: supports_1_2 && f11.variable_pointers != 0,
+        variable_pointers_storage_buffer: supports_1_2
+            && f11.variable_pointers_storage_buffer != 0,
+    };
+    let supported_features12 = SupportedVulkan12Features {
+        timeline_semaphore: supports_1_2 && f12.timeline_semaphore != 0,
+        buffer_device_address: supports_1_2 && f12.buffer_device_address != 0,
+        descriptor_indexing: supports_1_2 && f12.descriptor_indexing != 0,
+        descriptor_binding_partially_bound: supports_1_2
+            && f12.descriptor_binding_partially_bound != 0,
+        descriptor_binding_update_unused_while_pending: supports_1_2
+            && f12.descriptor_binding_update_unused_while_pending != 0,
+        descriptor_binding_variable_descriptor_count: supports_1_2
+            && f12.descriptor_binding_variable_descriptor_count != 0,
+        runtime_descriptor_array: supports_1_2 && f12.runtime_descriptor_array != 0,
+        shader_sampled_image_array_non_uniform_indexing: supports_1_2
+            && f12.shader_sampled_image_array_non_uniform_indexing != 0,
+        shader_storage_buffer_array_non_uniform_indexing: supports_1_2
+            && f12.shader_storage_buffer_array_non_uniform_indexing != 0,
+        shader_storage_image_array_non_uniform_indexing: supports_1_2
+            && f12.shader_storage_image_array_non_uniform_indexing != 0,
+        scalar_block_layout: supports_1_2 && f12.scalar_block_layout != 0,
+        uniform_buffer_standard_layout: supports_1_2 && f12.uniform_buffer_standard_layout != 0,
+        host_query_reset: supports_1_2 && f12.host_query_reset != 0,
+        draw_indirect_count: supports_1_2 && f12.draw_indirect_count != 0,
+        separate_depth_stencil_layouts: supports_1_2 && f12.separate_depth_stencil_layouts != 0,
+        imageless_framebuffer: supports_1_2 && f12.imageless_framebuffer != 0,
+        sampler_mirror_clamp_to_edge: supports_1_2 && f12.sampler_mirror_clamp_to_edge != 0,
+        shader_float16: supports_1_2 && f12.shader_float16 != 0,
+        shader_int8: supports_1_2 && f12.shader_int8 != 0,
+        storage_buffer_8bit_access: supports_1_2 && f12.storage_buffer8_bit_access != 0,
+        storage_push_constant_8: supports_1_2 && f12.storage_push_constant8 != 0,
+    };
+    let supported_features13 = SupportedVulkan13Features {
+        dynamic_rendering: supports_1_3 && f13.dynamic_rendering != 0,
+        synchronization2: supports_1_3 && f13.synchronization2 != 0,
+        maintenance4: supports_1_3 && f13.maintenance4 != 0,
+        inline_uniform_block: supports_1_3 && f13.inline_uniform_block != 0,
+        pipeline_creation_cache_control: supports_1_3 && f13.pipeline_creation_cache_control != 0,
+        subgroup_size_control: supports_1_3 && f13.subgroup_size_control != 0,
+        shader_demote_to_helper_invocation: supports_1_3
+            && f13.shader_demote_to_helper_invocation != 0,
+        private_data: supports_1_3 && f13.private_data != 0,
+    };
 
     // Sum DEVICE_LOCAL heaps to get host physical VRAM capacity (fallback to largest heap on UMA/CPU).
     let mut vram_bytes = 0u64;
@@ -623,9 +752,21 @@ fn probe_physical_device(
         supports_bda: supports_1_2 && f12.buffer_device_address != 0,
         supports_video_encode_queue,
         supports_drm_format_modifier,
+        supports_external_memory_dma_buf,
         supports_external_memory_fd,
         supports_external_semaphore_fd,
         supports_swapchain,
+        supports_push_descriptor,
+        supports_extended_dynamic_state,
+        supports_extended_dynamic_state2,
+        supports_extended_dynamic_state3,
+        supports_custom_border_color,
+        supports_transform_feedback,
+        supports_device_fault_feature: supports_device_fault && fault_feats.device_fault != 0,
+        supported_features10,
+        supported_features11,
+        supported_features12,
+        supported_features13,
         host_extensions,
         host_extension_versions,
         memory_properties,

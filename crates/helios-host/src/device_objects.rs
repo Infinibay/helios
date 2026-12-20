@@ -1,0 +1,2020 @@
+//! Full Vulkan 1.3 object creation, query, descriptor, pipeline, render pass, framebuffer,
+//! query pool, event, and timeline semaphore handlers for `VmVkDevice` (C7, Spec 03).
+
+use crate::device::{DescriptorSetEntry, DispatchOutcome, HostDescriptorPoolEntry, VmVkDevice};
+use ash::vk;
+use helios_proto::codec::BinWriter;
+use helios_proto::handle::HeliosHandle;
+use helios_proto::opcodes::{self as op, HeliosErrorCode};
+use helios_proto::vulkan::{
+    AllocateDescriptorSetsReq, CreateBufferViewReq, CreateComputePipelinesReq,
+    CreateDescriptorPoolReq, CreateDescriptorSetLayoutReq, CreateEventReq, CreateFramebufferReq,
+    CreateGraphicsPipelinesReq, CreateImageViewReq, CreatePipelineCacheReq,
+    CreatePipelineLayoutReq, CreateQueryPoolReq, CreateRenderPassReq, CreateSamplerReq,
+    FreeDescriptorSetsReq, GetEventStatusReq, GetImageSubresourceLayoutReq,
+    GetPipelineCacheDataReq, GetPipelineCacheDataResp, GetQueryPoolResultsReq,
+    GetQueryPoolResultsResp, GetSemaphoreCounterReq, GetSemaphoreCounterResp,
+    ImageSubresourceLayoutResp, MergePipelineCachesReq, ResetDescriptorPoolReq, ResetEventReq,
+    ResetQueryPoolReq, SetEventReq, SignalSemaphoreReq, UpdateDescriptorSetsReq, VkResultResp,
+    WaitSemaphoresReq,
+};
+use helios_shm::StatusBlockRef;
+use std::ffi::CString;
+
+impl VmVkDevice {
+    // -----------------------------------------------------------------------
+    // Image Views, Buffer Views, Samplers & Subresource Layouts
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn handle_create_image_view(
+        &mut self,
+        req: CreateImageViewReq,
+        wants_reply: bool,
+        seq_id: u64,
+        queue_id: u16,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        let Ok(img) = self.images.get(req.image_handle) else {
+            let err = vk::Result::ERROR_INITIALIZATION_FAILED.as_raw();
+            let _ = self.image_views.insert_poisoned(req.view_handle, err);
+            return self.fail_or_poison(
+                wants_reply,
+                seq_id,
+                queue_id,
+                op::OP_VK_CREATE_IMAGE_VIEW,
+                req.view_handle,
+                err,
+                HeliosErrorCode::InvalidHandle,
+                "unknown image handle for CreateImageView",
+                status_block,
+            );
+        };
+        let ivci = vk::ImageViewCreateInfo::default()
+            .flags(vk::ImageViewCreateFlags::from_raw(req.flags))
+            .image(img.vk_image)
+            .view_type(vk::ImageViewType::from_raw(req.view_type))
+            .format(vk::Format::from_raw(req.format))
+            .components(vk::ComponentMapping {
+                r: vk::ComponentSwizzle::from_raw(req.components[0]),
+                g: vk::ComponentSwizzle::from_raw(req.components[1]),
+                b: vk::ComponentSwizzle::from_raw(req.components[2]),
+                a: vk::ComponentSwizzle::from_raw(req.components[3]),
+            })
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::from_raw(req.aspect_mask),
+                base_mip_level: req.base_mip_level,
+                level_count: req.level_count,
+                base_array_layer: req.base_array_layer,
+                layer_count: req.layer_count,
+            });
+        // SAFETY: `img.vk_image` belongs to `self.device` and `ivci` is a valid stack struct.
+        match unsafe { self.device.create_image_view(&ivci, None) } {
+            Ok(vk_view) => {
+                if let Err(e) = self.image_views.insert(req.view_handle, vk_view) {
+                    // SAFETY: Clean up created image view on slab insert error.
+                    unsafe {
+                        self.device.destroy_image_view(vk_view, None);
+                    }
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_CREATE_IMAGE_VIEW,
+                        req.view_handle,
+                        e.vk_result(),
+                        HeliosErrorCode::InvalidHandle,
+                        format!("CreateImageView slab insert failed: {e:?}"),
+                        status_block,
+                    );
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            Err(e) => {
+                let _ = self.image_views.insert_poisoned(req.view_handle, e.as_raw());
+                self.fail_or_poison(
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    op::OP_VK_CREATE_IMAGE_VIEW,
+                    req.view_handle,
+                    e.as_raw(),
+                    HeliosErrorCode::InternalError,
+                    format!("vkCreateImageView failed: {e:?}"),
+                    status_block,
+                )
+            }
+        }
+    }
+
+    pub(crate) fn handle_create_buffer_view(
+        &mut self,
+        req: CreateBufferViewReq,
+        wants_reply: bool,
+        seq_id: u64,
+        queue_id: u16,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        let Some(vk_buf) = self
+            .buffers
+            .get(req.buffer_handle)
+            .ok()
+            .and_then(|b| b.vk_buffer)
+        else {
+            let err = vk::Result::ERROR_INITIALIZATION_FAILED.as_raw();
+            let _ = self.buffer_views.insert_poisoned(req.view_handle, err);
+            return self.fail_or_poison(
+                wants_reply,
+                seq_id,
+                queue_id,
+                op::OP_VK_CREATE_BUFFER_VIEW,
+                req.view_handle,
+                err,
+                HeliosErrorCode::InvalidHandle,
+                "buffer not bound or unknown for CreateBufferView",
+                status_block,
+            );
+        };
+        let bvci = vk::BufferViewCreateInfo::default()
+            .flags(vk::BufferViewCreateFlags::from_raw(req.flags))
+            .buffer(vk_buf)
+            .format(vk::Format::from_raw(req.format))
+            .offset(req.offset)
+            .range(req.range);
+        // SAFETY: `vk_buf` belongs to `self.device`.
+        match unsafe { self.device.create_buffer_view(&bvci, None) } {
+            Ok(vk_bv) => {
+                if let Err(e) = self.buffer_views.insert(req.view_handle, vk_bv) {
+                    // SAFETY: Clean up created buffer view on slab insert error.
+                    unsafe {
+                        self.device.destroy_buffer_view(vk_bv, None);
+                    }
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_CREATE_BUFFER_VIEW,
+                        req.view_handle,
+                        e.vk_result(),
+                        HeliosErrorCode::InvalidHandle,
+                        format!("CreateBufferView slab insert failed: {e:?}"),
+                        status_block,
+                    );
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            Err(e) => {
+                let _ = self
+                    .buffer_views
+                    .insert_poisoned(req.view_handle, e.as_raw());
+                self.fail_or_poison(
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    op::OP_VK_CREATE_BUFFER_VIEW,
+                    req.view_handle,
+                    e.as_raw(),
+                    HeliosErrorCode::InternalError,
+                    format!("vkCreateBufferView failed: {e:?}"),
+                    status_block,
+                )
+            }
+        }
+    }
+
+    pub(crate) fn handle_create_sampler(
+        &mut self,
+        req: CreateSamplerReq,
+        wants_reply: bool,
+        seq_id: u64,
+        queue_id: u16,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        let anisotropy_ok = self.caps.supported_features10.sampler_anisotropy != 0;
+        let sci = vk::SamplerCreateInfo::default()
+            .flags(vk::SamplerCreateFlags::from_raw(req.flags))
+            .mag_filter(vk::Filter::from_raw(req.mag_filter))
+            .min_filter(vk::Filter::from_raw(req.min_filter))
+            .mipmap_mode(vk::SamplerMipmapMode::from_raw(req.mipmap_mode))
+            .address_mode_u(vk::SamplerAddressMode::from_raw(req.address_mode_u))
+            .address_mode_v(vk::SamplerAddressMode::from_raw(req.address_mode_v))
+            .address_mode_w(vk::SamplerAddressMode::from_raw(req.address_mode_w))
+            .mip_lod_bias(req.mip_lod_bias)
+            .anisotropy_enable(req.anisotropy_enable && anisotropy_ok)
+            .max_anisotropy(req.max_anisotropy.max(1.0))
+            .compare_enable(req.compare_enable)
+            .compare_op(vk::CompareOp::from_raw(req.compare_op))
+            .min_lod(req.min_lod)
+            .max_lod(req.max_lod)
+            .border_color(vk::BorderColor::from_raw(req.border_color))
+            .unnormalized_coordinates(req.unnormalized_coordinates);
+        // SAFETY: `sci` is a valid stack struct.
+        match unsafe { self.device.create_sampler(&sci, None) } {
+            Ok(vk_sampler) => {
+                if let Err(e) = self.samplers.insert(req.sampler_handle, vk_sampler) {
+                    // SAFETY: Clean up sampler on slab insert error.
+                    unsafe {
+                        self.device.destroy_sampler(vk_sampler, None);
+                    }
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_CREATE_SAMPLER,
+                        req.sampler_handle,
+                        e.vk_result(),
+                        HeliosErrorCode::InvalidHandle,
+                        format!("CreateSampler slab insert failed: {e:?}"),
+                        status_block,
+                    );
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            Err(e) => {
+                let _ = self
+                    .samplers
+                    .insert_poisoned(req.sampler_handle, e.as_raw());
+                self.fail_or_poison(
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    op::OP_VK_CREATE_SAMPLER,
+                    req.sampler_handle,
+                    e.as_raw(),
+                    HeliosErrorCode::InternalError,
+                    format!("vkCreateSampler failed: {e:?}"),
+                    status_block,
+                )
+            }
+        }
+    }
+
+    pub(crate) fn handle_get_image_subresource_layout(
+        &self,
+        req: GetImageSubresourceLayoutReq,
+    ) -> DispatchOutcome {
+        let Ok(img) = self.images.get(req.image_handle) else {
+            return DispatchOutcome::err_reply(
+                vk::Result::ERROR_INITIALIZATION_FAILED.as_raw(),
+                HeliosErrorCode::InvalidHandle,
+                "unknown image handle for GetImageSubresourceLayout",
+            );
+        };
+        let subres = vk::ImageSubresource {
+            aspect_mask: vk::ImageAspectFlags::from_raw(req.aspect_mask),
+            mip_level: req.mip_level,
+            array_layer: req.array_layer,
+        };
+        // SAFETY: `img.vk_image` belongs to `self.device`.
+        let layout = unsafe {
+            self.device
+                .get_image_subresource_layout(img.vk_image, subres)
+        };
+        let mut w = BinWriter::new();
+        ImageSubresourceLayoutResp {
+            vk_result: 0,
+            offset: layout.offset,
+            size: layout.size,
+            row_pitch: layout.row_pitch,
+            array_pitch: layout.array_pitch,
+            depth_pitch: layout.depth_pitch,
+        }
+        .encode(&mut w);
+        DispatchOutcome::ok_reply(w.into_vec())
+    }
+
+    // -----------------------------------------------------------------------
+    // Descriptor Set Layouts, Descriptor Pools, Descriptor Sets & Updates
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn handle_create_desc_set_layout(
+        &mut self,
+        req: CreateDescriptorSetLayoutReq,
+        wants_reply: bool,
+        seq_id: u64,
+        queue_id: u16,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        // Resolve all immutable sampler arrays first so slices stay pinned during `create_descriptor_set_layout`.
+        let mut imm_samplers_vecs: Vec<Vec<vk::Sampler>> = Vec::with_capacity(req.bindings.len());
+        let mut binding_flags: Vec<vk::DescriptorBindingFlags> =
+            Vec::with_capacity(req.bindings.len());
+        let mut any_binding_flags = false;
+        for b in &req.bindings {
+            let mut sams = Vec::with_capacity(b.immutable_samplers.len());
+            for &sh in &b.immutable_samplers {
+                if let Ok(&s) = self.samplers.get(sh) {
+                    sams.push(s);
+                }
+            }
+            imm_samplers_vecs.push(sams);
+            let bf = vk::DescriptorBindingFlags::from_raw(b.binding_flags);
+            if !bf.is_empty() {
+                any_binding_flags = true;
+            }
+            binding_flags.push(bf);
+        }
+
+        let mut vk_bindings = Vec::with_capacity(req.bindings.len());
+        for (idx, b) in req.bindings.iter().enumerate() {
+            let mut vb = vk::DescriptorSetLayoutBinding::default()
+                .binding(b.binding)
+                .descriptor_type(vk::DescriptorType::from_raw(b.descriptor_type))
+                .descriptor_count(b.descriptor_count)
+                .stage_flags(vk::ShaderStageFlags::from_raw(b.stage_flags));
+            if !imm_samplers_vecs[idx].is_empty() {
+                vb = vb.immutable_samplers(&imm_samplers_vecs[idx]);
+            }
+            vk_bindings.push(vb);
+        }
+
+        let mut flags_ci =
+            vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
+        let mut dsl_ci = vk::DescriptorSetLayoutCreateInfo::default()
+            .flags(vk::DescriptorSetLayoutCreateFlags::from_raw(req.flags))
+            .bindings(&vk_bindings);
+        if any_binding_flags && self.caps.supported_features12.descriptor_indexing {
+            dsl_ci = dsl_ci.push_next(&mut flags_ci);
+        }
+
+        // SAFETY: `vk_bindings`, `imm_samplers_vecs`, and `binding_flags` remain live across this call.
+        match unsafe { self.device.create_descriptor_set_layout(&dsl_ci, None) } {
+            Ok(vk_dsl) => {
+                if let Err(e) = self
+                    .descriptor_set_layouts
+                    .insert(req.layout_handle, vk_dsl)
+                {
+                    // SAFETY: Clean up layout on slab insert failure.
+                    unsafe {
+                        self.device.destroy_descriptor_set_layout(vk_dsl, None);
+                    }
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_CREATE_DESC_SET_LAYOUT,
+                        req.layout_handle,
+                        e.vk_result(),
+                        HeliosErrorCode::InvalidHandle,
+                        format!("CreateDescriptorSetLayout slab insert failed: {e:?}"),
+                        status_block,
+                    );
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            Err(e) => {
+                let _ = self
+                    .descriptor_set_layouts
+                    .insert_poisoned(req.layout_handle, e.as_raw());
+                self.fail_or_poison(
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    op::OP_VK_CREATE_DESC_SET_LAYOUT,
+                    req.layout_handle,
+                    e.as_raw(),
+                    HeliosErrorCode::InternalError,
+                    format!("vkCreateDescriptorSetLayout failed: {e:?}"),
+                    status_block,
+                )
+            }
+        }
+    }
+
+    pub(crate) fn handle_create_desc_pool(
+        &mut self,
+        req: CreateDescriptorPoolReq,
+        wants_reply: bool,
+        seq_id: u64,
+        queue_id: u16,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        let pool_sizes: Vec<vk::DescriptorPoolSize> = req
+            .pool_sizes
+            .iter()
+            .map(|s| vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::from_raw(s.descriptor_type),
+                descriptor_count: s.descriptor_count.max(1),
+            })
+            .collect();
+        let flags = vk::DescriptorPoolCreateFlags::from_raw(req.flags);
+        let max_sets = req.max_sets.max(1);
+        let ci = vk::DescriptorPoolCreateInfo::default()
+            .flags(flags)
+            .max_sets(max_sets)
+            .pool_sizes(&pool_sizes);
+        // SAFETY: `ci` borrows valid `pool_sizes`.
+        match unsafe { self.device.create_descriptor_pool(&ci, None) } {
+            Ok(vk_pool) => {
+                let entry = HostDescriptorPoolEntry {
+                    flags,
+                    max_sets,
+                    pool_sizes,
+                    pools: vec![vk_pool],
+                };
+                if let Err(e) = self.descriptor_pools.insert(req.pool_handle, entry) {
+                    // SAFETY: Clean up pool on slab insert error.
+                    unsafe {
+                        self.device.destroy_descriptor_pool(vk_pool, None);
+                    }
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_CREATE_DESC_POOL,
+                        req.pool_handle,
+                        e.vk_result(),
+                        HeliosErrorCode::InvalidHandle,
+                        format!("CreateDescriptorPool slab insert failed: {e:?}"),
+                        status_block,
+                    );
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            Err(e) => {
+                let _ = self
+                    .descriptor_pools
+                    .insert_poisoned(req.pool_handle, e.as_raw());
+                self.fail_or_poison(
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    op::OP_VK_CREATE_DESC_POOL,
+                    req.pool_handle,
+                    e.as_raw(),
+                    HeliosErrorCode::InternalError,
+                    format!("vkCreateDescriptorPool failed: {e:?}"),
+                    status_block,
+                )
+            }
+        }
+    }
+
+    pub(crate) fn handle_reset_desc_pool(
+        &mut self,
+        req: ResetDescriptorPoolReq,
+        wants_reply: bool,
+    ) -> DispatchOutcome {
+        if let Ok(entry) = self.descriptor_pools.get_mut(req.pool_handle) {
+            let flags = vk::DescriptorPoolResetFlags::from_raw(req.flags);
+            for &pool in &entry.pools {
+                // SAFETY: `pool` belongs to `self.device`.
+                let _ = unsafe { self.device.reset_descriptor_pool(pool, flags) };
+            }
+        }
+        self.ok_if_sync(wants_reply)
+    }
+
+    pub(crate) fn handle_allocate_desc_sets(
+        &mut self,
+        req: AllocateDescriptorSetsReq,
+        wants_reply: bool,
+        seq_id: u64,
+        queue_id: u16,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        if req.set_handles.len() != req.set_layouts.len() {
+            return self.malformed(wants_reply);
+        }
+        for (idx, (&set_h, &layout_h)) in req
+            .set_handles
+            .iter()
+            .zip(req.set_layouts.iter())
+            .enumerate()
+        {
+            let Ok(&vk_layout) = self.descriptor_set_layouts.get(layout_h) else {
+                let err = vk::Result::ERROR_INITIALIZATION_FAILED.as_raw();
+                let _ = self.descriptor_sets.insert_poisoned(set_h, err);
+                return self.fail_or_poison(
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    op::OP_VK_ALLOCATE_DESC_SETS,
+                    set_h,
+                    err,
+                    HeliosErrorCode::InvalidHandle,
+                    "unknown descriptor set layout",
+                    status_block,
+                );
+            };
+            let var_count = req.variable_descriptor_counts.get(idx).copied();
+            match self.allocate_descriptor_set_with_chaining_opt_var(
+                req.pool_handle,
+                vk_layout,
+                var_count,
+            ) {
+                Ok((vk_set, actual_pool)) => {
+                    if let Err(e) = self.descriptor_sets.insert(
+                        set_h,
+                        DescriptorSetEntry {
+                            vk_set,
+                            pool_handle: req.pool_handle,
+                            actual_vk_pool: actual_pool,
+                        },
+                    ) {
+                        return self.fail_or_poison(
+                            wants_reply,
+                            seq_id,
+                            queue_id,
+                            op::OP_VK_ALLOCATE_DESC_SETS,
+                            set_h,
+                            e.vk_result(),
+                            HeliosErrorCode::InvalidHandle,
+                            format!("AllocateDescriptorSets slab insert failed: {e:?}"),
+                            status_block,
+                        );
+                    }
+                }
+                Err(e) => {
+                    let _ = self.descriptor_sets.insert_poisoned(set_h, e.as_raw());
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_ALLOCATE_DESC_SETS,
+                        set_h,
+                        e.as_raw(),
+                        HeliosErrorCode::InternalError,
+                        format!("vkAllocateDescriptorSets failed: {e:?}"),
+                        status_block,
+                    );
+                }
+            }
+        }
+        self.ok_if_sync(wants_reply)
+    }
+
+    pub(crate) fn handle_free_desc_sets(
+        &mut self,
+        req: FreeDescriptorSetsReq,
+        wants_reply: bool,
+    ) -> DispatchOutcome {
+        let can_free = self.descriptor_pools.get(req.pool_handle).is_ok_and(|p| {
+            p.flags
+                .contains(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+        });
+        for sh in req.set_handles {
+            if let Ok(Some(ds)) = self.descriptor_sets.remove(sh) {
+                if can_free && ds.pool_handle == req.pool_handle {
+                    // SAFETY: `ds.actual_vk_pool` was created with `FREE_DESCRIPTOR_SET`.
+                    let _ = unsafe {
+                        self.device
+                            .free_descriptor_sets(ds.actual_vk_pool, &[ds.vk_set])
+                    };
+                }
+            }
+        }
+        self.ok_if_sync(wants_reply)
+    }
+
+    pub(crate) fn handle_update_desc_sets(
+        &mut self,
+        req: UpdateDescriptorSetsReq,
+        wants_reply: bool,
+    ) -> DispatchOutcome {
+        // Pre-resolve backing arrays so references inside `vk::WriteDescriptorSet` stay live.
+        let mut image_vecs: Vec<Vec<vk::DescriptorImageInfo>> =
+            Vec::with_capacity(req.writes.len());
+        let mut buffer_vecs: Vec<Vec<vk::DescriptorBufferInfo>> =
+            Vec::with_capacity(req.writes.len());
+        let mut view_vecs: Vec<Vec<vk::BufferView>> = Vec::with_capacity(req.writes.len());
+        let mut inline_structs: Vec<Option<vk::WriteDescriptorSetInlineUniformBlock<'_>>> =
+            Vec::with_capacity(req.writes.len());
+
+        for wr in &req.writes {
+            let mut imgs = Vec::with_capacity(wr.image_infos.len());
+            for ii in &wr.image_infos {
+                let sampler = if ii.sampler.is_null() {
+                    vk::Sampler::null()
+                } else {
+                    self.samplers
+                        .get(ii.sampler)
+                        .copied()
+                        .unwrap_or(vk::Sampler::null())
+                };
+                let image_view = if ii.image_view.is_null() {
+                    vk::ImageView::null()
+                } else {
+                    self.image_views
+                        .get(ii.image_view)
+                        .copied()
+                        .unwrap_or(vk::ImageView::null())
+                };
+                imgs.push(vk::DescriptorImageInfo {
+                    sampler,
+                    image_view,
+                    image_layout: vk::ImageLayout::from_raw(ii.image_layout),
+                });
+            }
+            image_vecs.push(imgs);
+
+            let mut bufs = Vec::with_capacity(wr.buffer_infos.len());
+            for bi in &wr.buffer_infos {
+                let buffer = if bi.buffer.is_null() {
+                    vk::Buffer::null()
+                } else {
+                    self.buffers
+                        .get(bi.buffer)
+                        .ok()
+                        .and_then(|b| b.vk_buffer)
+                        .unwrap_or(vk::Buffer::null())
+                };
+                bufs.push(vk::DescriptorBufferInfo {
+                    buffer,
+                    offset: bi.offset,
+                    range: bi.range,
+                });
+            }
+            buffer_vecs.push(bufs);
+
+            let mut views = Vec::with_capacity(wr.texel_buffer_views.len());
+            for &vh in &wr.texel_buffer_views {
+                let bv = if vh.is_null() {
+                    vk::BufferView::null()
+                } else {
+                    self.buffer_views
+                        .get(vh)
+                        .copied()
+                        .unwrap_or(vk::BufferView::null())
+                };
+                views.push(bv);
+            }
+            view_vecs.push(views);
+
+            if !wr.inline_uniform_block.is_empty() {
+                inline_structs.push(Some(
+                    vk::WriteDescriptorSetInlineUniformBlock::default()
+                        .data(&wr.inline_uniform_block),
+                ));
+            } else {
+                inline_structs.push(None);
+            }
+        }
+
+        let mut vk_writes = Vec::with_capacity(req.writes.len());
+        for ((idx, wr), inline_opt) in req
+            .writes
+            .iter()
+            .enumerate()
+            .zip(inline_structs.iter_mut())
+        {
+            let Ok(dst_entry) = self.descriptor_sets.get(wr.dst_set) else {
+                continue;
+            };
+            let mut wds = vk::WriteDescriptorSet::default()
+                .dst_set(dst_entry.vk_set)
+                .dst_binding(wr.dst_binding)
+                .dst_array_element(wr.dst_array_element)
+                .descriptor_type(vk::DescriptorType::from_raw(wr.descriptor_type));
+            if !image_vecs[idx].is_empty() {
+                wds = wds.image_info(&image_vecs[idx]);
+            }
+            if !buffer_vecs[idx].is_empty() {
+                wds = wds.buffer_info(&buffer_vecs[idx]);
+            }
+            if !view_vecs[idx].is_empty() {
+                wds = wds.texel_buffer_view(&view_vecs[idx]);
+            }
+            if let Some(iub) = inline_opt.as_mut() {
+                wds = wds
+                    .descriptor_count(wr.inline_uniform_block.len() as u32)
+                    .push_next(iub);
+            } else if wr.descriptor_count > 0 && wds.descriptor_count == 0 {
+                wds.descriptor_count = wr.descriptor_count;
+            }
+            vk_writes.push(wds);
+        }
+
+        let mut vk_copies = Vec::with_capacity(req.copies.len());
+        for cp in &req.copies {
+            let (Ok(src), Ok(dst)) = (
+                self.descriptor_sets.get(cp.src_set),
+                self.descriptor_sets.get(cp.dst_set),
+            ) else {
+                continue;
+            };
+            vk_copies.push(
+                vk::CopyDescriptorSet::default()
+                    .src_set(src.vk_set)
+                    .src_binding(cp.src_binding)
+                    .src_array_element(cp.src_array_element)
+                    .dst_set(dst.vk_set)
+                    .dst_binding(cp.dst_binding)
+                    .dst_array_element(cp.dst_array_element)
+                    .descriptor_count(cp.descriptor_count),
+            );
+        }
+
+        if !vk_writes.is_empty() || !vk_copies.is_empty() {
+            // SAFETY: All backing descriptor info vectors remain live across `update_descriptor_sets`.
+            unsafe {
+                self.device.update_descriptor_sets(&vk_writes, &vk_copies);
+            }
+        }
+        self.ok_if_sync(wants_reply)
+    }
+
+    // -----------------------------------------------------------------------
+    // Pipeline Layouts, Pipeline Caches & Graphics/Compute Pipelines
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn handle_create_pipeline_layout(
+        &mut self,
+        req: CreatePipelineLayoutReq,
+        wants_reply: bool,
+        seq_id: u64,
+        queue_id: u16,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        let mut set_layouts = Vec::with_capacity(req.set_layouts.len());
+        for &lh in &req.set_layouts {
+            match self.descriptor_set_layouts.get(lh) {
+                Ok(&l) => set_layouts.push(l),
+                Err(e) => {
+                    let _ = self
+                        .pipeline_layouts
+                        .insert_poisoned(req.layout_handle, e.vk_result());
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_CREATE_PIPELINE_LAYOUT,
+                        req.layout_handle,
+                        e.vk_result(),
+                        HeliosErrorCode::InvalidHandle,
+                        format!("unknown descriptor set layout in PipelineLayout: {e:?}"),
+                        status_block,
+                    );
+                }
+            }
+        }
+        let push_ranges: Vec<vk::PushConstantRange> = req
+            .push_constant_ranges
+            .iter()
+            .map(|p| vk::PushConstantRange {
+                stage_flags: vk::ShaderStageFlags::from_raw(p.stage_flags),
+                offset: p.offset,
+                size: p.size,
+            })
+            .collect();
+        let ci = vk::PipelineLayoutCreateInfo::default()
+            .flags(vk::PipelineLayoutCreateFlags::from_raw(req.flags))
+            .set_layouts(&set_layouts)
+            .push_constant_ranges(&push_ranges);
+        // SAFETY: `set_layouts` and `push_ranges` remain live across `create_pipeline_layout`.
+        match unsafe { self.device.create_pipeline_layout(&ci, None) } {
+            Ok(vk_pl) => {
+                if let Err(e) = self.pipeline_layouts.insert(req.layout_handle, vk_pl) {
+                    // SAFETY: Clean up pipeline layout on slab insert failure.
+                    unsafe {
+                        self.device.destroy_pipeline_layout(vk_pl, None);
+                    }
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_CREATE_PIPELINE_LAYOUT,
+                        req.layout_handle,
+                        e.vk_result(),
+                        HeliosErrorCode::InvalidHandle,
+                        format!("CreatePipelineLayout slab insert failed: {e:?}"),
+                        status_block,
+                    );
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            Err(e) => {
+                let _ = self
+                    .pipeline_layouts
+                    .insert_poisoned(req.layout_handle, e.as_raw());
+                self.fail_or_poison(
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    op::OP_VK_CREATE_PIPELINE_LAYOUT,
+                    req.layout_handle,
+                    e.as_raw(),
+                    HeliosErrorCode::InternalError,
+                    format!("vkCreatePipelineLayout failed: {e:?}"),
+                    status_block,
+                )
+            }
+        }
+    }
+
+    pub(crate) fn handle_create_pipeline_cache(
+        &mut self,
+        req: CreatePipelineCacheReq,
+        wants_reply: bool,
+        seq_id: u64,
+        queue_id: u16,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        // Security invariant (Spec 03 §4.2): NEVER ingest guest pInitialData; seed ONLY from trusted host PipelineCas!
+        let host_seed = self.pipeline_cas.read_initial_data();
+        let ci = vk::PipelineCacheCreateInfo::default()
+            .flags(vk::PipelineCacheCreateFlags::from_raw(req.flags))
+            .initial_data(&host_seed);
+        // SAFETY: `host_seed` was produced exclusively by the trusted host Vulkan driver.
+        match unsafe { self.device.create_pipeline_cache(&ci, None) } {
+            Ok(vk_pc) => {
+                if let Err(e) = self.pipeline_caches.insert(req.cache_handle, vk_pc) {
+                    // SAFETY: Clean up pipeline cache on slab insert failure.
+                    unsafe {
+                        self.device.destroy_pipeline_cache(vk_pc, None);
+                    }
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_CREATE_PIPELINE_CACHE,
+                        req.cache_handle,
+                        e.vk_result(),
+                        HeliosErrorCode::InvalidHandle,
+                        format!("CreatePipelineCache slab insert failed: {e:?}"),
+                        status_block,
+                    );
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            Err(e) => {
+                let _ = self
+                    .pipeline_caches
+                    .insert_poisoned(req.cache_handle, e.as_raw());
+                self.fail_or_poison(
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    op::OP_VK_CREATE_PIPELINE_CACHE,
+                    req.cache_handle,
+                    e.as_raw(),
+                    HeliosErrorCode::InternalError,
+                    format!("vkCreatePipelineCache failed: {e:?}"),
+                    status_block,
+                )
+            }
+        }
+    }
+
+    pub(crate) fn handle_merge_pipeline_caches(
+        &mut self,
+        req: MergePipelineCachesReq,
+        wants_reply: bool,
+    ) -> DispatchOutcome {
+        if let Ok(&dst) = self.pipeline_caches.get(req.dst_cache) {
+            let mut srcs = Vec::with_capacity(req.src_caches.len());
+            for &sh in &req.src_caches {
+                if let Ok(&sc) = self.pipeline_caches.get(sh) {
+                    srcs.push(sc);
+                }
+            }
+            if !srcs.is_empty() {
+                // SAFETY: `dst` and `srcs` belong to `self.device`.
+                let _ = unsafe { self.device.merge_pipeline_caches(dst, &srcs) };
+            }
+        }
+        self.ok_if_sync(wants_reply)
+    }
+
+    pub(crate) fn handle_get_pipeline_cache_data(
+        &self,
+        req: GetPipelineCacheDataReq,
+    ) -> DispatchOutcome {
+        let Ok(&cache) = self.pipeline_caches.get(req.cache_handle) else {
+            return DispatchOutcome::err_reply(
+                vk::Result::ERROR_INITIALIZATION_FAILED.as_raw(),
+                HeliosErrorCode::InvalidHandle,
+                "unknown pipeline cache handle",
+            );
+        };
+        // SAFETY: `cache` belongs to `self.device`.
+        match unsafe { self.device.get_pipeline_cache_data(cache) } {
+            Ok(mut data) => {
+                // Opportunistically feed newly compiled pipelines into cross-VM PipelineCas.
+                let _ = self.pipeline_cas.store_host_generated_blob(&data);
+                if req.max_bytes > 0 && data.len() > req.max_bytes as usize {
+                    data.truncate(req.max_bytes as usize);
+                }
+                let mut w = BinWriter::new();
+                let _ = GetPipelineCacheDataResp { vk_result: 0, data }.encode(&mut w);
+                DispatchOutcome::ok_reply(w.into_vec())
+            }
+            Err(e) => DispatchOutcome::err_reply(
+                e.as_raw(),
+                HeliosErrorCode::InternalError,
+                format!("vkGetPipelineCacheData failed: {e:?}"),
+            ),
+        }
+    }
+
+    pub(crate) fn handle_create_compute_pipelines(
+        &mut self,
+        req: CreateComputePipelinesReq,
+        wants_reply: bool,
+        seq_id: u64,
+        queue_id: u16,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        let cache = if req.pipeline_cache.is_null() {
+            self.shared_pipeline_cache
+        } else {
+            self.pipeline_caches
+                .get(req.pipeline_cache)
+                .copied()
+                .unwrap_or(self.shared_pipeline_cache)
+        };
+
+        for desc in req.pipelines {
+            let Ok(sh) = self.shader_modules.get(desc.stage.module) else {
+                let err = vk::Result::ERROR_INITIALIZATION_FAILED.as_raw();
+                let _ = self.pipelines.insert_poisoned(desc.pipeline_handle, err);
+                return self.fail_or_poison(
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    op::OP_VK_CREATE_COMPUTE_PIPELINES,
+                    desc.pipeline_handle,
+                    err,
+                    HeliosErrorCode::InvalidHandle,
+                    "unknown shader module in CreateComputePipelines",
+                    status_block,
+                );
+            };
+            let Ok(&layout) = self.pipeline_layouts.get(desc.layout) else {
+                let err = vk::Result::ERROR_INITIALIZATION_FAILED.as_raw();
+                let _ = self.pipelines.insert_poisoned(desc.pipeline_handle, err);
+                return self.fail_or_poison(
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    op::OP_VK_CREATE_COMPUTE_PIPELINES,
+                    desc.pipeline_handle,
+                    err,
+                    HeliosErrorCode::InvalidHandle,
+                    "unknown pipeline layout in CreateComputePipelines",
+                    status_block,
+                );
+            };
+
+            let entry_name = CString::new(if desc.stage.entry_name.is_empty() {
+                "main"
+            } else {
+                desc.stage.entry_name.as_str()
+            })
+            .unwrap_or_else(|_| CString::new("main").expect("valid CStr"));
+            let spec_entries: Vec<vk::SpecializationMapEntry> = desc
+                .stage
+                .spec_map_entries
+                .iter()
+                .map(|e| vk::SpecializationMapEntry {
+                    constant_id: e.constant_id,
+                    offset: e.offset,
+                    size: e.size as usize,
+                })
+                .collect();
+            let spec_info = vk::SpecializationInfo::default()
+                .map_entries(&spec_entries)
+                .data(&desc.stage.spec_data);
+
+            let mut stage_ci = vk::PipelineShaderStageCreateInfo::default()
+                .flags(vk::PipelineShaderStageCreateFlags::from_raw(desc.stage.flags))
+                .stage(vk::ShaderStageFlags::from_raw(
+                    if desc.stage.stage == 0 {
+                        vk::ShaderStageFlags::COMPUTE.as_raw()
+                    } else {
+                        desc.stage.stage
+                    },
+                ))
+                .module(sh.vk_module)
+                .name(&entry_name);
+            if !spec_entries.is_empty() {
+                stage_ci = stage_ci.specialization_info(&spec_info);
+            }
+
+            let cp_ci = vk::ComputePipelineCreateInfo::default()
+                .flags(vk::PipelineCreateFlags::from_raw(desc.flags))
+                .stage(stage_ci)
+                .layout(layout);
+
+            // SAFETY: All stage/specialization pointers live on the stack for `create_compute_pipelines`.
+            match unsafe { self.device.create_compute_pipelines(cache, &[cp_ci], None) } {
+                Ok(pipes) => {
+                    let vk_pipe = pipes[0];
+                    if let Err(e) = self.pipelines.insert(desc.pipeline_handle, vk_pipe) {
+                        // SAFETY: Clean up created pipeline on slab insert failure.
+                        unsafe {
+                            self.device.destroy_pipeline(vk_pipe, None);
+                        }
+                        return self.fail_or_poison(
+                            wants_reply,
+                            seq_id,
+                            queue_id,
+                            op::OP_VK_CREATE_COMPUTE_PIPELINES,
+                            desc.pipeline_handle,
+                            e.vk_result(),
+                            HeliosErrorCode::InvalidHandle,
+                            format!("CreateComputePipelines slab insert failed: {e:?}"),
+                            status_block,
+                        );
+                    }
+                }
+                Err((partial, e)) => {
+                    for p in partial {
+                        if p != vk::Pipeline::null() {
+                            // SAFETY: Clean up any partial pipeline on error.
+                            unsafe {
+                                self.device.destroy_pipeline(p, None);
+                            }
+                        }
+                    }
+                    let _ = self
+                        .pipelines
+                        .insert_poisoned(desc.pipeline_handle, e.as_raw());
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_CREATE_COMPUTE_PIPELINES,
+                        desc.pipeline_handle,
+                        e.as_raw(),
+                        HeliosErrorCode::InternalError,
+                        format!("vkCreateComputePipelines failed: {e:?}"),
+                        status_block,
+                    );
+                }
+            }
+        }
+        self.ok_if_sync(wants_reply)
+    }
+
+    pub(crate) fn handle_create_graphics_pipelines(
+        &mut self,
+        req: CreateGraphicsPipelinesReq,
+        wants_reply: bool,
+        seq_id: u64,
+        queue_id: u16,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        let cache = if req.pipeline_cache.is_null() {
+            self.shared_pipeline_cache
+        } else {
+            self.pipeline_caches
+                .get(req.pipeline_cache)
+                .copied()
+                .unwrap_or(self.shared_pipeline_cache)
+        };
+
+        for desc in req.pipelines {
+            let Ok(&layout) = self.pipeline_layouts.get(desc.layout) else {
+                let err = vk::Result::ERROR_INITIALIZATION_FAILED.as_raw();
+                let _ = self.pipelines.insert_poisoned(desc.pipeline_handle, err);
+                return self.fail_or_poison(
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    op::OP_VK_CREATE_GRAPHICS_PIPELINES,
+                    desc.pipeline_handle,
+                    err,
+                    HeliosErrorCode::InvalidHandle,
+                    "unknown pipeline layout in CreateGraphicsPipelines",
+                    status_block,
+                );
+            };
+            let render_pass = if desc.render_pass.is_null() {
+                vk::RenderPass::null()
+            } else {
+                match self.render_passes.get(desc.render_pass) {
+                    Ok(&rp) => rp,
+                    Err(e) => {
+                        let _ = self
+                            .pipelines
+                            .insert_poisoned(desc.pipeline_handle, e.vk_result());
+                        return self.fail_or_poison(
+                            wants_reply,
+                            seq_id,
+                            queue_id,
+                            op::OP_VK_CREATE_GRAPHICS_PIPELINES,
+                            desc.pipeline_handle,
+                            e.vk_result(),
+                            HeliosErrorCode::InvalidHandle,
+                            format!("unknown render pass in CreateGraphicsPipelines: {e:?}"),
+                            status_block,
+                        );
+                    }
+                }
+            };
+
+            // Stage data: keep CStrings, spec map entries, and spec data pinned on stack.
+            let mut stage_names: Vec<CString> = Vec::with_capacity(desc.stages.len());
+            let mut stage_modules: Vec<vk::ShaderModule> = Vec::with_capacity(desc.stages.len());
+            let mut stage_spec_entries: Vec<Vec<vk::SpecializationMapEntry>> =
+                Vec::with_capacity(desc.stages.len());
+            for s in &desc.stages {
+                let Ok(sh) = self.shader_modules.get(s.module) else {
+                    let err = vk::Result::ERROR_INITIALIZATION_FAILED.as_raw();
+                    let _ = self.pipelines.insert_poisoned(desc.pipeline_handle, err);
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_CREATE_GRAPHICS_PIPELINES,
+                        desc.pipeline_handle,
+                        err,
+                        HeliosErrorCode::InvalidHandle,
+                        "unknown shader module in CreateGraphicsPipelines",
+                        status_block,
+                    );
+                };
+                stage_modules.push(sh.vk_module);
+                stage_names.push(
+                    CString::new(if s.entry_name.is_empty() {
+                        "main"
+                    } else {
+                        s.entry_name.as_str()
+                    })
+                    .unwrap_or_else(|_| CString::new("main").expect("valid CStr")),
+                );
+                stage_spec_entries.push(
+                    s.spec_map_entries
+                        .iter()
+                        .map(|e| vk::SpecializationMapEntry {
+                            constant_id: e.constant_id,
+                            offset: e.offset,
+                            size: e.size as usize,
+                        })
+                        .collect(),
+                );
+            }
+            let spec_infos: Vec<Option<vk::SpecializationInfo<'_>>> = desc
+                .stages
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    if stage_spec_entries[i].is_empty() {
+                        None
+                    } else {
+                        Some(
+                            vk::SpecializationInfo::default()
+                                .map_entries(&stage_spec_entries[i])
+                                .data(&s.spec_data),
+                        )
+                    }
+                })
+                .collect();
+            let vk_stages: Vec<vk::PipelineShaderStageCreateInfo<'_>> = desc
+                .stages
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let mut st = vk::PipelineShaderStageCreateInfo::default()
+                        .flags(vk::PipelineShaderStageCreateFlags::from_raw(s.flags))
+                        .stage(vk::ShaderStageFlags::from_raw(s.stage))
+                        .module(stage_modules[i])
+                        .name(&stage_names[i]);
+                    if let Some(ref si) = spec_infos[i] {
+                        st = st.specialization_info(si);
+                    }
+                    st
+                })
+                .collect();
+
+            let vertex_bindings: Vec<vk::VertexInputBindingDescription> = desc
+                .vertex_bindings
+                .iter()
+                .map(|b| vk::VertexInputBindingDescription {
+                    binding: b.binding,
+                    stride: b.stride,
+                    input_rate: vk::VertexInputRate::from_raw(b.input_rate),
+                })
+                .collect();
+            let vertex_attrs: Vec<vk::VertexInputAttributeDescription> = desc
+                .vertex_attributes
+                .iter()
+                .map(|a| vk::VertexInputAttributeDescription {
+                    location: a.location,
+                    binding: a.binding,
+                    format: vk::Format::from_raw(a.format),
+                    offset: a.offset,
+                })
+                .collect();
+            let vertex_input_ci = vk::PipelineVertexInputStateCreateInfo::default()
+                .vertex_binding_descriptions(&vertex_bindings)
+                .vertex_attribute_descriptions(&vertex_attrs);
+
+            let input_assembly_ci = vk::PipelineInputAssemblyStateCreateInfo::default()
+                .topology(vk::PrimitiveTopology::from_raw(desc.topology))
+                .primitive_restart_enable(desc.primitive_restart_enable);
+
+            let tess_ci = vk::PipelineTessellationStateCreateInfo::default()
+                .patch_control_points(desc.patch_control_points.max(1));
+
+            let viewports: Vec<vk::Viewport> = desc
+                .viewports
+                .iter()
+                .map(|vp| vk::Viewport {
+                    x: vp.x,
+                    y: vp.y,
+                    width: vp.width,
+                    height: vp.height,
+                    min_depth: vp.min_depth,
+                    max_depth: vp.max_depth,
+                })
+                .collect();
+            let scissors: Vec<vk::Rect2D> = desc
+                .scissors
+                .iter()
+                .map(|sc| vk::Rect2D {
+                    offset: vk::Offset2D { x: sc.x, y: sc.y },
+                    extent: vk::Extent2D {
+                        width: sc.width,
+                        height: sc.height,
+                    },
+                })
+                .collect();
+            let dynamic_states: Vec<vk::DynamicState> = desc
+                .dynamic_states
+                .iter()
+                .map(|&d| vk::DynamicState::from_raw(d))
+                .collect();
+            let has_dyn_vp_count = dynamic_states.contains(&vk::DynamicState::VIEWPORT_WITH_COUNT);
+            let has_dyn_sc_count = dynamic_states.contains(&vk::DynamicState::SCISSOR_WITH_COUNT);
+
+            let mut viewport_ci = vk::PipelineViewportStateCreateInfo::default();
+            if !viewports.is_empty() {
+                viewport_ci = viewport_ci.viewports(&viewports);
+            } else if !has_dyn_vp_count {
+                viewport_ci = viewport_ci.viewport_count(1);
+            }
+            if !scissors.is_empty() {
+                viewport_ci = viewport_ci.scissors(&scissors);
+            } else if !has_dyn_sc_count {
+                viewport_ci = viewport_ci.scissor_count(1);
+            }
+
+            let raster_ci = vk::PipelineRasterizationStateCreateInfo::default()
+                .depth_clamp_enable(
+                    desc.depth_clamp_enable && self.caps.supported_features10.depth_clamp != 0,
+                )
+                .rasterizer_discard_enable(desc.rasterizer_discard_enable)
+                .polygon_mode(vk::PolygonMode::from_raw(desc.polygon_mode))
+                .cull_mode(vk::CullModeFlags::from_raw(desc.cull_mode))
+                .front_face(vk::FrontFace::from_raw(desc.front_face))
+                .depth_bias_enable(desc.depth_bias_enable)
+                .depth_bias_constant_factor(desc.depth_bias_constant_factor)
+                .depth_bias_clamp(desc.depth_bias_clamp)
+                .depth_bias_slope_factor(desc.depth_bias_slope_factor)
+                .line_width(if desc.line_width > 0.0 {
+                    desc.line_width
+                } else {
+                    1.0
+                });
+
+            let mut ms_ci = vk::PipelineMultisampleStateCreateInfo::default()
+                .rasterization_samples(vk::SampleCountFlags::from_raw(
+                    desc.rasterization_samples.max(1),
+                ))
+                .sample_shading_enable(desc.sample_shading_enable)
+                .min_sample_shading(desc.min_sample_shading)
+                .alpha_to_coverage_enable(desc.alpha_to_coverage_enable)
+                .alpha_to_one_enable(desc.alpha_to_one_enable);
+            if !desc.sample_mask.is_empty() {
+                ms_ci = ms_ci.sample_mask(&desc.sample_mask);
+            }
+
+            let to_stencil = |s: &helios_proto::vulkan::StencilOpStateDesc| vk::StencilOpState {
+                fail_op: vk::StencilOp::from_raw(s.fail_op),
+                pass_op: vk::StencilOp::from_raw(s.pass_op),
+                depth_fail_op: vk::StencilOp::from_raw(s.depth_fail_op),
+                compare_op: vk::CompareOp::from_raw(s.compare_op),
+                compare_mask: s.compare_mask,
+                write_mask: s.write_mask,
+                reference: s.reference,
+            };
+            let ds_ci = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(desc.depth_test_enable)
+                .depth_write_enable(desc.depth_write_enable)
+                .depth_compare_op(vk::CompareOp::from_raw(desc.depth_compare_op))
+                .depth_bounds_test_enable(desc.depth_bounds_test_enable)
+                .stencil_test_enable(desc.stencil_test_enable)
+                .front(to_stencil(&desc.front_stencil))
+                .back(to_stencil(&desc.back_stencil))
+                .min_depth_bounds(desc.min_depth_bounds)
+                .max_depth_bounds(desc.max_depth_bounds);
+
+            let blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> = desc
+                .color_blend_attachments
+                .iter()
+                .map(|a| vk::PipelineColorBlendAttachmentState {
+                    blend_enable: vk::Bool32::from(a.blend_enable),
+                    src_color_blend_factor: vk::BlendFactor::from_raw(a.src_color_blend_factor),
+                    dst_color_blend_factor: vk::BlendFactor::from_raw(a.dst_color_blend_factor),
+                    color_blend_op: vk::BlendOp::from_raw(a.color_blend_op),
+                    src_alpha_blend_factor: vk::BlendFactor::from_raw(a.src_alpha_blend_factor),
+                    dst_alpha_blend_factor: vk::BlendFactor::from_raw(a.dst_alpha_blend_factor),
+                    alpha_blend_op: vk::BlendOp::from_raw(a.alpha_blend_op),
+                    color_write_mask: vk::ColorComponentFlags::from_raw(a.color_write_mask),
+                })
+                .collect();
+            let blend_ci = vk::PipelineColorBlendStateCreateInfo::default()
+                .logic_op_enable(desc.logic_op_enable)
+                .logic_op(vk::LogicOp::from_raw(desc.logic_op))
+                .attachments(&blend_attachments)
+                .blend_constants(desc.blend_constants);
+
+            let dyn_ci =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+            let rendering_color_fmts: Vec<vk::Format> = desc
+                .rendering_color_formats
+                .iter()
+                .map(|&f| vk::Format::from_raw(f))
+                .collect();
+            let mut rendering_ci = vk::PipelineRenderingCreateInfo::default()
+                .view_mask(desc.rendering_view_mask)
+                .color_attachment_formats(&rendering_color_fmts)
+                .depth_attachment_format(vk::Format::from_raw(desc.rendering_depth_format))
+                .stencil_attachment_format(vk::Format::from_raw(desc.rendering_stencil_format));
+
+            let mut gp_ci = vk::GraphicsPipelineCreateInfo::default()
+                .flags(vk::PipelineCreateFlags::from_raw(desc.flags))
+                .stages(&vk_stages)
+                .vertex_input_state(&vertex_input_ci)
+                .input_assembly_state(&input_assembly_ci)
+                .viewport_state(&viewport_ci)
+                .rasterization_state(&raster_ci)
+                .multisample_state(&ms_ci)
+                .depth_stencil_state(&ds_ci)
+                .color_blend_state(&blend_ci)
+                .dynamic_state(&dyn_ci)
+                .layout(layout)
+                .render_pass(render_pass)
+                .subpass(desc.subpass);
+            if desc.patch_control_points > 0 {
+                gp_ci = gp_ci.tessellation_state(&tess_ci);
+            }
+            if render_pass == vk::RenderPass::null() && self.supports_dynamic_rendering {
+                gp_ci = gp_ci.push_next(&mut rendering_ci);
+            }
+
+            // SAFETY: All pipeline state structs and vectors live on the stack for `create_graphics_pipelines`.
+            match unsafe { self.device.create_graphics_pipelines(cache, &[gp_ci], None) } {
+                Ok(pipes) => {
+                    let vk_pipe = pipes[0];
+                    if let Err(e) = self.pipelines.insert(desc.pipeline_handle, vk_pipe) {
+                        // SAFETY: Clean up created pipeline on slab insert failure.
+                        unsafe {
+                            self.device.destroy_pipeline(vk_pipe, None);
+                        }
+                        return self.fail_or_poison(
+                            wants_reply,
+                            seq_id,
+                            queue_id,
+                            op::OP_VK_CREATE_GRAPHICS_PIPELINES,
+                            desc.pipeline_handle,
+                            e.vk_result(),
+                            HeliosErrorCode::InvalidHandle,
+                            format!("CreateGraphicsPipelines slab insert failed: {e:?}"),
+                            status_block,
+                        );
+                    }
+                }
+                Err((partial, e)) => {
+                    for p in partial {
+                        if p != vk::Pipeline::null() {
+                            // SAFETY: Clean up partial pipelines on error.
+                            unsafe {
+                                self.device.destroy_pipeline(p, None);
+                            }
+                        }
+                    }
+                    let _ = self
+                        .pipelines
+                        .insert_poisoned(desc.pipeline_handle, e.as_raw());
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_CREATE_GRAPHICS_PIPELINES,
+                        desc.pipeline_handle,
+                        e.as_raw(),
+                        HeliosErrorCode::InternalError,
+                        format!("vkCreateGraphicsPipelines failed: {e:?}"),
+                        status_block,
+                    );
+                }
+            }
+        }
+        self.ok_if_sync(wants_reply)
+    }
+
+    // -----------------------------------------------------------------------
+    // Render Passes & Framebuffers
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn handle_create_render_pass2(
+        &mut self,
+        req: CreateRenderPassReq,
+        wants_reply: bool,
+        seq_id: u64,
+        queue_id: u16,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        let attachments: Vec<vk::AttachmentDescription2<'_>> = req
+            .attachments
+            .iter()
+            .map(|a| {
+                vk::AttachmentDescription2::default()
+                    .flags(vk::AttachmentDescriptionFlags::from_raw(a.flags))
+                    .format(vk::Format::from_raw(a.format))
+                    .samples(vk::SampleCountFlags::from_raw(a.samples.max(1)))
+                    .load_op(vk::AttachmentLoadOp::from_raw(a.load_op))
+                    .store_op(vk::AttachmentStoreOp::from_raw(a.store_op))
+                    .stencil_load_op(vk::AttachmentLoadOp::from_raw(a.stencil_load_op))
+                    .stencil_store_op(vk::AttachmentStoreOp::from_raw(a.stencil_store_op))
+                    .initial_layout(vk::ImageLayout::from_raw(a.initial_layout))
+                    .final_layout(vk::ImageLayout::from_raw(a.final_layout))
+            })
+            .collect();
+
+        let to_ref = |a: &helios_proto::vulkan::AttachmentReferenceDesc| {
+            vk::AttachmentReference2::default()
+                .attachment(a.attachment)
+                .layout(vk::ImageLayout::from_raw(a.layout))
+                .aspect_mask(vk::ImageAspectFlags::from_raw(a.aspect_mask))
+        };
+
+        let mut sp_inputs: Vec<Vec<vk::AttachmentReference2<'_>>> =
+            Vec::with_capacity(req.subpasses.len());
+        let mut sp_colors: Vec<Vec<vk::AttachmentReference2<'_>>> =
+            Vec::with_capacity(req.subpasses.len());
+        let mut sp_resolves: Vec<Vec<vk::AttachmentReference2<'_>>> =
+            Vec::with_capacity(req.subpasses.len());
+        let mut sp_ds: Vec<Option<vk::AttachmentReference2<'_>>> =
+            Vec::with_capacity(req.subpasses.len());
+        for sp in &req.subpasses {
+            sp_inputs.push(sp.input_attachments.iter().map(to_ref).collect());
+            sp_colors.push(sp.color_attachments.iter().map(to_ref).collect());
+            sp_resolves.push(sp.resolve_attachments.iter().map(to_ref).collect());
+            sp_ds.push(sp.depth_stencil_attachment.as_ref().map(to_ref));
+        }
+
+        let mut vk_subpasses = Vec::with_capacity(req.subpasses.len());
+        for (i, sp) in req.subpasses.iter().enumerate() {
+            let mut s = vk::SubpassDescription2::default()
+                .flags(vk::SubpassDescriptionFlags::from_raw(sp.flags))
+                .pipeline_bind_point(vk::PipelineBindPoint::from_raw(sp.pipeline_bind_point))
+                .view_mask(sp.view_mask)
+                .input_attachments(&sp_inputs[i])
+                .color_attachments(&sp_colors[i])
+                .preserve_attachments(&sp.preserve_attachments);
+            if !sp_resolves[i].is_empty() {
+                s = s.resolve_attachments(&sp_resolves[i]);
+            }
+            if let Some(ref ds) = sp_ds[i] {
+                s = s.depth_stencil_attachment(ds);
+            }
+            vk_subpasses.push(s);
+        }
+
+        let vk_deps: Vec<vk::SubpassDependency2<'_>> = req
+            .dependencies
+            .iter()
+            .map(|d| {
+                vk::SubpassDependency2::default()
+                    .src_subpass(d.src_subpass)
+                    .dst_subpass(d.dst_subpass)
+                    .src_stage_mask(vk::PipelineStageFlags::from_raw(d.src_stage_mask))
+                    .dst_stage_mask(vk::PipelineStageFlags::from_raw(d.dst_stage_mask))
+                    .src_access_mask(vk::AccessFlags::from_raw(d.src_access_mask))
+                    .dst_access_mask(vk::AccessFlags::from_raw(d.dst_access_mask))
+                    .dependency_flags(vk::DependencyFlags::from_raw(d.dependency_flags))
+                    .view_offset(d.view_offset)
+            })
+            .collect();
+
+        let rp_ci = vk::RenderPassCreateInfo2::default()
+            .flags(vk::RenderPassCreateFlags::from_raw(req.flags))
+            .attachments(&attachments)
+            .subpasses(&vk_subpasses)
+            .dependencies(&vk_deps)
+            .correlated_view_masks(&req.correlated_view_masks);
+
+        // SAFETY: All attachment/subpass/dependency vectors live across `create_render_pass2`.
+        match unsafe { self.device.create_render_pass2(&rp_ci, None) } {
+            Ok(vk_rp) => {
+                if let Err(e) = self.render_passes.insert(req.render_pass_handle, vk_rp) {
+                    // SAFETY: Clean up render pass on slab insert failure.
+                    unsafe {
+                        self.device.destroy_render_pass(vk_rp, None);
+                    }
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_CREATE_RENDER_PASS2,
+                        req.render_pass_handle,
+                        e.vk_result(),
+                        HeliosErrorCode::InvalidHandle,
+                        format!("CreateRenderPass2 slab insert failed: {e:?}"),
+                        status_block,
+                    );
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            Err(e) => {
+                let _ = self
+                    .render_passes
+                    .insert_poisoned(req.render_pass_handle, e.as_raw());
+                self.fail_or_poison(
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    op::OP_VK_CREATE_RENDER_PASS2,
+                    req.render_pass_handle,
+                    e.as_raw(),
+                    HeliosErrorCode::InternalError,
+                    format!("vkCreateRenderPass2 failed: {e:?}"),
+                    status_block,
+                )
+            }
+        }
+    }
+
+    pub(crate) fn handle_create_framebuffer(
+        &mut self,
+        req: CreateFramebufferReq,
+        wants_reply: bool,
+        seq_id: u64,
+        queue_id: u16,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        let Ok(&rp) = self.render_passes.get(req.render_pass) else {
+            let err = vk::Result::ERROR_INITIALIZATION_FAILED.as_raw();
+            let _ = self
+                .framebuffers
+                .insert_poisoned(req.framebuffer_handle, err);
+            return self.fail_or_poison(
+                wants_reply,
+                seq_id,
+                queue_id,
+                op::OP_VK_CREATE_FRAMEBUFFER,
+                req.framebuffer_handle,
+                err,
+                HeliosErrorCode::InvalidHandle,
+                "unknown render pass for CreateFramebuffer",
+                status_block,
+            );
+        };
+        let mut views = Vec::with_capacity(req.attachments.len());
+        for &ah in &req.attachments {
+            match self.image_views.get(ah) {
+                Ok(&v) => views.push(v),
+                Err(e) => {
+                    let _ = self
+                        .framebuffers
+                        .insert_poisoned(req.framebuffer_handle, e.vk_result());
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_CREATE_FRAMEBUFFER,
+                        req.framebuffer_handle,
+                        e.vk_result(),
+                        HeliosErrorCode::InvalidHandle,
+                        format!("unknown image view in CreateFramebuffer: {e:?}"),
+                        status_block,
+                    );
+                }
+            }
+        }
+        let fb_ci = vk::FramebufferCreateInfo::default()
+            .flags(vk::FramebufferCreateFlags::from_raw(req.flags))
+            .render_pass(rp)
+            .attachments(&views)
+            .width(req.width.max(1))
+            .height(req.height.max(1))
+            .layers(req.layers.max(1));
+        // SAFETY: `rp` and `views` belong to `self.device`.
+        match unsafe { self.device.create_framebuffer(&fb_ci, None) } {
+            Ok(vk_fb) => {
+                if let Err(e) = self.framebuffers.insert(req.framebuffer_handle, vk_fb) {
+                    // SAFETY: Clean up framebuffer on slab insert error.
+                    unsafe {
+                        self.device.destroy_framebuffer(vk_fb, None);
+                    }
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_CREATE_FRAMEBUFFER,
+                        req.framebuffer_handle,
+                        e.vk_result(),
+                        HeliosErrorCode::InvalidHandle,
+                        format!("CreateFramebuffer slab insert failed: {e:?}"),
+                        status_block,
+                    );
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            Err(e) => {
+                let _ = self
+                    .framebuffers
+                    .insert_poisoned(req.framebuffer_handle, e.as_raw());
+                self.fail_or_poison(
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    op::OP_VK_CREATE_FRAMEBUFFER,
+                    req.framebuffer_handle,
+                    e.as_raw(),
+                    HeliosErrorCode::InternalError,
+                    format!("vkCreateFramebuffer failed: {e:?}"),
+                    status_block,
+                )
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Query Pools, Events & Timeline Semaphore Operations
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn handle_create_query_pool(
+        &mut self,
+        req: CreateQueryPoolReq,
+        wants_reply: bool,
+        seq_id: u64,
+        queue_id: u16,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        let qci = vk::QueryPoolCreateInfo::default()
+            .flags(vk::QueryPoolCreateFlags::from_raw(req.flags))
+            .query_type(vk::QueryType::from_raw(req.query_type))
+            .query_count(req.query_count.max(1))
+            .pipeline_statistics(vk::QueryPipelineStatisticFlags::from_raw(
+                req.pipeline_statistics,
+            ));
+        // SAFETY: `qci` is valid.
+        match unsafe { self.device.create_query_pool(&qci, None) } {
+            Ok(vk_qp) => {
+                if let Err(e) = self.query_pools.insert(req.query_pool_handle, vk_qp) {
+                    // SAFETY: Clean up query pool on slab insert failure.
+                    unsafe {
+                        self.device.destroy_query_pool(vk_qp, None);
+                    }
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_CREATE_QUERY_POOL,
+                        req.query_pool_handle,
+                        e.vk_result(),
+                        HeliosErrorCode::InvalidHandle,
+                        format!("CreateQueryPool slab insert failed: {e:?}"),
+                        status_block,
+                    );
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            Err(e) => {
+                let _ = self
+                    .query_pools
+                    .insert_poisoned(req.query_pool_handle, e.as_raw());
+                self.fail_or_poison(
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    op::OP_VK_CREATE_QUERY_POOL,
+                    req.query_pool_handle,
+                    e.as_raw(),
+                    HeliosErrorCode::InternalError,
+                    format!("vkCreateQueryPool failed: {e:?}"),
+                    status_block,
+                )
+            }
+        }
+    }
+
+    pub(crate) fn handle_reset_query_pool(
+        &self,
+        req: ResetQueryPoolReq,
+        wants_reply: bool,
+    ) -> DispatchOutcome {
+        if self.caps.supported_features12.host_query_reset {
+            if let Ok(&qp) = self.query_pools.get(req.query_pool_handle) {
+                // SAFETY: `qp` belongs to `self.device` and `host_query_reset` is enabled.
+                unsafe {
+                    self.device
+                        .reset_query_pool(qp, req.first_query, req.query_count);
+                }
+            }
+        }
+        self.ok_if_sync(wants_reply)
+    }
+
+    pub(crate) fn handle_get_query_pool_results(
+        &self,
+        req: GetQueryPoolResultsReq,
+    ) -> DispatchOutcome {
+        let Ok(&qp) = self.query_pools.get(req.query_pool_handle) else {
+            return DispatchOutcome::err_reply(
+                vk::Result::ERROR_INITIALIZATION_FAILED.as_raw(),
+                HeliosErrorCode::InvalidHandle,
+                "unknown query pool handle",
+            );
+        };
+        if req.data_size > 15 * 1024 * 1024 {
+            return self.malformed(true);
+        }
+        let mut data = vec![0u8; req.data_size as usize];
+        // SAFETY: `qp` belongs to `self.device` and `data` has length `req.data_size`.
+        let raw_res = unsafe {
+            (self.device.fp_v1_0().get_query_pool_results)(
+                self.device.handle(),
+                qp,
+                req.first_query,
+                req.query_count,
+                data.len(),
+                data.as_mut_ptr().cast(),
+                req.stride,
+                vk::QueryResultFlags::from_raw(req.flags),
+            )
+        };
+        let mut w = BinWriter::new();
+        let _ = GetQueryPoolResultsResp {
+            vk_result: raw_res.as_raw(),
+            data,
+        }
+        .encode(&mut w);
+        DispatchOutcome::ok_reply(w.into_vec())
+    }
+
+    pub(crate) fn handle_create_event(
+        &mut self,
+        req: CreateEventReq,
+        wants_reply: bool,
+        seq_id: u64,
+        queue_id: u16,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        let eci =
+            vk::EventCreateInfo::default().flags(vk::EventCreateFlags::from_raw(req.flags));
+        // SAFETY: `eci` is valid.
+        match unsafe { self.device.create_event(&eci, None) } {
+            Ok(vk_ev) => {
+                if let Err(e) = self.events.insert(req.event_handle, vk_ev) {
+                    // SAFETY: Clean up event on slab insert failure.
+                    unsafe {
+                        self.device.destroy_event(vk_ev, None);
+                    }
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_CREATE_EVENT,
+                        req.event_handle,
+                        e.vk_result(),
+                        HeliosErrorCode::InvalidHandle,
+                        format!("CreateEvent slab insert failed: {e:?}"),
+                        status_block,
+                    );
+                }
+                self.ok_if_sync(wants_reply)
+            }
+            Err(e) => {
+                let _ = self.events.insert_poisoned(req.event_handle, e.as_raw());
+                self.fail_or_poison(
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    op::OP_VK_CREATE_EVENT,
+                    req.event_handle,
+                    e.as_raw(),
+                    HeliosErrorCode::InternalError,
+                    format!("vkCreateEvent failed: {e:?}"),
+                    status_block,
+                )
+            }
+        }
+    }
+
+    pub(crate) fn handle_set_event(
+        &self,
+        req: SetEventReq,
+        wants_reply: bool,
+    ) -> DispatchOutcome {
+        if let Ok(&ev) = self.events.get(req.event_handle) {
+            // SAFETY: `ev` belongs to `self.device`.
+            let _ = unsafe { self.device.set_event(ev) };
+        }
+        self.ok_if_sync(wants_reply)
+    }
+
+    pub(crate) fn handle_reset_event(
+        &self,
+        req: ResetEventReq,
+        wants_reply: bool,
+    ) -> DispatchOutcome {
+        if let Ok(&ev) = self.events.get(req.event_handle) {
+            // SAFETY: `ev` belongs to `self.device`.
+            let _ = unsafe { self.device.reset_event(ev) };
+        }
+        self.ok_if_sync(wants_reply)
+    }
+
+    pub(crate) fn handle_get_event_status(&self, req: GetEventStatusReq) -> DispatchOutcome {
+        let Ok(&ev) = self.events.get(req.event_handle) else {
+            return DispatchOutcome::err_reply(
+                vk::Result::ERROR_INITIALIZATION_FAILED.as_raw(),
+                HeliosErrorCode::InvalidHandle,
+                "unknown event handle",
+            );
+        };
+        // SAFETY: `ev` belongs to `self.device`.
+        let vk_res = match unsafe { self.device.get_event_status(ev) } {
+            Ok(true) => vk::Result::EVENT_SET.as_raw(),
+            Ok(false) => vk::Result::EVENT_RESET.as_raw(),
+            Err(e) => e.as_raw(),
+        };
+        let mut w = BinWriter::new();
+        VkResultResp { vk_result: vk_res }.encode(&mut w);
+        DispatchOutcome::ok_reply(w.into_vec())
+    }
+
+    pub(crate) fn handle_signal_semaphore(
+        &self,
+        req: SignalSemaphoreReq,
+        wants_reply: bool,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        if !self.supports_timeline_sem {
+            return self.ok_if_sync(wants_reply);
+        }
+        let Ok(sem) = self.semaphores.get(req.semaphore_handle) else {
+            return if wants_reply {
+                DispatchOutcome::err_reply(
+                    vk::Result::ERROR_INITIALIZATION_FAILED.as_raw(),
+                    HeliosErrorCode::InvalidHandle,
+                    "unknown semaphore handle",
+                )
+            } else {
+                DispatchOutcome::none()
+            };
+        };
+        let si = vk::SemaphoreSignalInfo::default()
+            .semaphore(sem.vk_semaphore)
+            .value(req.value);
+        // SAFETY: `sem.vk_semaphore` belongs to `self.device`.
+        let res = unsafe { self.device.signal_semaphore(&si) };
+        if res.is_ok() {
+            if let (Some(slot), Some(sb)) = (sem.sync_slot_idx, status_block) {
+                sb.write_sync_slot(slot, req.value);
+            }
+        }
+        if wants_reply {
+            let mut w = BinWriter::new();
+            VkResultResp {
+                vk_result: res.err().map_or(0, |e| e.as_raw()),
+            }
+            .encode(&mut w);
+            DispatchOutcome::ok_reply(w.into_vec())
+        } else {
+            DispatchOutcome::none()
+        }
+    }
+
+    pub(crate) fn handle_wait_semaphores(
+        &self,
+        req: WaitSemaphoresReq,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        if !self.supports_timeline_sem {
+            let mut w = BinWriter::new();
+            VkResultResp {
+                vk_result: vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw(),
+            }
+            .encode(&mut w);
+            return DispatchOutcome::ok_reply(w.into_vec());
+        }
+        if req.semaphores.len() != req.values.len() {
+            return self.malformed(true);
+        }
+        let mut vk_sems = Vec::with_capacity(req.semaphores.len());
+        let mut vals = Vec::with_capacity(req.values.len());
+        let mut handles = Vec::with_capacity(req.semaphores.len());
+        for (&sh, &v) in req.semaphores.iter().zip(req.values.iter()) {
+            if let Ok(sem) = self.semaphores.get(sh) {
+                vk_sems.push(sem.vk_semaphore);
+                vals.push(v);
+                handles.push(sh);
+            }
+        }
+        let res = if vk_sems.is_empty() {
+            Ok(())
+        } else {
+            let wi = vk::SemaphoreWaitInfo::default()
+                .flags(vk::SemaphoreWaitFlags::from_raw(req.flags))
+                .semaphores(&vk_sems)
+                .values(&vals);
+            // SAFETY: All semaphores belong to `self.device`.
+            unsafe { self.device.wait_semaphores(&wi, req.timeout_ns) }
+        };
+        if let Some(sb) = status_block {
+            for sh in handles {
+                if let Ok(sem) = self.semaphores.get(sh) {
+                    if let Some(slot) = sem.sync_slot_idx {
+                        // SAFETY: `sem.vk_semaphore` belongs to `self.device`.
+                        if let Ok(cur) = unsafe {
+                            self.device.get_semaphore_counter_value(sem.vk_semaphore)
+                        } {
+                            sb.write_sync_slot(slot, cur);
+                        }
+                    }
+                }
+            }
+        }
+        let mut w = BinWriter::new();
+        VkResultResp {
+            vk_result: res.err().map_or(0, |e| e.as_raw()),
+        }
+        .encode(&mut w);
+        DispatchOutcome::ok_reply(w.into_vec())
+    }
+
+    pub(crate) fn handle_get_semaphore_counter(
+        &self,
+        req: GetSemaphoreCounterReq,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        if !self.supports_timeline_sem {
+            let mut w = BinWriter::new();
+            GetSemaphoreCounterResp {
+                vk_result: vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw(),
+                value: 0,
+            }
+            .encode(&mut w);
+            return DispatchOutcome::ok_reply(w.into_vec());
+        }
+        let Ok(sem) = self.semaphores.get(req.semaphore_handle) else {
+            return DispatchOutcome::err_reply(
+                vk::Result::ERROR_INITIALIZATION_FAILED.as_raw(),
+                HeliosErrorCode::InvalidHandle,
+                "unknown semaphore handle",
+            );
+        };
+        // SAFETY: `sem.vk_semaphore` belongs to `self.device`.
+        match unsafe { self.device.get_semaphore_counter_value(sem.vk_semaphore) } {
+            Ok(value) => {
+                if let (Some(slot), Some(sb)) = (sem.sync_slot_idx, status_block) {
+                    sb.write_sync_slot(slot, value);
+                }
+                let mut w = BinWriter::new();
+                GetSemaphoreCounterResp {
+                    vk_result: 0,
+                    value,
+                }
+                .encode(&mut w);
+                DispatchOutcome::ok_reply(w.into_vec())
+            }
+            Err(e) => {
+                let mut w = BinWriter::new();
+                GetSemaphoreCounterResp {
+                    vk_result: e.as_raw(),
+                    value: 0,
+                }
+                .encode(&mut w);
+                DispatchOutcome::ok_reply(w.into_vec())
+            }
+        }
+    }
+
+    /// Helper for uniform sync error vs async poison reporting across object creation handlers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fail_or_poison(
+        &mut self,
+        wants_reply: bool,
+        seq_id: u64,
+        queue_id: u16,
+        opcode: u16,
+        handle: HeliosHandle,
+        vk_result: i32,
+        code: HeliosErrorCode,
+        msg: impl Into<String>,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        if wants_reply {
+            DispatchOutcome::err_reply(vk_result, code, msg)
+        } else {
+            DispatchOutcome {
+                reply: None,
+                async_event: Some(self.record_async_poison(
+                    seq_id,
+                    queue_id,
+                    opcode,
+                    handle,
+                    vk_result,
+                    status_block,
+                )),
+            }
+        }
+    }
+}

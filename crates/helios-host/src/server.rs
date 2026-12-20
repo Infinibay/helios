@@ -3,19 +3,22 @@
 
 use crate::cache::{PipelineCas, SpirvCas};
 use crate::capabilities::{HostVulkanInstance, SandboxMode};
+use crate::cuda::CudaSessionDispatcher;
 use crate::device::{partition_for_caps, DispatchOutcome, VmVkDevice};
 use crate::present::{monotonic_ns, PresentIpcClient};
-use crate::scheduler::{DrrScheduler, DEFAULT_QUANTUM_NS};
+use crate::scheduler::{AdmitDecision, DrrScheduler, DEFAULT_QUANTUM_NS};
 use crate::vram_ledger::{mirror_snapshot, HeliosVramLedger};
 use helios_proto::codec::{BinReader, BinWriter};
 use helios_proto::events::ErrorReplyPayload;
-use helios_proto::opcodes::{self as op, HeliosErrorCode, WaitQueueSeqPayload};
+use helios_proto::opcodes::{
+    self as op, decode_bulk_ref, encode_bulk_ref, HeliosErrorCode, WaitQueueSeqPayload,
+};
 use helios_proto::stream::{
     read_stream_packet, write_stream_packet, DEFAULT_POST_AUTH_LIMIT, DEFAULT_PRE_AUTH_LIMIT,
 };
 use helios_proto::vulkan::{
-    AuthAckResp, AuthHelloReq, ClientKind, CreateContextReq, CreateContextResp, CreateDeviceReq,
-    VkResultResp, verify_auth_ticket,
+    verify_auth_ticket, AuthAckResp, AuthHelloReq, ClientKind, CreateContextReq,
+    CreateContextResp, CreateDeviceReq, VkResultResp,
 };
 use helios_shm::layout::{
     QueuePairControl, FEAT_BULK_ARENA, FEAT_COHERENT_SHM, FEAT_DOORBELL_EVENTFD, FEAT_MULTI_QUEUE,
@@ -30,16 +33,18 @@ const FEAT_ALL_V1: u64 = FEAT_COHERENT_SHM
     | FEAT_VRAM_PRESSURE
     | FEAT_TIMELINE_SLOTS
     | FEAT_BULK_ARENA;
+const MAX_STREAM_CONNS: usize = 256;
+
 use helios_shm::{
-    BulkArenaRef, HostQueueChannel, HostStatusBlock, ShmHostSession, ShmLayoutConfig, ShmRegion,
-    FLAG_ASYNC_EVENT, FLAG_BULK_REF, FLAG_ERROR, FLAG_SYNC_REPLY,
+    HostQueueChannel, ShmHostSession, ShmLayoutConfig, ShmRegion, StatusBlockRef, FLAG_ASYNC_EVENT,
+    FLAG_BULK_REF, FLAG_ERROR, FLAG_SYNC_REPLY,
 };
 use parking_lot::Mutex;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -53,6 +58,8 @@ pub struct HostConfig {
     pub shm_queues: u32,
     pub tcp_bind: Option<String>,
     pub vsock_port: Option<u32>,
+    pub control_bind: Option<String>,
+    pub worker_vm: Option<String>,
     pub require_tls: bool,
     pub tls_cert_path: Option<PathBuf>,
     pub tls_key_path: Option<PathBuf>,
@@ -75,6 +82,8 @@ impl Default for HostConfig {
             shm_queues: 4,
             tcp_bind: Some("127.0.0.1:9456".to_owned()),
             vsock_port: Some(9455),
+            control_bind: Some("127.0.0.1:9454".to_owned()),
+            worker_vm: None,
             require_tls: false,
             tls_cert_path: None,
             tls_key_path: None,
@@ -91,17 +100,46 @@ impl Default for HostConfig {
 }
 
 /// Validates single-use HMAC-SHA256 `jti` tickets and strictly rejects `ClientKind::Viewer`.
+///
+/// H6: Stores `jti -> expires_unix_s` and evicts ONLY expired entries; if still at cap (65_536),
+/// rejects new logins cleanly instead of clearing active replay protection!
 pub struct AuthManager {
     secret: Option<Vec<u8>>,
-    used_jtis: Mutex<HashSet<String>>,
+    used_jtis: Mutex<HashMap<String, u64>>,
 }
 
 impl AuthManager {
     pub fn new(secret: Option<Vec<u8>>) -> Self {
         Self {
             secret,
-            used_jtis: Mutex::new(HashSet::new()),
+            used_jtis: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn requires_auth(&self) -> bool {
+        self.secret.is_some()
+    }
+
+    /// Hypervisor-bound SHM (`ivshmem-plain`) verification: enforces `ClientKind::GpuGuest`
+    /// (strictly rejecting `ClientKind::Viewer`) and protocol major version without requiring
+    /// the host's `TOKENKEY` HMAC inside the untrusted guest VM (REAL-VM BUG #1).
+    pub fn verify_hello_hypervisor_bound(
+        &self,
+        req: &AuthHelloReq,
+    ) -> Result<(), (HeliosErrorCode, String)> {
+        if req.client_kind == ClientKind::Viewer {
+            return Err((
+                HeliosErrorCode::ViewerClientRejected,
+                "viewer clients are strictly rejected on guest GPU sockets".to_owned(),
+            ));
+        }
+        if (req.protocol_version >> 16) != (HELIOS_PROTO_VERSION >> 16) {
+            return Err((
+                HeliosErrorCode::UnsupportedFeature,
+                format!("unsupported protocol version 0x{:08x}", req.protocol_version),
+            ));
+        }
+        Ok(())
     }
 
     pub fn verify_hello(&self, req: &AuthHelloReq) -> Result<(), (HeliosErrorCode, String)> {
@@ -135,15 +173,22 @@ impl AuthManager {
                 return Err((HeliosErrorCode::AuthRejected, "invalid HMAC auth ticket".to_owned()));
             }
             let mut seen = self.used_jtis.lock();
-            if seen.len() > 65_536 {
-                seen.clear();
-            }
-            if !seen.insert(req.jti.clone()) {
+            if seen.contains_key(&req.jti) {
                 return Err((
                     HeliosErrorCode::AuthRejected,
                     "replayed single-use jti ticket".to_owned(),
                 ));
             }
+            if seen.len() >= 65_536 {
+                seen.retain(|_, &mut exp| exp >= now_s);
+                if seen.len() >= 65_536 {
+                    return Err((
+                        HeliosErrorCode::AuthRejected,
+                        "auth replay table full".to_owned(),
+                    ));
+                }
+            }
+            seen.insert(req.jti.clone(), req.expires_unix_s);
         }
         Ok(())
     }
@@ -158,6 +203,10 @@ pub struct HostServices {
     pub pipeline_cas: Arc<PipelineCas>,
     pub auth: Arc<AuthManager>,
     pub cfg: HostConfig,
+    /// Maps registered AF_VSOCK guest CIDs to canonical `vm_id`s (populated via HTTP Control API).
+    pub vsock_cid_map: Mutex<HashMap<u32, String>>,
+    /// Active stream connection counter capped at `MAX_STREAM_CONNS` (H6).
+    pub active_stream_conns: Arc<AtomicUsize>,
 }
 
 impl HostServices {
@@ -182,18 +231,25 @@ impl HostServices {
             pipeline_cas,
             auth,
             cfg,
+            vsock_cid_map: Mutex::new(HashMap::new()),
+            active_stream_conns: Arc::new(AtomicUsize::new(0)),
         }))
     }
 }
 
-/// Per-VM session state wrapping auth, context lifecycle, and `VmVkDevice`.
+/// Per-VM session state wrapping auth, multi-device Vulkan map (C1), and unified CUDA dispatcher.
 pub struct VmSession {
     vm_id: String,
     services: Arc<HostServices>,
     authenticated: bool,
+    /// True ONLY for hypervisor-bound per-VM `ivshmem-plain` SHM sessions (`run_shm_session`),
+    /// strictly false on TCP/TLS/`AF_VSOCK` listeners (REAL-VM BUG #1).
+    shm_hypervisor_bound: bool,
     next_context_id: AtomicU64,
     shm_attachment: Option<(ShmRegion, u64, u64)>,
-    device: Option<VmVkDevice>,
+    devices: HashMap<u8, VmVkDevice>,
+    active_device_slot: u8,
+    cuda: CudaSessionDispatcher,
     shutdown_requested: bool,
 }
 
@@ -213,15 +269,28 @@ impl VmSession {
         if let Some((ref reg, _, _)) = shm_attachment {
             mirror_snapshot(reg.status_block(), &snap);
         }
+        let cuda = CudaSessionDispatcher::new(vm_id.clone(), Arc::clone(&services.vram_ledger));
         Self {
             vm_id,
             services,
             authenticated: false,
+            shm_hypervisor_bound: false,
             next_context_id: AtomicU64::new(1),
             shm_attachment,
-            device: None,
+            devices: HashMap::new(),
+            active_device_slot: 0,
+            cuda,
             shutdown_requested: false,
         }
+    }
+
+    /// Marks this session as backed by a hypervisor-bound per-VM `ivshmem-plain` region.
+    pub fn set_shm_hypervisor_bound(&mut self, bound: bool) {
+        self.shm_hypervisor_bound = bound;
+    }
+
+    pub fn vm_id(&self) -> &str {
+        &self.vm_id
     }
 
     pub fn is_authenticated(&self) -> bool {
@@ -233,11 +302,29 @@ impl VmSession {
     }
 
     pub fn device(&self) -> Option<&VmVkDevice> {
-        self.device.as_ref()
+        self.devices
+            .get(&self.active_device_slot)
+            .or_else(|| self.devices.values().next())
     }
 
     pub fn device_mut(&mut self) -> Option<&mut VmVkDevice> {
-        self.device.as_mut()
+        let slot = self.active_device_slot;
+        if self.devices.contains_key(&slot) {
+            self.devices.get_mut(&slot)
+        } else {
+            self.devices.values_mut().next()
+        }
+    }
+
+    fn resolve_target_slot(&self, context_id: u64) -> Option<u8> {
+        let hint = (context_id & 0xFF) as u8;
+        if hint != 0 && self.devices.contains_key(&hint) {
+            return Some(hint);
+        }
+        if self.active_device_slot != 0 && self.devices.contains_key(&self.active_device_slot) {
+            return Some(self.active_device_slot);
+        }
+        self.devices.keys().next().copied()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -249,24 +336,65 @@ impl VmSession {
         queue_id: u16,
         payload: &[u8],
         bulk_data: Option<&[u8]>,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        self.handle_packet_with_drr(
+            opcode,
+            flags,
+            seq_id,
+            queue_id,
+            0,
+            payload,
+            bulk_data,
+            status_block,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_packet_with_drr(
+        &mut self,
+        opcode: u16,
+        flags: u16,
+        seq_id: u64,
+        queue_id: u16,
+        context_id: u64,
+        payload: &[u8],
+        bulk_data: Option<&[u8]>,
+        status_block: Option<StatusBlockRef<'_>>,
+        pre_admitted_drr_ns: Option<u64>,
     ) -> DispatchOutcome {
         let wants_reply = (flags & FLAG_SYNC_REPLY) != 0;
         let mut r = BinReader::new(payload);
 
         // Pre-auth gate: only AUTH_HELLO and PING allowed prior to auth when auth_secret is set.
         if !self.authenticated
-            && self.services.auth.secret.is_some()
+            && self.services.auth.requires_auth()
             && opcode != op::OP_CTRL_AUTH_HELLO
             && opcode != op::OP_CTRL_PING
         {
             return DispatchOutcome {
-                reply: Some((FLAG_ERROR, encode_error(
-                    -3,
-                    HeliosErrorCode::AuthRejected,
-                    "unauthenticated packet rejected",
-                ))),
+                reply: Some((
+                    FLAG_ERROR,
+                    encode_error(
+                        -3,
+                        HeliosErrorCode::AuthRejected,
+                        "unauthenticated packet rejected",
+                    ),
+                )),
                 async_event: None,
+            };
+        }
+
+        // Unified CUDA Driver API proxy (`0x0A00..=0x0AFF`) sharing `HeliosVramLedger`!
+        if (op::OP_CUDA_RANGE_START..=op::OP_CUDA_RANGE_END).contains(&opcode) {
+            let out = self.cuda.dispatch(opcode, payload, status_block);
+            let async_event = out
+                .pressure_event
+                .map(|pe| (op::OP_EVT_VRAM_PRESSURE, bytemuck::bytes_of(&pe).to_vec()));
+            return DispatchOutcome {
+                reply: Some((0, out.reply_payload)),
+                async_event,
             };
         }
 
@@ -275,7 +403,12 @@ impl VmSession {
                 let Ok(req) = AuthHelloReq::decode(&mut r) else {
                     return error_outcome(-3, HeliosErrorCode::MalformedPayload, "bad AuthHello");
                 };
-                match self.services.auth.verify_hello(&req) {
+                let auth_res = if self.shm_hypervisor_bound {
+                    self.services.auth.verify_hello_hypervisor_bound(&req)
+                } else {
+                    self.services.auth.verify_hello(&req)
+                };
+                match auth_res {
                     Ok(()) => {
                         self.authenticated = true;
                         let resp = AuthAckResp {
@@ -323,12 +456,16 @@ impl VmSession {
             op::OP_CTRL_CREATE_CONTEXT | op::OP_VK_CREATE_INSTANCE => {
                 let _ = CreateContextReq::decode(&mut r);
                 let ctx_id = self.next_context_id.fetch_add(1, Ordering::Relaxed);
-                let caps = self.services.vk_instance.select_gpu(self.services.cfg.gpu_index);
+                let caps = self
+                    .services
+                    .vk_instance
+                    .select_gpu(self.services.cfg.gpu_index);
                 let coherent_size = self
                     .shm_attachment
                     .as_ref()
                     .map_or(0, |(_, _, sz)| *sz);
-                let coherent_ok = caps.supports_external_memory_host && coherent_size >= 16 * 1024 * 1024;
+                let coherent_ok =
+                    caps.supports_external_memory_host && coherent_size >= 16 * 1024 * 1024;
                 let snapshot = caps.build_guest_snapshot(
                     self.services.vk_instance.instance(),
                     self.services.cfg.vram_hard_limit_bytes,
@@ -350,10 +487,10 @@ impl VmSession {
                 }
             }
             op::OP_CTRL_DESTROY_CONTEXT | op::OP_VK_DESTROY_INSTANCE => {
-                if let Some(ref mut dev) = self.device {
+                for (_, mut dev) in self.devices.drain() {
                     dev.destroy(status_block);
                 }
-                self.device = None;
+                self.active_device_slot = 0;
                 if wants_reply {
                     let mut w = BinWriter::new();
                     VkResultResp { vk_result: 0 }.encode(&mut w);
@@ -370,10 +507,10 @@ impl VmSession {
             }
             op::OP_CTRL_SHUTDOWN => {
                 self.shutdown_requested = true;
-                if let Some(ref mut dev) = self.device {
+                for (_, mut dev) in self.devices.drain() {
                     dev.destroy(status_block);
                 }
-                self.device = None;
+                self.active_device_slot = 0;
                 if wants_reply {
                     let mut w = BinWriter::new();
                     VkResultResp { vk_result: 0 }.encode(&mut w);
@@ -392,14 +529,22 @@ impl VmSession {
                 let Ok(req) = CreateDeviceReq::decode(&mut r) else {
                     return error_outcome(-3, HeliosErrorCode::MalformedPayload, "bad CreateDevice");
                 };
-                if let Some(ref mut prev) = self.device {
+                // C1: Reject device_slot == 0 instead of silently remapping!
+                let dev_slot = req.device_handle.device_slot();
+                if dev_slot == 0 {
+                    return error_outcome(
+                        -3,
+                        HeliosErrorCode::InvalidHandle,
+                        "CreateDevice device_slot must be in 1..=255",
+                    );
+                }
+                if let Some(mut prev) = self.devices.remove(&dev_slot) {
                     prev.destroy(status_block);
                 }
                 let present_ipc = PresentIpcClient::connect_optional(
                     self.services.cfg.present_sock_path.as_deref(),
                 );
-                let dev_slot = req.device_handle.device_slot().max(1);
-                match VmVkDevice::new(
+                match VmVkDevice::new_with_extensions(
                     self.vm_id.clone(),
                     dev_slot,
                     Arc::clone(&self.services.vk_instance),
@@ -407,6 +552,7 @@ impl VmSession {
                     self.services.cfg.sandbox_mode,
                     self.services.cfg.multi_tenant,
                     req.request_bda,
+                    &req.enabled_extensions,
                     Arc::clone(&self.services.vram_ledger),
                     Arc::clone(&self.services.scheduler),
                     Arc::clone(&self.services.spirv_cas),
@@ -416,7 +562,8 @@ impl VmSession {
                 ) {
                     Ok(dev) => {
                         let resp = dev.create_device_response();
-                        self.device = Some(dev);
+                        self.devices.insert(dev_slot, dev);
+                        self.active_device_slot = dev_slot;
                         let mut w = BinWriter::new();
                         let _ = resp.encode(&mut w);
                         DispatchOutcome {
@@ -432,7 +579,7 @@ impl VmSession {
                 }
             }
             _ => {
-                let Some(dev) = self.device.as_mut() else {
+                let Some(slot) = self.resolve_target_slot(context_id) else {
                     if wants_reply {
                         return error_outcome(
                             -3,
@@ -445,28 +592,35 @@ impl VmSession {
                         async_event: None,
                     };
                 };
-                let out = dev.dispatch_packet(
-                    opcode,
-                    flags,
-                    seq_id,
-                    queue_id,
-                    payload,
-                    bulk_data,
-                    status_block,
-                );
+                let out = {
+                    let dev = self.devices.get_mut(&slot).expect("slot checked above");
+                    dev.dispatch_packet_with_drr(
+                        opcode,
+                        flags,
+                        seq_id,
+                        queue_id,
+                        payload,
+                        bulk_data,
+                        status_block,
+                        pre_admitted_drr_ns,
+                    )
+                };
                 if opcode == op::OP_VK_DESTROY_DEVICE {
-                    self.device = None;
+                    self.devices.remove(&slot);
+                    if self.active_device_slot == slot {
+                        self.active_device_slot = self.devices.keys().next().copied().unwrap_or(0);
+                    }
                 }
                 out
             }
         }
     }
 
-    pub fn teardown(&mut self, status_block: Option<&HostStatusBlock>) {
-        if let Some(ref mut dev) = self.device {
+    pub fn teardown(&mut self, status_block: Option<StatusBlockRef<'_>>) {
+        for (_, mut dev) in self.devices.drain() {
             dev.destroy(status_block);
         }
-        self.device = None;
+        self.active_device_slot = 0;
         self.services.vram_ledger.unregister_vm(&self.vm_id);
         self.services.scheduler.unregister_vm(&self.vm_id);
     }
@@ -514,11 +668,13 @@ pub fn run_shm_session(
         .coherent_heap_raw()
         .map(|(_, off, len)| (region.clone(), off, len as u64));
 
-    let session = Arc::new(Mutex::new(VmSession::new(
-        vm_id,
+    let mut vm_sess = VmSession::new(
+        vm_id.clone(),
         Arc::clone(&services),
         shm_attachment,
-    )));
+    );
+    vm_sess.set_shm_hypervisor_bound(true);
+    let session = Arc::new(Mutex::new(vm_sess));
 
     // Wait for guest handshake (or stop signal).
     while !stop.load(Ordering::Acquire) {
@@ -539,12 +695,14 @@ pub fn run_shm_session(
             .take_queue_channel(qid, None)
             .map_err(|e| format!("failed to claim host queue {qid}: {e}"))?;
         let sess = Arc::clone(&session);
+        let svc = Arc::clone(&services);
+        let id = vm_id.clone();
         let reg = region.clone();
         let stop_flag = Arc::clone(&stop);
         let q_table_off = geom.queue_table_offset;
         let q_count = geom.queue_count;
         handles.push(thread::spawn(move || {
-            run_shm_queue_worker(ch, sess, reg, q_table_off, q_count, stop_flag);
+            run_shm_queue_worker(ch, sess, svc, id, reg, q_table_off, q_count, stop_flag);
         }));
     }
 
@@ -552,7 +710,7 @@ pub fn run_shm_session(
     while !stop.load(Ordering::Acquire) {
         region
             .status_block()
-            .host_heartbeat_ns
+            .host_heartbeat_ns()
             .store(monotonic_ns(), Ordering::Release);
         if session.lock().shutdown_requested() {
             stop.store(true, Ordering::Release);
@@ -570,14 +728,20 @@ pub fn run_shm_session(
 
 fn read_queue_consumed_seq(region: &ShmRegion, queue_table_offset: u64, target_q: u16) -> u64 {
     let off = queue_table_offset as usize + (target_q as usize) * QUEUE_PAIR_CONTROL_STRIDE as usize;
-    // SAFETY: `target_q < q_count` verified by caller; `QueuePairControl` is 64-byte aligned.
-    let ctrl = unsafe { &*region.base_ptr().add(off).cast::<QueuePairControl>() };
-    ctrl.consumed_cmd_seq.load(Ordering::Acquire)
+    // SAFETY: `target_q < q_count` verified by caller; project ONLY the `AtomicU64` field via
+    // `addr_of!` without ever forming `&QueuePairControl` over concurrent SHM (C5).
+    unsafe {
+        let ctrl_ptr = region.base_ptr().add(off).cast::<QueuePairControl>();
+        (*core::ptr::addr_of!((*ctrl_ptr).consumed_cmd_seq)).load(Ordering::Acquire)
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_shm_queue_worker(
     mut ch: HostQueueChannel,
     session: Arc<Mutex<VmSession>>,
+    services: Arc<HostServices>,
+    vm_id: String,
     region: ShmRegion,
     queue_table_offset: u64,
     queue_count: u32,
@@ -586,6 +750,8 @@ fn run_shm_queue_worker(
     let mut payload_buf = Vec::with_capacity(4096);
     let mut bulk_buf = Vec::new();
     let qid = ch.queue_id as u16;
+    let max_inline_reply_payload = (ch.comp_tx.max_inline_packet_bytes() as usize)
+        .saturating_sub(helios_shm::HeliosPacketHeader::SIZE);
 
     while !stop.load(Ordering::Acquire) {
         let hdr = match ch
@@ -624,14 +790,12 @@ fn run_shm_queue_worker(
             continue;
         }
 
-        // Resolve optional Bulk Data Arena slice (copy-before-validate TOCTOU guard!).
-        let (eff_payload, bulk_slice): (&[u8], Option<&[u8]>) = if (hdr.flags & FLAG_BULK_REF) != 0
-        {
-            if pkt_payload.len() < core::mem::size_of::<BulkArenaRef>() {
-                ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
-                continue;
-            }
-            let Ok(bref) = bytemuck::try_from_bytes::<BulkArenaRef>(&pkt_payload[..16]) else {
+        // Canonical C2 Bulk Arena contract (G2H): when `FLAG_BULK_REF` is set, the ring packet
+        // payload is strictly the 16-byte `BulkArenaRef` and the FULL serialized RPC payload
+        // resides in the G2H Bulk Arena (copied out once for TOCTOU safety).
+        let eff_payload: &[u8] = if (hdr.flags & FLAG_BULK_REF) != 0 {
+            let Ok(bref) = decode_bulk_ref(pkt_payload) else {
+                log::warn!("SHM queue {qid} invalid FLAG_BULK_REF packet length");
                 ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
                 continue;
             };
@@ -639,26 +803,39 @@ fn run_shm_queue_worker(
                 ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
                 continue;
             };
-            if let Err(e) = bulk_rx.read_copy_out(bref, &mut bulk_buf) {
+            if let Err(e) = bulk_rx.read_copy_out(&bref, &mut bulk_buf) {
                 log::warn!("SHM queue {qid} forged BulkArenaRef rejected: {e}");
                 region.status_block().set_device_lost();
                 break;
             }
-            (&pkt_payload[16..], Some(bulk_buf.as_slice()))
+            bulk_buf.as_slice()
         } else {
-            (pkt_payload, None)
+            pkt_payload
+        };
+
+        // H5: Perform work-conserving DRR admission & throttle sleep OUTSIDE `session.lock()`!
+        let pre_admitted_drr_ns = if hdr.opcode == op::OP_VK_QUEUE_SUBMIT2 {
+            let (decision, prov) = services.scheduler.admit_submission(&vm_id);
+            if let AdmitDecision::Throttle(delay) = decision {
+                thread::sleep(delay);
+            }
+            Some(prov)
+        } else {
+            None
         };
 
         let outcome = {
             let mut guard = session.lock();
-            guard.handle_packet(
+            guard.handle_packet_with_drr(
                 hdr.opcode,
                 hdr.flags,
                 hdr.seq_id,
                 qid,
+                hdr.context_id,
                 eff_payload,
-                bulk_slice,
+                None,
                 Some(region.status_block()),
+                pre_admitted_drr_ns,
             )
         };
 
@@ -677,14 +854,64 @@ fn run_shm_queue_worker(
         }
 
         if let Some((reply_flags, reply_bytes)) = outcome.reply {
-            let _ = ch.comp_tx.push_blocking(
-                hdr.opcode,
-                reply_flags,
-                hdr.seq_id,
-                hdr.context_id,
-                &reply_bytes,
-                Some(Duration::from_secs(2)),
-            );
+            // Canonical C2 H2G Bulk Arena spillover: replies exceeding inline ring limit spill
+            // into `ch.bulk_tx` and push ONLY the 16-byte `BulkArenaRef` with `FLAG_BULK_REF`!
+            if reply_bytes.len() > max_inline_reply_payload {
+                if let Some(ref mut bulk_tx) = ch.bulk_tx {
+                    match bulk_tx.write_blocking(&reply_bytes, Some(Duration::from_secs(2))) {
+                        Ok(bref) => {
+                            let ref_bytes = encode_bulk_ref(&bref);
+                            let _ = ch.comp_tx.push_blocking(
+                                hdr.opcode,
+                                reply_flags | FLAG_BULK_REF,
+                                hdr.seq_id,
+                                hdr.context_id,
+                                &ref_bytes,
+                                Some(Duration::from_secs(2)),
+                            );
+                        }
+                        Err(e) => {
+                            log::warn!("SHM queue {qid} H2G bulk spillover failed: {e}");
+                            let err_bytes = encode_error(
+                                -1,
+                                HeliosErrorCode::InternalError,
+                                format!("H2G bulk arena write failed: {e}"),
+                            );
+                            let _ = ch.comp_tx.push_blocking(
+                                hdr.opcode,
+                                FLAG_ERROR,
+                                hdr.seq_id,
+                                hdr.context_id,
+                                &err_bytes,
+                                Some(Duration::from_secs(2)),
+                            );
+                        }
+                    }
+                } else {
+                    let err_bytes = encode_error(
+                        -1,
+                        HeliosErrorCode::InternalError,
+                        "reply exceeds inline ring capacity and no H2G bulk arena is configured",
+                    );
+                    let _ = ch.comp_tx.push_blocking(
+                        hdr.opcode,
+                        FLAG_ERROR,
+                        hdr.seq_id,
+                        hdr.context_id,
+                        &err_bytes,
+                        Some(Duration::from_secs(2)),
+                    );
+                }
+            } else {
+                let _ = ch.comp_tx.push_blocking(
+                    hdr.opcode,
+                    reply_flags,
+                    hdr.seq_id,
+                    hdr.context_id,
+                    &reply_bytes,
+                    Some(Duration::from_secs(2)),
+                );
+            }
         }
 
         if hdr.opcode == op::OP_CTRL_SHUTDOWN {
@@ -698,18 +925,51 @@ fn run_shm_queue_worker(
 // Wire-Compatible Stream Transport (`TCP + Optional TLS 1.3` & `AF_VSOCK`)
 // ---------------------------------------------------------------------------
 
+struct StreamConnGuard(Arc<AtomicUsize>);
+
+impl Drop for StreamConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_stream_slot(counter: &Arc<AtomicUsize>) -> Option<StreamConnGuard> {
+    let prev = counter.fetch_add(1, Ordering::AcqRel);
+    if prev >= MAX_STREAM_CONNS {
+        counter.fetch_sub(1, Ordering::AcqRel);
+        return None;
+    }
+    Some(StreamConnGuard(Arc::clone(counter)))
+}
+
 /// Runs a single stream connection (TCP, TLS 1.3 over TCP, or `AF_VSOCK`) using the identical
 /// 32-byte `HeliosPacketHeader` wire framing (`helios_proto::stream`).
 pub fn run_stream_connection<S: Read + Write>(
-    mut stream: S,
+    stream: S,
     vm_id: String,
     services: Arc<HostServices>,
 ) {
+    run_stream_connection_with_hook(stream, vm_id, services, |_| {});
+}
+
+fn run_stream_connection_with_hook<S: Read + Write>(
+    mut stream: S,
+    vm_id: String,
+    services: Arc<HostServices>,
+    mut on_authenticated: impl FnMut(&mut S),
+) {
+    let requires_auth = services.auth.requires_auth();
     let mut sess = VmSession::new(vm_id, services, None);
     let mut payload = Vec::with_capacity(4096);
+    let mut auth_hook_fired = false;
+
+    if !requires_auth {
+        on_authenticated(&mut stream);
+        auth_hook_fired = true;
+    }
 
     loop {
-        let limit = if sess.is_authenticated() {
+        let limit = if sess.is_authenticated() || !requires_auth {
             DEFAULT_POST_AUTH_LIMIT
         } else {
             DEFAULT_PRE_AUTH_LIMIT
@@ -718,15 +978,37 @@ pub fn run_stream_connection<S: Read + Write>(
             Ok(h) => h,
             Err(_) => break,
         };
-        let outcome = sess.handle_packet(
+        let outcome = sess.handle_packet_with_drr(
             hdr.opcode,
             hdr.flags,
             hdr.seq_id,
             0,
+            hdr.context_id,
             &payload,
             None,
             None,
+            None,
         );
+        if !auth_hook_fired && sess.is_authenticated() {
+            on_authenticated(&mut stream);
+            auth_hook_fired = true;
+        }
+        // H6: Deliver unsolicited async events (`OP_EVT_*`) over stream transports too!
+        if let Some((evt_op, evt_bytes)) = outcome.async_event {
+            if write_stream_packet(
+                &mut stream,
+                evt_op,
+                FLAG_ASYNC_EVENT,
+                0,
+                hdr.context_id,
+                &evt_bytes,
+                false,
+            )
+            .is_err()
+            {
+                break;
+            }
+        }
         if let Some((reply_flags, reply_bytes)) = outcome.reply {
             if write_stream_packet(
                 &mut stream,
@@ -818,14 +1100,22 @@ pub fn spawn_tcp_listener(
         while !stop.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((stream, peer)) => {
+                    let Some(guard) = try_acquire_stream_slot(&services.active_stream_conns) else {
+                        log::warn!("TCP connection from {peer} rejected: max concurrent limit ({MAX_STREAM_CONNS}) reached");
+                        continue;
+                    };
                     conn_id += 1;
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_nodelay(true);
+                    // H6: Enforce 5s pre-auth read timeout on both TLS and plaintext TCP!
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                     let svc = Arc::clone(&services);
                     let tls = tls_cfg.clone();
                     let vm_id = format!("tcp-{peer}-{conn_id}");
-                    thread::spawn(move || handle_accepted_tcp(stream, vm_id, svc, tls));
+                    thread::spawn(move || {
+                        let _guard = guard;
+                        handle_accepted_tcp(stream, vm_id, svc, tls);
+                    });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
@@ -847,10 +1137,14 @@ fn handle_accepted_tcp(
             return;
         };
         let tls_stream = rustls::StreamOwned::new(conn, stream);
-        run_stream_connection(tls_stream, vm_id, services);
+        run_stream_connection_with_hook(tls_stream, vm_id, services, |s| {
+            let _ = s.get_ref().set_read_timeout(None);
+        });
     } else {
-        let _ = stream.set_read_timeout(None);
-        run_stream_connection(stream, vm_id, services);
+        // H6: Keep 5s pre-auth timeout active until authentication succeeds!
+        run_stream_connection_with_hook(stream, vm_id, services, |s| {
+            let _ = s.set_read_timeout(None);
+        });
     }
 }
 
@@ -881,6 +1175,7 @@ pub fn spawn_vsock_listener(
     // SAFETY: `fd` was just created by `socket`.
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
 
+    // SAFETY: `libc::sockaddr_vm` is a plain C POD struct where all-zero is a valid initial state.
     let mut addr: libc::sockaddr_vm = unsafe { core::mem::zeroed() };
     addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
     addr.svm_cid = VMADDR_CID_ANY;
@@ -931,11 +1226,56 @@ pub fn spawn_vsock_listener(
                 }
                 break;
             }
+            let Some(guard) = try_acquire_stream_slot(&services.active_stream_conns) else {
+                // SAFETY: `cfd` was just returned by `accept4`; close immediately when over cap.
+                unsafe {
+                    libc::close(cfd);
+                }
+                continue;
+            };
+            // H6: Enforce 5s pre-auth `SO_RCVTIMEO` on accepted `AF_VSOCK` socket.
+            let tv = libc::timeval {
+                tv_sec: 5,
+                tv_usec: 0,
+            };
+            // SAFETY: `cfd` is a valid socket FD and `tv` is a stack `timeval`.
+            unsafe {
+                libc::setsockopt(
+                    cfd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVTIMEO,
+                    (&tv as *const libc::timeval).cast(),
+                    core::mem::size_of::<libc::timeval>() as libc::socklen_t,
+                );
+            }
             // SAFETY: `cfd` was returned by `accept4`.
             let file = unsafe { std::fs::File::from_raw_fd(cfd) };
             let svc = Arc::clone(&services);
-            let vm_id = format!("vsock-cid-{}", peer.svm_cid);
-            thread::spawn(move || run_stream_connection(file, vm_id, svc));
+            let vm_id = services
+                .vsock_cid_map
+                .lock()
+                .get(&peer.svm_cid)
+                .cloned()
+                .unwrap_or_else(|| format!("vsock-cid-{}", peer.svm_cid));
+            thread::spawn(move || {
+                let _guard = guard;
+                run_stream_connection_with_hook(file, vm_id, svc, |f| {
+                    let zero_tv = libc::timeval {
+                        tv_sec: 0,
+                        tv_usec: 0,
+                    };
+                    // SAFETY: Clear `SO_RCVTIMEO` once authenticated on valid FD `f`.
+                    unsafe {
+                        libc::setsockopt(
+                            f.as_raw_fd(),
+                            libc::SOL_SOCKET,
+                            libc::SO_RCVTIMEO,
+                            (&zero_tv as *const libc::timeval).cast(),
+                            core::mem::size_of::<libc::timeval>() as libc::socklen_t,
+                        );
+                    }
+                });
+            });
         }
     }))
 }
@@ -953,20 +1293,28 @@ pub fn apply_process_sandbox_hardening() {
     }
 }
 
-/// Initializes a new SHM file (`0600`) and returns a ready `ShmHostSession`.
+/// Initializes a new SHM file (`0600`) and returns a ready `ShmHostSession` (Unix-gated, C6).
 pub fn create_shm_host_session(
     path: &Path,
     size_bytes: u64,
     queue_count: u32,
 ) -> Result<ShmHostSession, String> {
-    let region = ShmRegion::create_file(path, size_bytes)
-        .map_err(|e| format!("create SHM file '{}' failed: {e}", path.display()))?;
-    let cfg = ShmLayoutConfig {
-        total_shm_size: size_bytes,
-        queue_count: queue_count.clamp(1, 8),
-        ..ShmLayoutConfig::default()
-    };
-    ShmHostSession::init(region, cfg).map_err(|e| format!("ShmHostSession::init failed: {e}"))
+    #[cfg(unix)]
+    {
+        let region = ShmRegion::create_file(path, size_bytes)
+            .map_err(|e| format!("create SHM file '{}' failed: {e}", path.display()))?;
+        let cfg = ShmLayoutConfig {
+            total_shm_size: size_bytes,
+            queue_count: queue_count.clamp(1, 8),
+            ..ShmLayoutConfig::default()
+        };
+        ShmHostSession::init(region, cfg).map_err(|e| format!("ShmHostSession::init failed: {e}"))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, size_bytes, queue_count);
+        Err("SHM file creation is only supported on Unix hosts".to_owned())
+    }
 }
 
 #[cfg(test)]
@@ -1034,5 +1382,85 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let err = spawn_tcp_listener("0.0.0.0:19456", services, stop).unwrap_err();
         assert!(err.contains("refusing plaintext non-loopback"));
+    }
+
+    #[test]
+    fn hypervisor_bound_shm_auth_accepts_guest_without_secret_but_rejects_viewer_and_tcp_requires_hmac() {
+        let services = HostServices::new(HostConfig {
+            auth_secret: Some(b"host-only-tokenkey".to_vec()),
+            cache_root: None,
+            present_sock_path: None,
+            ..HostConfig::default()
+        })
+        .expect("HostServices init");
+
+        let encode_hello = |kind: ClientKind| {
+            let mut w = BinWriter::new();
+            AuthHelloReq {
+                client_kind: kind,
+                protocol_version: HELIOS_PROTO_VERSION,
+                vm_id: "vm-guest".to_owned(),
+                jti: String::new(),
+                expires_unix_s: 0,
+                ticket_hmac_hex: String::new(),
+                requested_features: FEAT_ALL_V1,
+            }
+            .encode(&mut w)
+            .unwrap();
+            w.into_vec()
+        };
+
+        // 1. Hypervisor-bound SHM session: rejects Viewer, accepts GpuGuest without TOKENKEY!
+        let mut shm_sess = VmSession::new("vm-shm", Arc::clone(&services), None);
+        shm_sess.set_shm_hypervisor_bound(true);
+
+        let viewer_out = shm_sess.handle_packet(
+            op::OP_CTRL_AUTH_HELLO,
+            FLAG_SYNC_REPLY,
+            1,
+            0,
+            &encode_hello(ClientKind::Viewer),
+            None,
+            None,
+        );
+        let (vflags, vbytes) = viewer_out.reply.unwrap();
+        assert_ne!(vflags & FLAG_ERROR, 0);
+        let vack = AuthAckResp::decode(&mut BinReader::new(&vbytes)).unwrap();
+        assert!(!vack.accepted);
+        assert_eq!(vack.error_code, HeliosErrorCode::ViewerClientRejected as u32);
+        assert!(!shm_sess.is_authenticated());
+
+        let guest_out = shm_sess.handle_packet(
+            op::OP_CTRL_AUTH_HELLO,
+            FLAG_SYNC_REPLY,
+            2,
+            0,
+            &encode_hello(ClientKind::GpuGuest),
+            None,
+            None,
+        );
+        let (gflags, gbytes) = guest_out.reply.unwrap();
+        assert_eq!(gflags & FLAG_ERROR, 0);
+        let gack = AuthAckResp::decode(&mut BinReader::new(&gbytes)).unwrap();
+        assert!(gack.accepted);
+        assert!(shm_sess.is_authenticated());
+
+        // 2. Non-SHM stream session (TCP/TLS/AF_VSOCK): STILL strictly rejects missing HMAC!
+        let mut tcp_sess = VmSession::new("vm-tcp", Arc::clone(&services), None);
+        let tcp_out = tcp_sess.handle_packet(
+            op::OP_CTRL_AUTH_HELLO,
+            FLAG_SYNC_REPLY,
+            1,
+            0,
+            &encode_hello(ClientKind::GpuGuest),
+            None,
+            None,
+        );
+        let (tflags, tbytes) = tcp_out.reply.unwrap();
+        assert_ne!(tflags & FLAG_ERROR, 0);
+        let tack = AuthAckResp::decode(&mut BinReader::new(&tbytes)).unwrap();
+        assert!(!tack.accepted);
+        assert_eq!(tack.error_code, HeliosErrorCode::AuthRejected as u32);
+        assert!(!tcp_sess.is_authenticated());
     }
 }

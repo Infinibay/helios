@@ -47,6 +47,9 @@ function Remove-Helios {
     if (Get-Service -Name "HeliosGuestAgent" -ErrorAction SilentlyContinue) {
         Stop-Service -Name "HeliosGuestAgent" -Force -ErrorAction SilentlyContinue
         & sc.exe delete HeliosGuestAgent | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "[helios] sc.exe delete HeliosGuestAgent exited with code $LASTEXITCODE"
+        }
     }
     if (Test-Path $InstallDir) {
         Remove-Item -Path $InstallDir -Recurse -Force
@@ -76,10 +79,18 @@ if (-not $SkipDrivers) {
     foreach ($drv in @("ivshmem\ivshmem.inf", "viosock\viosock.inf")) {
         $srcInf = Join-Path $SourceDir "drivers\$drv"
         if (Test-Path $srcInf) {
+            $srcDirDrv = Split-Path $srcInf -Parent
             $dstDir = Split-Path (Join-Path $InstallDir "drivers\$drv") -Parent
-            Copy-Item -Path (Join-Path (Split-Path $srcInf -Parent) "*") -Destination $dstDir -Recurse -Force
+            $items = Get-ChildItem -Path $srcDirDrv -Force -ErrorAction SilentlyContinue
+            if ($items -and $items.Count -gt 0) {
+                Copy-Item -Path (Join-Path $srcDirDrv "*") -Destination $dstDir -Recurse -Force
+            }
             Write-Host "[helios] Installing WHQL-signed driver: $drv"
             & pnputil.exe /add-driver (Join-Path $dstDir (Split-Path $srcInf -Leaf)) /install | Out-Host
+            # pnputil returns 0 (success), 259 (no matching device yet), or 3010 (reboot required)
+            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 259 -and $LASTEXITCODE -ne 3010) {
+                throw "[helios] pnputil failed for $drv with exit code $LASTEXITCODE"
+            }
         } else {
             Write-Warning "[helios] Optional driver not found in bundle: $srcInf (ensure virtio-win ivshmem/viosock installed)"
         }
@@ -133,7 +144,10 @@ if (Test-Path $Dll32Src) {
 foreach ($layer in @("dxvk", "vkd3d", "zink")) {
     $srcLayer = Join-Path $SourceDir $layer
     if (Test-Path $srcLayer) {
-        Copy-Item -Path (Join-Path $srcLayer "*") -Destination (Join-Path $InstallDir $layer) -Recurse -Force
+        $items = Get-ChildItem -Path $srcLayer -Force -ErrorAction SilentlyContinue
+        if ($items -and $items.Count -gt 0) {
+            Copy-Item -Path (Join-Path $srcLayer "*") -Destination (Join-Path $InstallDir $layer) -Recurse -Force
+        }
     }
 }
 
@@ -169,7 +183,13 @@ if (Test-Path $AgentBin) {
     Copy-Item -Path $AgentBin -Destination $AgentDst -Force
     if (-not (Get-Service -Name "HeliosGuestAgent" -ErrorAction SilentlyContinue)) {
         & sc.exe create HeliosGuestAgent binPath= "`"$AgentDst`"" start= auto | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "[helios] sc.exe create HeliosGuestAgent failed with exit code $LASTEXITCODE"
+        }
         & sc.exe failure HeliosGuestAgent reset= 60 actions= restart/2000/restart/2000/restart/5000 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "[helios] sc.exe failure config exited with code $LASTEXITCODE"
+        }
     }
     Start-Service -Name "HeliosGuestAgent" -ErrorAction SilentlyContinue
 }

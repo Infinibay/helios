@@ -222,6 +222,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "helios-guest-agent"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "helios-shm",
+ "libc",
+ "log",
+]
+
+[[package]]
 name = "helios-host"
 version = "0.1.0"
 dependencies = [
@@ -237,6 +247,8 @@ dependencies = [
  "parking_lot",
  "rustls",
  "rustls-pemfile",
+ "serde",
+ "serde_json",
  "sha2",
  "thiserror",
 ]
@@ -273,6 +285,8 @@ dependencies = [
  "libc",
  "log",
  "parking_lot",
+ "rustls",
+ "rustls-pemfile",
  "thiserror",
 ]
 

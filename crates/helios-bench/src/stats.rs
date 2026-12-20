@@ -1,6 +1,20 @@
 //! High-precision latency percentile and throughput statistics for `helios-bench`.
 
+use helios_shm::ShmRegion;
 use serde::Serialize;
+
+/// Cross-OS anonymous/memfd SHM helper for benchmarks (C6: compiles cleanly on Linux & Windows).
+pub fn create_bench_shm(name: &str, size: u64) -> Result<ShmRegion, String> {
+    #[cfg(target_os = "linux")]
+    {
+        ShmRegion::create_memfd(name, size).map_err(|e| format!("create_memfd({name}): {e}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = name;
+        ShmRegion::create_anonymous(size).map_err(|e| format!("create_anonymous: {e}"))
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LatencyStats {

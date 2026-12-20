@@ -130,10 +130,65 @@ pub const OP_EVT_ASYNC_ERROR: u16 = 0x0904;
 pub const OP_EVT_DEVICE_LOST: u16 = 0x0905;
 
 // ---------------------------------------------------------------------------
-// 0x0A00..=0x0AFF: CUDA Proxy (Phase 5+ Roadmap)
+// 0x0A00..=0x0AFF: Unified CUDA Driver API Proxy (Spec 02/05)
 // ---------------------------------------------------------------------------
 pub const OP_CUDA_RANGE_START: u16 = 0x0A00;
 pub const OP_CUDA_RANGE_END: u16 = 0x0AFF;
+
+pub const OP_CUDA_INIT: u16 = 0x0A01;
+pub const OP_CUDA_DEVICE_GET_COUNT: u16 = 0x0A02;
+pub const OP_CUDA_DEVICE_GET_NAME: u16 = 0x0A03;
+pub const OP_CUDA_DEVICE_TOTAL_MEM: u16 = 0x0A04;
+pub const OP_CUDA_DEVICE_GET_ATTRIBUTE: u16 = 0x0A05;
+pub const OP_CUDA_CTX_CREATE: u16 = 0x0A06;
+pub const OP_CUDA_CTX_DESTROY: u16 = 0x0A07;
+pub const OP_CUDA_CTX_SYNCHRONIZE: u16 = 0x0A08;
+pub const OP_CUDA_MEM_ALLOC: u16 = 0x0A09;
+pub const OP_CUDA_MEM_FREE: u16 = 0x0A0A;
+pub const OP_CUDA_MEMCPY_HTOD: u16 = 0x0A0B;
+pub const OP_CUDA_MEMCPY_DTOH: u16 = 0x0A0C;
+pub const OP_CUDA_MEMCPY_DTOD: u16 = 0x0A0D;
+pub const OP_CUDA_MEMSET_D8: u16 = 0x0A0E;
+pub const OP_CUDA_MEMSET_D32: u16 = 0x0A0F;
+pub const OP_CUDA_MODULE_LOAD_DATA: u16 = 0x0A10;
+pub const OP_CUDA_MODULE_UNLOAD: u16 = 0x0A11;
+pub const OP_CUDA_MODULE_GET_FUNCTION: u16 = 0x0A12;
+pub const OP_CUDA_LAUNCH_KERNEL: u16 = 0x0A13;
+pub const OP_CUDA_STREAM_CREATE: u16 = 0x0A14;
+pub const OP_CUDA_STREAM_DESTROY: u16 = 0x0A15;
+pub const OP_CUDA_STREAM_SYNCHRONIZE: u16 = 0x0A16;
+pub const OP_CUDA_EVENT_CREATE: u16 = 0x0A17;
+pub const OP_CUDA_EVENT_DESTROY: u16 = 0x0A18;
+pub const OP_CUDA_EVENT_RECORD: u16 = 0x0A19;
+pub const OP_CUDA_EVENT_SYNCHRONIZE: u16 = 0x0A1A;
+pub const OP_CUDA_MEM_GET_INFO: u16 = 0x0A1B;
+
+/// Canonical C2 Bulk Arena packet payload contract:
+/// When `FLAG_BULK_REF` is set on EITHER a G2H command packet or an H2G completion packet,
+/// the ring packet payload is **strictly** the 16-byte `BulkArenaRef`, and the **entire**
+/// serialized RPC request/response payload resides in the Bulk Data Arena.
+#[inline]
+pub fn encode_bulk_ref(r: &helios_shm::BulkArenaRef) -> [u8; 16] {
+    r.to_le_bytes()
+}
+
+/// Decodes the canonical 16-byte `BulkArenaRef` ring payload when `FLAG_BULK_REF` is set (C2).
+#[inline]
+pub fn decode_bulk_ref(pkt_payload: &[u8]) -> Result<helios_shm::BulkArenaRef, crate::codec::ProtoError> {
+    if pkt_payload.len() != helios_shm::BulkArenaRef::SIZE {
+        return Err(crate::codec::ProtoError::StreamFraming(format!(
+            "FLAG_BULK_REF ring payload must be exactly 16 bytes, got {}",
+            pkt_payload.len()
+        )));
+    }
+    let arr: &[u8; 16] = pkt_payload
+        .try_into()
+        .map_err(|_| crate::codec::ProtoError::UnexpectedEof {
+            need: 16,
+            have: pkt_payload.len(),
+        })?;
+    Ok(helios_shm::BulkArenaRef::from_le_bytes(arr))
+}
 
 // ---------------------------------------------------------------------------
 // Canonical 16-Byte Cross-Queue Causal Dependency Barrier (`OP_CTRL_WAIT_QUEUE_SEQ`)

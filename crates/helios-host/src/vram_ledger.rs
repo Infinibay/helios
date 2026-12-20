@@ -6,7 +6,7 @@
 //! (`0=Normal`, `1=Elevated`, `2=Critical`) into `HostStatusBlock` CL1.
 
 use helios_proto::events::{VramPressureEvent, VramPressureLevel};
-use helios_shm::HostStatusBlock;
+use helios_shm::StatusBlockRef;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 
@@ -149,13 +149,52 @@ impl HeliosVramLedger {
         g.vms.get(vm_id).map(VmBudgetEntry::snapshot)
     }
 
+    /// Returns a snapshot of every currently registered VM for control-plane telemetry.
+    pub fn all_vm_snapshots(&self) -> Vec<(String, VmVramSnapshot)> {
+        let g = self.inner.lock();
+        g.vms
+            .iter()
+            .map(|(k, v)| (k.clone(), v.snapshot()))
+            .collect()
+    }
+
+    /// Dynamically updates an existing VM's soft and hard VRAM policy limits.
+    pub fn update_vm_policy(
+        &self,
+        vm_id: &str,
+        soft_limit_bytes: u64,
+        hard_limit_bytes: u64,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> Result<VmVramSnapshot, VramError> {
+        let mut g = self.inner.lock();
+        let host_cap = g.host_total_vram_bytes;
+        let Some(entry) = g.vms.get_mut(vm_id) else {
+            return Err(VramError::UnknownVm(vm_id.to_owned()));
+        };
+        let hard = hard_limit_bytes.min(host_cap).max(16 * 1024 * 1024);
+        let soft = soft_limit_bytes.min(hard);
+        entry.soft_limit_bytes = soft;
+        entry.hard_limit_bytes = hard;
+        let new_level = entry.compute_level();
+        if new_level != entry.pressure_level {
+            entry.pressure_level = new_level;
+            entry.pressure_seq = entry.pressure_seq.wrapping_add(1);
+        }
+        let snap = entry.snapshot();
+        drop(g);
+        if let Some(sb) = status_block {
+            mirror_snapshot(sb, &snap);
+        }
+        Ok(snap)
+    }
+
     /// Attempts to reserve `bytes` of `DEVICE_LOCAL` VRAM for `vm_id`.
     /// Mirrors updated telemetry into `status_block` (if SHM is attached).
     pub fn try_reserve(
         &self,
         vm_id: &str,
         bytes: u64,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> Result<VramReserveOutcome, VramError> {
         let mut g = self.inner.lock();
         let host_cap = g.host_total_vram_bytes;
@@ -221,7 +260,7 @@ impl HeliosVramLedger {
         &self,
         vm_id: &str,
         bytes: u64,
-        status_block: Option<&HostStatusBlock>,
+        status_block: Option<StatusBlockRef<'_>>,
     ) -> Option<VmVramSnapshot> {
         let mut g = self.inner.lock();
         let actual_released = {
@@ -248,7 +287,7 @@ impl HeliosVramLedger {
 
 /// Mirrors a `VmVramSnapshot` outward into `HostStatusBlock` CL1 (host write-only mirror).
 #[inline]
-pub fn mirror_snapshot(sb: &HostStatusBlock, snap: &VmVramSnapshot) {
+pub fn mirror_snapshot(sb: StatusBlockRef<'_>, snap: &VmVramSnapshot) {
     sb.mirror_vram_telemetry(
         snap.used_bytes,
         snap.soft_limit_bytes,

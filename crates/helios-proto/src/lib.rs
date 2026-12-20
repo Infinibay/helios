@@ -5,6 +5,7 @@
 
 pub mod cmd_stream;
 pub mod codec;
+pub mod cuda;
 pub mod events;
 pub mod handle;
 pub mod opcodes;
@@ -26,12 +27,13 @@ pub use cmd_stream::{
     CmdStreamWriter, HCMD_FLAG_DYNAMIC_RENDERING, HCMD_FLAG_SECONDARY, HCMD_MAGIC, HCMD_VERSION,
 };
 pub use codec::{BinReader, BinWriter, ProtoError};
+pub use cuda::{CudaRpcReq, CudaRpcResp};
 pub use events::{
     AsyncErrorEventPayload, ErrorReplyPayload, HeliosCacheBlobHeader, PresentCompleteEvent,
     VramPressureAck, VramPressureEvent, VramPressureLevel, ASYNC_ERR_SEVERITY_DEVICE_LOST,
     ASYNC_ERR_SEVERITY_HANDLE_POISONED, HELIOS_CACHE_BLOB_ABI, HELIOS_CACHE_BLOB_MAGIC,
 };
 pub use handle::{handle_caps, HandleType, HeliosHandle};
-pub use opcodes::{HeliosErrorCode, WaitQueueSeqPayload};
+pub use opcodes::{decode_bulk_ref, encode_bulk_ref, HeliosErrorCode, WaitQueueSeqPayload};
 pub use present::PresentMode;
 pub use stream::{read_stream_packet, write_stream_packet, StreamReadError};

@@ -178,8 +178,10 @@ impl HeliosHandle {
     }
 }
 
-/// Canonical per-VM hard handle caps (`00-SPEC-REVIEW-SIGN-OFF.md` §2.4).
+/// Canonical per-VM hard handle caps (`00-SPEC-REVIEW-SIGN-OFF.md` §2.4 & H7 fix).
 pub mod handle_caps {
+    /// Unified guest/host DeviceMemory handle slab cap (covers both host allocations and SHM suballocs).
+    pub const MAX_DEVICE_MEMORY: usize = 16_384;
     pub const MAX_HOST_DEVICE_MEMORY: usize = 4_096;
     pub const MAX_SHM_SUBALLOC_HANDLES: usize = 16_384;
     pub const MAX_BUFFERS: usize = 131_072;

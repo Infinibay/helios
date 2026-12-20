@@ -57,9 +57,9 @@ fn host_status_block_telemetry_and_fence_epoch_slots() {
 
     assert!(!sb.is_device_lost());
     sb.mirror_vram_telemetry(128 * 1024 * 1024, 256 * 1024 * 1024, 512 * 1024 * 1024, VRAM_PRESSURE_ELEVATED, 7);
-    assert_eq!(sb.vram_used_bytes.load(Ordering::Acquire), 128 * 1024 * 1024);
-    assert_eq!(sb.vram_pressure_level.load(Ordering::Acquire), VRAM_PRESSURE_ELEVATED);
-    assert_eq!(sb.vram_pressure_seq.load(Ordering::Acquire), 7);
+    assert_eq!(sb.vram_used_bytes().load(Ordering::Acquire), 128 * 1024 * 1024);
+    assert_eq!(sb.vram_pressure_level().load(Ordering::Acquire), VRAM_PRESSURE_ELEVATED);
+    assert_eq!(sb.vram_pressure_seq().load(Ordering::Acquire), 7);
 
     // Monotonic fence_epoch slot verification (eliminates async vkResetFences ABA)
     assert_eq!(sb.read_sync_slot(42), Some(0));
@@ -70,17 +70,17 @@ fn host_status_block_telemetry_and_fence_epoch_slots() {
     assert_eq!(sb.read_sync_slot(SYNC_SLOT_COUNT as u16), None);
 
     sb.mirror_present_pacing(100, 999_999, 1, 144_000, 1_100, PACING_FLAG_CLIENT_VRR_ENABLED, -250_000);
-    assert_eq!(sb.last_present_complete_id.load(Ordering::Acquire), 100);
-    assert_eq!(sb.target_refresh_mhz.load(Ordering::Acquire), 144_000);
-    assert_eq!(sb.last_encode_us.load(Ordering::Acquire), 1_100);
-    assert_eq!(sb.pacing_flags.load(Ordering::Acquire), PACING_FLAG_CLIENT_VRR_ENABLED);
-    assert_eq!(sb.pacing_phase_offset_ns.load(Ordering::Acquire), -250_000);
+    assert_eq!(sb.last_present_complete_id().load(Ordering::Acquire), 100);
+    assert_eq!(sb.target_refresh_mhz().load(Ordering::Acquire), 144_000);
+    assert_eq!(sb.last_encode_us().load(Ordering::Acquire), 1_100);
+    assert_eq!(sb.pacing_flags().load(Ordering::Acquire), PACING_FLAG_CLIENT_VRR_ENABLED);
+    assert_eq!(sb.pacing_phase_offset_ns().load(Ordering::Acquire), -250_000);
 
     sb.mirror_async_error(-2, 55, 1, 0x0150, true, 1);
-    assert_eq!(sb.first_async_error_vk_result.load(Ordering::Acquire), -2);
-    assert_eq!(sb.first_async_error_seq.load(Ordering::Acquire), 55);
-    assert_eq!(sb.first_async_error_queue_op.load(Ordering::Acquire), (1 << 16) | 0x0150);
-    assert_eq!(sb.async_error_count.load(Ordering::Acquire), 1);
+    assert_eq!(sb.first_async_error_vk_result().load(Ordering::Acquire), -2);
+    assert_eq!(sb.first_async_error_seq().load(Ordering::Acquire), 55);
+    assert_eq!(sb.first_async_error_queue_op().load(Ordering::Acquire), (1 << 16) | 0x0150);
+    assert_eq!(sb.async_error_count().load(Ordering::Acquire), 1);
 
     sb.set_device_lost();
     assert!(sb.is_device_lost());
@@ -142,7 +142,8 @@ fn handshake_and_spsc_wrap_around_exact_boundaries() {
 #[test]
 fn multithreaded_spsc_stress_with_backpressure_and_futex() {
     let region = test_region(4 * 1024 * 1024);
-    let mut cfg = ShmLayoutConfig::compact_for_testing(2);
+    assert_eq!(ShmLayoutConfig::default().doorbell_mode, DOORBELL_MODE_SPIN_POLL);
+    let mut cfg = ShmLayoutConfig::compact_for_testing(2).with_same_kernel_futex();
     cfg.spin_budget_ns = 1_000; // Short spin to exercise Dekker futex sleep/wake transitions
     let mut host = ShmHostSession::init(region.clone(), cfg).expect("host init");
 
@@ -268,18 +269,51 @@ fn bulk_arena_g2h_h2g_and_underflow_guard() {
         ),
         Err(ShmFault::InvalidArenaRef)
     );
+    // L2 fix: forged stale arena_epoch must be rejected even when data is present
+    let valid_ref = g_bulk.try_write(&[0x5Au8; 64]).expect("write").expect("space");
+    let mut bad_epoch_ref = valid_ref;
+    bad_epoch_ref.arena_epoch = valid_ref.arena_epoch.wrapping_add(1);
     assert_eq!(
-        h_bulk.read_copy_out(
-            &BulkArenaRef {
-                offset: 8,
-                len: 64,
-                arena_epoch: 0,
-                flags: 0,
-            },
-            &mut out
-        ),
+        h_bulk.read_copy_out(&bad_epoch_ref, &mut out),
         Err(ShmFault::InvalidArenaRef)
     );
+    // Original valid ref still succeeds cleanly
+    h_bulk.read_copy_out(&valid_ref, &mut out).expect("valid ref");
+    assert_eq!(out, vec![0x5Au8; 64]);
+}
+
+#[test]
+fn l1_misaligned_tail_rejected_and_owner_lock_exclusive() {
+    let region = test_region(4 * 1024 * 1024);
+    let mut host = ShmHostSession::init(region.clone(), ShmLayoutConfig::compact_for_testing(1))
+        .expect("host init");
+    let q_off = host.geometry().queue_table_offset as usize;
+    // Inject a misaligned cmd_tail (not 8-byte aligned) before claiming queue 0
+    unsafe {
+        let ctrl = region.base_ptr().add(q_off).cast::<QueuePairControl>();
+        (*core::ptr::addr_of!((*ctrl).cmd_tail)).store(3, Ordering::Release);
+    }
+    assert!(matches!(
+        host.take_queue_channel(0, None),
+        Err(ShmError::Fault(ShmFault::CorruptCursor))
+    ));
+
+    #[cfg(unix)]
+    {
+        let lock_path = std::env::temp_dir().join(format!(
+            "helios-owner-lock-test-{}.lock",
+            std::process::id()
+        ));
+        let _first = ShmOwnerLock::try_acquire(&lock_path)
+            .expect("acquire 1")
+            .expect("should hold lock");
+        let second = ShmOwnerLock::try_acquire(&lock_path).expect("acquire 2");
+        assert!(second.is_none(), "second concurrent owner must fail non-blocking lock");
+        drop(_first);
+        let third = ShmOwnerLock::try_acquire(&lock_path).expect("acquire 3");
+        assert!(third.is_some(), "lock should be acquirable after drop");
+        let _ = std::fs::remove_file(&lock_path);
+    }
 }
 
 #[test]
@@ -301,7 +335,7 @@ fn adversarial_corrupt_headers_and_toctou_mutator() {
     let ring_ptr = unsafe { region.base_ptr().add(geom.queues[0].cmd_ring_offset as usize) };
 
     // 1. Corrupt cmd_head > capacity
-    unsafe { (*ctrl_ptr).cmd_head.store(geom.queues[0].cmd_ring_capacity + 64, Ordering::Release) };
+    unsafe { (*core::ptr::addr_of!((*ctrl_ptr).cmd_head)).store(geom.queues[0].cmd_ring_capacity + 64, Ordering::Release) };
     assert_eq!(hq.cmd_rx.try_pop(&mut buf), Err(ShmFault::CorruptCursor));
 
     // 2. Forged OP_NOP_PAD with wrong total_len
@@ -309,7 +343,7 @@ fn adversarial_corrupt_headers_and_toctou_mutator() {
         let mut bad_pad = [0u8; 8];
         bad_pad[0..4].copy_from_slice(&32u32.to_le_bytes()); // rem is 65536, not 32!
         core::ptr::copy_nonoverlapping(bad_pad.as_ptr(), ring_ptr, 8);
-        (*ctrl_ptr).cmd_head.store(32, Ordering::Release);
+        (*core::ptr::addr_of!((*ctrl_ptr).cmd_head)).store(32, Ordering::Release);
     }
     assert_eq!(hq.cmd_rx.try_pop(&mut buf), Err(ShmFault::InvalidPadSentinel));
 
@@ -326,7 +360,7 @@ fn adversarial_corrupt_headers_and_toctou_mutator() {
         }
         .to_le_bytes();
         core::ptr::copy_nonoverlapping(bad.as_ptr(), ring_ptr, 32);
-        (*ctrl_ptr).cmd_head.store(32, Ordering::Release);
+        (*core::ptr::addr_of!((*ctrl_ptr).cmd_head)).store(32, Ordering::Release);
     }
     assert_eq!(hq.cmd_rx.try_pop(&mut buf), Err(ShmFault::MalformedPacket));
 
@@ -336,7 +370,7 @@ fn adversarial_corrupt_headers_and_toctou_mutator() {
     unsafe {
         let bad = HeliosPacketHeader::new_shm(0x0100, FLAG_COMPRESSED, 2, 0, 0, 0).to_le_bytes();
         core::ptr::copy_nonoverlapping(bad.as_ptr(), ring_ptr.add(off), 32);
-        (*ctrl_ptr).cmd_head.store(cur_tail + 32, Ordering::Release);
+        (*core::ptr::addr_of!((*ctrl_ptr).cmd_head)).store(cur_tail + 32, Ordering::Release);
     }
     assert_eq!(
         hq.cmd_rx.try_pop(&mut buf),
@@ -361,9 +395,9 @@ fn adversarial_corrupt_headers_and_toctou_mutator() {
             // SAFETY: `idx` is 8-byte aligned and `idx + 8 <= cmd_cap` inside valid SHM region.
             unsafe {
                 core::ptr::write_volatile(base.add(cmd_off + idx).cast::<u64>(), rng);
-                let ctrl = &*base.add(q_off).cast::<QueuePairControl>();
-                let t = ctrl.cmd_tail.load(Ordering::Relaxed);
-                ctrl.cmd_head
+                let ctrl = base.add(q_off).cast::<QueuePairControl>();
+                let t = (*core::ptr::addr_of!((*ctrl).cmd_tail)).load(Ordering::Relaxed);
+                (*core::ptr::addr_of!((*ctrl).cmd_head))
                     .store(t.wrapping_add(((rng >> 16) % 1024) * 8), Ordering::Release);
             }
         }
@@ -374,4 +408,109 @@ fn adversarial_corrupt_headers_and_toctou_mutator() {
     }
     stop.store(true, Ordering::Relaxed);
     attacker.join().expect("attacker join");
+}
+
+#[test]
+fn sequential_guest_reattach_and_attach_existing_state_guard() {
+    let region = test_region(4 * 1024 * 1024);
+    let mut host = ShmHostSession::init(region.clone(), ShmLayoutConfig::compact_for_testing(2))
+        .expect("host init");
+
+    // Before first handshake, `attach_existing` must reject HOST_STATE_READY with InvalidState.
+    assert!(matches!(
+        ShmGuestSession::attach_existing(region.clone()),
+        Err(ShmError::InvalidState(HOST_STATE_READY))
+    ));
+
+    // Process #1 attaches and completes the initial READY -> ACTIVE handshake.
+    let r1 = region.clone();
+    let t1 = thread::spawn(move || {
+        ShmGuestSession::attach(
+            r1,
+            FEAT_COHERENT_SHM | FEAT_MULTI_QUEUE | FEAT_BULK_ARENA,
+            2,
+            Duration::from_secs(2),
+        )
+        .expect("guest 1 attach")
+    });
+    let active = host
+        .wait_guest_handshake(Duration::from_secs(2))
+        .expect("host handshake");
+    let mut guest1 = t1.join().expect("guest 1 join");
+    let mut hq = host.take_queue_channel(0, None).expect("host q0");
+    let mut rx_buf = Vec::new();
+    let mut comp_buf = Vec::new();
+
+    {
+        let mut gq1 = guest1.take_queue_channel(0, None).expect("guest1 q0");
+        let seq1 = gq1.cmd_tx.alloc_seq();
+        assert_eq!(seq1, 1);
+        gq1.cmd_tx
+            .push_blocking(0x0003, FLAG_SYNC_REPLY, seq1, 0, b"proc1", Some(Duration::from_secs(2)))
+            .expect("proc1 push");
+        let h = hq
+            .cmd_rx
+            .pop_blocking(&mut rx_buf, Some(Duration::from_secs(2)))
+            .expect("host pop1")
+            .expect("some");
+        assert_eq!(h.seq_id, seq1);
+        assert_eq!(&rx_buf[HeliosPacketHeader::SIZE..], b"proc1");
+        hq.comp_tx
+            .push_blocking(0x0003, 0, seq1, 0, b"ack1", Some(Duration::from_secs(2)))
+            .expect("host comp1");
+        let c = gq1
+            .comp_rx
+            .pop_blocking(&mut comp_buf, Some(Duration::from_secs(2)))
+            .expect("proc1 comp")
+            .expect("some");
+        assert_eq!(c.seq_id, seq1);
+        assert_eq!(&comp_buf[HeliosPacketHeader::SIZE..], b"ack1");
+    }
+    // Process #1 exits; host stays in HOST_STATE_ACTIVE.
+    drop(guest1);
+    assert_eq!(
+        host.superblock().host_state().load(Ordering::Acquire),
+        HOST_STATE_ACTIVE
+    );
+
+    // Process #2 attaches directly via `attach()` without needing a new host handshake!
+    let mut guest2 = ShmGuestSession::attach(
+        region.clone(),
+        FEAT_COHERENT_SHM | FEAT_MULTI_QUEUE | FEAT_BULK_ARENA,
+        2,
+        Duration::from_secs(2),
+    )
+    .expect("guest 2 re-attach");
+    assert_eq!(guest2.active_features(), active);
+    assert_eq!(
+        host.superblock().guest_state().load(Ordering::Acquire),
+        GUEST_STATE_ACTIVE
+    );
+
+    let mut gq2 = guest2.take_queue_channel(0, None).expect("guest2 q0");
+    let seq2 = gq2.cmd_tx.alloc_seq();
+    assert_eq!(seq2, 2);
+    gq2.cmd_tx
+        .push_blocking(0x0003, FLAG_SYNC_REPLY, seq2, 0, b"proc2", Some(Duration::from_secs(2)))
+        .expect("proc2 push");
+    let h2 = hq
+        .cmd_rx
+        .pop_blocking(&mut rx_buf, Some(Duration::from_secs(2)))
+        .expect("host pop2")
+        .expect("some");
+    assert_eq!(h2.seq_id, seq2);
+    assert_eq!(&rx_buf[HeliosPacketHeader::SIZE..], b"proc2");
+    hq.comp_tx
+        .push_blocking(0x0003, 0, seq2, 0, b"ack2", Some(Duration::from_secs(2)))
+        .expect("host comp2");
+    let c2 = gq2
+        .comp_rx
+        .pop_blocking(&mut comp_buf, Some(Duration::from_secs(2)))
+        .expect("proc2 comp")
+        .expect("some");
+    assert_eq!(c2.seq_id, seq2);
+    assert_eq!(&comp_buf[HeliosPacketHeader::SIZE..], b"ack2");
+
+    // `attach_existing` also succeeds once HOST_STATE_ACTIVE.
+    assert!(ShmGuestSession::attach_existing(region).is_ok());
 }

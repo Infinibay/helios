@@ -17,7 +17,10 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const SPIRV_MAGIC: u32 = 0x0723_0203;
 pub const MAX_SPIRV_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (Spec 03 §4.1)
@@ -470,7 +473,8 @@ impl PipelineCas {
             blob_digest_blake3: blake3_hash(payload),
             payload_len: payload.len() as u64,
         };
-        let tmp_path = dir.join(format!("merged.{}.tmp", std::process::id()));
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!("merged.{}.{seq}.tmp", std::process::id()));
         let final_path = dir.join("merged.hlpc");
         {
             let mut f = fs::File::create(&tmp_path)?;
@@ -492,7 +496,7 @@ impl PipelineCas {
             return None;
         }
         let hdr_size = core::mem::size_of::<HeliosCacheBlobHeader>();
-        let hdr: &HeliosCacheBlobHeader = bytemuck::try_from_bytes(&bytes[..hdr_size]).ok()?;
+        let hdr: HeliosCacheBlobHeader = bytemuck::pod_read_unaligned(&bytes[..hdr_size]);
         if hdr.magic != HELIOS_CACHE_BLOB_MAGIC
             || hdr.abi_version != HELIOS_CACHE_BLOB_ABI
             || hdr.gpu_fingerprint_blake3 != expected_fp

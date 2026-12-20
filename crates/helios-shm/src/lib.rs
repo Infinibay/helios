@@ -13,7 +13,9 @@ mod tests;
 pub use arena::{BulkArenaConsumer, BulkArenaProducer};
 pub use doorbell::{DoorbellConfig, DoorbellKicker, DoorbellMode};
 pub use layout::*;
-pub use region::{GuestQueueChannel, HostQueueChannel, ShmGuestSession, ShmHostSession, ShmRegion};
+pub use region::{
+    GuestQueueChannel, HostQueueChannel, ShmGuestSession, ShmHostSession, ShmOwnerLock, ShmRegion,
+};
 pub use ring::{DecodedPacket, RingConsumer, RingDirection, RingProducer};
 
 use thiserror::Error;
@@ -54,6 +56,8 @@ pub enum ShmError {
     PacketTooLarge { size: u64, max: u64 },
     #[error("SHM operation timed out")]
     Timeout,
+    #[error("unexpected SHM host state: {0}")]
+    InvalidState(u32),
     #[error("SHM security/protocol fault: {0}")]
     Fault(#[from] ShmFault),
 }

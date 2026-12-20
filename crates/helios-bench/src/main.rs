@@ -76,9 +76,9 @@ fn main() -> ExitCode {
             "gpu" | "zero-copy-mem" => selection = SuiteSelection::Gpu,
             "--quick" => quick = true,
             "--json" => {
-                if let Some(next) = args.peek() {
-                    if !next.starts_with('-') {
-                        json_path = Some(PathBuf::from(args.next().unwrap()));
+                if args.peek().is_some_and(|next| !next.starts_with('-')) {
+                    if let Some(p) = args.next() {
+                        json_path = Some(PathBuf::from(p));
                         continue;
                     }
                 }
@@ -237,11 +237,11 @@ fn print_markdown_report(report: &FullBenchReport) {
 
     if let Some(ref a) = report.arena {
         println!("## Bench 2: Bulk Data Arena + Copy-Before-Validate Throughput\n");
-        println!("| Payload Size | Iterations | Throughput (GB/s) | Producer Enqueue p50 / p99 |");
+        println!("| Payload Size | Iterations | Throughput (GB/s) | Latency p50 / p99 |");
         println!("| :--- | ---: | ---: | ---: |");
         for s in &a.sizes {
             println!(
-                "| {} | {} | **{:.2} GB/s** | {:.2} µs / {:.2} µs |",
+                "| G2H {} | {} | **{:.2} GB/s** | {:.2} µs / {:.2} µs |",
                 s.label,
                 s.iterations,
                 s.throughput_gb_per_sec,
@@ -249,7 +249,14 @@ fn print_markdown_report(report: &FullBenchReport) {
                 s.transfer_latency.p99_us()
             );
         }
-        println!();
+        println!(
+            "| G2H+H2G {} KiB Round-Trip (`FLAG_BULK_REF`) | {} | **{:.2} GB/s** (bidir) | {:.2} µs / {:.2} µs |\n",
+            a.g2h_h2g_roundtrip.payload_bytes / 1024,
+            a.g2h_h2g_roundtrip.iterations,
+            a.g2h_h2g_roundtrip.bidirectional_gb_per_sec,
+            a.g2h_h2g_roundtrip.rtt_latency.p50_us(),
+            a.g2h_h2g_roundtrip.rtt_latency.p99_us()
+        );
     }
 
     if let Some(ref h) = report.hcmd {
@@ -297,15 +304,39 @@ fn print_markdown_report(report: &FullBenchReport) {
                 g.async_vs_sync_speedup_x.unwrap_or(0.0)
             );
         }
+        if let (Some(ref brtt), Some(bgb)) = (
+            &g.live_bulk_spillover_rtt,
+            g.live_bulk_spillover_gb_per_sec,
+        ) {
+            println!(
+                "| Live SHM {} KiB G2H+H2G Bulk Spillover (C2) | **{:.2} GB/s** (p50 {:.1} µs) | p99 {:.1} µs (bit-exact) |",
+                g.live_bulk_spillover_bytes / 1024,
+                bgb,
+                brtt.p50_us(),
+                brtt.p99_us()
+            );
+        }
         if let (Some(ref c), Some(ref st)) = (&g.coherent_shm_compute, &g.staged_compute) {
             println!(
-                "| {} KiB GPU Compute Round-Trip (`COHERENT_SHM` vs Staged, p50) | **{:.1} µs** (p99 {:.1} µs) | {:.1} µs (p99 {:.1} µs) — **{:.2}×** |",
+                "| {} KiB Vulkan 1.3 Compute (`COHERENT_SHM` vs Staged, p50) | **{:.1} µs** (p99 {:.1} µs) | {:.1} µs (p99 {:.1} µs) — **{:.2}×** |",
                 g.compute_payload_bytes / 1024,
                 c.p50_us(),
                 c.p99_us(),
                 st.p50_us(),
                 st.p99_us(),
                 g.coherent_vs_staged_speedup_p50_x.unwrap_or(0.0)
+            );
+        }
+        if let (Some(ref gfx), Some(fps)) =
+            (&g.graphics_triangle_readback_shm, g.graphics_triangle_fps)
+        {
+            println!(
+                "| {} Graphics Render-Pass + Triangle + `ReadbackShm` | **{:.1} µs** p50 ({:.0} FPS) | p99 {:.1} µs (golden pixels={}) |",
+                g.graphics_frame_resolution,
+                gfx.p50_us(),
+                fps,
+                gfx.p99_us(),
+                g.graphics_golden_pixels_verified
             );
         }
         if let Some(ref note) = g.note {

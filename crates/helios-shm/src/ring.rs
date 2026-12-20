@@ -9,6 +9,7 @@ use crate::layout::{
     HeliosPacketHeader, QueuePairControl, FLAG_COMPRESSED, OP_NOP_PAD,
 };
 use crate::{align_up_8_u64, crc32c, ShmError, ShmFault};
+use core::ptr::addr_of;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -153,19 +154,19 @@ impl RingProducer {
     ) -> Self {
         debug_assert!(capacity.is_power_of_two() && capacity >= crate::layout::MIN_RING_CAPACITY);
         debug_assert!((max_inline_packet_bytes as u64) <= capacity / 4);
-        // SAFETY: `ctrl` is valid per constructor safety contract.
+        // SAFETY: `ctrl` is valid per constructor safety contract; project only individual
+        // `AtomicU64` fields via `addr_of!` without ever forming `&QueuePairControl` (C5 fix).
         let (head, tail, prod_seq) = unsafe {
-            let c = &*ctrl;
             match direction {
                 RingDirection::Cmd => (
-                    c.cmd_head.load(Ordering::Acquire),
-                    c.cmd_tail.load(Ordering::Acquire),
-                    c.produced_cmd_seq.load(Ordering::Acquire),
+                    (*addr_of!((*ctrl).cmd_head)).load(Ordering::Acquire),
+                    (*addr_of!((*ctrl).cmd_tail)).load(Ordering::Acquire),
+                    (*addr_of!((*ctrl).produced_cmd_seq)).load(Ordering::Acquire),
                 ),
                 RingDirection::Comp => (
-                    c.comp_head.load(Ordering::Acquire),
-                    c.comp_tail.load(Ordering::Acquire),
-                    c.produced_comp_seq.load(Ordering::Acquire),
+                    (*addr_of!((*ctrl).comp_head)).load(Ordering::Acquire),
+                    (*addr_of!((*ctrl).comp_tail)).load(Ordering::Acquire),
+                    (*addr_of!((*ctrl).produced_comp_seq)).load(Ordering::Acquire),
                 ),
             }
         };
@@ -217,11 +218,12 @@ impl RingProducer {
     /// Reads the consumer's `consumed_cmd_seq` (or `consumed_comp_seq`) with `Acquire` ordering.
     #[inline]
     pub fn consumed_seq(&self) -> u64 {
-        // SAFETY: `self.ctrl` is valid for lifetime of `self._keepalive`.
-        let c = unsafe { &*self.ctrl };
-        match self.direction {
-            RingDirection::Cmd => c.consumed_cmd_seq.load(Ordering::Acquire),
-            RingDirection::Comp => c.consumed_comp_seq.load(Ordering::Acquire),
+        // SAFETY: `self.ctrl` is valid for lifetime of `self._keepalive`; project atomic field only.
+        unsafe {
+            match self.direction {
+                RingDirection::Cmd => (*addr_of!((*self.ctrl).consumed_cmd_seq)).load(Ordering::Acquire),
+                RingDirection::Comp => (*addr_of!((*self.ctrl).consumed_comp_seq)).load(Ordering::Acquire),
+            }
         }
     }
 
@@ -239,25 +241,27 @@ impl RingProducer {
         &'a AtomicU32,
         &'a AtomicU64,
     ) {
-        // SAFETY: Caller guarantees `ctrl` is valid for `'a`.
-        let c = unsafe { &*ctrl };
-        match direction {
-            RingDirection::Cmd => (
-                &c.cmd_head,
-                &c.cmd_tail,
-                &c.produced_cmd_seq,
-                &c.cmd_prod_state,
-                &c.cmd_cons_state,
-                &c.cmd_doorbell_kicks,
-            ),
-            RingDirection::Comp => (
-                &c.comp_head,
-                &c.comp_tail,
-                &c.produced_comp_seq,
-                &c.comp_prod_state,
-                &c.comp_cons_state,
-                &c.comp_doorbell_kicks,
-            ),
+        // SAFETY: Caller guarantees `ctrl` is valid for `'a`; project individual atomic fields
+        // via `addr_of!` without ever creating `&QueuePairControl` over MAP_SHARED (C5 fix).
+        unsafe {
+            match direction {
+                RingDirection::Cmd => (
+                    &*addr_of!((*ctrl).cmd_head),
+                    &*addr_of!((*ctrl).cmd_tail),
+                    &*addr_of!((*ctrl).produced_cmd_seq),
+                    &*addr_of!((*ctrl).cmd_prod_state),
+                    &*addr_of!((*ctrl).cmd_cons_state),
+                    &*addr_of!((*ctrl).cmd_doorbell_kicks),
+                ),
+                RingDirection::Comp => (
+                    &*addr_of!((*ctrl).comp_head),
+                    &*addr_of!((*ctrl).comp_tail),
+                    &*addr_of!((*ctrl).produced_comp_seq),
+                    &*addr_of!((*ctrl).comp_prod_state),
+                    &*addr_of!((*ctrl).comp_cons_state),
+                    &*addr_of!((*ctrl).comp_doorbell_kicks),
+                ),
+            }
         }
     }
 
@@ -446,17 +450,20 @@ impl RingConsumer {
         direction: RingDirection,
         doorbell_cfg: DoorbellConfig,
         kicker: Option<Arc<dyn DoorbellKicker>>,
-    ) -> Self {
+    ) -> Result<Self, ShmError> {
         debug_assert!(capacity.is_power_of_two() && capacity >= crate::layout::MIN_RING_CAPACITY);
-        // SAFETY: `ctrl` is valid per constructor safety contract.
+        // SAFETY: `ctrl` is valid per constructor safety contract; project atomic field only (C5).
         let tail = unsafe {
-            let c = &*ctrl;
             match direction {
-                RingDirection::Cmd => c.cmd_tail.load(Ordering::Acquire),
-                RingDirection::Comp => c.comp_tail.load(Ordering::Acquire),
+                RingDirection::Cmd => (*addr_of!((*ctrl).cmd_tail)).load(Ordering::Acquire),
+                RingDirection::Comp => (*addr_of!((*ctrl).comp_tail)).load(Ordering::Acquire),
             }
         };
-        Self {
+        // L1 fix: enforce 8-byte alignment of initial tail cursor so `capacity - off >= 8`.
+        if (tail & 7) != 0 {
+            return Err(ShmError::Fault(ShmFault::CorruptCursor));
+        }
+        Ok(Self {
             _keepalive: keepalive,
             ctrl,
             buf_base,
@@ -469,7 +476,7 @@ impl RingConsumer {
             doorbell_cfg,
             kicker,
             enforce_crc: false,
-        }
+        })
     }
 
     pub fn set_enforce_crc(&mut self, enforce: bool) {
@@ -490,11 +497,12 @@ impl RingConsumer {
     /// peer knows async commands up to `seq` have been decoded & dispatched.
     #[inline]
     pub fn publish_consumed_seq(&self, seq: u64) {
-        // SAFETY: `self.ctrl` is valid for lifetime of `self._keepalive`.
-        let c = unsafe { &*self.ctrl };
-        match self.direction {
-            RingDirection::Cmd => c.consumed_cmd_seq.store(seq, Ordering::Release),
-            RingDirection::Comp => c.consumed_comp_seq.store(seq, Ordering::Release),
+        // SAFETY: `self.ctrl` is valid for lifetime of `self._keepalive`; project atomic field only.
+        unsafe {
+            match self.direction {
+                RingDirection::Cmd => (*addr_of!((*self.ctrl).consumed_cmd_seq)).store(seq, Ordering::Release),
+                RingDirection::Comp => (*addr_of!((*self.ctrl).consumed_comp_seq)).store(seq, Ordering::Release),
+            }
         }
     }
 
@@ -505,21 +513,23 @@ impl RingConsumer {
         ctrl: *const QueuePairControl,
         direction: RingDirection,
     ) -> (&'a AtomicU64, &'a AtomicU64, &'a AtomicU32, &'a AtomicU32) {
-        // SAFETY: Caller guarantees `ctrl` is valid for `'a`.
-        let c = unsafe { &*ctrl };
-        match direction {
-            RingDirection::Cmd => (
-                &c.cmd_head,
-                &c.cmd_tail,
-                &c.cmd_prod_state,
-                &c.cmd_cons_state,
-            ),
-            RingDirection::Comp => (
-                &c.comp_head,
-                &c.comp_tail,
-                &c.comp_prod_state,
-                &c.comp_cons_state,
-            ),
+        // SAFETY: Caller guarantees `ctrl` is valid for `'a`; project individual atomic fields
+        // via `addr_of!` without ever creating `&QueuePairControl` over MAP_SHARED (C5 fix).
+        unsafe {
+            match direction {
+                RingDirection::Cmd => (
+                    &*addr_of!((*ctrl).cmd_head),
+                    &*addr_of!((*ctrl).cmd_tail),
+                    &*addr_of!((*ctrl).cmd_prod_state),
+                    &*addr_of!((*ctrl).cmd_cons_state),
+                ),
+                RingDirection::Comp => (
+                    &*addr_of!((*ctrl).comp_head),
+                    &*addr_of!((*ctrl).comp_tail),
+                    &*addr_of!((*ctrl).comp_prod_state),
+                    &*addr_of!((*ctrl).comp_cons_state),
+                ),
+            }
         }
     }
 
@@ -533,6 +543,10 @@ impl RingConsumer {
     /// - Publishes `tail` (`Release`) and wakes producer if `WAITING_FOR_SPACE`.
     pub fn try_pop(&mut self, out_buf: &mut Vec<u8>) -> Result<Option<HeliosPacketHeader>, ShmFault> {
         loop {
+            // L1 fix: guarantee 8-byte alignment of `local_tail` before computing `off` and `rem`.
+            if (self.local_tail & 7) != 0 {
+                return Err(ShmFault::CorruptCursor);
+            }
             // SAFETY: `self.ctrl` stays valid for the lifetime of `self._keepalive`.
             let (head_a, tail_a, prod_state_a, _) =
                 unsafe { Self::ctrl_atomics(self.ctrl, self.direction) };

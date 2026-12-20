@@ -249,4 +249,218 @@ fn wsi_queue_submit_and_stream_framing_roundtrip() {
     assert_eq!(VramPressureLevel::try_from(1).unwrap(), VramPressureLevel::Elevated);
     assert_eq!(VramPressureLevel::try_from(2).unwrap(), VramPressureLevel::Critical);
     assert!(VramPressureLevel::try_from(3).is_err());
+
+    // C2 canonical BulkArenaRef 16-byte ring payload helpers
+    let r = helios_shm::BulkArenaRef {
+        offset: 4096,
+        len: 300_000,
+        arena_epoch: 2,
+        flags: 0,
+    };
+    let enc = encode_bulk_ref(&r);
+    assert_eq!(decode_bulk_ref(&enc).unwrap(), r);
+    assert!(decode_bulk_ref(&enc[..12]).is_err());
+    assert!(decode_bulk_ref(&[0u8; 24]).is_err());
+    assert_eq!(handle_caps::MAX_DEVICE_MEMORY, 16_384);
+}
+
+#[test]
+fn full_vulkan_1_3_graphics_descriptors_renderpass_and_cuda_roundtrip() {
+    let h_img = HeliosHandle::pack(HandleType::Image, 1, 1, 1);
+    let h_view = HeliosHandle::pack(HandleType::ImageView, 1, 1, 2);
+    let h_samp = HeliosHandle::pack(HandleType::Sampler, 1, 1, 3);
+    let h_dsl = HeliosHandle::pack(HandleType::DescriptorSetLayout, 1, 1, 4);
+    let h_pl = HeliosHandle::pack(HandleType::PipelineLayout, 1, 1, 5);
+    let h_rp = HeliosHandle::pack(HandleType::RenderPass, 1, 1, 6);
+    let h_fb = HeliosHandle::pack(HandleType::Framebuffer, 1, 1, 7);
+    let h_pipe = HeliosHandle::pack(HandleType::Pipeline, 1, 1, 8);
+    let h_mod = HeliosHandle::pack(HandleType::ShaderModule, 1, 1, 9);
+
+    // 1. ImageView + Sampler + RenderPass + Framebuffer + GraphicsPipeline roundtrip
+    let rp = CreateRenderPassReq {
+        render_pass_handle: h_rp,
+        flags: 0,
+        attachments: vec![AttachmentDescriptionDesc {
+            format: 44,
+            samples: 1,
+            load_op: 1,
+            store_op: 0,
+            initial_layout: 0,
+            final_layout: 1000001002,
+            ..Default::default()
+        }],
+        subpasses: vec![SubpassDescriptionDesc {
+            color_attachments: vec![AttachmentReferenceDesc {
+                attachment: 0,
+                layout: 2,
+                aspect_mask: 1,
+            }],
+            ..Default::default()
+        }],
+        dependencies: vec![SubpassDependencyDesc {
+            src_subpass: u32::MAX,
+            dst_subpass: 0,
+            src_stage_mask: 0x400,
+            dst_stage_mask: 0x400,
+            dst_access_mask: 0x100,
+            ..Default::default()
+        }],
+        correlated_view_masks: vec![],
+    };
+    let mut w = BinWriter::new();
+    rp.encode(&mut w).unwrap();
+    let mut r = BinReader::new(w.as_slice());
+    assert_eq!(CreateRenderPassReq::decode(&mut r).unwrap(), rp);
+    r.ensure_eof().unwrap();
+
+    let gp = CreateGraphicsPipelinesReq {
+        pipeline_cache: HeliosHandle::NULL,
+        pipelines: vec![GraphicsPipelineDesc {
+            pipeline_handle: h_pipe,
+            stages: vec![PipelineShaderStageDesc {
+                stage: 1,
+                module: h_mod,
+                entry_name: "main".into(),
+                ..Default::default()
+            }],
+            vertex_bindings: vec![VertexInputBindingDesc {
+                binding: 0,
+                stride: 24,
+                input_rate: 0,
+            }],
+            vertex_attributes: vec![VertexInputAttributeDesc {
+                location: 0,
+                binding: 0,
+                format: 106,
+                offset: 0,
+            }],
+            topology: 3,
+            line_width: 1.0,
+            rasterization_samples: 1,
+            color_blend_attachments: vec![PipelineColorBlendAttachmentDesc {
+                color_write_mask: 0xF,
+                ..Default::default()
+            }],
+            dynamic_states: vec![0, 1],
+            layout: h_pl,
+            render_pass: h_rp,
+            subpass: 0,
+            rendering_color_formats: vec![44],
+            ..Default::default()
+        }],
+    };
+    w.clear();
+    gp.encode(&mut w).unwrap();
+    let mut r2 = BinReader::new(w.as_slice());
+    assert_eq!(CreateGraphicsPipelinesReq::decode(&mut r2).unwrap(), gp);
+    r2.ensure_eof().unwrap();
+
+    // 2. UpdateDescriptorSets (buffer + image + inline uniform)
+    let uds = UpdateDescriptorSetsReq {
+        writes: vec![WriteDescriptorSetDesc {
+            dst_set: HeliosHandle::pack(HandleType::DescriptorSet, 1, 1, 10),
+            dst_binding: 0,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: 1,
+            image_infos: vec![DescriptorImageInfoDesc {
+                sampler: h_samp,
+                image_view: h_view,
+                image_layout: 5,
+            }],
+            buffer_infos: vec![],
+            texel_buffer_views: vec![],
+            inline_uniform_block: vec![1, 2, 3, 4],
+        }],
+        copies: vec![],
+    };
+    w.clear();
+    uds.encode(&mut w).unwrap();
+    let mut r3 = BinReader::new(w.as_slice());
+    assert_eq!(UpdateDescriptorSetsReq::decode(&mut r3).unwrap(), uds);
+    r3.ensure_eof().unwrap();
+
+    // 3. HCMD dynamic rendering + render pass + image copy POD roundtrip
+    let mut cw = CmdStreamWriter::new(HCMD_FLAG_DYNAMIC_RENDERING);
+    let begin_rend = CmdBeginRenderingHeader {
+        flags: 0,
+        layer_count: 1,
+        view_mask: 0,
+        has_depth: 0,
+        has_stencil: 0,
+        _pad: [0; 2],
+        render_area: CmdRect2DPod {
+            x: 0,
+            y: 0,
+            width: 500,
+            height: 500,
+        },
+    };
+    let color_att = CmdRenderingAttachmentPod {
+        image_view: h_view,
+        image_layout: 2,
+        load_op: 1,
+        store_op: 0,
+        clear_value: CmdClearValuePod::color_f32(0.1, 0.2, 0.3, 1.0),
+        ..Default::default()
+    };
+    cw.push_record_with(cmd_op::BEGIN_RENDERING, 0, |rb| {
+        rb.write_pod(&begin_rend);
+        rb.write_pod_slice(&[color_att]);
+    });
+    cw.push_record_with(cmd_op::BEGIN_RENDER_PASS2, 0, |rb| {
+        rb.write_pod(&CmdBeginRenderPassHeader {
+            render_pass: h_rp,
+            framebuffer: h_fb,
+            render_area: CmdRect2DPod { x: 0, y: 0, width: 500, height: 500 },
+            contents: 0,
+            _pad: 0,
+        });
+        rb.write_pod_slice(&[CmdClearValuePod::color_f32(0.0, 0.0, 0.0, 1.0)]);
+    });
+    cw.push_pod(cmd_op::SET_CULL_FRONT_TOPOLOGY, 0, &CmdSetCullFrontTopologyArgs { field: 0, value: 2 });
+    let bytes = cw.finish().to_vec();
+    let mut aligned = AlignedBuf::new();
+    aligned.copy_from_slice(&bytes);
+    let mut cr = CmdStreamReader::new(aligned.as_bytes()).unwrap();
+    let (rec1, mut rr1) = cr.next_record().unwrap().unwrap();
+    assert_eq!(rec1.opcode, cmd_op::BEGIN_RENDERING);
+    assert_eq!(*rr1.read_pod::<CmdBeginRenderingHeader>().unwrap(), begin_rend);
+    assert_eq!(rr1.read_pod_slice::<CmdRenderingAttachmentPod>(8).unwrap(), &[color_att]);
+    let (rec2, mut rr2) = cr.next_record().unwrap().unwrap();
+    assert_eq!(rec2.opcode, cmd_op::BEGIN_RENDER_PASS2);
+    assert_eq!(rr2.read_pod::<CmdBeginRenderPassHeader>().unwrap().framebuffer, h_fb);
+    let (rec3, _) = cr.next_record().unwrap().unwrap();
+    assert_eq!(rec3.opcode, cmd_op::SET_CULL_FRONT_TOPOLOGY);
+    assert!(cr.next_record().unwrap().is_none());
+
+    // 4. Unified CUDA RPC roundtrip
+    let launch = crate::cuda::CudaRpcReq::LaunchKernel {
+        ctx_id: 1,
+        func_id: 7,
+        grid_dim: [8, 1, 1],
+        block_dim: [256, 1, 1],
+        shared_mem_bytes: 1024,
+        stream_id: 0,
+        params: vec![0x1000u64.to_le_bytes().to_vec(), 42u32.to_le_bytes().to_vec()],
+    };
+    w.clear();
+    launch.encode(&mut w).unwrap();
+    let mut rc = BinReader::new(w.as_slice());
+    assert_eq!(crate::cuda::CudaRpcReq::decode(launch.opcode(), &mut rc).unwrap(), launch);
+    rc.ensure_eof().unwrap();
+
+    let resp = crate::cuda::CudaRpcResp::MemInfo {
+        cu_result: crate::cuda::CUDA_SUCCESS,
+        free_bytes: 20_000_000_000,
+        total_bytes: 24_000_000_000,
+    };
+    w.clear();
+    resp.encode(&mut w).unwrap();
+    let mut rcr = BinReader::new(w.as_slice());
+    assert_eq!(crate::cuda::CudaRpcResp::decode(&mut rcr).unwrap(), resp);
+    rcr.ensure_eof().unwrap();
+
+    // Suppress unused warnings for extra handles
+    assert!(!h_img.is_null() && !h_dsl.is_null());
 }

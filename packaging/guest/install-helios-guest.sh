@@ -35,26 +35,39 @@ Options:
 EOF
 }
 
+require_arg() {
+  if [[ "$1" -lt 2 ]]; then
+    echo "ERROR: option '$2' requires a value" >&2
+    usage >&2
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --lib)
-      LIB_SRC="${2:-}"
+      require_arg $# "$1"
+      LIB_SRC="$2"
       shift 2
       ;;
     --destdir)
-      DESTDIR="${2:-}"
+      require_arg $# "$1"
+      DESTDIR="$2"
       shift 2
       ;;
     --present-mode)
-      PRESENT_MODE="${2:-hybrid}"
+      require_arg $# "$1"
+      PRESENT_MODE="$2"
       shift 2
       ;;
     --transport)
-      TRANSPORT="${2:-auto}"
+      require_arg $# "$1"
+      TRANSPORT="$2"
       shift 2
       ;;
     --user)
-      TARGET_USER="${2:-}"
+      require_arg $# "$1"
+      TARGET_USER="$2"
       shift 2
       ;;
     --no-zink)
@@ -212,9 +225,20 @@ ACTION=="add|change", SUBSYSTEM=="pci", ATTR{vendor}=="0x1af4", ATTR{device}=="0
 EOF
 chmod 0644 "${DESTDIR}${UDEV_RULE_PATH}"
 
+# Preserve lavapipe fallback if present, otherwise rely on standard /usr/share/vulkan/icd.d/ discovery.
+LAVAPIPE_JSON="${ICD_DIR}/lvp_icd.${ICD_ARCH}.json"
+VK_DRIVERS_LINE=""
+if [[ -f "${DESTDIR}${LAVAPIPE_JSON}" || -f "${LAVAPIPE_JSON}" ]]; then
+  VK_DRIVERS_LINE="${ICD_JSON_PATH}:${LAVAPIPE_JSON}"
+fi
+
 # Systemd user session environment (/etc/environment.d/50-helios.conf)
 {
-  echo "VK_DRIVER_FILES=${ICD_JSON_PATH}"
+  if [[ -n "${VK_DRIVERS_LINE}" ]]; then
+    echo "VK_DRIVER_FILES=${VK_DRIVERS_LINE}"
+  else
+    echo "# Relying on standard /usr/share/vulkan/icd.d/ discovery (preserves lavapipe fallback)"
+  fi
   echo "HELIOS_TRANSPORT=${TRANSPORT}"
   echo "HELIOS_PRESENT_MODE=${PRESENT_MODE}"
   if [[ "${ENABLE_ZINK}" -eq 1 ]]; then
@@ -222,6 +246,7 @@ chmod 0644 "${DESTDIR}${UDEV_RULE_PATH}"
     echo "GALLIUM_DRIVER=zink"
     echo "MESA_GL_VERSION_OVERRIDE=4.6"
     echo "ZINK_DESCRIPTORS=lazy"
+    echo "LIBGL_KOPPER_DRI2=1"
   fi
 } >"${DESTDIR}${ENV_D_PATH}"
 chmod 0644 "${DESTDIR}${ENV_D_PATH}"
@@ -229,7 +254,11 @@ chmod 0644 "${DESTDIR}${ENV_D_PATH}"
 # Login shell environment mirror (/etc/profile.d/helios.sh)
 {
   echo "# Helios paravirtualized Vulkan 1.3 & Mesa Zink OpenGL 4.6 environment"
-  echo "export VK_DRIVER_FILES=\"${ICD_JSON_PATH}\""
+  if [[ -n "${VK_DRIVERS_LINE}" ]]; then
+    echo "export VK_DRIVER_FILES=\"${VK_DRIVERS_LINE}\""
+  else
+    echo "# Relying on standard /usr/share/vulkan/icd.d/ discovery (preserves lavapipe fallback)"
+  fi
   echo "export HELIOS_TRANSPORT=\"${TRANSPORT}\""
   echo "export HELIOS_PRESENT_MODE=\"${PRESENT_MODE}\""
   if [[ "${ENABLE_ZINK}" -eq 1 ]]; then
@@ -237,6 +266,7 @@ chmod 0644 "${DESTDIR}${ENV_D_PATH}"
     echo "export GALLIUM_DRIVER=\"zink\""
     echo "export MESA_GL_VERSION_OVERRIDE=\"4.6\""
     echo "export ZINK_DESCRIPTORS=\"lazy\""
+    echo "export LIBGL_KOPPER_DRI2=\"1\""
   fi
 } >"${DESTDIR}${PROFILE_PATH}"
 chmod 0644 "${DESTDIR}${PROFILE_PATH}"

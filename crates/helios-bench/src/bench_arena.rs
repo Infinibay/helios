@@ -1,10 +1,12 @@
-//! Bench 2: Bulk Data Arena & Copy-Before-Validate TOCTOU throughput (4 KiB, 64 KiB, 1 MiB, 4 MiB).
+//! Bench 2: Bulk Data Arena & Copy-Before-Validate TOCTOU throughput (4 KiB..4 MiB G2H)
+//! plus G2H + H2G (`FLAG_BULK_REF` > 256 KiB) canonical C2 round-trip verification.
 
-use crate::stats::LatencyStats;
-use helios_proto::opcodes::OP_VK_WRITE_MEMORY_RANGE;
+use crate::stats::{create_bench_shm, LatencyStats};
+use helios_proto::opcodes::{OP_VK_READ_MEMORY_RANGE, OP_VK_WRITE_MEMORY_RANGE};
+use helios_proto::{decode_bulk_ref, encode_bulk_ref};
 use helios_shm::{
-    BulkArenaRef, ShmGuestSession, ShmHostSession, ShmLayoutConfig, ShmRegion, DOORBELL_MODE_FUTEX,
-    FEAT_BULK_ARENA, FLAG_BULK_REF,
+    ShmGuestSession, ShmHostSession, ShmLayoutConfig, DOORBELL_MODE_FUTEX, FEAT_BULK_ARENA,
+    FLAG_BULK_REF, FLAG_SYNC_REPLY,
 };
 use serde::Serialize;
 use std::sync::{Arc, Barrier, Mutex};
@@ -22,8 +24,17 @@ pub struct ArenaSizeResult {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct BulkRoundTripResult {
+    pub payload_bytes: usize,
+    pub iterations: usize,
+    pub bidirectional_gb_per_sec: f64,
+    pub rtt_latency: LatencyStats,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ArenaBenchReport {
     pub sizes: Vec<ArenaSizeResult>,
+    pub g2h_h2g_roundtrip: BulkRoundTripResult,
 }
 
 pub fn run(quick: bool) -> Result<ArenaBenchReport, String> {
@@ -43,7 +54,7 @@ pub fn run(quick: bool) -> Result<ArenaBenchReport, String> {
         ]
     };
 
-    // 16 MiB bulk arena -> 12 MiB G2H sub-arena -> supports up to 6 MiB single slices (<= cap/2).
+    // 16 MiB bulk arena -> 12 MiB G2H (max slice 6 MiB) + 4 MiB H2G (max slice 2 MiB).
     let layout = ShmLayoutConfig {
         total_shm_size: 32 * 1024 * 1024,
         queue_count: 1,
@@ -57,8 +68,7 @@ pub fn run(quick: bool) -> Result<ArenaBenchReport, String> {
         session_epoch: 1,
     };
 
-    let region = ShmRegion::create_memfd("helios-bench-arena", layout.total_shm_size)
-        .map_err(|e| format!("create_memfd failed: {e}"))?;
+    let region = create_bench_shm("helios-bench-arena", layout.total_shm_size)?;
     let guest_region = region.clone();
     let host =
         ShmHostSession::init(region, layout).map_err(|e| format!("ShmHostSession::init: {e}"))?;
@@ -92,18 +102,26 @@ pub fn run(quick: bool) -> Result<ArenaBenchReport, String> {
         .take_queue_channel(0, None)
         .map_err(|e| format!("guest take_queue_channel: {e}"))?;
 
-    let mut bulk_tx = gq
+    let mut g2h_tx = gq
         .bulk_tx
         .take()
         .ok_or_else(|| "guest bulk_tx missing".to_string())?;
-    let mut bulk_rx = hq
+    let mut h2g_rx = gq
+        .bulk_rx
+        .take()
+        .ok_or_else(|| "guest bulk_rx missing".to_string())?;
+    let mut g2h_rx = hq
         .bulk_rx
         .take()
         .ok_or_else(|| "host bulk_rx missing".to_string())?;
+    let mut h2g_tx = hq
+        .bulk_tx
+        .take()
+        .ok_or_else(|| "host bulk_tx missing".to_string())?;
 
     let mut results = Vec::with_capacity(cases.len());
 
-    // Run each payload size through full SPSC CmdRing + BulkArena + TOCTOU copy-out.
+    // Part 1: One-way G2H SPSC CmdRing + BulkArena + TOCTOU copy-out (4 KiB..4 MiB).
     for &(size, label, iters) in cases {
         let mut src = vec![0u8; size];
         for (i, b) in src.iter_mut().enumerate() {
@@ -116,44 +134,47 @@ pub fn run(quick: bool) -> Result<ArenaBenchReport, String> {
         let b_cons = Arc::clone(&barrier);
 
         let mut cmd_rx = hq.cmd_rx;
-        let mut b_rx = bulk_rx;
-        let cons = thread::spawn(move || -> Result<(helios_shm::RingConsumer, helios_shm::BulkArenaConsumer, u64), String> {
-            let mut pkt_buf = Vec::with_capacity(128);
-            let mut copy_out_buf = Vec::with_capacity(size);
-            let mut checksum = 0u64;
-            b_cons.wait();
-            for _ in 0..iters {
-                let hdr = cmd_rx
-                    .pop_blocking(&mut pkt_buf, Some(Duration::from_secs(10)))
-                    .map_err(|e| format!("arena cmd_rx fault: {e}"))?
-                    .ok_or_else(|| "arena cmd_rx timeout".to_string())?;
-                if (hdr.flags & FLAG_BULK_REF) == 0 || pkt_buf.len() < 32 + 16 {
-                    return Err("missing BulkArenaRef header".into());
+        let mut b_rx = g2h_rx;
+        let cons = thread::spawn(
+            move || -> Result<(helios_shm::RingConsumer, helios_shm::BulkArenaConsumer, u64), String> {
+                let mut pkt_buf = Vec::with_capacity(128);
+                let mut copy_out_buf = Vec::with_capacity(size);
+                let mut checksum = 0u64;
+                b_cons.wait();
+                for _ in 0..iters {
+                    let hdr = cmd_rx
+                        .pop_blocking(&mut pkt_buf, Some(Duration::from_secs(10)))
+                        .map_err(|e| format!("arena cmd_rx fault: {e}"))?
+                        .ok_or_else(|| "arena cmd_rx timeout".to_string())?;
+                    if (hdr.flags & FLAG_BULK_REF) == 0 {
+                        return Err("missing FLAG_BULK_REF".into());
+                    }
+                    let arena_ref = decode_bulk_ref(&pkt_buf[32..])
+                        .map_err(|e| format!("decode_bulk_ref failed: {e}"))?;
+                    b_rx.read_copy_out(&arena_ref, &mut copy_out_buf)
+                        .map_err(|e| format!("read_copy_out fault: {e}"))?;
+                    if copy_out_buf.len() != size
+                        || copy_out_buf[0] != expected_first
+                        || copy_out_buf[size - 1] != expected_last
+                    {
+                        return Err("copy-out integrity mismatch".into());
+                    }
+                    checksum = checksum.wrapping_add(copy_out_buf[size / 2] as u64);
+                    cmd_rx.publish_consumed_seq(hdr.seq_id);
                 }
-                let arena_ref: BulkArenaRef =
-                    bytemuck::pod_read_unaligned(&pkt_buf[32..32 + 16]);
-                b_rx.read_copy_out(&arena_ref, &mut copy_out_buf)
-                    .map_err(|e| format!("read_copy_out fault: {e}"))?;
-                if copy_out_buf.len() != size
-                    || copy_out_buf[0] != expected_first
-                    || copy_out_buf[size - 1] != expected_last
-                {
-                    return Err("copy-out integrity mismatch".into());
-                }
-                checksum = checksum.wrapping_add(copy_out_buf[size / 2] as u64);
-                cmd_rx.publish_consumed_seq(hdr.seq_id);
-            }
-            Ok((cmd_rx, b_rx, checksum))
-        });
+                Ok((cmd_rx, b_rx, checksum))
+            },
+        );
 
         let mut samples = Vec::with_capacity(iters);
         barrier.wait();
         let t_total = Instant::now();
         for _ in 0..iters {
             let t0 = Instant::now();
-            let aref = bulk_tx
+            let aref = g2h_tx
                 .write_blocking(&src, Some(Duration::from_secs(10)))
                 .map_err(|e| format!("bulk_tx write_blocking: {e}"))?;
+            let ref_bytes = encode_bulk_ref(&aref);
             let seq = gq.cmd_tx.alloc_seq();
             gq.cmd_tx
                 .push_blocking(
@@ -161,7 +182,7 @@ pub fn run(quick: bool) -> Result<ArenaBenchReport, String> {
                     FLAG_BULK_REF,
                     seq,
                     1,
-                    bytemuck::bytes_of(&aref),
+                    &ref_bytes,
                     Some(Duration::from_secs(10)),
                 )
                 .map_err(|e| format!("cmd_tx push_blocking: {e}"))?;
@@ -175,7 +196,7 @@ pub fn run(quick: bool) -> Result<ArenaBenchReport, String> {
         std::hint::black_box(checksum);
 
         hq.cmd_rx = returned_cmd_rx;
-        bulk_rx = returned_bulk_rx;
+        g2h_rx = returned_bulk_rx;
 
         let total_bytes = (size as f64) * (iters as f64);
         let gb_per_sec = total_bytes / (1024.0 * 1024.0 * 1024.0) / elapsed_s;
@@ -190,7 +211,127 @@ pub fn run(quick: bool) -> Result<ArenaBenchReport, String> {
         });
     }
 
-    Ok(ArenaBenchReport { sizes: results })
+    // Part 2: Canonical C2 G2H + H2G Bulk Arena round-trip (`FLAG_BULK_REF` > 256 KiB: 512 KiB).
+    let rt_size = 512 * 1024usize;
+    let rt_iters = if quick { 16usize } else { 128usize };
+    let mut rt_src = vec![0u8; rt_size];
+    for (i, b) in rt_src.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(17).wrapping_add(3);
+    }
+
+    let barrier = Arc::new(Barrier::new(2));
+    let b_srv = Arc::clone(&barrier);
+    let mut cmd_rx = hq.cmd_rx;
+    let mut comp_tx = hq.comp_tx;
+
+    let echo_host = thread::spawn(move || -> Result<(), String> {
+        let mut pkt_buf = Vec::with_capacity(128);
+        let mut g2h_copy = Vec::with_capacity(rt_size);
+        b_srv.wait();
+        for _ in 0..rt_iters {
+            let hdr = cmd_rx
+                .pop_blocking(&mut pkt_buf, Some(Duration::from_secs(10)))
+                .map_err(|e| format!("rt cmd_rx fault: {e}"))?
+                .ok_or_else(|| "rt cmd_rx timeout".to_string())?;
+            if (hdr.flags & FLAG_BULK_REF) == 0 {
+                return Err("rt missing G2H FLAG_BULK_REF".into());
+            }
+            let in_ref = decode_bulk_ref(&pkt_buf[32..])
+                .map_err(|e| format!("rt decode G2H bulk ref: {e}"))?;
+            g2h_rx
+                .read_copy_out(&in_ref, &mut g2h_copy)
+                .map_err(|e| format!("rt g2h read_copy_out: {e}"))?;
+
+            // Invert first & last bytes so guest proves real host transform over H2G bulk reply.
+            g2h_copy[0] ^= 0xFF;
+            let last = g2h_copy.len() - 1;
+            g2h_copy[last] ^= 0xFF;
+
+            let out_ref = h2g_tx
+                .write_blocking(&g2h_copy, Some(Duration::from_secs(10)))
+                .map_err(|e| format!("rt h2g write_blocking: {e}"))?;
+            let out_bytes = encode_bulk_ref(&out_ref);
+            comp_tx
+                .push_blocking(
+                    hdr.opcode,
+                    FLAG_BULK_REF,
+                    hdr.seq_id,
+                    hdr.context_id,
+                    &out_bytes,
+                    Some(Duration::from_secs(10)),
+                )
+                .map_err(|e| format!("rt comp_tx push: {e}"))?;
+            cmd_rx.publish_consumed_seq(hdr.seq_id);
+        }
+        Ok(())
+    });
+
+    let mut comp_buf = Vec::with_capacity(128);
+    let mut h2g_copy = Vec::with_capacity(rt_size);
+    let mut rt_samples = Vec::with_capacity(rt_iters);
+    let exp_first = rt_src[0] ^ 0xFF;
+    let exp_last = rt_src[rt_size - 1] ^ 0xFF;
+
+    barrier.wait();
+    let t_rt_total = Instant::now();
+    for _ in 0..rt_iters {
+        let t0 = Instant::now();
+        let in_ref = g2h_tx
+            .write_blocking(&rt_src, Some(Duration::from_secs(10)))
+            .map_err(|e| format!("rt g2h write: {e}"))?;
+        let in_bytes = encode_bulk_ref(&in_ref);
+        let seq = gq.cmd_tx.alloc_seq();
+        gq.cmd_tx
+            .push_blocking(
+                OP_VK_READ_MEMORY_RANGE,
+                FLAG_SYNC_REPLY | FLAG_BULK_REF,
+                seq,
+                1,
+                &in_bytes,
+                Some(Duration::from_secs(10)),
+            )
+            .map_err(|e| format!("rt cmd_tx push: {e}"))?;
+
+        let resp_hdr = gq
+            .comp_rx
+            .pop_blocking(&mut comp_buf, Some(Duration::from_secs(10)))
+            .map_err(|e| format!("rt comp_rx fault: {e}"))?
+            .ok_or_else(|| "rt comp_rx timeout".to_string())?;
+        if resp_hdr.seq_id != seq || (resp_hdr.flags & FLAG_BULK_REF) == 0 {
+            return Err("rt missing H2G FLAG_BULK_REF or seq mismatch".into());
+        }
+        let out_ref = decode_bulk_ref(&comp_buf[32..])
+            .map_err(|e| format!("rt decode H2G bulk ref: {e}"))?;
+        h2g_rx
+            .read_copy_out(&out_ref, &mut h2g_copy)
+            .map_err(|e| format!("rt h2g read_copy_out: {e}"))?;
+        let dt_ns = t0.elapsed().as_nanos() as u64;
+
+        if h2g_copy.len() != rt_size
+            || h2g_copy[0] != exp_first
+            || h2g_copy[rt_size - 1] != exp_last
+        {
+            return Err("rt H2G copy-out integrity mismatch".into());
+        }
+        rt_samples.push(dt_ns);
+    }
+    let rt_elapsed_s = t_rt_total.elapsed().as_secs_f64().max(1e-9);
+    echo_host
+        .join()
+        .map_err(|_| "rt echo host panicked".to_string())??;
+
+    // Bidirectional bytes moved = 2 * rt_size per round-trip (G2H + H2G).
+    let bidir_gb_s = (2.0 * rt_size as f64 * rt_iters as f64) / (1024.0 * 1024.0 * 1024.0) / rt_elapsed_s;
+
+    Ok(ArenaBenchReport {
+        sizes: results,
+        g2h_h2g_roundtrip: BulkRoundTripResult {
+            payload_bytes: rt_size,
+            iterations: rt_iters,
+            bidirectional_gb_per_sec: bidir_gb_s,
+            rtt_latency: LatencyStats::from_samples_ns(rt_samples),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -204,5 +345,7 @@ mod tests {
         for s in &rep.sizes {
             assert!(s.throughput_gb_per_sec > 0.0);
         }
+        assert_eq!(rep.g2h_h2g_roundtrip.payload_bytes, 512 * 1024);
+        assert!(rep.g2h_h2g_roundtrip.bidirectional_gb_per_sec > 0.0);
     }
 }

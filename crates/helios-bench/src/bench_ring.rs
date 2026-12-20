@@ -1,11 +1,11 @@
 //! Bench 1: SHM lock-free SPSC ring latency & throughput vs TCP loopback (`AF_INET`) baseline.
 
-use crate::stats::LatencyStats;
+use crate::stats::{create_bench_shm, LatencyStats};
 use helios_proto::opcodes::OP_CTRL_PING;
 use helios_proto::stream::{read_stream_packet, write_stream_packet, DEFAULT_POST_AUTH_LIMIT};
 use helios_shm::{
-    ShmGuestSession, ShmHostSession, ShmLayoutConfig, ShmRegion, DOORBELL_MODE_FUTEX,
-    FEAT_BULK_ARENA, FEAT_MULTI_QUEUE, FLAG_SYNC_REPLY,
+    ShmGuestSession, ShmHostSession, ShmLayoutConfig, DOORBELL_MODE_FUTEX, FEAT_BULK_ARENA,
+    FEAT_MULTI_QUEUE, FLAG_SYNC_REPLY,
 };
 use serde::Serialize;
 use std::net::{TcpListener, TcpStream};
@@ -131,8 +131,7 @@ fn create_shm_pair(queue_count: u32) -> Result<(ShmHostSession, ShmGuestSession)
         session_epoch: 1,
     };
 
-    let region = ShmRegion::create_memfd("helios-bench-ring", layout.total_shm_size)
-        .map_err(|e| format!("create_memfd failed: {e}"))?;
+    let region = create_bench_shm("helios-bench-ring", layout.total_shm_size)?;
     let guest_region = region.clone();
     let host =
         ShmHostSession::init(region, layout).map_err(|e| format!("ShmHostSession::init: {e}"))?;

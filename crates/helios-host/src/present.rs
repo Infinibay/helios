@@ -32,6 +32,8 @@ pub struct SwapchainImageEntry {
     pub vk_memory: vk::DeviceMemory,
     pub memory_size: u64,
     pub exported_mem_fd: Option<i32>,
+    /// Tracks whether the image has already been transitioned out of `UNDEFINED`.
+    pub initialized: bool,
 }
 
 pub struct HostSwapchainEntry {
@@ -192,12 +194,14 @@ pub fn build_register_swapchain_msg(
     memory_type_index: u32,
     gpu_index: u32,
     has_timeline_sem: bool,
+    drm_modifier: u64,
+    is_dma_buf: bool,
 ) -> RegisterSwapchainImage {
     let mut vm_id = [0u8; 64];
     let bytes = vm_id_str.as_bytes();
     let n = bytes.len().min(64);
     vm_id[..n].copy_from_slice(&bytes[..n]);
-    let mut flags = REG_FLAG_OPAQUE_FD;
+    let mut flags = if is_dma_buf { 0 } else { REG_FLAG_OPAQUE_FD };
     if has_timeline_sem {
         flags |= REG_FLAG_HAS_TIMELINE_SEM;
     }
@@ -214,7 +218,7 @@ pub fn build_register_swapchain_msg(
         vk_format,
         drm_fourcc: HostSwapchainEntry::vk_format_to_drm_fourcc(vk_format),
         _pad_fourcc: 0,
-        drm_modifier: 0,
+        drm_modifier,
         stride,
         plane_count: 1,
         _pad_stride: [0; 3],
@@ -316,7 +320,9 @@ fn send_seqpacket_with_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> std::i
         iov_base: payload.as_ptr() as *mut libc::c_void,
         iov_len: payload.len(),
     };
-    let mut cmsg_buf = [0u8; 64];
+    #[repr(C, align(8))]
+    struct CmsgBuf([u8; 64]);
+    let mut cmsg_buf = CmsgBuf([0u8; 64]);
     // SAFETY: `libc::msghdr` is a plain C POD struct where all-zero is a valid initial state.
     let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
     msg.msg_iov = &mut iov;
@@ -326,17 +332,23 @@ fn send_seqpacket_with_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> std::i
         let fd_bytes = core::mem::size_of_val(fds);
         // SAFETY: Computing CMSG_SPACE for `fds.len() <= 2` fits well inside 64 bytes.
         let space = unsafe { libc::CMSG_SPACE(fd_bytes as u32) as usize };
-        if space > cmsg_buf.len() {
+        if space > cmsg_buf.0.len() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "too many SCM_RIGHTS FDs",
             ));
         }
-        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+        msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
         msg.msg_controllen = space as _;
-        // SAFETY: `msg_control` is initialized and sized to `space`.
+        // SAFETY: `msg_control` is 8-byte aligned and sized to `space`; we null-check `CMSG_FIRSTHDR`.
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if cmsg.is_null() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "CMSG_FIRSTHDR returned null",
+                ));
+            }
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
             (*cmsg).cmsg_len = libc::CMSG_LEN(fd_bytes as u32) as _;
