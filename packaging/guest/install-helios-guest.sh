@@ -11,10 +11,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESTDIR="${DESTDIR:-}"
 LIB_SRC=""
+CUDA_LIB_SRC=""
 AGENT_SRC=""
 UNINSTALL=0
 NO_DEPS=0
-ENABLE_GLOBAL_ZINK=0
+ENABLE_GLOBAL_ZINK=1
 PRESENT_MODE="${HELIOS_PRESENT_MODE:-hybrid}"
 TRANSPORT="${HELIOS_TRANSPORT:-auto}"
 TARGET_USER="${SUDO_USER:-}"
@@ -25,16 +26,17 @@ Usage: install-helios-guest.sh [OPTIONS]
 
 Options:
   --lib <path>          Path to libhelios_vk_icd.so (auto-detected if omitted)
+  --cuda-lib <path>     Path to libhelios_cuda_icd.so (auto-detected if present)
   --agent <path>        Path to helios-guest-agent binary (auto-detected if present)
   --destdir <dir>       Stage installation under <dir> (or set DESTDIR env var)
   --present-mode <mode> Default HELIOS_PRESENT_MODE (hybrid|direct|readback|tcp)
   --transport <mode>    Default HELIOS_TRANSPORT (auto|shm|vsock|tcp)
   --user <username>     Add <username> to video/render groups for non-root ivshmem
-  --global-zink         Enable Mesa Zink globally (NOT recommended on virtio-vga KMS desktops;
-                        use /usr/local/bin/helios-gl <app> for OpenGL apps instead)
-  --no-zink             Keep Mesa Zink per-app via /usr/local/bin/helios-gl (default)
+  --global-zink         Enable Mesa Zink for desktop OpenGL apps while excluding KMS
+                        compositors (GNOME Shell / GDM / KWin / SDDM) via systemd drop-ins (default)
+  --no-zink             Disable automatic Mesa Zink (use /usr/local/bin/helios-gl <app> manually)
   --no-deps             Skip distro package installation (for offline/staged installs)
-  --uninstall           Remove Helios guest ICD, broker agent, udev rules, and env files
+  --uninstall           Remove Helios guest ICD, CUDA shim, broker agent, udev rules, and env files
   -h, --help            Show this help message
 EOF
 }
@@ -52,6 +54,11 @@ while [[ $# -gt 0 ]]; do
     --lib)
       require_arg $# "$1"
       LIB_SRC="$2"
+      shift 2
+      ;;
+    --cuda-lib)
+      require_arg $# "$1"
+      CUDA_LIB_SRC="$2"
       shift 2
       ;;
     --agent)
@@ -134,12 +141,25 @@ fi
 ICD_DIR="/usr/share/vulkan/icd.d"
 ICD_JSON_PATH="${ICD_DIR}/helios_icd.${ICD_ARCH}.json"
 LIB_DEST_PATH="${LIB_DIR}/libhelios_vk_icd.so"
+CUDA_DEST_PATH="${LIB_DIR}/libhelios_cuda_icd.so"
 UDEV_RULE_PATH="/etc/udev/rules.d/90-helios-ivshmem.rules"
 ENV_D_PATH="/etc/environment.d/50-helios.conf"
 PROFILE_PATH="/etc/profile.d/helios.sh"
 GL_WRAPPER_PATH="/usr/local/bin/helios-gl"
 AGENT_DEST_PATH="/usr/local/bin/helios-guest-agent"
 AGENT_SERVICE_PATH="/etc/systemd/system/helios-guest-agent.service"
+KMS_USER_UNITS=(
+  "org.gnome.Shell@.service"
+  "org.gnome.Shell@wayland.service"
+  "org.gnome.Shell@x11.service"
+  "plasma-kwin_wayland.service"
+)
+KMS_SYS_UNITS=(
+  "gdm.service"
+  "gdm3.service"
+  "sddm.service"
+  "lightdm.service"
+)
 
 require_root_if_live() {
   if [[ -z "${DESTDIR}" && "$(id -u)" -ne 0 ]]; then
@@ -156,6 +176,7 @@ do_uninstall() {
   fi
   rm -f \
     "${DESTDIR}${LIB_DEST_PATH}" \
+    "${DESTDIR}${CUDA_DEST_PATH}" \
     "${DESTDIR}${ICD_JSON_PATH}" \
     "${DESTDIR}${UDEV_RULE_PATH}" \
     "${DESTDIR}${ENV_D_PATH}" \
@@ -163,6 +184,18 @@ do_uninstall() {
     "${DESTDIR}${GL_WRAPPER_PATH}" \
     "${DESTDIR}${AGENT_DEST_PATH}" \
     "${DESTDIR}${AGENT_SERVICE_PATH}"
+  if [[ -L "${DESTDIR}${LIB_DIR}/libcuda.so.1" ]] && [[ "$(readlink "${DESTDIR}${LIB_DIR}/libcuda.so.1")" == *"libhelios_cuda_icd.so" ]]; then
+    rm -f "${DESTDIR}${LIB_DIR}/libcuda.so.1"
+  fi
+  if [[ -L "${DESTDIR}${LIB_DIR}/libcuda.so" ]] && [[ "$(readlink "${DESTDIR}${LIB_DIR}/libcuda.so")" == "libcuda.so.1" ]]; then
+    rm -f "${DESTDIR}${LIB_DIR}/libcuda.so"
+  fi
+  for u in "${KMS_USER_UNITS[@]}"; do
+    rm -f "${DESTDIR}/etc/systemd/user/${u}.d/10-helios-kms.conf"
+  done
+  for u in "${KMS_SYS_UNITS[@]}"; do
+    rm -f "${DESTDIR}/etc/systemd/system/${u}.d/10-helios-kms.conf"
+  done
   if [[ -z "${DESTDIR}" ]] && command -v udevadm >/dev/null 2>&1; then
     udevadm control --reload-rules || true
   fi
@@ -207,6 +240,19 @@ if [[ -z "${AGENT_SRC}" ]]; then
   done
 fi
 
+# Auto-detect optional libhelios_cuda_icd.so guest CUDA Driver API shim
+if [[ -z "${CUDA_LIB_SRC}" ]]; then
+  for candidate in \
+    "${SCRIPT_DIR}/libhelios_cuda_icd.so" \
+    "${SCRIPT_DIR}/../../target/release/libhelios_cuda_icd.so" \
+    "${SCRIPT_DIR}/../../target/debug/libhelios_cuda_icd.so"; do
+    if [[ -f "${candidate}" ]]; then
+      CUDA_LIB_SRC="${candidate}"
+      break
+    fi
+  done
+fi
+
 # Install lightweight runtime dependencies on live systems
 if [[ "${NO_DEPS}" -eq 0 && -z "${DESTDIR}" ]]; then
   echo "[helios] Installing Vulkan loader & Mesa Zink runtime packages..."
@@ -240,6 +286,16 @@ install -d -m 0755 \
 
 install -m 0755 "${LIB_SRC}" "${DESTDIR}${LIB_DEST_PATH}"
 
+# Install optional guest CUDA Driver API shim (libcuda.so.1 -> libhelios_cuda_icd.so)
+if [[ -n "${CUDA_LIB_SRC}" && -f "${CUDA_LIB_SRC}" ]]; then
+  install -m 0755 "${CUDA_LIB_SRC}" "${DESTDIR}${CUDA_DEST_PATH}"
+  # Only create libcuda.so.1 symlink if not already provided by a real VFIO NVIDIA driver
+  if [[ ! -e "${DESTDIR}${LIB_DIR}/libcuda.so.1" || -L "${DESTDIR}${LIB_DIR}/libcuda.so.1" ]]; then
+    ln -sf "${CUDA_DEST_PATH}" "${DESTDIR}${LIB_DIR}/libcuda.so.1"
+    ln -sf "libcuda.so.1" "${DESTDIR}${LIB_DIR}/libcuda.so"
+  fi
+fi
+
 cat >"${DESTDIR}${ICD_JSON_PATH}" <<EOF
 {
   "file_format_version": "1.0.1",
@@ -270,9 +326,9 @@ if [[ -f "${DESTDIR}${LAVAPIPE_JSON}" || -f "${LAVAPIPE_JSON}" ]]; then
 fi
 
 # Systemd user session environment (/etc/environment.d/50-helios.conf)
-# NOTE: Do NOT set MESA_LOADER_DRIVER_OVERRIDE=zink / GALLIUM_DRIVER=zink globally on
-# virtio-vga KMS desktops — GNOME Shell / Mutter requires kms_swrast/virtio for KMS scanout
-# while Vulkan apps automatically use Helios and OpenGL apps launch via `helios-gl <app>`.
+# Enables Vulkan 1.3 + Mesa Zink OpenGL 4.6 for desktop apps while KMS display compositors
+# (GNOME Shell / GDM / KWin / SDDM) are excluded via systemd drop-ins below so virtio-vga
+# KMS scanout stays 100% stable.
 {
   if [[ -n "${VK_DRIVERS_LINE}" ]]; then
     echo "VK_DRIVER_FILES=${VK_DRIVERS_LINE}"
@@ -281,6 +337,8 @@ fi
   fi
   echo "HELIOS_TRANSPORT=${TRANSPORT}"
   echo "HELIOS_PRESENT_MODE=${PRESENT_MODE}"
+  # Native GTK4 Vulkan rendering directly on Helios (skips EGL swrast -> Zink double translation).
+  echo "GSK_RENDERER=vulkan"
   if [[ "${ENABLE_GLOBAL_ZINK}" -eq 1 ]]; then
     echo "MESA_LOADER_DRIVER_OVERRIDE=zink"
     echo "GALLIUM_DRIVER=zink"
@@ -290,6 +348,29 @@ fi
   fi
 } >"${DESTDIR}${ENV_D_PATH}"
 chmod 0644 "${DESTDIR}${ENV_D_PATH}"
+
+# Exclude KMS display managers & compositors from global Zink override so they scan out
+# cleanly on virtio-vga/kms_swrast while user apps launched in the session accelerate on Helios!
+if [[ "${ENABLE_GLOBAL_ZINK}" -eq 1 ]]; then
+  for u in "${KMS_USER_UNITS[@]}"; do
+    install -d -m 0755 "${DESTDIR}/etc/systemd/user/${u}.d"
+    cat >"${DESTDIR}/etc/systemd/user/${u}.d/10-helios-kms.conf" <<'EOF'
+[Service]
+# Keep KMS/GBM display compositor on native virtio-vga/kms_swrast; user apps use Helios Zink.
+UnsetEnvironment=MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER
+EOF
+    chmod 0644 "${DESTDIR}/etc/systemd/user/${u}.d/10-helios-kms.conf"
+  done
+  for u in "${KMS_SYS_UNITS[@]}"; do
+    install -d -m 0755 "${DESTDIR}/etc/systemd/system/${u}.d"
+    cat >"${DESTDIR}/etc/systemd/system/${u}.d/10-helios-kms.conf" <<'EOF'
+[Service]
+# Keep display manager KMS greeter on native virtio-vga/kms_swrast.
+UnsetEnvironment=MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER
+EOF
+    chmod 0644 "${DESTDIR}/etc/systemd/system/${u}.d/10-helios-kms.conf"
+  done
+fi
 
 # Login shell environment mirror (/etc/profile.d/helios.sh)
 {
@@ -301,6 +382,7 @@ chmod 0644 "${DESTDIR}${ENV_D_PATH}"
   fi
   echo "export HELIOS_TRANSPORT=\"${TRANSPORT}\""
   echo "export HELIOS_PRESENT_MODE=\"${PRESENT_MODE}\""
+  echo "export GSK_RENDERER=\"vulkan\""
   if [[ "${ENABLE_GLOBAL_ZINK}" -eq 1 ]]; then
     echo "export MESA_LOADER_DRIVER_OVERRIDE=\"zink\""
     echo "export GALLIUM_DRIVER=\"zink\""
@@ -368,6 +450,9 @@ fi
 
 echo "[helios] Installed:"
 echo "  ICD library : ${DESTDIR}${LIB_DEST_PATH}"
+if [[ -n "${CUDA_LIB_SRC}" && -f "${CUDA_LIB_SRC}" ]]; then
+  echo "  CUDA shim   : ${DESTDIR}${CUDA_DEST_PATH} (symlinked as ${LIB_DIR}/libcuda.so.1)"
+fi
 echo "  ICD manifest: ${DESTDIR}${ICD_JSON_PATH}"
 echo "  GL wrapper  : ${DESTDIR}${GL_WRAPPER_PATH}"
 if [[ -n "${AGENT_SRC}" && -f "${AGENT_SRC}" ]]; then

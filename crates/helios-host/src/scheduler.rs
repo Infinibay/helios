@@ -44,6 +44,7 @@ struct VmSchedState {
     submissions: u64,
     throttled_count: u64,
     last_active: Instant,
+    ref_count: usize,
 }
 
 struct SchedulerInner {
@@ -70,8 +71,13 @@ impl DrrScheduler {
         let mut g = self.inner.lock();
         let w = weight.clamp(1, 16);
         let init_deficit = g.base_quantum_ns.saturating_mul(w as i64);
+        let key = vm_id.into();
+        if let Some(existing) = g.vms.get_mut(&key) {
+            existing.weight = w;
+            return;
+        }
         g.vms.insert(
-            vm_id.into(),
+            key,
             VmSchedState {
                 weight: w,
                 deficit_ns: init_deficit.min(MAX_DEFICIT_NS),
@@ -81,8 +87,47 @@ impl DrrScheduler {
                 submissions: 0,
                 throttled_count: 0,
                 last_active: Instant::now(),
+                ref_count: 1,
             },
         );
+    }
+
+    pub fn attach_session(&self, vm_id: impl Into<String>, weight: u32) {
+        let mut g = self.inner.lock();
+        let key = vm_id.into();
+        if let Some(existing) = g.vms.get_mut(&key) {
+            existing.ref_count = existing.ref_count.saturating_add(1);
+            return;
+        }
+        let w = weight.clamp(1, 16);
+        let init_deficit = g.base_quantum_ns.saturating_mul(w as i64);
+        g.vms.insert(
+            key,
+            VmSchedState {
+                weight: w,
+                deficit_ns: init_deficit.min(MAX_DEFICIT_NS),
+                ewma_submit_ns: INITIAL_EWMA_NS,
+                in_flight_provisional_ns: 0,
+                total_gpu_ns: 0,
+                submissions: 0,
+                throttled_count: 0,
+                last_active: Instant::now(),
+                ref_count: 1,
+            },
+        );
+    }
+
+    pub fn detach_session(&self, vm_id: &str) {
+        let mut g = self.inner.lock();
+        let remove = if let Some(st) = g.vms.get_mut(vm_id) {
+            st.ref_count = st.ref_count.saturating_sub(1);
+            st.ref_count == 0
+        } else {
+            false
+        };
+        if remove {
+            g.vms.remove(vm_id);
+        }
     }
 
     pub fn unregister_vm(&self, vm_id: &str) {

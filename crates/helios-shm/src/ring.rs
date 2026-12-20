@@ -493,6 +493,18 @@ impl RingConsumer {
         self.local_tail
     }
 
+    /// Resynchronizes this consumer's `local_tail` and shared `tail` to the current `head`
+    /// (aligned down to 8 bytes), dropping any corrupt/unconsumed bytes so a single faulted
+    /// queue in a multi-queue brokered VM can self-heal without poisoning sibling queues.
+    pub fn resync_drop_pending(&mut self) {
+        // SAFETY: `self.ctrl` is valid for lifetime of `self._keepalive`; project atomic fields only.
+        let (head_a, tail_a, _, _, _, _) =
+            unsafe { RingProducer::ctrl_atomics(self.ctrl, self.direction) };
+        let aligned_head = head_a.load(Ordering::Acquire) & !7u64;
+        self.local_tail = aligned_head;
+        tail_a.store(aligned_head, Ordering::Release);
+    }
+
     /// Publishes `consumed_cmd_seq` (or `consumed_comp_seq`) with `Release` ordering so the
     /// peer knows async commands up to `seq` have been decoded & dispatched.
     #[inline]

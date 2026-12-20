@@ -89,6 +89,7 @@ struct ActiveLease {
 #[derive(Debug)]
 pub struct LeaseManager {
     shm_len: u64,
+    has_slabs: bool,
     next_lease_id: u64,
     free_queues: Vec<u32>,
     free_slabs: Vec<u32>,
@@ -99,6 +100,7 @@ impl LeaseManager {
     pub fn new(total_queues: u32, total_slabs: u32, shm_len: u64) -> Self {
         Self {
             shm_len,
+            has_slabs: total_slabs > 0,
             next_lease_id: 1,
             free_queues: (0..total_queues).rev().collect(),
             free_slabs: (0..total_slabs).rev().collect(),
@@ -106,9 +108,14 @@ impl LeaseManager {
         }
     }
 
-    /// Attempts to grant a disjoint SPSC queue (and a disjoint super-slab if available).
-    /// Returns `(None, overflow_reply)` when all SHM queues are currently leased.
+    /// Attempts to grant a disjoint SPSC queue (and a disjoint super-slab when `COHERENT_SHM`
+    /// slabs are configured). Returns `(None, overflow_reply)` when SHM queues or super-slabs
+    /// are exhausted so overflow clients automatically route over `AF_VSOCK` (16 MiB packets)
+    /// rather than hitting small SHM H2G readback limits without a super-slab.
     pub fn acquire(&mut self) -> (Option<u64>, BrokerLeaseReply) {
+        if self.free_queues.is_empty() || (self.has_slabs && self.free_slabs.is_empty()) {
+            return (None, BrokerLeaseReply::overflow(self.shm_len));
+        }
         let Some(queue_id) = self.free_queues.pop() else {
             return (None, BrokerLeaseReply::overflow(self.shm_len));
         };
@@ -334,6 +341,25 @@ pub mod unix_server {
                             while let Ok(n) = stream.read(&mut buf) {
                                 if n == 0 {
                                     break;
+                                }
+                            }
+                            // Immediately tell `helios-host` to reclaim any orphaned `VkDevice`s
+                            // owned by this queue (even if the client crashed or was SIGKILL'd!)
+                            // BEFORE returning `queue_start` to the free pool.
+                            if let Ok(mut sess) = ShmGuestSession::attach_existing(_region.clone())
+                            {
+                                if let Ok(mut ch) = sess.take_queue_channel(reply.queue_start, None)
+                                {
+                                    const OP_CTRL_DESTROY_CONTEXT: u16 = 0x0003;
+                                    let seq = ch.cmd_tx.alloc_seq();
+                                    let _ = ch.cmd_tx.push_blocking(
+                                        OP_CTRL_DESTROY_CONTEXT,
+                                        0,
+                                        seq,
+                                        u64::MAX,
+                                        &[],
+                                        Some(Duration::from_millis(250)),
+                                    );
                                 }
                             }
                             log::info!(

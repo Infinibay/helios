@@ -2629,6 +2629,100 @@ unsafe extern "system" fn vk_free_memory(
     });
 }
 
+pub(crate) fn write_memory_range_chunked(
+    dev: &Arc<IcdDeviceInner>,
+    q: u16,
+    mem_h: HeliosHandle,
+    offset: u64,
+    data: &[u8],
+) {
+    if data.is_empty() {
+        return;
+    }
+    let max_chunk = if dev.transport.is_shm() {
+        512 * 1024
+    } else {
+        8 * 1024 * 1024
+    };
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let end = (pos + max_chunk).min(data.len());
+        let chunk = &data[pos..end];
+        let mut w = BinWriter::with_capacity(32 + chunk.len());
+        let req = WriteMemoryRangeReq {
+            memory_handle: mem_h,
+            offset: offset + pos as u64,
+            data: chunk.to_vec(),
+        };
+        if req.encode(&mut w).is_ok() {
+            let _ = dev.transport.send_async_on_queue(
+                q,
+                OP_VK_WRITE_MEMORY_RANGE,
+                0,
+                dev.context_id,
+                w.as_slice(),
+            );
+        }
+        pos = end;
+    }
+}
+
+pub(crate) fn read_memory_range_chunked(
+    dev: &Arc<IcdDeviceInner>,
+    q: u16,
+    mem_h: HeliosHandle,
+    offset: u64,
+    size: u64,
+) {
+    if size == 0 {
+        return;
+    }
+    let max_chunk: u64 = if dev.transport.is_shm() {
+        512 * 1024
+    } else {
+        8 * 1024 * 1024
+    };
+    let mut done = 0u64;
+    while done < size {
+        let cur_sz = (size - done).min(max_chunk);
+        let cur_off = offset + done;
+        let mut w = BinWriter::with_capacity(32);
+        ReadMemoryRangeReq {
+            memory_handle: mem_h,
+            offset: cur_off,
+            size: cur_sz,
+        }
+        .encode(&mut w);
+        if let Ok((_, resp_bytes)) = dev.transport.call_sync_on_queue(
+            q,
+            OP_VK_READ_MEMORY_RANGE,
+            0,
+            dev.context_id,
+            w.as_slice(),
+        ) {
+            let mut br = BinReader::new(&resp_bytes);
+            if let Ok(resp) = ReadMemoryRangeResp::decode(&mut br) {
+                if vk::Result::from_raw(resp.vk_result) == vk::Result::SUCCESS {
+                    dev.memory
+                        .lock()
+                        .write_shadow_range(mem_h, cur_off, &resp.data);
+                }
+            }
+        }
+        done += cur_sz;
+    }
+}
+
+/// Pulls fresh host GPU-written bytes into any persistently mapped `HostShadow` buffers that are
+/// bound to GPU-writable resources (`TRANSFER_DST` / `STORAGE_BUFFER` / `VkImage`).
+/// Zero-cost no-op when all allocations live in `COHERENT_SHM`.
+pub(crate) fn sync_mapped_shadows_from_host(dev: &Arc<IcdDeviceInner>, q: u16) {
+    let ranges = dev.memory.lock().mapped_gpu_writable_shadows();
+    for (mem_h, off, sz) in ranges {
+        read_memory_range_chunked(dev, q, mem_h, off, sz);
+    }
+}
+
 unsafe extern "system" fn vk_map_memory(
     device: vk::Device,
     memory: vk::DeviceMemory,
@@ -2646,9 +2740,24 @@ unsafe extern "system" fn vk_map_memory(
             return vk::Result::ERROR_MEMORY_MAP_FAILED;
         }
         let mem_h = HeliosHandle(memory.as_raw());
-        let res = dev.memory.lock().map_memory(mem_h, offset, size);
-        match res {
+        let res = {
+            let mut mem = dev.memory.lock();
+            let mapped = mem.map_memory(mem_h, offset, size);
+            let pull_range = if let Ok((_, false)) = mapped {
+                mem.shadow_mapped_range(mem_h)
+                    .filter(|(_, _, gpu_w)| *gpu_w)
+                    .map(|(off, sz, _)| (off, sz))
+            } else {
+                None
+            };
+            (mapped, pull_range)
+        };
+        match res.0 {
             Ok((ptr, _is_shm)) => {
+                if let Some((off, sz)) = res.1 {
+                    let q = dev.transport.select_thread_queue();
+                    read_memory_range_chunked(&dev, q, mem_h, off, sz);
+                }
                 // SAFETY: `pp_data` checked non-null above.
                 unsafe {
                     *pp_data = ptr.cast::<c_void>();
@@ -2669,20 +2778,8 @@ unsafe extern "system" fn vk_unmap_memory(device: vk::Device, memory: vk::Device
         let mem_h = HeliosHandle(memory.as_raw());
         let flush_opt = dev.memory.lock().unmap_memory(mem_h);
         if let Some((offset, data)) = flush_opt {
-            let mut w = BinWriter::with_capacity(32 + data.len());
-            let req = WriteMemoryRangeReq {
-                memory_handle: mem_h,
-                offset,
-                data,
-            };
-            if req.encode(&mut w).is_ok() {
-                let _ = dev.transport.send_async(
-                    OP_VK_WRITE_MEMORY_RANGE,
-                    0,
-                    dev.context_id,
-                    w.as_slice(),
-                );
-            }
+            let q = dev.transport.select_thread_queue();
+            write_memory_range_chunked(&dev, q, mem_h, offset, &data);
         }
     });
 }
@@ -2705,25 +2802,13 @@ unsafe extern "system" fn vk_flush_mapped_memory_ranges(
         }
         // SAFETY: Caller supplies `range_count` ranges.
         let ranges = unsafe { slice::from_raw_parts(p_ranges, range_count as usize) };
+        let q = dev.transport.select_thread_queue();
         for r in ranges {
             let mem_h = HeliosHandle(r.memory.as_raw());
             // Returns `None` for `COHERENT_SHM` (0 wire traffic!).
             if let Some((off, data)) = dev.memory.lock().read_shadow_range(mem_h, r.offset, r.size)
             {
-                let mut w = BinWriter::with_capacity(32 + data.len());
-                let req = WriteMemoryRangeReq {
-                    memory_handle: mem_h,
-                    offset: off,
-                    data,
-                };
-                if req.encode(&mut w).is_ok() {
-                    let _ = dev.transport.send_async(
-                        OP_VK_WRITE_MEMORY_RANGE,
-                        0,
-                        dev.context_id,
-                        w.as_slice(),
-                    );
-                }
+                write_memory_range_chunked(&dev, q, mem_h, off, &data);
             }
         }
         vk::Result::SUCCESS
@@ -2748,6 +2833,7 @@ unsafe extern "system" fn vk_invalidate_mapped_memory_ranges(
         }
         // SAFETY: Caller supplies `range_count` ranges.
         let ranges = unsafe { slice::from_raw_parts(p_ranges, range_count as usize) };
+        let q = dev.transport.select_thread_queue();
         for r in ranges {
             let mem_h = HeliosHandle(r.memory.as_raw());
             // Skip wire readback for `COHERENT_SHM` (already hardware-coherent!).
@@ -2757,26 +2843,7 @@ unsafe extern "system" fn vk_invalidate_mapped_memory_ranges(
                 .read_shadow_range(mem_h, r.offset, r.size)
                 .map(|(off, v)| (off, v.len() as u64));
             if let Some((off, sz)) = shadow_len {
-                let mut w = BinWriter::with_capacity(32);
-                ReadMemoryRangeReq {
-                    memory_handle: mem_h,
-                    offset: off,
-                    size: sz,
-                }
-                .encode(&mut w);
-                if let Ok((_, resp_bytes)) = dev.transport.call_sync(
-                    OP_VK_READ_MEMORY_RANGE,
-                    0,
-                    dev.context_id,
-                    w.as_slice(),
-                ) {
-                    let mut br = BinReader::new(&resp_bytes);
-                    if let Ok(resp) = ReadMemoryRangeResp::decode(&mut br) {
-                        if vk::Result::from_raw(resp.vk_result) == vk::Result::SUCCESS {
-                            dev.memory.lock().write_shadow_range(mem_h, off, &resp.data);
-                        }
-                    }
-                }
+                read_memory_range_chunked(&dev, q, mem_h, off, sz);
             }
         }
         vk::Result::SUCCESS
@@ -3042,19 +3109,36 @@ unsafe extern "system" fn vk_bind_buffer_memory2(
         ) else {
             return vk::Result::ERROR_DEVICE_LOST;
         };
-        let mut h = dev.handles.lock();
-        for info in infos {
-            let bh = HeliosHandle(info.buffer.as_raw());
-            let mh = HeliosHandle(info.memory.as_raw());
-            if let Some(meta) = h.buffers.get_mut(&bh.raw()) {
-                meta.bound_memory = mh;
-                meta.bound_offset = info.memory_offset;
-                meta.origin = OriginStamp {
-                    origin_queue: q_used,
-                    origin_seq: seq,
-                };
+        let gpu_write_mask = (vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
+            | vk::BufferUsageFlags::TRANSFORM_FEEDBACK_BUFFER_EXT)
+            .as_raw();
+        let mut gpu_writable_mems = Vec::new();
+        {
+            let mut h = dev.handles.lock();
+            for info in infos {
+                let bh = HeliosHandle(info.buffer.as_raw());
+                let mh = HeliosHandle(info.memory.as_raw());
+                if let Some(meta) = h.buffers.get_mut(&bh.raw()) {
+                    meta.bound_memory = mh;
+                    meta.bound_offset = info.memory_offset;
+                    meta.origin = OriginStamp {
+                        origin_queue: q_used,
+                        origin_seq: seq,
+                    };
+                    if (meta.usage & gpu_write_mask) != 0 {
+                        gpu_writable_mems.push(mh);
+                    }
+                }
+                h.stamp_origin(bh, q_used, seq);
             }
-            h.stamp_origin(bh, q_used, seq);
+        }
+        if !gpu_writable_mems.is_empty() {
+            let mut mem = dev.memory.lock();
+            for mh in gpu_writable_mems {
+                mem.mark_gpu_writable(mh);
+            }
         }
         vk::Result::SUCCESS
     })
@@ -3326,9 +3410,17 @@ unsafe extern "system" fn vk_bind_image_memory2(
         ) else {
             return vk::Result::ERROR_DEVICE_LOST;
         };
-        let mut h = dev.handles.lock();
-        for info in infos {
-            h.stamp_origin(HeliosHandle(info.image.as_raw()), q_used, seq);
+        {
+            let mut h = dev.handles.lock();
+            for info in infos {
+                h.stamp_origin(HeliosHandle(info.image.as_raw()), q_used, seq);
+            }
+        }
+        {
+            let mut mem = dev.memory.lock();
+            for info in infos {
+                mem.mark_gpu_writable(HeliosHandle(info.memory.as_raw()));
+            }
         }
         vk::Result::SUCCESS
     })
@@ -3603,9 +3695,14 @@ unsafe extern "system" fn vk_get_fence_status(
         {
             Ok((_, bytes)) => {
                 let mut r = BinReader::new(&bytes);
-                VkResultResp::decode(&mut r)
+                let vr = VkResultResp::decode(&mut r)
                     .map(|vr| vk::Result::from_raw(vr.vk_result))
-                    .unwrap_or(vk::Result::ERROR_DEVICE_LOST)
+                    .unwrap_or(vk::Result::ERROR_DEVICE_LOST);
+                if vr == vk::Result::SUCCESS {
+                    let q = dev.transport.select_thread_queue();
+                    sync_mapped_shadows_from_host(&dev, q);
+                }
+                vr
             }
             Err(_) => vk::Result::ERROR_DEVICE_LOST,
         }
@@ -3654,6 +3751,8 @@ unsafe extern "system" fn vk_wait_for_fences(
                 Some(if all { all_sig } else { any_sig })
             };
             if let Some(true) = check_all() {
+                let q = dev.transport.select_thread_queue();
+                sync_mapped_shadows_from_host(&dev, q);
                 return vk::Result::SUCCESS;
             }
             if timeout == 0 {
@@ -3671,6 +3770,8 @@ unsafe extern "system" fn vk_wait_for_fences(
                     return vk::Result::ERROR_DEVICE_LOST;
                 }
                 if let Some(true) = check_all() {
+                    let q = dev.transport.select_thread_queue();
+                    sync_mapped_shadows_from_host(&dev, q);
                     return vk::Result::SUCCESS;
                 }
                 if let Some(dl) = total_deadline {
@@ -3714,9 +3815,14 @@ unsafe extern "system" fn vk_wait_for_fences(
         {
             Ok((_, bytes)) => {
                 let mut r = BinReader::new(&bytes);
-                VkResultResp::decode(&mut r)
+                let vr = VkResultResp::decode(&mut r)
                     .map(|vr| vk::Result::from_raw(vr.vk_result))
-                    .unwrap_or(vk::Result::ERROR_DEVICE_LOST)
+                    .unwrap_or(vk::Result::ERROR_DEVICE_LOST);
+                if vr == vk::Result::SUCCESS {
+                    let q = dev.transport.select_thread_queue();
+                    sync_mapped_shadows_from_host(&dev, q);
+                }
+                vr
             }
             Err(_) => vk::Result::ERROR_DEVICE_LOST,
         }
@@ -3887,21 +3993,7 @@ fn submit_batch(
     // `vkFlushMappedMemoryRanges` was not called. (`COHERENT_SHM` returns empty = 0 overhead!)
     let shadow_flushes = dev.memory.lock().flush_all_mapped_shadows();
     for (mem_h, offset, data) in shadow_flushes {
-        let mut fw = BinWriter::with_capacity(32 + data.len());
-        let wreq = WriteMemoryRangeReq {
-            memory_handle: mem_h,
-            offset,
-            data,
-        };
-        if wreq.encode(&mut fw).is_ok() {
-            let _ = dev.transport.send_async_on_queue(
-                q,
-                OP_VK_WRITE_MEMORY_RANGE,
-                0,
-                dev.context_id,
-                fw.as_slice(),
-            );
-        }
+        write_memory_range_chunked(dev, q, mem_h, offset, &data);
     }
 
     let fence_h = HeliosHandle(fence.as_raw());
@@ -4202,9 +4294,13 @@ unsafe extern "system" fn vk_queue_wait_idle(queue: vk::Queue) -> vk::Result {
         {
             Ok((_, bytes)) => {
                 let mut r = BinReader::new(&bytes);
-                VkResultResp::decode(&mut r)
+                let vr = VkResultResp::decode(&mut r)
                     .map(|vr| vk::Result::from_raw(vr.vk_result))
-                    .unwrap_or(vk::Result::SUCCESS)
+                    .unwrap_or(vk::Result::SUCCESS);
+                if vr == vk::Result::SUCCESS {
+                    sync_mapped_shadows_from_host(&dev, 0);
+                }
+                vr
             }
             Err(_) => vk::Result::ERROR_DEVICE_LOST,
         }
@@ -4223,9 +4319,13 @@ unsafe extern "system" fn vk_device_wait_idle(device: vk::Device) -> vk::Result 
         {
             Ok((_, bytes)) => {
                 let mut r = BinReader::new(&bytes);
-                VkResultResp::decode(&mut r)
+                let vr = VkResultResp::decode(&mut r)
                     .map(|vr| vk::Result::from_raw(vr.vk_result))
-                    .unwrap_or(vk::Result::SUCCESS)
+                    .unwrap_or(vk::Result::SUCCESS);
+                if vr == vk::Result::SUCCESS {
+                    sync_mapped_shadows_from_host(&dev, 0);
+                }
+                vr
             }
             Err(_) => vk::Result::ERROR_DEVICE_LOST,
         }

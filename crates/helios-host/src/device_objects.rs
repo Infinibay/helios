@@ -891,7 +891,20 @@ impl VmVkDevice {
             Ok(mut data) => {
                 // Opportunistically feed newly compiled pipelines into cross-VM PipelineCas.
                 let _ = self.pipeline_cas.store_host_generated_blob(&data);
-                if req.max_bytes > 0 && data.len() > req.max_bytes as usize {
+                // Keep guest wire replies safely within the SHM H2G bulk arena max slice
+                // (1 MiB on canonical 4 MiB/queue 50/50 split). Because the host already
+                // persists the full native binary blob in `self.pipeline_cas`, returning an
+                // empty guest cache blob when the native cache exceeds the wire cap is 100%
+                // Vulkan-spec compliant and never truncates or overflows H2G bulk transport.
+                const MAX_GUEST_PIPELINE_CACHE_WIRE_BYTES: usize = 768 * 1024;
+                if data.len() > MAX_GUEST_PIPELINE_CACHE_WIRE_BYTES {
+                    log::debug!(
+                        "vkGetPipelineCacheData blob ({} bytes) exceeds guest H2G wire cap ({}); persisted in host PipelineCas",
+                        data.len(),
+                        MAX_GUEST_PIPELINE_CACHE_WIRE_BYTES
+                    );
+                    data.clear();
+                } else if req.max_bytes > 0 && data.len() > req.max_bytes as usize {
                     data.truncate(req.max_bytes as usize);
                 }
                 let mut w = BinWriter::new();

@@ -1,0 +1,23 @@
+[package]
+name = "helios-cuda-icd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Cross-OS (Linux libcuda.so.1 / Windows nvcuda.dll) guest CUDA Driver API shim for Helios"
+
+[lib]
+name = "helios_cuda_icd"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+helios-proto = { workspace = true }
+helios-vk-icd = { path = "../helios-vk-icd" }
+parking_lot = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+helios-shm = { workspace = true }
+
+[lints]
+workspace = true

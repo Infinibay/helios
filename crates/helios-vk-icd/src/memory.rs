@@ -186,6 +186,7 @@ enum GuestMemoryBacking {
     HostShadow {
         size: u64,
         host_visible: bool,
+        gpu_writable: bool,
         shadow: Option<Box<[u8]>>,
         mapped_offset: u64,
         mapped_size: u64,
@@ -477,6 +478,7 @@ impl GuestMemoryManager {
             GuestMemoryBacking::HostShadow {
                 size,
                 host_visible,
+                gpu_writable: false,
                 shadow: None,
                 mapped_offset: 0,
                 mapped_size: 0,
@@ -624,6 +626,53 @@ impl GuestMemoryManager {
         }
     }
 
+    /// Marks a `HostShadow` allocation as potentially written by the host GPU (e.g., bound to a
+    /// `TRANSFER_DST` / `STORAGE_BUFFER` buffer or a `VkImage`) so GPU->CPU sync points pull back
+    /// fresh host bytes without ever clobbering CPU-only upload buffers.
+    pub fn mark_gpu_writable(&mut self, handle: HeliosHandle) {
+        if let Some(GuestMemoryBacking::HostShadow { gpu_writable, .. }) =
+            self.allocations.get_mut(&handle.raw())
+        {
+            *gpu_writable = true;
+        }
+    }
+
+    /// Returns `(mapped_offset, mapped_size, gpu_writable)` for a currently-mapped `HostShadow`
+    /// allocation, or `None` for `COHERENT_SHM` or unmapped allocations.
+    pub fn shadow_mapped_range(&self, handle: HeliosHandle) -> Option<(u64, u64, bool)> {
+        match self.allocations.get(&handle.raw())? {
+            GuestMemoryBacking::CoherentShm { .. } => None,
+            GuestMemoryBacking::HostShadow {
+                gpu_writable,
+                mapped_offset,
+                mapped_size,
+                ..
+            } if *mapped_size > 0 => Some((*mapped_offset, *mapped_size, *gpu_writable)),
+            GuestMemoryBacking::HostShadow { .. } => None,
+        }
+    }
+
+    /// Lists all currently-mapped `HostShadow` ranges that may hold GPU-written data
+    /// (`COHERENT_SHM` and CPU-only upload buffers are excluded -> 0 overhead on fast path).
+    pub fn mapped_gpu_writable_shadows(&self) -> Vec<(HeliosHandle, u64, u64)> {
+        let mut out = Vec::new();
+        for (&raw_handle, backing) in &self.allocations {
+            if let GuestMemoryBacking::HostShadow {
+                gpu_writable: true,
+                shadow: Some(_),
+                mapped_offset,
+                mapped_size,
+                ..
+            } = backing
+            {
+                if *mapped_size > 0 {
+                    out.push((HeliosHandle(raw_handle), *mapped_offset, *mapped_size));
+                }
+            }
+        }
+        out
+    }
+
     /// Collects all currently mapped `HostShadow` ranges so persistent `HOST_COHERENT` mappings
     /// (which may never call `vkFlushMappedMemoryRanges` or `vkUnmapMemory`) are synchronized
     /// to the host before `vkQueueSubmit` / `vkQueueSubmit2` (H8 fix).
@@ -649,8 +698,43 @@ impl GuestMemoryManager {
         out
     }
 
-    /// Copies bytes out of a `COHERENT_SHM` allocation into a guest-private buffer using
-    /// raw `read_volatile` loads (never forms `&[u8]` over `MAP_SHARED`, L4 fix).
+    /// Returns a validated raw read pointer into a `COHERENT_SHM` allocation for `[offset..offset+len)`
+    /// after an `Acquire` memory fence, without ever forming `&[u8]` over `MAP_SHARED`.
+    ///
+    /// # Safety
+    /// Caller must ensure host GPU writes to `[offset .. offset + len)` have completed and must
+    /// not dereference the returned pointer after releasing the lock on `GuestMemoryManager`.
+    pub unsafe fn coherent_shm_read_ptr(
+        &self,
+        handle: HeliosHandle,
+        offset: u64,
+        len: usize,
+    ) -> Option<*const u8> {
+        let Some(GuestMemoryBacking::CoherentShm {
+            heap_offset,
+            size: alloc_size,
+            ..
+        }) = self.allocations.get(&handle.raw())
+        else {
+            return None;
+        };
+        if offset.checked_add(len as u64).is_none_or(|end| end > *alloc_size) {
+            return None;
+        }
+        let start = heap_offset.checked_add(offset)?;
+        let start_usize = usize::try_from(start).ok()?;
+        if start_usize.checked_add(len).is_none_or(|end| end > self.heap_len)
+            || self.heap_base.is_null()
+        {
+            return None;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        // SAFETY: Bounds `[start_usize .. start_usize + len)` verified against `self.heap_len`.
+        Some(unsafe { self.heap_base.add(start_usize) as *const u8 })
+    }
+
+    /// Copies bytes out of a `COHERENT_SHM` allocation into a guest-private buffer using a
+    /// fenced SIMD `copy_nonoverlapping` raw-pointer transfer (never forms `&[u8]` over `MAP_SHARED`).
     ///
     /// # Safety
     /// Caller must ensure host GPU writes to `[offset .. offset + dst.len())` have completed.
@@ -660,50 +744,15 @@ impl GuestMemoryManager {
         offset: u64,
         dst: &mut [u8],
     ) -> bool {
-        let Some(GuestMemoryBacking::CoherentShm {
-            heap_offset,
-            size: alloc_size,
-            ..
-        }) = self.allocations.get(&handle.raw())
-        else {
-            return false;
-        };
         let len = dst.len();
-        if offset.checked_add(len as u64).is_none_or(|end| end > *alloc_size) {
-            return false;
-        }
-        let Some(start) = heap_offset.checked_add(offset) else {
+        // SAFETY: Caller guarantees host GPU writes completed; `coherent_shm_read_ptr` validates bounds & fences.
+        let Some(src) = (unsafe { self.coherent_shm_read_ptr(handle, offset, len) }) else {
             return false;
         };
-        let Ok(start_usize) = usize::try_from(start) else {
-            return false;
-        };
-        if start_usize.checked_add(len).is_none_or(|end| end > self.heap_len)
-            || self.heap_base.is_null()
-        {
-            return false;
-        }
-        // SAFETY: Bounds `[start_usize .. start_usize + len)` verified against `self.heap_len`,
-        // and volatile raw-pointer reads never form a Rust reference over `MAP_SHARED` memory.
-        unsafe {
-            let mut src = self.heap_base.add(start_usize) as *const u8;
-            let mut i = 0usize;
-            // Fast 8-byte volatile copy when source pointer is 8-byte aligned.
-            if (src as usize).is_multiple_of(8) {
-                let words = len / 8;
-                let mut src64 = src.cast::<u64>();
-                for _ in 0..words {
-                    let w = core::ptr::read_volatile(src64).to_ne_bytes();
-                    dst[i..i + 8].copy_from_slice(&w);
-                    src64 = src64.add(1);
-                    i += 8;
-                }
-                src = src64.cast::<u8>();
-            }
-            while i < len {
-                dst[i] = core::ptr::read_volatile(src);
-                src = src.add(1);
-                i += 1;
+        if len > 0 {
+            // SAFETY: Validated non-overlapping SHM `src` and private `dst` of `len` bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), len);
             }
         }
         true

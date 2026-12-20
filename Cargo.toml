@@ -5,6 +5,7 @@ members = [
     "crates/helios-proto",
     "crates/helios-host",
     "crates/helios-vk-icd",
+    "crates/helios-cuda-icd",
     "crates/helios-guest-agent",
     "crates/helios-bench",
 ]

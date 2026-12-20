@@ -873,7 +873,9 @@ fn query_surface_caps(target: SurfaceTarget) -> vk::SurfaceCapabilitiesKHR {
         max_image_array_layers: 1,
         supported_transforms: vk::SurfaceTransformFlagsKHR::IDENTITY,
         current_transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
-        supported_composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
+        supported_composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE
+            | vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
+            | vk::CompositeAlphaFlagsKHR::INHERIT,
         supported_usage_flags: vk::ImageUsageFlags::COLOR_ATTACHMENT
             | vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::TRANSFER_DST
@@ -1069,12 +1071,14 @@ enum PlatformPresenter {
 }
 
 impl PlatformPresenter {
-    fn from_target(target: SurfaceTarget) -> Self {
+    fn from_target(target: SurfaceTarget, use_alpha: bool) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = use_alpha;
         match target {
             SurfaceTarget::Headless => Self::None,
             #[cfg(target_os = "linux")]
             SurfaceTarget::Wayland { display, surface } => {
-                Self::Wayland(linux_wayland::WaylandPresenter::new(display, surface))
+                Self::Wayland(linux_wayland::WaylandPresenter::new(display, surface, use_alpha))
             }
             #[cfg(target_os = "linux")]
             SurfaceTarget::Xcb { connection, window } => {
@@ -1082,6 +1086,33 @@ impl PlatformPresenter {
             }
             #[cfg(target_os = "windows")]
             SurfaceTarget::Win32 { hwnd } => Self::Win32(win32::Win32Presenter::new(hwnd)),
+        }
+    }
+
+    /// Zero-staging fast path for backends that can copy straight from a validated `COHERENT_SHM`
+    /// pointer into their native compositor buffer (`wl_shm`), eliminating the intermediate `Vec<u8>`.
+    ///
+    /// # Safety
+    /// `src_ptr` must be valid for reads of `src_len` bytes for the duration of this call.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    unsafe fn present_from_raw_ptr(
+        &mut self,
+        width: u32,
+        height: u32,
+        src_stride: u32,
+        format: i32,
+        src_ptr: *const u8,
+        src_len: usize,
+    ) -> Option<vk::Result> {
+        if width == 0 || height == 0 {
+            return Some(vk::Result::SUCCESS);
+        }
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Wayland(p) => Some(unsafe {
+                p.present_from_raw_ptr(width, height, src_stride, format, src_ptr, src_len)
+            }),
+            _ => None,
         }
     }
 
@@ -1160,6 +1191,12 @@ pub fn copy_rows_to_bgra(
         return false;
     }
 
+    if !swizzle_rb && src_stride == row_bytes && dst_stride == row_bytes {
+        let total = row_bytes * height;
+        dst[..total].copy_from_slice(&src[..total]);
+        return true;
+    }
+
     for y in 0..height {
         let s_row = &src[y * src_stride..y * src_stride + row_bytes];
         let d_row = &mut dst[y * dst_stride..y * dst_stride + row_bytes];
@@ -1172,6 +1209,80 @@ pub fn copy_rows_to_bgra(
             }
         } else {
             d_row.copy_from_slice(s_row);
+        }
+    }
+    true
+}
+
+/// Zero-staging variant of [`copy_rows_to_bgra`] copying directly from a raw SHM pointer into
+/// a destination buffer without forming `&[u8]` over `MAP_SHARED`.
+///
+/// # Safety
+/// `src_ptr` must be valid for reads of `src_len` bytes and not overlap `dst`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_rows_to_bgra_from_ptr(
+    src_ptr: *const u8,
+    src_len: usize,
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+    swizzle_rb: bool,
+) -> bool {
+    let Some(row_bytes) = width.checked_mul(4) else {
+        return false;
+    };
+    if row_bytes == 0 || height == 0 {
+        return true;
+    }
+    if src_ptr.is_null() || src_stride < row_bytes || dst_stride < row_bytes {
+        return false;
+    }
+    let Some(src_needed) = (height - 1)
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(row_bytes))
+    else {
+        return false;
+    };
+    let Some(dst_needed) = (height - 1)
+        .checked_mul(dst_stride)
+        .and_then(|v| v.checked_add(row_bytes))
+    else {
+        return false;
+    };
+    if src_len < src_needed || dst.len() < dst_needed {
+        return false;
+    }
+
+    if !swizzle_rb && src_stride == row_bytes && dst_stride == row_bytes {
+        // SAFETY: Validated non-overlapping bounds above.
+        unsafe {
+            ptr::copy_nonoverlapping(src_ptr, dst.as_mut_ptr(), row_bytes * height);
+        }
+        return true;
+    }
+
+    for y in 0..height {
+        // SAFETY: `y * src_stride + row_bytes <= src_needed <= src_len`.
+        let s_ptr = unsafe { src_ptr.add(y * src_stride) };
+        let d_row = &mut dst[y * dst_stride..y * dst_stride + row_bytes];
+        if swizzle_rb {
+            for x in (0..row_bytes).step_by(4) {
+                // SAFETY: `x + 3 < row_bytes`.
+                unsafe {
+                    d_row[x] = *s_ptr.add(x + 2);
+                    d_row[x + 1] = *s_ptr.add(x + 1);
+                    d_row[x + 2] = *s_ptr.add(x);
+                    d_row[x + 3] = *s_ptr.add(x + 3);
+                }
+            }
+        } else {
+            // SAFETY: Validated non-overlapping row bounds.
+            unsafe {
+                ptr::copy_nonoverlapping(s_ptr, d_row.as_mut_ptr(), row_bytes);
+            }
         }
     }
     true
@@ -1364,6 +1475,7 @@ unsafe extern "system" fn vk_create_swapchain_khr(
             return vk_res;
         }
 
+        let use_alpha = ci.composite_alpha == vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED;
         let sc = Arc::new(IcdSwapchain {
             dev,
             swapchain_handle: sc_handle,
@@ -1386,7 +1498,7 @@ unsafe extern "system" fn vk_create_swapchain_khr(
                 currently_direct: initial_mode == PresentMode::DirectZeroCopy,
                 consecutive_matches: 0,
             }),
-            presenter: Mutex::new(PlatformPresenter::from_target(target)),
+            presenter: Mutex::new(PlatformPresenter::from_target(target, use_alpha)),
         });
 
         swapchain_map().lock().insert(sc_handle.raw(), sc);
@@ -1534,10 +1646,14 @@ fn acquire_next_image_impl(
                 AcquireDecision::NotReady => return vk::Result::NOT_READY,
                 AcquireDecision::TimedOut => return vk::Result::TIMEOUT,
                 AcquireDecision::Wait { sleep_hint } => {
-                    if sleep_hint <= Duration::from_micros(200) {
+                    if sleep_hint <= Duration::from_micros(100) {
                         std::hint::spin_loop();
                     } else {
-                        std::thread::sleep(sleep_hint.min(Duration::from_millis(2)));
+                        let nap = sleep_hint
+                            .saturating_sub(Duration::from_micros(150))
+                            .max(Duration::from_micros(250))
+                            .min(Duration::from_millis(16));
+                        std::thread::sleep(nap);
                     }
                 }
             }
@@ -1825,33 +1941,60 @@ unsafe extern "system" fn vk_queue_present_khr(
                                                 PresentMode::DirectZeroCopy => vk::Result::SUCCESS,
                                                 PresentMode::ReadbackShm => {
                                                     if let Some(ref rb) = sc.readback_shm {
-                                                        let mut staging = sc.readback_staging.lock();
-                                                        if staging.len() != rb.byte_len {
-                                                            staging.resize(rb.byte_len, 0);
-                                                        }
-                                                        let copied = {
+                                                        // Zero-staging single-copy fast path (Wayland `wl_shm`):
+                                                        // copies straight from `COHERENT_SHM` into `wl_shm` slot!
+                                                        let direct_res = {
                                                             let mem = dev.memory.lock();
                                                             // SAFETY: Sync `OP_WSI_PRESENT` reply guarantees host
                                                             // `vkCmdCopyImageToBuffer` finished writing `rb`.
-                                                            // Volatile copy never forms `&[u8]` over `MAP_SHARED` (L4 fix).
                                                             unsafe {
-                                                                mem.copy_from_coherent_shm(
+                                                                mem.coherent_shm_read_ptr(
                                                                     rb.memory_handle,
                                                                     0,
-                                                                    &mut staging,
+                                                                    rb.byte_len,
                                                                 )
                                                             }
+                                                            .and_then(|src_ptr| unsafe {
+                                                                sc.presenter.lock().present_from_raw_ptr(
+                                                                    sc.width,
+                                                                    sc.height,
+                                                                    sc.width * 4,
+                                                                    sc.vk_format,
+                                                                    src_ptr,
+                                                                    rb.byte_len,
+                                                                )
+                                                            })
                                                         };
-                                                        if copied {
-                                                            sc.presenter.lock().present(
-                                                                sc.width,
-                                                                sc.height,
-                                                                sc.width * 4,
-                                                                sc.vk_format,
-                                                                &staging,
-                                                            )
+                                                        if let Some(res) = direct_res {
+                                                            res
                                                         } else {
-                                                            vk::Result::ERROR_SURFACE_LOST_KHR
+                                                            let mut staging = sc.readback_staging.lock();
+                                                            if staging.len() != rb.byte_len {
+                                                                staging.resize(rb.byte_len, 0);
+                                                            }
+                                                            let copied = {
+                                                                let mem = dev.memory.lock();
+                                                                // SAFETY: Sync `OP_WSI_PRESENT` reply guarantees host
+                                                                // `vkCmdCopyImageToBuffer` finished writing `rb`.
+                                                                unsafe {
+                                                                    mem.copy_from_coherent_shm(
+                                                                        rb.memory_handle,
+                                                                        0,
+                                                                        &mut staging,
+                                                                    )
+                                                                }
+                                                            };
+                                                            if copied {
+                                                                sc.presenter.lock().present(
+                                                                    sc.width,
+                                                                    sc.height,
+                                                                    sc.width * 4,
+                                                                    sc.vk_format,
+                                                                    &staging,
+                                                                )
+                                                            } else {
+                                                                vk::Result::ERROR_SURFACE_LOST_KHR
+                                                            }
                                                         }
                                                     } else {
                                                         vk::Result::SUCCESS
@@ -2053,7 +2196,7 @@ mod linux_dl {
 #[cfg(target_os = "linux")]
 mod linux_wayland {
     use super::linux_dl;
-    use super::{copy_rows_to_bgra, is_rgba_format};
+    use super::{copy_rows_to_bgra, copy_rows_to_bgra_from_ptr, is_rgba_format};
     use ash::vk;
     use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
     use std::ptr;
@@ -2070,6 +2213,7 @@ mod linux_wayland {
     const WL_SURFACE_ATTACH: u32 = 1;
     const WL_SURFACE_DAMAGE: u32 = 2;
     const WL_SURFACE_COMMIT: u32 = 6;
+    const WL_SHM_FORMAT_ARGB8888: u32 = 0;
     const WL_SHM_FORMAT_XRGB8888: u32 = 1;
 
     #[repr(C)]
@@ -2296,6 +2440,7 @@ mod linux_wayland {
     pub struct WaylandPresenter {
         display: usize,
         surface: usize,
+        use_alpha: bool,
         queue: usize,
         shm: usize,
         slots: [Option<ShmSlot>; 3],
@@ -2303,10 +2448,11 @@ mod linux_wayland {
     }
 
     impl WaylandPresenter {
-        pub fn new(display: usize, surface: usize) -> Self {
+        pub fn new(display: usize, surface: usize, use_alpha: bool) -> Self {
             Self {
                 display,
                 surface,
+                use_alpha,
                 queue: 0,
                 shm: 0,
                 slots: [None, None, None],
@@ -2375,6 +2521,33 @@ mod linux_wayland {
             }
         }
 
+        /// Zero-staging present copying directly from a validated raw SHM pointer into `wl_shm`.
+        ///
+        /// # Safety
+        /// `src_ptr` must be valid for reads of `src_len` bytes for the duration of this call.
+        pub unsafe fn present_from_raw_ptr(
+            &mut self,
+            width: u32,
+            height: u32,
+            src_stride: u32,
+            format: i32,
+            src_ptr: *const u8,
+            src_len: usize,
+        ) -> vk::Result {
+            self.present_with(width, height, |dst, tight_stride| unsafe {
+                copy_rows_to_bgra_from_ptr(
+                    src_ptr,
+                    src_len,
+                    src_stride as usize,
+                    dst,
+                    tight_stride,
+                    width as usize,
+                    height as usize,
+                    is_rgba_format(format),
+                )
+            })
+        }
+
         pub fn present(
             &mut self,
             width: u32,
@@ -2382,6 +2555,25 @@ mod linux_wayland {
             src_stride: u32,
             format: i32,
             pixels: &[u8],
+        ) -> vk::Result {
+            self.present_with(width, height, |dst, tight_stride| {
+                copy_rows_to_bgra(
+                    pixels,
+                    src_stride as usize,
+                    dst,
+                    tight_stride,
+                    width as usize,
+                    height as usize,
+                    is_rgba_format(format),
+                )
+            })
+        }
+
+        fn present_with(
+            &mut self,
+            width: u32,
+            height: u32,
+            fill_dst: impl FnOnce(&mut [u8], usize) -> bool,
         ) -> vk::Result {
             let Some(wl) = api() else {
                 return vk::Result::ERROR_SURFACE_LOST_KHR;
@@ -2492,7 +2684,11 @@ mod linux_wayland {
                             i: tight_stride as i32,
                         },
                         WlArgument {
-                            u: WL_SHM_FORMAT_XRGB8888,
+                            u: if self.use_alpha {
+                                WL_SHM_FORMAT_ARGB8888
+                            } else {
+                                WL_SHM_FORMAT_XRGB8888
+                            },
                         },
                     ];
                     let wl_buf = (wl.proxy_marshal_array_constructor)(
@@ -2535,15 +2731,7 @@ mod linux_wayland {
             };
             // SAFETY: `slot.ptr` is mapped for `slot.len >= byte_len` bytes and not busy.
             let dst = unsafe { slice::from_raw_parts_mut(slot.ptr, byte_len) };
-            if !copy_rows_to_bgra(
-                pixels,
-                src_stride as usize,
-                dst,
-                tight_stride,
-                width as usize,
-                height as usize,
-                is_rgba_format(format),
-            ) {
+            if !fill_dst(dst, tight_stride) {
                 return vk::Result::ERROR_SURFACE_LOST_KHR;
             }
 

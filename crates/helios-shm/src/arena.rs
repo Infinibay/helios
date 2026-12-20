@@ -207,6 +207,21 @@ impl BulkArenaConsumer {
         self.local_tail
     }
 
+    /// Resynchronizes this bulk consumer's `local_tail` and shared `tail` to the current `head`,
+    /// discarding unread slices after a per-queue fault in multi-queue mode.
+    pub fn resync_drop_pending(&mut self) {
+        // SAFETY: `self.ctrl` is valid for lifetime of `self._keepalive`; project atomic fields only.
+        let (head_a, tail_a) = unsafe {
+            (
+                &*addr_of!((*self.ctrl).head),
+                &*addr_of!((*self.ctrl).tail),
+            )
+        };
+        let obs_head = head_a.load(Ordering::Acquire);
+        self.local_tail = obs_head;
+        tail_a.store(obs_head, Ordering::Release);
+    }
+
     /// Validates `arena_ref` (parsed from host-private memory!) against `obs_head` and FIFO
     /// `local_tail`, copies `arena_ref.len` bytes ONCE into `out_buf`, and advances `tail`.
     pub fn read_copy_out(

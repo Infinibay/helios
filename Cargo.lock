@@ -222,6 +222,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "helios-cuda-icd"
+version = "0.1.0"
+dependencies = [
+ "helios-proto",
+ "helios-shm",
+ "helios-vk-icd",
+ "log",
+ "parking_lot",
+]
+
+[[package]]
 name = "helios-guest-agent"
 version = "0.1.0"
 dependencies = [

@@ -54,6 +54,7 @@ struct VmBudgetEntry {
     used_bytes: u64,
     pressure_level: VramPressureLevel,
     pressure_seq: u64,
+    ref_count: usize,
 }
 
 impl VmBudgetEntry {
@@ -110,7 +111,7 @@ impl HeliosVramLedger {
         self.inner.lock().total_allocated_bytes
     }
 
-    /// Registers or updates a VM's elastic soft & hard VRAM limits.
+    /// Registers or updates a VM's elastic soft & hard VRAM limits (control-plane owner).
     pub fn register_vm(
         &self,
         vm_id: impl Into<String>,
@@ -126,11 +127,61 @@ impl HeliosVramLedger {
             used_bytes: 0,
             pressure_level: VramPressureLevel::Normal,
             pressure_seq: 0,
+            ref_count: 1,
         });
         entry.soft_limit_bytes = soft;
         entry.hard_limit_bytes = hard;
         entry.pressure_level = entry.compute_level();
         entry.snapshot()
+    }
+
+    /// Attaches a `VmSession` reference to `vm_id`, preserving any existing control-plane
+    /// limits and `used_bytes` so ephemeral `AF_VSOCK`/TCP sessions never reset or remove
+    /// a live VM's VRAM budget on disconnect.
+    pub fn attach_session(
+        &self,
+        vm_id: impl Into<String>,
+        default_soft_bytes: u64,
+        default_hard_bytes: u64,
+    ) -> VmVramSnapshot {
+        let mut g = self.inner.lock();
+        let hard = default_hard_bytes.min(g.host_total_vram_bytes).max(16 * 1024 * 1024);
+        let soft = default_soft_bytes.min(hard);
+        let key = vm_id.into();
+        if let Some(entry) = g.vms.get_mut(&key) {
+            entry.ref_count = entry.ref_count.saturating_add(1);
+            entry.snapshot()
+        } else {
+            let entry = VmBudgetEntry {
+                soft_limit_bytes: soft,
+                hard_limit_bytes: hard,
+                used_bytes: 0,
+                pressure_level: VramPressureLevel::Normal,
+                pressure_seq: 0,
+                ref_count: 1,
+            };
+            let snap = entry.snapshot();
+            g.vms.insert(key, entry);
+            snap
+        }
+    }
+
+    /// Releases one `VmSession` reference; removes the ledger entry only when `ref_count == 0`.
+    pub fn detach_session(&self, vm_id: &str) -> u64 {
+        let mut g = self.inner.lock();
+        let should_remove = if let Some(entry) = g.vms.get_mut(vm_id) {
+            entry.ref_count = entry.ref_count.saturating_sub(1);
+            entry.ref_count == 0
+        } else {
+            false
+        };
+        if should_remove {
+            if let Some(entry) = g.vms.remove(vm_id) {
+                g.total_allocated_bytes = g.total_allocated_bytes.saturating_sub(entry.used_bytes);
+                return entry.used_bytes;
+            }
+        }
+        0
     }
 
     /// Unregisters a VM session and releases any remaining accounted VRAM.

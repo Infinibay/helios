@@ -1269,7 +1269,7 @@ impl ComputedShmGeometry {
 
         let bulk_enabled = (cfg.host_features & FEAT_BULK_ARENA) != 0 && cfg.bulk_per_queue_bytes > 0;
         let (bulk_arena_offset, bulk_arena_size, g2h_cap, h2g_cap, after_bulk) = if bulk_enabled {
-            let g2h = crate::align_down_4096_u64((cfg.bulk_per_queue_bytes * 3) / 4);
+            let g2h = crate::align_down_4096_u64(cfg.bulk_per_queue_bytes / 2);
             let h2g = crate::align_down_4096_u64(cfg.bulk_per_queue_bytes - g2h);
             if g2h < 8192 || h2g < 8192 {
                 return Err(crate::ShmError::InvalidConfig(

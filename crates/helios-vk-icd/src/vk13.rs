@@ -2734,9 +2734,13 @@ unsafe extern "system" fn vk_get_event_status(device: vk::Device, event: vk::Eve
         ) {
             Ok((_, bytes)) => {
                 let mut r = BinReader::new(&bytes);
-                VkResultResp::decode(&mut r)
+                let vr = VkResultResp::decode(&mut r)
                     .map(|vr| vk::Result::from_raw(vr.vk_result))
-                    .unwrap_or(vk::Result::ERROR_DEVICE_LOST)
+                    .unwrap_or(vk::Result::ERROR_DEVICE_LOST);
+                if vr == vk::Result::SUCCESS {
+                    crate::sync_mapped_shadows_from_host(&dev, q);
+                }
+                vr
             }
             Err(_) => vk::Result::ERROR_DEVICE_LOST,
         }
@@ -2840,6 +2844,8 @@ unsafe extern "system" fn vk_wait_semaphores(
                     if wait_any { any_ok } else { all_ok }
                 };
                 if satisfied() {
+                    let q = dev.transport.select_thread_queue();
+                    crate::sync_mapped_shadows_from_host(&dev, q);
                     return vk::Result::SUCCESS;
                 }
                 if timeout == 0 {
@@ -2869,9 +2875,13 @@ unsafe extern "system" fn vk_wait_semaphores(
         ) {
             Ok((_, bytes)) => {
                 let mut r = BinReader::new(&bytes);
-                VkResultResp::decode(&mut r)
+                let vr = VkResultResp::decode(&mut r)
                     .map(|vr| vk::Result::from_raw(vr.vk_result))
-                    .unwrap_or(vk::Result::ERROR_DEVICE_LOST)
+                    .unwrap_or(vk::Result::ERROR_DEVICE_LOST);
+                if vr == vk::Result::SUCCESS {
+                    crate::sync_mapped_shadows_from_host(&dev, q);
+                }
+                vr
             }
             Err(_) => vk::Result::ERROR_DEVICE_LOST,
         }

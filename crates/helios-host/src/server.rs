@@ -237,23 +237,36 @@ impl HostServices {
     }
 }
 
+/// Wrapper tracking which SHM queue owns a `VmVkDevice` so crashed/exited guest processes
+/// have their host `VkDevice`, VRAM, and `COHERENT_SHM` imports reclaimed immediately when
+/// `helios-guest-agent` signals queue reclaim or a new process authenticates on that queue.
+struct OwnedVmDevice {
+    owner_queue_id: u16,
+    dev: VmVkDevice,
+}
+
+/// Sentinel `context_id` sent by `helios-guest-agent` with `OP_CTRL_DESTROY_CONTEXT` when a
+/// brokered client disconnects (even after SIGKILL/crash) to reclaim all devices on `queue_id`.
+pub const RECLAIM_QUEUE_CONTEXT_ID: u64 = u64::MAX;
+
 /// Per-VM session state wrapping auth, multi-device Vulkan map (C1), and unified CUDA dispatcher.
 pub struct VmSession {
     vm_id: String,
     services: Arc<HostServices>,
     authenticated: bool,
-    /// True ONLY for hypervisor-bound per-VM `ivshmem-plain` SHM sessions (`run_shm_session`),
-    /// strictly false on TCP/TLS/`AF_VSOCK` listeners (REAL-VM BUG #1).
+    /// True ONLY for hypervisor-bound per-VM `ivshmem-plain` / registered `AF_VSOCK` sessions,
+    /// strictly false on TCP/TLS or unregistered stream listeners (REAL-VM BUG #1).
     shm_hypervisor_bound: bool,
     next_context_id: AtomicU64,
     shm_attachment: Option<(ShmRegion, u64, u64)>,
     /// Keyed by `(device_context_id, device_slot)` so concurrent guest processes (each starting
     /// at `device_slot = 1`) and multiple `VkDevice`s per instance never overwrite each other.
-    devices: HashMap<(u64, u8), VmVkDevice>,
+    devices: HashMap<(u64, u8), OwnedVmDevice>,
     active_device_key: Option<(u64, u8)>,
     wsi_pool: Arc<Mutex<WsiSyncSlotPool>>,
     cuda: CudaSessionDispatcher,
     shutdown_requested: bool,
+    detached: bool,
 }
 
 impl VmSession {
@@ -263,12 +276,12 @@ impl VmSession {
         shm_attachment: Option<(ShmRegion, u64, u64)>,
     ) -> Self {
         let vm_id = vm_id.into();
-        let snap = services.vram_ledger.register_vm(
+        let snap = services.vram_ledger.attach_session(
             vm_id.clone(),
             services.cfg.vram_soft_limit_bytes,
             services.cfg.vram_hard_limit_bytes,
         );
-        services.scheduler.register_vm(vm_id.clone(), 1);
+        services.scheduler.attach_session(vm_id.clone(), 1);
         if let Some((ref reg, _, _)) = shm_attachment {
             mirror_snapshot(reg.status_block(), &snap);
         }
@@ -285,6 +298,7 @@ impl VmSession {
             wsi_pool: Arc::new(Mutex::new(WsiSyncSlotPool::default())),
             cuda,
             shutdown_requested: false,
+            detached: false,
         }
     }
 
@@ -307,17 +321,44 @@ impl VmSession {
 
     pub fn device(&self) -> Option<&VmVkDevice> {
         self.active_device_key
-            .and_then(|k| self.devices.get(&k))
-            .or_else(|| self.devices.values().next())
+            .and_then(|k| self.devices.get(&k).map(|o| &o.dev))
+            .or_else(|| self.devices.values().next().map(|o| &o.dev))
     }
 
     pub fn device_mut(&mut self) -> Option<&mut VmVkDevice> {
         if let Some(k) = self.active_device_key {
             if self.devices.contains_key(&k) {
-                return self.devices.get_mut(&k);
+                return self.devices.get_mut(&k).map(|o| &mut o.dev);
             }
         }
-        self.devices.values_mut().next()
+        self.devices.values_mut().next().map(|o| &mut o.dev)
+    }
+
+    fn reclaim_devices_for_queue(
+        &mut self,
+        queue_id: u16,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) {
+        let stale_keys: Vec<(u64, u8)> = self
+            .devices
+            .iter()
+            .filter_map(|(&k, o)| (o.owner_queue_id == queue_id).then_some(k))
+            .collect();
+        for k in stale_keys {
+            if let Some(mut owned) = self.devices.remove(&k) {
+                log::debug!(
+                    "reclaiming orphaned VkDevice key={k:?} on queue {queue_id} for vm {}",
+                    self.vm_id
+                );
+                owned.dev.destroy(status_block);
+            }
+            if self.active_device_key == Some(k) {
+                self.active_device_key = None;
+            }
+        }
+        if self.active_device_key.is_none() {
+            self.active_device_key = self.devices.keys().next().copied();
+        }
     }
 
     fn resolve_target_key(&self, context_id: u64) -> Option<(u64, u8)> {
@@ -435,6 +476,11 @@ impl VmSession {
                 match auth_res {
                     Ok(()) => {
                         self.authenticated = true;
+                        // A brand-new guest client took ownership of this exclusive SHM queue:
+                        // reclaim any stale orphaned VkDevices left behind by a crashed prior client.
+                        if self.shm_attachment.is_some() {
+                            self.reclaim_devices_for_queue(queue_id, status_block);
+                        }
                         let resp = AuthAckResp {
                             accepted: true,
                             active_features: req.requested_features & FEAT_ALL_V1,
@@ -511,30 +557,34 @@ impl VmSession {
                 }
             }
             op::OP_CTRL_DESTROY_CONTEXT | op::OP_VK_DESTROY_INSTANCE => {
-                // Only destroy devices owned by `context_id` so exiting guest apps never
-                // tear down other concurrent apps sharing this VM's `VmSession`!
-                let keys_to_remove: Vec<(u64, u8)> = self
-                    .devices
-                    .keys()
-                    .copied()
-                    .filter(|&(ctx, _)| {
-                        if context_id == 0 {
-                            ctx == 0
-                        } else {
-                            ctx == context_id || (ctx >> 8) == context_id
+                if context_id == RECLAIM_QUEUE_CONTEXT_ID {
+                    self.reclaim_devices_for_queue(queue_id, status_block);
+                } else {
+                    // Only destroy devices owned by `context_id` so exiting guest apps never
+                    // tear down other concurrent apps sharing this VM's `VmSession`!
+                    let keys_to_remove: Vec<(u64, u8)> = self
+                        .devices
+                        .keys()
+                        .copied()
+                        .filter(|&(ctx, _)| {
+                            if context_id == 0 {
+                                ctx == 0
+                            } else {
+                                ctx == context_id || (ctx >> 8) == context_id
+                            }
+                        })
+                        .collect();
+                    for k in keys_to_remove {
+                        if let Some(mut owned) = self.devices.remove(&k) {
+                            owned.dev.destroy(status_block);
                         }
-                    })
-                    .collect();
-                for k in keys_to_remove {
-                    if let Some(mut dev) = self.devices.remove(&k) {
-                        dev.destroy(status_block);
+                        if self.active_device_key == Some(k) {
+                            self.active_device_key = None;
+                        }
                     }
-                    if self.active_device_key == Some(k) {
-                        self.active_device_key = None;
+                    if self.active_device_key.is_none() {
+                        self.active_device_key = self.devices.keys().next().copied();
                     }
-                }
-                if self.active_device_key.is_none() {
-                    self.active_device_key = self.devices.keys().next().copied();
                 }
                 if wants_reply {
                     let mut w = BinWriter::new();
@@ -552,8 +602,8 @@ impl VmSession {
             }
             op::OP_CTRL_SHUTDOWN => {
                 self.shutdown_requested = true;
-                for (_, mut dev) in self.devices.drain() {
-                    dev.destroy(status_block);
+                for (_, mut owned) in self.devices.drain() {
+                    owned.dev.destroy(status_block);
                 }
                 self.active_device_key = None;
                 if wants_reply {
@@ -585,7 +635,7 @@ impl VmSession {
                 }
                 let dev_key = (context_id, dev_slot);
                 if let Some(mut prev) = self.devices.remove(&dev_key) {
-                    prev.destroy(status_block);
+                    prev.dev.destroy(status_block);
                 }
                 let present_ipc = PresentIpcClient::connect_optional(
                     self.services.cfg.present_sock_path.as_deref(),
@@ -609,7 +659,13 @@ impl VmSession {
                     Ok(mut dev) => {
                         dev.set_wsi_pool(Arc::clone(&self.wsi_pool));
                         let resp = dev.create_device_response();
-                        self.devices.insert(dev_key, dev);
+                        self.devices.insert(
+                            dev_key,
+                            OwnedVmDevice {
+                                owner_queue_id: queue_id,
+                                dev,
+                            },
+                        );
                         self.active_device_key = Some(dev_key);
                         let mut w = BinWriter::new();
                         let _ = resp.encode(&mut w);
@@ -640,8 +696,8 @@ impl VmSession {
                     };
                 };
                 let out = {
-                    let dev = self.devices.get_mut(&key).expect("key checked above");
-                    dev.dispatch_packet_with_drr(
+                    let owned = self.devices.get_mut(&key).expect("key checked above");
+                    owned.dev.dispatch_packet_with_drr(
                         opcode,
                         flags,
                         seq_id,
@@ -664,12 +720,15 @@ impl VmSession {
     }
 
     pub fn teardown(&mut self, status_block: Option<StatusBlockRef<'_>>) {
-        for (_, mut dev) in self.devices.drain() {
-            dev.destroy(status_block);
+        for (_, mut owned) in self.devices.drain() {
+            owned.dev.destroy(status_block);
         }
         self.active_device_key = None;
-        self.services.vram_ledger.unregister_vm(&self.vm_id);
-        self.services.scheduler.unregister_vm(&self.vm_id);
+        if !self.detached {
+            self.detached = true;
+            self.services.vram_ledger.detach_session(&self.vm_id);
+            self.services.scheduler.detach_session(&self.vm_id);
+        }
     }
 }
 
@@ -808,9 +867,23 @@ fn run_shm_queue_worker(
             Ok(Some(h)) => h,
             Ok(None) => continue,
             Err(e) => {
-                log::warn!("SHM queue {qid} read fault: {e}");
-                region.status_block().set_device_lost();
-                break;
+                if queue_count <= 1 {
+                    log::warn!("SHM queue {qid} read fault: {e}");
+                    region.status_block().set_device_lost();
+                    break;
+                }
+                log::warn!(
+                    "SHM queue {qid} read fault (isolated to queue {qid}; reclaiming & resyncing): {e}"
+                );
+                session
+                    .lock()
+                    .reclaim_devices_for_queue(qid, Some(region.status_block()));
+                ch.cmd_rx.resync_drop_pending();
+                if let Some(ref mut bulk_rx) = ch.bulk_rx {
+                    bulk_rx.resync_drop_pending();
+                }
+                thread::sleep(Duration::from_millis(20));
+                continue;
             }
         };
 
@@ -851,9 +924,20 @@ fn run_shm_queue_worker(
                 continue;
             };
             if let Err(e) = bulk_rx.read_copy_out(&bref, &mut bulk_buf) {
-                log::warn!("SHM queue {qid} forged BulkArenaRef rejected: {e}");
-                region.status_block().set_device_lost();
-                break;
+                if queue_count <= 1 {
+                    log::warn!("SHM queue {qid} forged BulkArenaRef rejected: {e}");
+                    region.status_block().set_device_lost();
+                    break;
+                }
+                log::warn!(
+                    "SHM queue {qid} BulkArenaRef fault (isolated to queue {qid}; reclaiming & resyncing): {e}"
+                );
+                session
+                    .lock()
+                    .reclaim_devices_for_queue(qid, Some(region.status_block()));
+                bulk_rx.resync_drop_pending();
+                ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+                continue;
             }
             bulk_buf.as_slice()
         } else {
@@ -1000,13 +1084,24 @@ pub fn run_stream_connection<S: Read + Write>(
 }
 
 fn run_stream_connection_with_hook<S: Read + Write>(
+    stream: S,
+    vm_id: String,
+    services: Arc<HostServices>,
+    on_authenticated: impl FnMut(&mut S),
+) {
+    run_stream_connection_with_trust(stream, vm_id, services, false, on_authenticated);
+}
+
+fn run_stream_connection_with_trust<S: Read + Write>(
     mut stream: S,
     vm_id: String,
     services: Arc<HostServices>,
+    hypervisor_bound: bool,
     mut on_authenticated: impl FnMut(&mut S),
 ) {
     let requires_auth = services.auth.requires_auth();
     let mut sess = VmSession::new(vm_id, services, None);
+    sess.set_shm_hypervisor_bound(hypervisor_bound);
     let mut payload = Vec::with_capacity(4096);
     let mut auth_hook_fired = false;
 
@@ -1298,15 +1393,12 @@ pub fn spawn_vsock_listener(
             // SAFETY: `cfd` was returned by `accept4`.
             let file = unsafe { std::fs::File::from_raw_fd(cfd) };
             let svc = Arc::clone(&services);
-            let vm_id = services
-                .vsock_cid_map
-                .lock()
-                .get(&peer.svm_cid)
-                .cloned()
-                .unwrap_or_else(|| format!("vsock-cid-{}", peer.svm_cid));
+            let registered_vm = services.vsock_cid_map.lock().get(&peer.svm_cid).cloned();
+            let hypervisor_bound = registered_vm.is_some();
+            let vm_id = registered_vm.unwrap_or_else(|| format!("vsock-cid-{}", peer.svm_cid));
             thread::spawn(move || {
                 let _guard = guard;
-                run_stream_connection_with_hook(file, vm_id, svc, |f| {
+                run_stream_connection_with_trust(file, vm_id, svc, hypervisor_bound, |f| {
                     let zero_tv = libc::timeval {
                         tv_sec: 0,
                         tv_usec: 0,

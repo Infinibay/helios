@@ -63,6 +63,11 @@ pub const GUEST_ALLOWED_DEVICE_EXTENSIONS: &[&str] = &[
     "VK_KHR_dynamic_rendering",
     "VK_KHR_synchronization2",
     "VK_KHR_timeline_semaphore",
+    "VK_KHR_external_semaphore",
+    "VK_KHR_external_memory",
+    "VK_KHR_external_fence",
+    "VK_KHR_sampler_ycbcr_conversion",
+    "VK_KHR_maintenance5",
     "VK_EXT_descriptor_indexing",
     "VK_KHR_buffer_device_address",
     "VK_EXT_extended_dynamic_state",
@@ -382,18 +387,51 @@ impl HostGpuCapabilities {
             heap_index: 2,
         });
 
+        let brand = std::env::var("HELIOS_DEVICE_BRAND")
+            .unwrap_or_else(|_| "Infinibay Helios".to_owned());
+        let brand = brand.trim();
+        let advertised_device_name = if brand.is_empty()
+            || self
+                .device_name
+                .to_ascii_lowercase()
+                .contains(&brand.to_ascii_lowercase())
+        {
+            self.device_name.clone()
+        } else {
+            let mut s = format!("{brand} ({})", self.device_name);
+            s.truncate(255);
+            s
+        };
+        let advertised_driver_name = if brand.is_empty() {
+            self.driver_name.clone()
+        } else {
+            brand.to_owned()
+        };
+        let advertised_driver_info = if brand.is_empty() {
+            self.driver_info.clone()
+        } else {
+            let mut s = format!(
+                "Helios {} ({} {})",
+                env!("CARGO_PKG_VERSION"),
+                self.driver_name,
+                self.driver_info
+            );
+            s.truncate(255);
+            s
+        };
+
         PhysicalDeviceSnapshot {
             api_version: advertised_api,
             driver_version: self.driver_version,
             vendor_id: self.vendor_id,
             device_id: self.device_id,
             device_type: self.device_type.as_raw(),
-            device_name: self.device_name.clone(),
+            device_name: advertised_device_name,
             pipeline_cache_uuid: self.pipeline_cache_uuid,
             device_uuid: self.device_uuid,
             driver_id: self.driver_id,
-            driver_name: self.driver_name.clone(),
-            driver_info: self.driver_info.clone(),
+            driver_name: advertised_driver_name,
+            driver_info: advertised_driver_info,
             conformance_version: self.conformance_version,
             subgroup_size: self.subgroup_size,
             timestamp_period: self.timestamp_period,
