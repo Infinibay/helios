@@ -2244,6 +2244,13 @@ unsafe extern "system" fn vk_create_device(
             };
         let device_slot = alloc_device_slot();
         let device_handle = HeliosHandle::pack(HandleType::Device, device_slot, 1, 0);
+        // Pack `(instance_context_id << 8) | device_slot` so every `(VkInstance, VkDevice)` across
+        // all concurrent guest processes gets a globally unique host device key in `VmSession`.
+        let device_context_id = if pd.context_id != 0 {
+            (pd.context_id << 8) | (device_slot as u64)
+        } else {
+            device_slot as u64
+        };
 
         let req = CreateDeviceReq {
             device_handle,
@@ -2260,7 +2267,7 @@ unsafe extern "system" fn vk_create_device(
             0,
             OP_VK_CREATE_DEVICE,
             0,
-            pd.context_id,
+            device_context_id,
             w.as_slice(),
         ) else {
             return vk::Result::ERROR_INITIALIZATION_FAILED;
@@ -2274,45 +2281,66 @@ unsafe extern "system" fn vk_create_device(
             return vk_res;
         }
 
-        // If `helios-guest-agent` leased a disjoint super-slab sub-range, constrain this
-        // device's `COHERENT_SHM` allocator strictly to that sub-range.
-        let (heap_raw_effective, eff_slab_count) = match (
-            pd.transport.coherent_heap_raw(),
-            pd.transport.leased_slab_range(),
-        ) {
-            (Some((base, len)), Some((slab_start, leased_cnt)))
-                if resp.super_slab_size > 0 && leased_cnt > 0 =>
-            {
-                let start_off = (slab_start as u64).saturating_mul(resp.super_slab_size);
-                let slice_len = (leased_cnt as u64).saturating_mul(resp.super_slab_size);
-                if start_off.saturating_add(slice_len) <= len as u64 {
-                    // SAFETY: `start_off + slice_len <= len` verified above.
-                    let ptr = unsafe { base.add(start_off as usize) };
-                    (Some((ptr, slice_len as usize)), leased_cnt)
-                } else {
-                    (None, 0)
+        // If `helios-guest-agent` leased a disjoint super-slab sub-range, preserve the FULL SHM
+        // heap base and set `slab_id_base = slab_start` so guest pointers and host `super_slab_id`
+        // match 1:1. When a brokered overflow process receives `leased_cnt == 0`, disable
+        // `COHERENT_SHM` cleanly instead of colliding with other processes' super-slabs!
+        let (heap_raw_effective, eff_coherent, eff_slab_base, eff_slab_count) =
+            match (pd.transport.coherent_heap_raw(), pd.transport.leased_slab_range()) {
+                (_, Some((_, 0))) => (None, false, 0u16, 0u32),
+                (Some((base, len)), Some((slab_start, leased_cnt)))
+                    if resp.super_slab_size > 0 =>
+                {
+                    let end_off = (slab_start as u64)
+                        .saturating_add(leased_cnt as u64)
+                        .saturating_mul(resp.super_slab_size);
+                    if end_off <= len as u64 {
+                        (
+                            Some((base, len)),
+                            resp.coherent_shm_active,
+                            slab_start as u16,
+                            leased_cnt,
+                        )
+                    } else {
+                        (None, false, 0u16, 0u32)
+                    }
                 }
-            }
-            (heap, _) => (heap, resp.super_slab_count),
-        };
+                (heap, None) => (heap, resp.coherent_shm_active, 0u16, resp.super_slab_count),
+                _ => (None, false, 0u16, 0u32),
+            };
 
-        let mem_mgr = GuestMemoryManager::new(
+        let mem_mgr = GuestMemoryManager::new_with_slab_base(
             heap_raw_effective,
-            resp.coherent_shm_active,
+            eff_coherent,
             pd.snapshot.coherent_shm_memory_type_index,
             resp.super_slab_size,
+            eff_slab_base,
             eff_slab_count,
             resp.buffer_req_table.max_coherent_buffer_alignment,
             resp.buffer_req_table.min_memory_map_alignment,
         );
 
+        // Partition `HostStatusBlock::sync_slots[0..384]` across brokered guest queues so
+        // concurrent Vulkan/OpenGL apps never overwrite each other's fence/semaphore epochs.
+        let handle_table = match pd.transport.leased_queue_range() {
+            Some((q_start, q_count, total_q)) if total_q > 0 => {
+                let stride = handles::GUEST_SYNC_SLOT_LIMIT / (total_q as u16).max(1);
+                let s_start = (q_start as u16).saturating_mul(stride);
+                let s_end = s_start
+                    .saturating_add((q_count as u16).max(1).saturating_mul(stride))
+                    .min(handles::GUEST_SYNC_SLOT_LIMIT);
+                DeviceHandleTable::new_with_sync_slot_range(device_slot, s_start, s_end)
+            }
+            _ => DeviceHandleTable::new(device_slot),
+        };
+
         let inner = Arc::new(IcdDeviceInner {
             transport: pd.transport.clone(),
-            context_id: pd.context_id,
+            context_id: device_context_id,
             device_handle,
             snapshot: pd.snapshot.clone(),
             buffer_req_table: resp.buffer_req_table,
-            handles: Mutex::new(DeviceHandleTable::new(device_slot)),
+            handles: Mutex::new(handle_table),
             memory: Mutex::new(mem_mgr),
             private_data: Mutex::new(HashMap::new()),
             started_at: Instant::now(),

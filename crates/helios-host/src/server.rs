@@ -4,7 +4,7 @@
 use crate::cache::{PipelineCas, SpirvCas};
 use crate::capabilities::{HostVulkanInstance, SandboxMode};
 use crate::cuda::CudaSessionDispatcher;
-use crate::device::{partition_for_caps, DispatchOutcome, VmVkDevice};
+use crate::device::{partition_for_caps, DispatchOutcome, VmVkDevice, WsiSyncSlotPool};
 use crate::present::{monotonic_ns, PresentIpcClient};
 use crate::scheduler::{AdmitDecision, DrrScheduler, DEFAULT_QUANTUM_NS};
 use crate::vram_ledger::{mirror_snapshot, HeliosVramLedger};
@@ -79,7 +79,7 @@ impl Default for HostConfig {
             gpu_index: 0,
             shm_path: None,
             shm_size_bytes: 256 * 1024 * 1024, // Canonical 256 MiB default
-            shm_queues: 4,
+            shm_queues: 8,
             tcp_bind: Some("127.0.0.1:9456".to_owned()),
             vsock_port: Some(9455),
             control_bind: Some("127.0.0.1:9454".to_owned()),
@@ -247,8 +247,11 @@ pub struct VmSession {
     shm_hypervisor_bound: bool,
     next_context_id: AtomicU64,
     shm_attachment: Option<(ShmRegion, u64, u64)>,
-    devices: HashMap<u8, VmVkDevice>,
-    active_device_slot: u8,
+    /// Keyed by `(device_context_id, device_slot)` so concurrent guest processes (each starting
+    /// at `device_slot = 1`) and multiple `VkDevice`s per instance never overwrite each other.
+    devices: HashMap<(u64, u8), VmVkDevice>,
+    active_device_key: Option<(u64, u8)>,
+    wsi_pool: Arc<Mutex<WsiSyncSlotPool>>,
     cuda: CudaSessionDispatcher,
     shutdown_requested: bool,
 }
@@ -278,7 +281,8 @@ impl VmSession {
             next_context_id: AtomicU64::new(1),
             shm_attachment,
             devices: HashMap::new(),
-            active_device_slot: 0,
+            active_device_key: None,
+            wsi_pool: Arc::new(Mutex::new(WsiSyncSlotPool::default())),
             cuda,
             shutdown_requested: false,
         }
@@ -302,27 +306,47 @@ impl VmSession {
     }
 
     pub fn device(&self) -> Option<&VmVkDevice> {
-        self.devices
-            .get(&self.active_device_slot)
+        self.active_device_key
+            .and_then(|k| self.devices.get(&k))
             .or_else(|| self.devices.values().next())
     }
 
     pub fn device_mut(&mut self) -> Option<&mut VmVkDevice> {
-        let slot = self.active_device_slot;
-        if self.devices.contains_key(&slot) {
-            self.devices.get_mut(&slot)
-        } else {
-            self.devices.values_mut().next()
+        if let Some(k) = self.active_device_key {
+            if self.devices.contains_key(&k) {
+                return self.devices.get_mut(&k);
+            }
         }
+        self.devices.values_mut().next()
     }
 
-    fn resolve_target_slot(&self, context_id: u64) -> Option<u8> {
-        let hint = (context_id & 0xFF) as u8;
-        if hint != 0 && self.devices.contains_key(&hint) {
-            return Some(hint);
+    fn resolve_target_key(&self, context_id: u64) -> Option<(u64, u8)> {
+        if context_id != 0 {
+            let slot_hint = (context_id & 0xFF) as u8;
+            // 1. Canonical `(inst_ctx << 8) | dev_slot` fast path (O(1) exact match).
+            if slot_hint != 0 {
+                let exact = (context_id, slot_hint);
+                if self.devices.contains_key(&exact) {
+                    return Some(exact);
+                }
+            }
+            // 2. Plain `inst_ctx` match (e.g. callers passing unshifted `context_id`).
+            if let Some(&k) = self.devices.keys().find(|(ctx, _)| *ctx == context_id) {
+                return Some(k);
+            }
+            // 3. Legacy `(0, slot_hint)` match for single-context callers passing raw `device_slot`.
+            if slot_hint != 0 && (context_id >> 8) == 0 {
+                let legacy = (0, slot_hint);
+                if self.devices.contains_key(&legacy) {
+                    return Some(legacy);
+                }
+            }
+            return None;
         }
-        if self.active_device_slot != 0 && self.devices.contains_key(&self.active_device_slot) {
-            return Some(self.active_device_slot);
+        if let Some(k) = self.active_device_key {
+            if self.devices.contains_key(&k) {
+                return Some(k);
+            }
         }
         self.devices.keys().next().copied()
     }
@@ -487,10 +511,31 @@ impl VmSession {
                 }
             }
             op::OP_CTRL_DESTROY_CONTEXT | op::OP_VK_DESTROY_INSTANCE => {
-                for (_, mut dev) in self.devices.drain() {
-                    dev.destroy(status_block);
+                // Only destroy devices owned by `context_id` so exiting guest apps never
+                // tear down other concurrent apps sharing this VM's `VmSession`!
+                let keys_to_remove: Vec<(u64, u8)> = self
+                    .devices
+                    .keys()
+                    .copied()
+                    .filter(|&(ctx, _)| {
+                        if context_id == 0 {
+                            ctx == 0
+                        } else {
+                            ctx == context_id || (ctx >> 8) == context_id
+                        }
+                    })
+                    .collect();
+                for k in keys_to_remove {
+                    if let Some(mut dev) = self.devices.remove(&k) {
+                        dev.destroy(status_block);
+                    }
+                    if self.active_device_key == Some(k) {
+                        self.active_device_key = None;
+                    }
                 }
-                self.active_device_slot = 0;
+                if self.active_device_key.is_none() {
+                    self.active_device_key = self.devices.keys().next().copied();
+                }
                 if wants_reply {
                     let mut w = BinWriter::new();
                     VkResultResp { vk_result: 0 }.encode(&mut w);
@@ -510,7 +555,7 @@ impl VmSession {
                 for (_, mut dev) in self.devices.drain() {
                     dev.destroy(status_block);
                 }
-                self.active_device_slot = 0;
+                self.active_device_key = None;
                 if wants_reply {
                     let mut w = BinWriter::new();
                     VkResultResp { vk_result: 0 }.encode(&mut w);
@@ -538,7 +583,8 @@ impl VmSession {
                         "CreateDevice device_slot must be in 1..=255",
                     );
                 }
-                if let Some(mut prev) = self.devices.remove(&dev_slot) {
+                let dev_key = (context_id, dev_slot);
+                if let Some(mut prev) = self.devices.remove(&dev_key) {
                     prev.destroy(status_block);
                 }
                 let present_ipc = PresentIpcClient::connect_optional(
@@ -560,10 +606,11 @@ impl VmSession {
                     present_ipc,
                     self.shm_attachment.clone(),
                 ) {
-                    Ok(dev) => {
+                    Ok(mut dev) => {
+                        dev.set_wsi_pool(Arc::clone(&self.wsi_pool));
                         let resp = dev.create_device_response();
-                        self.devices.insert(dev_slot, dev);
-                        self.active_device_slot = dev_slot;
+                        self.devices.insert(dev_key, dev);
+                        self.active_device_key = Some(dev_key);
                         let mut w = BinWriter::new();
                         let _ = resp.encode(&mut w);
                         DispatchOutcome {
@@ -579,7 +626,7 @@ impl VmSession {
                 }
             }
             _ => {
-                let Some(slot) = self.resolve_target_slot(context_id) else {
+                let Some(key) = self.resolve_target_key(context_id) else {
                     if wants_reply {
                         return error_outcome(
                             -3,
@@ -593,7 +640,7 @@ impl VmSession {
                     };
                 };
                 let out = {
-                    let dev = self.devices.get_mut(&slot).expect("slot checked above");
+                    let dev = self.devices.get_mut(&key).expect("key checked above");
                     dev.dispatch_packet_with_drr(
                         opcode,
                         flags,
@@ -606,9 +653,9 @@ impl VmSession {
                     )
                 };
                 if opcode == op::OP_VK_DESTROY_DEVICE {
-                    self.devices.remove(&slot);
-                    if self.active_device_slot == slot {
-                        self.active_device_slot = self.devices.keys().next().copied().unwrap_or(0);
+                    self.devices.remove(&key);
+                    if self.active_device_key == Some(key) {
+                        self.active_device_key = self.devices.keys().next().copied();
                     }
                 }
                 out
@@ -620,7 +667,7 @@ impl VmSession {
         for (_, mut dev) in self.devices.drain() {
             dev.destroy(status_block);
         }
-        self.active_device_slot = 0;
+        self.active_device_key = None;
         self.services.vram_ledger.unregister_vm(&self.vm_id);
         self.services.scheduler.unregister_vm(&self.vm_id);
     }
@@ -1462,5 +1509,104 @@ mod tests {
         assert!(!tack.accepted);
         assert_eq!(tack.error_code, HeliosErrorCode::AuthRejected as u32);
         assert!(!tcp_sess.is_authenticated());
+    }
+
+    #[test]
+    fn multi_context_devices_do_not_clobber_each_other() {
+        let services = HostServices::new(HostConfig {
+            present_sock_path: None,
+            ..HostConfig::default()
+        })
+        .expect("HostServices init");
+        let mut sess = VmSession::new("vm-multi-app", Arc::clone(&services), None);
+        sess.set_shm_hypervisor_bound(true);
+
+        // Two independent guest processes both allocate `device_slot = 1` under distinct contexts.
+        let mut w_ctx = BinWriter::new();
+        CreateContextReq {
+            app_name: "app1".to_owned(),
+            api_version: ash::vk::API_VERSION_1_3,
+        }
+        .encode(&mut w_ctx)
+        .unwrap();
+        let (_, r1) = sess
+            .handle_packet(op::OP_CTRL_CREATE_CONTEXT, FLAG_SYNC_REPLY, 1, 0, w_ctx.as_slice(), None, None)
+            .reply
+            .unwrap();
+        let ctx1 = CreateContextResp::decode(&mut BinReader::new(&r1)).unwrap().context_id;
+        let (_, r2) = sess
+            .handle_packet(op::OP_CTRL_CREATE_CONTEXT, FLAG_SYNC_REPLY, 2, 0, w_ctx.as_slice(), None, None)
+            .reply
+            .unwrap();
+        let ctx2 = CreateContextResp::decode(&mut BinReader::new(&r2)).unwrap().context_id;
+        assert_ne!(ctx1, ctx2);
+
+        let dev1_ctx = (ctx1 << 8) | 1;
+        let dev2_ctx = (ctx2 << 8) | 1;
+        let dev_handle = helios_proto::handle::HeliosHandle::pack(
+            helios_proto::handle::HandleType::Device,
+            1,
+            1,
+            0,
+        );
+        let mut w_dev = BinWriter::new();
+        CreateDeviceReq {
+            device_handle: dev_handle,
+            physical_device_index: 0,
+            enabled_extensions: Vec::new(),
+            queue_families: vec![(0, 1)],
+            request_bda: false,
+        }
+        .encode(&mut w_dev)
+        .unwrap();
+
+        let (f1, _) = sess
+            .handle_packet_with_drr(
+                op::OP_VK_CREATE_DEVICE,
+                FLAG_SYNC_REPLY,
+                3,
+                0,
+                dev1_ctx,
+                w_dev.as_slice(),
+                None,
+                None,
+                None,
+            )
+            .reply
+            .unwrap();
+        assert_eq!(f1 & FLAG_ERROR, 0);
+
+        let (f2, _) = sess
+            .handle_packet_with_drr(
+                op::OP_VK_CREATE_DEVICE,
+                FLAG_SYNC_REPLY,
+                4,
+                1,
+                dev2_ctx,
+                w_dev.as_slice(),
+                None,
+                None,
+                None,
+            )
+            .reply
+            .unwrap();
+        assert_eq!(f2 & FLAG_ERROR, 0);
+        assert_eq!(sess.devices.len(), 2);
+
+        // Destroying context 1 MUST leave context 2's VkDevice intact!
+        let _ = sess.handle_packet_with_drr(
+            op::OP_CTRL_DESTROY_CONTEXT,
+            0,
+            5,
+            0,
+            ctx1,
+            &[],
+            None,
+            None,
+            None,
+        );
+        assert_eq!(sess.devices.len(), 1);
+        assert!(sess.resolve_target_key(dev1_ctx).is_none());
+        assert_eq!(sess.resolve_target_key(dev2_ctx), Some((dev2_ctx, 1)));
     }
 }

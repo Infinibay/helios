@@ -282,7 +282,9 @@ pub mod unix_server {
         }
         let _ = std::fs::remove_file(socket_path);
         let listener = UnixListener::bind(socket_path)?;
-        let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o660));
+        // Allow all local guest desktop users to request a disjoint SHM queue/slab lease
+        // without requiring manual group relogin (same model as /run/dbus/system_bus_socket).
+        let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o666));
         listener.set_nonblocking(true)?;
 
         let bar2_fd = region.as_raw_fd();
@@ -310,8 +312,20 @@ pub mod unix_server {
                         let _region = region_keepalive;
                         let (guard, reply) = LeaseGuard::acquire(mgr_clone);
                         let fd_opt = if guard.is_some() { bar2_fd } else { None };
+                        if guard.is_some() {
+                            log::info!(
+                                "helios-guest-agent granted SHM lease: queue={} slab={}..+{}",
+                                reply.queue_start,
+                                reply.slab_start,
+                                reply.slab_count
+                            );
+                        } else {
+                            log::info!(
+                                "helios-guest-agent SHM queues saturated; directing client to AF_VSOCK overflow"
+                            );
+                        }
                         if let Err(e) = send_lease_reply(&stream, reply, fd_opt) {
-                            log::debug!("broker send_lease_reply failed: {e}");
+                            log::warn!("broker send_lease_reply failed: {e}");
                             return;
                         }
                         if guard.is_some() {
@@ -322,9 +336,11 @@ pub mod unix_server {
                                     break;
                                 }
                             }
-                            log::debug!(
-                                "helios-guest-agent reclaimed SHM queue {} on client disconnect",
-                                reply.queue_start
+                            log::info!(
+                                "helios-guest-agent reclaimed SHM queue {} (slab={}..+{}) on client disconnect",
+                                reply.queue_start,
+                                reply.slab_start,
+                                reply.slab_count
                             );
                         }
                         drop(guard);
@@ -364,7 +380,7 @@ pub mod unix_server {
             | FEAT_VRAM_PRESSURE;
         let session = ShmGuestSession::attach_existing(region.clone())
             .or_else(|_| {
-                ShmGuestSession::attach(region.clone(), req_feats, 4, Duration::from_secs(10))
+                ShmGuestSession::attach(region.clone(), req_feats, 8, Duration::from_secs(10))
             })
             .map_err(|e| format!("SHM attach/handshake failed: {e}"))?;
         let total_queues = session.geometry().queue_count;

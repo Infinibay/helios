@@ -198,6 +198,7 @@ pub struct GuestMemoryManager {
     heap_base: *mut u8,
     heap_len: usize,
     super_slab_size: u64,
+    slab_id_base: u16,
     coherent_shm_active: bool,
     coherent_memory_type_index: u32,
     tier2_min_slot: Option<u64>,
@@ -222,27 +223,54 @@ impl GuestMemoryManager {
         max_coherent_buffer_alignment: u64,
         min_memory_map_alignment: u64,
     ) -> Self {
+        Self::new_with_slab_base(
+            heap_raw,
+            coherent_shm_active,
+            coherent_memory_type_index,
+            requested_slab_size,
+            0,
+            requested_slab_count,
+            max_coherent_buffer_alignment,
+            min_memory_map_alignment,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_slab_base(
+        heap_raw: Option<(*mut u8, usize)>,
+        coherent_shm_active: bool,
+        coherent_memory_type_index: u32,
+        requested_slab_size: u64,
+        slab_id_base: u16,
+        requested_slab_count: u32,
+        max_coherent_buffer_alignment: u64,
+        min_memory_map_alignment: u64,
+    ) -> Self {
         let (heap_base, heap_len) = heap_raw.unwrap_or((core::ptr::null_mut(), 0));
-        let (slab_size, slab_count) = if coherent_shm_active && !heap_base.is_null() && heap_len > 0
-        {
-            if requested_slab_size >= MIN_SUPER_SLAB_SIZE
-                && requested_slab_size.is_power_of_two()
-                && requested_slab_count > 0
-                && requested_slab_size.saturating_mul(requested_slab_count as u64)
-                    <= heap_len as u64
-            {
-                (requested_slab_size, requested_slab_count)
+        let (slab_size, slab_count, eff_base) =
+            if coherent_shm_active && !heap_base.is_null() && heap_len > 0 {
+                if requested_slab_size >= MIN_SUPER_SLAB_SIZE
+                    && requested_slab_size.is_power_of_two()
+                    && requested_slab_count > 0
+                    && requested_slab_size
+                        .saturating_mul((slab_id_base as u64).saturating_add(requested_slab_count as u64))
+                        <= heap_len as u64
+                {
+                    (requested_slab_size, requested_slab_count, slab_id_base)
+                } else if slab_id_base == 0 {
+                    let (sz, cnt) = compute_super_slab_geometry(heap_len as u64);
+                    (sz, cnt, 0)
+                } else {
+                    (0, 0, slab_id_base)
+                }
             } else {
-                compute_super_slab_geometry(heap_len as u64)
-            }
-        } else {
-            (0, 0)
-        };
+                (0, 0, slab_id_base)
+            };
 
         let active = slab_size > 0 && slab_count > 0;
         let buddies = if active {
             (0..slab_count as u16)
-                .map(|id| SuperSlabBuddy::new(id, slab_size))
+                .map(|i| SuperSlabBuddy::new(eff_base.saturating_add(i), slab_size))
                 .collect()
         } else {
             Vec::new()
@@ -258,6 +286,7 @@ impl GuestMemoryManager {
             heap_base,
             heap_len,
             super_slab_size: slab_size,
+            slab_id_base: eff_base,
             coherent_shm_active: active,
             coherent_memory_type_index,
             tier2_min_slot,
@@ -306,8 +335,10 @@ impl GuestMemoryManager {
                 offset,
                 order,
             } => {
-                if let Some(b) = self.buddies.get_mut(slab_id as usize) {
-                    b.free(offset, order);
+                if let Some(idx) = slab_id.checked_sub(self.slab_id_base) {
+                    if let Some(b) = self.buddies.get_mut(idx as usize) {
+                        b.free(offset, order);
+                    }
                 }
             }
             ShmBlockKind::SubPage {
@@ -329,8 +360,10 @@ impl GuestMemoryManager {
                     }
                 }
                 if recycle_page {
-                    if let Some(b) = self.buddies.get_mut(slab_id as usize) {
-                        b.free(page_offset, 0);
+                    if let Some(idx) = slab_id.checked_sub(self.slab_id_base) {
+                        if let Some(b) = self.buddies.get_mut(idx as usize) {
+                            b.free(page_offset, 0);
+                        }
                     }
                 }
             }
@@ -814,5 +847,38 @@ mod tests {
         assert_eq!(flushes[0].0, h_shadow);
         assert_eq!(flushes[0].1, 16);
         assert_eq!(flushes[0].2, vec![0x5Au8; 32]);
+    }
+
+    #[test]
+    fn brokered_nonzero_slab_base_preserves_global_slab_id_and_heap_offset() {
+        const SLAB_SZ: usize = 16 * 1024 * 1024;
+        let mut backing = vec![0u8; 3 * SLAB_SZ];
+        let mut mgr = GuestMemoryManager::new_with_slab_base(
+            Some((backing.as_mut_ptr(), backing.len())),
+            true,
+            1,
+            SLAB_SZ as u64,
+            1, // leased super-slab #1 out of 0..3
+            1,
+            256,
+            64,
+        );
+        assert!(mgr.is_coherent_shm_active());
+        let h1 = HeliosHandle::pack(HandleType::DeviceMemory, 1, 1, 0);
+        let (slab_id, offset) = mgr.try_alloc_shm(h1, 256, |_| 0).unwrap();
+        assert_eq!(slab_id, 1);
+        assert_eq!(offset, 0);
+
+        let (ptr, is_shm) = mgr.map_memory(h1, 0, 256).unwrap();
+        assert!(is_shm);
+        // SAFETY: `ptr` points into super-slab 1 (`backing[SLAB_SZ..SLAB_SZ + 256]`).
+        unsafe { core::ptr::write_bytes(ptr, 0xCC, 256) };
+        assert_eq!(backing[0], 0);
+        assert_eq!(backing[SLAB_SZ], 0xCC);
+        assert_eq!(backing[SLAB_SZ + 255], 0xCC);
+
+        assert!(mgr.free_memory(h1, 0, 10));
+        mgr.drain_quarantine(|_| 10);
+        assert!(mgr.is_fully_coalesced());
     }
 }

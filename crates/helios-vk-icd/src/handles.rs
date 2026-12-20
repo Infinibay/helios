@@ -155,9 +155,11 @@ pub struct ImageMeta {
 pub struct DeviceHandleTable {
     device_slot: u8,
     allocators: HashMap<u8, TypeAllocator>,
-    /// Free indices in `HostStatusBlock::sync_slots[0..480]`.
-    /// Note: slots `0..384` are for guest-assigned fences/semaphores; slots `384..480` are
-    /// reserved for host-assigned swapchain `timeline_sync_slot` / `present_id_sync_slot`.
+    /// Free indices in `HostStatusBlock::sync_slots[sync_slot_start..sync_slot_end]`.
+    /// Note: slots `0..384` are partitioned across brokered guest processes for fences/semaphores;
+    /// slots `384..480` are reserved for host-assigned swapchain `timeline_sync_slot` / `present_id_sync_slot`.
+    sync_slot_start: u16,
+    sync_slot_end: u16,
     free_sync_slots: Vec<u16>,
     pub fences: HashMap<u64, FenceState>,
     pub semaphores: HashMap<u64, SemaphoreState>,
@@ -174,6 +176,11 @@ pub const GUEST_SYNC_SLOT_LIMIT: u16 = 384;
 
 impl DeviceHandleTable {
     pub fn new(device_slot: u8) -> Self {
+        let limit = (GUEST_SYNC_SLOT_LIMIT as usize).min(SYNC_SLOT_COUNT) as u16;
+        Self::new_with_sync_slot_range(device_slot, 0, limit)
+    }
+
+    pub fn new_with_sync_slot_range(device_slot: u8, sync_start: u16, sync_end: u16) -> Self {
         let mut allocators = HashMap::new();
         let specs: &[(HandleType, usize)] = &[
             (HandleType::DeviceMemory, handle_caps::MAX_DEVICE_MEMORY),
@@ -205,11 +212,15 @@ impl DeviceHandleTable {
         for &(ty, cap) in specs {
             allocators.insert(ty as u8, TypeAllocator::new(ty, device_slot, cap));
         }
-        let limit = (GUEST_SYNC_SLOT_LIMIT as usize).min(SYNC_SLOT_COUNT);
-        let free_sync_slots: Vec<u16> = (0..limit as u16).rev().collect();
+        let max_limit = (GUEST_SYNC_SLOT_LIMIT as usize).min(SYNC_SLOT_COUNT) as u16;
+        let clamped_start = sync_start.min(max_limit);
+        let clamped_end = sync_end.min(max_limit).max(clamped_start);
+        let free_sync_slots: Vec<u16> = (clamped_start..clamped_end).rev().collect();
         Self {
             device_slot,
             allocators,
+            sync_slot_start: clamped_start,
+            sync_slot_end: clamped_end,
             free_sync_slots,
             fences: HashMap::new(),
             semaphores: HashMap::new(),
@@ -247,7 +258,10 @@ impl DeviceHandleTable {
     }
 
     pub fn free_sync_slot(&mut self, slot: u16) {
-        if slot < GUEST_SYNC_SLOT_LIMIT && !self.free_sync_slots.contains(&slot) {
+        if slot >= self.sync_slot_start
+            && slot < self.sync_slot_end
+            && !self.free_sync_slots.contains(&slot)
+        {
             self.free_sync_slots.push(slot);
         }
     }
@@ -339,5 +353,15 @@ mod tests {
             tbl.allocators.get(&(HandleType::DeviceMemory as u8)).unwrap().max_slots,
             handle_caps::MAX_DEVICE_MEMORY
         );
+    }
+
+    #[test]
+    fn partitioned_sync_slot_ranges_are_disjoint() {
+        let mut t0 = DeviceHandleTable::new_with_sync_slot_range(1, 0, 48);
+        let mut t1 = DeviceHandleTable::new_with_sync_slot_range(1, 48, 96);
+        assert_eq!(t0.alloc_sync_slot(), 0);
+        assert_eq!(t1.alloc_sync_slot(), 48);
+        t0.free_sync_slot(48); // out-of-range free must be ignored
+        assert_eq!(t0.alloc_sync_slot(), 1);
     }
 }

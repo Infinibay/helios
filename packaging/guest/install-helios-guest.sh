@@ -11,9 +11,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESTDIR="${DESTDIR:-}"
 LIB_SRC=""
+AGENT_SRC=""
 UNINSTALL=0
 NO_DEPS=0
-ENABLE_ZINK=1
+ENABLE_GLOBAL_ZINK=0
 PRESENT_MODE="${HELIOS_PRESENT_MODE:-hybrid}"
 TRANSPORT="${HELIOS_TRANSPORT:-auto}"
 TARGET_USER="${SUDO_USER:-}"
@@ -24,13 +25,16 @@ Usage: install-helios-guest.sh [OPTIONS]
 
 Options:
   --lib <path>          Path to libhelios_vk_icd.so (auto-detected if omitted)
+  --agent <path>        Path to helios-guest-agent binary (auto-detected if present)
   --destdir <dir>       Stage installation under <dir> (or set DESTDIR env var)
   --present-mode <mode> Default HELIOS_PRESENT_MODE (hybrid|direct|readback|tcp)
   --transport <mode>    Default HELIOS_TRANSPORT (auto|shm|vsock|tcp)
   --user <username>     Add <username> to video/render groups for non-root ivshmem
-  --no-zink             Do not enable Mesa Zink OpenGL-over-Vulkan globally
+  --global-zink         Enable Mesa Zink globally (NOT recommended on virtio-vga KMS desktops;
+                        use /usr/local/bin/helios-gl <app> for OpenGL apps instead)
+  --no-zink             Keep Mesa Zink per-app via /usr/local/bin/helios-gl (default)
   --no-deps             Skip distro package installation (for offline/staged installs)
-  --uninstall           Remove Helios guest ICD, udev rules, and environment files
+  --uninstall           Remove Helios guest ICD, broker agent, udev rules, and env files
   -h, --help            Show this help message
 EOF
 }
@@ -48,6 +52,11 @@ while [[ $# -gt 0 ]]; do
     --lib)
       require_arg $# "$1"
       LIB_SRC="$2"
+      shift 2
+      ;;
+    --agent)
+      require_arg $# "$1"
+      AGENT_SRC="$2"
       shift 2
       ;;
     --destdir)
@@ -70,8 +79,12 @@ while [[ $# -gt 0 ]]; do
       TARGET_USER="$2"
       shift 2
       ;;
+    --global-zink)
+      ENABLE_GLOBAL_ZINK=1
+      shift
+      ;;
     --no-zink)
-      ENABLE_ZINK=0
+      ENABLE_GLOBAL_ZINK=0
       shift
       ;;
     --no-deps)
@@ -124,6 +137,9 @@ LIB_DEST_PATH="${LIB_DIR}/libhelios_vk_icd.so"
 UDEV_RULE_PATH="/etc/udev/rules.d/90-helios-ivshmem.rules"
 ENV_D_PATH="/etc/environment.d/50-helios.conf"
 PROFILE_PATH="/etc/profile.d/helios.sh"
+GL_WRAPPER_PATH="/usr/local/bin/helios-gl"
+AGENT_DEST_PATH="/usr/local/bin/helios-guest-agent"
+AGENT_SERVICE_PATH="/etc/systemd/system/helios-guest-agent.service"
 
 require_root_if_live() {
   if [[ -z "${DESTDIR}" && "$(id -u)" -ne 0 ]]; then
@@ -135,12 +151,18 @@ require_root_if_live() {
 do_uninstall() {
   require_root_if_live
   echo "[helios] Uninstalling Helios Linux guest components (DESTDIR='${DESTDIR}')..."
+  if [[ -z "${DESTDIR}" ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl disable --now helios-guest-agent.service 2>/dev/null || true
+  fi
   rm -f \
     "${DESTDIR}${LIB_DEST_PATH}" \
     "${DESTDIR}${ICD_JSON_PATH}" \
     "${DESTDIR}${UDEV_RULE_PATH}" \
     "${DESTDIR}${ENV_D_PATH}" \
-    "${DESTDIR}${PROFILE_PATH}"
+    "${DESTDIR}${PROFILE_PATH}" \
+    "${DESTDIR}${GL_WRAPPER_PATH}" \
+    "${DESTDIR}${AGENT_DEST_PATH}" \
+    "${DESTDIR}${AGENT_SERVICE_PATH}"
   if [[ -z "${DESTDIR}" ]] && command -v udevadm >/dev/null 2>&1; then
     udevadm control --reload-rules || true
   fi
@@ -172,6 +194,19 @@ if [[ -z "${LIB_SRC}" || ! -f "${LIB_SRC}" ]]; then
   exit 1
 fi
 
+# Auto-detect optional helios-guest-agent binary for multi-process SHM queue brokering
+if [[ -z "${AGENT_SRC}" ]]; then
+  for candidate in \
+    "${SCRIPT_DIR}/helios-guest-agent" \
+    "${SCRIPT_DIR}/../../target/release/helios-guest-agent" \
+    "${SCRIPT_DIR}/../../target/debug/helios-guest-agent"; do
+    if [[ -f "${candidate}" ]]; then
+      AGENT_SRC="${candidate}"
+      break
+    fi
+  done
+fi
+
 # Install lightweight runtime dependencies on live systems
 if [[ "${NO_DEPS}" -eq 0 && -z "${DESTDIR}" ]]; then
   echo "[helios] Installing Vulkan loader & Mesa Zink runtime packages..."
@@ -199,7 +234,9 @@ install -d -m 0755 \
   "${DESTDIR}${ICD_DIR}" \
   "${DESTDIR}/etc/udev/rules.d" \
   "${DESTDIR}/etc/environment.d" \
-  "${DESTDIR}/etc/profile.d"
+  "${DESTDIR}/etc/profile.d" \
+  "${DESTDIR}/usr/local/bin" \
+  "${DESTDIR}/etc/systemd/system"
 
 install -m 0755 "${LIB_SRC}" "${DESTDIR}${LIB_DEST_PATH}"
 
@@ -233,6 +270,9 @@ if [[ -f "${DESTDIR}${LAVAPIPE_JSON}" || -f "${LAVAPIPE_JSON}" ]]; then
 fi
 
 # Systemd user session environment (/etc/environment.d/50-helios.conf)
+# NOTE: Do NOT set MESA_LOADER_DRIVER_OVERRIDE=zink / GALLIUM_DRIVER=zink globally on
+# virtio-vga KMS desktops — GNOME Shell / Mutter requires kms_swrast/virtio for KMS scanout
+# while Vulkan apps automatically use Helios and OpenGL apps launch via `helios-gl <app>`.
 {
   if [[ -n "${VK_DRIVERS_LINE}" ]]; then
     echo "VK_DRIVER_FILES=${VK_DRIVERS_LINE}"
@@ -241,7 +281,7 @@ fi
   fi
   echo "HELIOS_TRANSPORT=${TRANSPORT}"
   echo "HELIOS_PRESENT_MODE=${PRESENT_MODE}"
-  if [[ "${ENABLE_ZINK}" -eq 1 ]]; then
+  if [[ "${ENABLE_GLOBAL_ZINK}" -eq 1 ]]; then
     echo "MESA_LOADER_DRIVER_OVERRIDE=zink"
     echo "GALLIUM_DRIVER=zink"
     echo "MESA_GL_VERSION_OVERRIDE=4.6"
@@ -253,7 +293,7 @@ chmod 0644 "${DESTDIR}${ENV_D_PATH}"
 
 # Login shell environment mirror (/etc/profile.d/helios.sh)
 {
-  echo "# Helios paravirtualized Vulkan 1.3 & Mesa Zink OpenGL 4.6 environment"
+  echo "# Helios paravirtualized Vulkan 1.3 environment (use 'helios-gl <app>' for OpenGL 4.6 via Zink)"
   if [[ -n "${VK_DRIVERS_LINE}" ]]; then
     echo "export VK_DRIVER_FILES=\"${VK_DRIVERS_LINE}\""
   else
@@ -261,7 +301,7 @@ chmod 0644 "${DESTDIR}${ENV_D_PATH}"
   fi
   echo "export HELIOS_TRANSPORT=\"${TRANSPORT}\""
   echo "export HELIOS_PRESENT_MODE=\"${PRESENT_MODE}\""
-  if [[ "${ENABLE_ZINK}" -eq 1 ]]; then
+  if [[ "${ENABLE_GLOBAL_ZINK}" -eq 1 ]]; then
     echo "export MESA_LOADER_DRIVER_OVERRIDE=\"zink\""
     echo "export GALLIUM_DRIVER=\"zink\""
     echo "export MESA_GL_VERSION_OVERRIDE=\"4.6\""
@@ -270,6 +310,41 @@ chmod 0644 "${DESTDIR}${ENV_D_PATH}"
   fi
 } >"${DESTDIR}${PROFILE_PATH}"
 chmod 0644 "${DESTDIR}${PROFILE_PATH}"
+
+# Per-app Mesa Zink OpenGL 4.6 wrapper (/usr/local/bin/helios-gl)
+cat >"${DESTDIR}${GL_WRAPPER_PATH}" <<'EOF'
+#!/usr/bin/env bash
+# Launch an OpenGL application accelerated by Helios Vulkan 1.3 via Mesa Zink.
+export MESA_LOADER_DRIVER_OVERRIDE=zink
+export GALLIUM_DRIVER=zink
+export MESA_GL_VERSION_OVERRIDE=4.6
+export ZINK_DESCRIPTORS=lazy
+export LIBGL_KOPPER_DRI2=1
+exec "$@"
+EOF
+chmod 0755 "${DESTDIR}${GL_WRAPPER_PATH}"
+
+# Optional helios-guest-agent multi-process SHM queue/slab lease broker
+if [[ -n "${AGENT_SRC}" && -f "${AGENT_SRC}" ]]; then
+  install -m 0755 "${AGENT_SRC}" "${DESTDIR}${AGENT_DEST_PATH}"
+  cat >"${DESTDIR}${AGENT_SERVICE_PATH}" <<EOF
+[Unit]
+Description=Helios Multi-Process GPU SHM Lease Broker
+After=local-fs.target systemd-udev-settle.service
+
+[Service]
+Type=simple
+ExecStart=${AGENT_DEST_PATH} --socket /run/helios/guest-broker.sock
+RuntimeDirectory=helios
+RuntimeDirectoryMode=0755
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 0644 "${DESTDIR}${AGENT_SERVICE_PATH}"
+fi
 
 if [[ -z "${DESTDIR}" ]]; then
   if command -v udevadm >/dev/null 2>&1; then
@@ -285,11 +360,20 @@ if [[ -z "${DESTDIR}" ]]; then
   if command -v ldconfig >/dev/null 2>&1; then
     ldconfig || true
   fi
+  if [[ -f "${AGENT_SERVICE_PATH}" ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+    systemctl enable --now helios-guest-agent.service || true
+  fi
 fi
 
 echo "[helios] Installed:"
 echo "  ICD library : ${DESTDIR}${LIB_DEST_PATH}"
 echo "  ICD manifest: ${DESTDIR}${ICD_JSON_PATH}"
+echo "  GL wrapper  : ${DESTDIR}${GL_WRAPPER_PATH}"
+if [[ -n "${AGENT_SRC}" && -f "${AGENT_SRC}" ]]; then
+  echo "  Broker agent: ${DESTDIR}${AGENT_DEST_PATH}"
+  echo "  Systemd unit: ${DESTDIR}${AGENT_SERVICE_PATH}"
+fi
 echo "  udev rule   : ${DESTDIR}${UDEV_RULE_PATH}"
 echo "  environment : ${DESTDIR}${ENV_D_PATH}"
 echo "  profile     : ${DESTDIR}${PROFILE_PATH}"

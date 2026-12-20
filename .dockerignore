@@ -1,5 +1,5 @@
-/target
-/.git
-/docs
-/packaging
+target/
+.git/
 *.log
+*.swp
+.DS_Store

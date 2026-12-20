@@ -63,6 +63,51 @@ use std::thread::JoinHandle;
 
 const CMD_RING_SLOTS: usize = 64;
 
+/// Session-wide pool of `HostStatusBlock::sync_slots[384..480]` pairs and unique `surface_id`s
+/// shared across all `VmVkDevice` instances inside a `VmSession` so concurrent guest applications
+/// with active swapchains never collide on WSI sync slots or HPRS surface IDs.
+pub struct WsiSyncSlotPool {
+    next_wsi_sync_slot: u16,
+    free_wsi_sync_slots: Vec<(u16, u16)>,
+    next_surface_id: u64,
+}
+
+impl Default for WsiSyncSlotPool {
+    fn default() -> Self {
+        Self {
+            next_wsi_sync_slot: (SYNC_SLOT_COUNT as u16).saturating_sub(2),
+            free_wsi_sync_slots: Vec::new(),
+            next_surface_id: 1,
+        }
+    }
+}
+
+impl WsiSyncSlotPool {
+    pub fn alloc_pair(&mut self) -> (u16, u16) {
+        if let Some(pair) = self.free_wsi_sync_slots.pop() {
+            return pair;
+        }
+        let base = self.next_wsi_sync_slot.max(384);
+        self.next_wsi_sync_slot = base.saturating_sub(2).max(384);
+        (base, base + 1)
+    }
+
+    pub fn free_pair(&mut self, pair: (u16, u16)) {
+        if pair.0 >= 384
+            && (pair.1 as usize) < SYNC_SLOT_COUNT
+            && !self.free_wsi_sync_slots.contains(&pair)
+        {
+            self.free_wsi_sync_slots.push(pair);
+        }
+    }
+
+    pub fn alloc_surface_id(&mut self) -> u64 {
+        let id = self.next_surface_id;
+        self.next_surface_id = self.next_surface_id.wrapping_add(1).max(1);
+        id
+    }
+}
+
 /// Result of dispatching a single decoded packet against `VmVkDevice`.
 pub struct DispatchOutcome {
     /// Reply payload to send on `CompRing`/stream when `FLAG_SYNC_REPLY` was set.
@@ -373,10 +418,9 @@ pub struct VmVkDevice {
     // Shared read-only host pipeline cache handle (VM-private wrapper)
     pub(crate) shared_pipeline_cache: vk::PipelineCache,
 
-    // Sync-slot allocator for swapchain timeline / present_id slots (top of 0..480) + recycle pool (M2)
-    next_wsi_sync_slot: u16,
-    free_wsi_sync_slots: Vec<(u16, u16)>,
-    next_surface_id: u64,
+    // Sync-slot allocator for swapchain timeline / present_id slots (top of 384..480) shared
+    // across all devices in the owning `VmSession`.
+    wsi_pool: Arc<Mutex<WsiSyncSlotPool>>,
 
     // Bounded chunked generational handle tables (canonical caps from 00-SPEC-REVIEW-SIGN-OFF.md)
     memories: GenSlab<MemoryBacking>,
@@ -812,9 +856,7 @@ impl VmVkDevice {
             queues,
             scratch: ReplayScratch::default(),
             shared_pipeline_cache,
-            next_wsi_sync_slot: (SYNC_SLOT_COUNT as u16).saturating_sub(2),
-            free_wsi_sync_slots: Vec::new(),
-            next_surface_id: 1,
+            wsi_pool: Arc::new(Mutex::new(WsiSyncSlotPool::default())),
             memories: GenSlab::new(HandleType::DeviceMemory, device_slot, mem_slab_cap),
             buffers: GenSlab::new(
                 HandleType::Buffer,
@@ -3417,17 +3459,26 @@ impl VmVkDevice {
         self.ok_if_sync(wants_reply)
     }
 
+    /// Attaches the owning `VmSession`'s shared WSI sync-slot & surface-ID pool so concurrent
+    /// guest processes never collide on `HostStatusBlock::sync_slots[384..480]`.
+    pub fn set_wsi_pool(&mut self, pool: Arc<Mutex<WsiSyncSlotPool>>) {
+        self.wsi_pool = pool;
+    }
+
     // -----------------------------------------------------------------------
     // WSI & Zero-Copy Present (`0x0801..=0x0805`)
     // -----------------------------------------------------------------------
 
     fn alloc_wsi_sync_slot_pair(&mut self) -> (u16, u16) {
-        if let Some(pair) = self.free_wsi_sync_slots.pop() {
-            return pair;
-        }
-        let base = self.next_wsi_sync_slot.max(400);
-        self.next_wsi_sync_slot = base.saturating_sub(2).max(400);
-        (base, base + 1)
+        self.wsi_pool.lock().alloc_pair()
+    }
+
+    fn alloc_surface_id(&mut self) -> u64 {
+        self.wsi_pool.lock().alloc_surface_id()
+    }
+
+    fn free_wsi_sync_slot_pair(&mut self, pair: (u16, u16)) {
+        self.wsi_pool.lock().free_pair(pair);
     }
 
     fn handle_wsi_create_swapchain(
@@ -3449,8 +3500,7 @@ impl VmVkDevice {
             );
         }
 
-        let surface_id = self.next_surface_id;
-        self.next_surface_id += 1;
+        let surface_id = self.alloc_surface_id();
         let (timeline_sync_slot, present_id_sync_slot) = self.alloc_wsi_sync_slot_pair();
         let use_dma_buf = req.helios_present_mode == PresentMode::DirectZeroCopy
             && self.caps.vendor != crate::capabilities::GpuVendor::Nvidia
@@ -3483,8 +3533,7 @@ impl VmVkDevice {
         let timeline_sem = match unsafe { self.device.create_semaphore(&sem_ci, None) } {
             Ok(s) => s,
             Err(e) => {
-                self.free_wsi_sync_slots
-                    .push((timeline_sync_slot, present_id_sync_slot));
+                self.free_wsi_sync_slot_pair((timeline_sync_slot, present_id_sync_slot));
                 return DispatchOutcome::err_reply(
                     e.as_raw(),
                     HeliosErrorCode::InternalError,
@@ -3766,8 +3815,7 @@ impl VmVkDevice {
         sc: HostSwapchainEntry,
         status_block: Option<StatusBlockRef<'_>>,
     ) {
-        self.free_wsi_sync_slots
-            .push((sc.timeline_sync_slot, sc.present_id_sync_slot));
+        self.free_wsi_sync_slot_pair((sc.timeline_sync_slot, sc.present_id_sync_slot));
         self.present_ipc
             .unregister_surface(crate::present::hash_vm_id(&self.vm_id), sc.surface_id);
         if sc.stream_staging_buf != vk::Buffer::null() {

@@ -135,6 +135,7 @@ struct ShmTransport {
     session: ShmGuestSession,
     queues: Vec<Mutex<GuestQueueChannel>>,
     leased_slab_range: Option<(u32, u32)>,
+    leased_queue_range: Option<(u32, u32, u32)>,
     _owner_lock: Option<ShmOwnerLock>,
     _broker_keepalive: Option<BrokerKeepalive>,
 }
@@ -233,6 +234,7 @@ impl TransportClient {
                 session,
                 queues,
                 leased_slab_range: None,
+                leased_queue_range: None,
                 _owner_lock: None,
                 _broker_keepalive: None,
             })),
@@ -275,16 +277,16 @@ impl TransportClient {
                 if queues.is_empty() {
                     return Err(TransportError::ShmBusyOverflow);
                 }
-                let slab_range = if lease.slab_count > 0 {
-                    Some((lease.slab_start, lease.slab_count))
-                } else {
-                    None
-                };
+                // Always preserve the brokered slab range (even when `slab_count == 0`) so
+                // overflow SHM processes never fall back to claiming all super-slabs!
+                let slab_range = Some((lease.slab_start, lease.slab_count));
+                let queue_range = Some((q_start, queues.len() as u32, total_q));
                 let client = Self {
                     backend: TransportBackend::Shm(Box::new(ShmTransport {
                         session,
                         queues,
                         leased_slab_range: slab_range,
+                        leased_queue_range: queue_range,
                         _owner_lock: None,
                         _broker_keepalive: Some(keepalive),
                     })),
@@ -344,6 +346,7 @@ impl TransportClient {
                     session,
                     queues,
                     leased_slab_range: None,
+                    leased_queue_range: None,
                     _owner_lock: owner_lock,
                     _broker_keepalive: None,
                 })),
@@ -371,9 +374,8 @@ impl TransportClient {
                     return Err(TransportError::ShmBusyOverflow);
                 }
                 leased_queue_range = Some((lease.queue_start, lease.queue_count));
-                if lease.slab_count > 0 {
-                    leased_slab_range = Some((lease.slab_start, lease.slab_count));
-                }
+                // Always preserve the brokered slab range (even when `slab_count == 0`).
+                leased_slab_range = Some((lease.slab_start, lease.slab_count));
                 broker_keepalive = Some(keepalive);
             }
 
@@ -393,8 +395,13 @@ impl TransportClient {
                 | FEAT_MULTI_QUEUE
                 | FEAT_TIMELINE_SLOTS
                 | FEAT_VRAM_PRESSURE;
-            let mut session =
-                ShmGuestSession::attach(region, req_feats, 4, DEFAULT_SHM_HANDSHAKE_TIMEOUT)?;
+            let mut session = if broker_keepalive.is_some() {
+                ShmGuestSession::attach_existing(region.clone()).or_else(|_| {
+                    ShmGuestSession::attach(region, req_feats, 8, DEFAULT_SHM_HANDSHAKE_TIMEOUT)
+                })?
+            } else {
+                ShmGuestSession::attach(region, req_feats, 8, DEFAULT_SHM_HANDSHAKE_TIMEOUT)?
+            };
             let total_q = session.geometry().queue_count;
             let (q_start, q_end) = match leased_queue_range {
                 Some((s, c)) => (s.min(total_q.saturating_sub(1)), s.saturating_add(c).min(total_q)),
@@ -407,11 +414,13 @@ impl TransportClient {
             if queues.is_empty() {
                 return Err(TransportError::ShmBusyOverflow);
             }
+            let effective_queue_range = leased_queue_range.map(|_| (q_start, queues.len() as u32, total_q));
             let client = Self {
                 backend: TransportBackend::Shm(Box::new(ShmTransport {
                     session,
                     queues,
                     leased_slab_range,
+                    leased_queue_range: effective_queue_range,
                     _owner_lock: owner_lock,
                     _broker_keepalive: broker_keepalive,
                 })),
@@ -570,6 +579,15 @@ impl TransportClient {
     pub fn leased_slab_range(&self) -> Option<(u32, u32)> {
         match &self.backend {
             TransportBackend::Shm(s) => s.leased_slab_range,
+            TransportBackend::Stream(_) => None,
+        }
+    }
+
+    /// Optional `(queue_start, queue_count, total_queues)` leased from `helios-guest-agent`.
+    #[inline]
+    pub fn leased_queue_range(&self) -> Option<(u32, u32, u32)> {
+        match &self.backend {
+            TransportBackend::Shm(s) => s.leased_queue_range,
             TransportBackend::Stream(_) => None,
         }
     }
