@@ -280,12 +280,24 @@ impl DeviceHandleTable {
             (HandleType::Image, handle_caps::MAX_IMAGES),
             (HandleType::ImageView, handle_caps::MAX_IMAGE_VIEWS),
             (HandleType::Sampler, handle_caps::MAX_SAMPLERS),
-            (HandleType::SamplerYcbcrConversion, handle_caps::MAX_SAMPLERS),
+            (
+                HandleType::SamplerYcbcrConversion,
+                handle_caps::MAX_SAMPLERS,
+            ),
             (HandleType::ShaderModule, handle_caps::MAX_SHADER_MODULES),
-            (HandleType::DescriptorSetLayout, handle_caps::MAX_DESCRIPTOR_SET_LAYOUTS),
-            (HandleType::DescriptorPool, handle_caps::MAX_DESCRIPTOR_POOLS),
+            (
+                HandleType::DescriptorSetLayout,
+                handle_caps::MAX_DESCRIPTOR_SET_LAYOUTS,
+            ),
+            (
+                HandleType::DescriptorPool,
+                handle_caps::MAX_DESCRIPTOR_POOLS,
+            ),
             (HandleType::DescriptorSet, handle_caps::MAX_DESCRIPTOR_SETS),
-            (HandleType::PipelineLayout, handle_caps::MAX_PIPELINE_LAYOUTS),
+            (
+                HandleType::PipelineLayout,
+                handle_caps::MAX_PIPELINE_LAYOUTS,
+            ),
             (HandleType::Pipeline, handle_caps::MAX_PIPELINES),
             (HandleType::PipelineCache, handle_caps::MAX_PIPELINE_CACHES),
             (HandleType::RenderPass, handle_caps::MAX_RENDER_PASSES),
@@ -323,7 +335,11 @@ impl DeviceHandleTable {
         self.device_slot
     }
 
-    pub fn alloc(&mut self, ty: HandleType, consumed_fn: impl FnMut(u16) -> u64) -> Option<HeliosHandle> {
+    pub fn alloc(
+        &mut self,
+        ty: HandleType,
+        consumed_fn: impl FnMut(u16) -> u64,
+    ) -> Option<HeliosHandle> {
         self.allocators.get_mut(&(ty as u8))?.alloc(consumed_fn)
     }
 
@@ -415,7 +431,6 @@ impl Drop for DeviceHandleTable {
 }
 
 impl DeviceHandleTable {
-
     #[cfg(test)]
     pub fn quarantined_count(&self, ty: HandleType) -> usize {
         self.allocators
@@ -480,7 +495,10 @@ mod tests {
         let h = tbl.alloc(HandleType::DeviceMemory, |_| 0).unwrap();
         assert_eq!(h.device_slot(), 1);
         assert_eq!(
-            tbl.allocators.get(&(HandleType::DeviceMemory as u8)).unwrap().max_slots,
+            tbl.allocators
+                .get(&(HandleType::DeviceMemory as u8))
+                .unwrap()
+                .max_slots,
             handle_caps::MAX_DEVICE_MEMORY
         );
     }

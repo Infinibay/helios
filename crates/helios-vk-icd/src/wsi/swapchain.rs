@@ -1,0 +1,497 @@
+//! Swapchain lifecycle, `ReadbackShm` `COHERENT_SHM` backing, and queue presentation.
+
+use super::surface::*;
+use super::*;
+
+// ---------------------------------------------------------------------------
+// Swapchain lifecycle, ReadbackShm COHERENT_SHM backing & Presentation
+// ---------------------------------------------------------------------------
+
+pub(super) struct ReadbackShmBuffer {
+    pub(super) buffer_handle: HeliosHandle,
+    pub(super) memory_handle: HeliosHandle,
+    pub(super) byte_len: usize,
+}
+
+pub(super) struct IcdSwapchain {
+    pub(super) dev: Arc<IcdDeviceInner>,
+    pub(super) swapchain_handle: HeliosHandle,
+    pub(super) image_handles: Vec<HeliosHandle>,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) vk_format: i32,
+    pub(super) timeline_sync_slot: u16,
+    pub(super) present_id_sync_slot: u16,
+    pub(super) policy: PresentPolicy,
+    pub(super) target: SurfaceTarget,
+    pub(super) readback_shm: Option<ReadbackShmBuffer>,
+    pub(super) readback_staging: Mutex<Vec<u8>>,
+    pub(super) pacer: Mutex<FramePacer>,
+    pub(super) hybrid: Mutex<HybridPromoteState>,
+    pub(super) presenter: Mutex<PlatformPresenter>,
+}
+
+pub(super) enum PlatformPresenter {
+    None,
+    #[cfg(target_os = "linux")]
+    Wayland(linux_wayland::WaylandPresenter),
+    #[cfg(target_os = "linux")]
+    Xcb(linux_xcb::XcbPresenter),
+    #[cfg(target_os = "windows")]
+    Win32(win32::Win32Presenter),
+}
+
+impl PlatformPresenter {
+    fn from_target(target: SurfaceTarget, use_alpha: bool) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = use_alpha;
+        match target {
+            SurfaceTarget::Headless => Self::None,
+            #[cfg(target_os = "linux")]
+            SurfaceTarget::Wayland { display, surface } => Self::Wayland(
+                linux_wayland::WaylandPresenter::new(display, surface, use_alpha),
+            ),
+            #[cfg(target_os = "linux")]
+            SurfaceTarget::Xcb { connection, window } => {
+                Self::Xcb(linux_xcb::XcbPresenter::new(connection, window, use_alpha))
+            }
+            #[cfg(target_os = "windows")]
+            SurfaceTarget::Win32 { hwnd } => Self::Win32(win32::Win32Presenter::new(hwnd)),
+        }
+    }
+
+    /// Zero-staging fast path for backends that can copy straight from a validated `COHERENT_SHM`
+    /// pointer into their native compositor buffer (`wl_shm` / Win32 DIB), eliminating intermediate `Vec<u8>`.
+    ///
+    /// # Safety
+    /// `src_ptr` must be valid for reads of `src_len` bytes for the duration of this call.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "windows")),
+        allow(unused_variables)
+    )]
+    pub(super) unsafe fn present_from_raw_ptr(
+        &mut self,
+        width: u32,
+        height: u32,
+        src_stride: u32,
+        format: i32,
+        src_ptr: *const u8,
+        src_len: usize,
+    ) -> Option<vk::Result> {
+        if width == 0 || height == 0 {
+            return Some(vk::Result::SUCCESS);
+        }
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Wayland(p) => Some(unsafe {
+                p.present_from_raw_ptr(width, height, src_stride, format, src_ptr, src_len)
+            }),
+            #[cfg(target_os = "windows")]
+            Self::Win32(p) => Some(unsafe {
+                p.present_from_raw_ptr(width, height, src_stride, format, src_ptr, src_len)
+            }),
+            _ => None,
+        }
+    }
+
+    pub(super) fn present(
+        &mut self,
+        width: u32,
+        height: u32,
+        src_stride: u32,
+        format: i32,
+        pixels: &[u8],
+    ) -> vk::Result {
+        if width == 0 || height == 0 {
+            return vk::Result::SUCCESS;
+        }
+        match self {
+            Self::None => vk::Result::SUCCESS,
+            #[cfg(target_os = "linux")]
+            Self::Wayland(p) => p.present(width, height, src_stride, format, pixels),
+            #[cfg(target_os = "linux")]
+            Self::Xcb(p) => p.present(width, height, src_stride, format, pixels),
+            #[cfg(target_os = "windows")]
+            Self::Win32(p) => p.present(width, height, src_stride, format, pixels),
+        }
+    }
+}
+
+fn swapchain_map() -> &'static Mutex<HashMap<u64, Arc<IcdSwapchain>>> {
+    static MAP: OnceLock<Mutex<HashMap<u64, Arc<IcdSwapchain>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(super) fn get_swapchain(sc: vk::SwapchainKHR) -> Option<Arc<IcdSwapchain>> {
+    swapchain_map().lock().get(&sc.as_raw()).cloned()
+}
+
+/// Allocates a guest `COHERENT_SHM` `VkBuffer` for `ReadbackShm` (0 host `memcpy`, fits 1080p/4K).
+fn try_alloc_readback_shm_buffer(
+    dev: &Arc<IcdDeviceInner>,
+    width: u32,
+    height: u32,
+) -> Option<ReadbackShmBuffer> {
+    let byte_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if byte_len == 0 {
+        return None;
+    }
+    let (buf_h, mem_h, slab_id, slab_off) = {
+        let mut mem = dev.memory.lock();
+        if !mem.is_coherent_shm_active() {
+            return None;
+        }
+        let mut handles = dev.handles.lock();
+        let mem_h = handles.alloc(HandleType::DeviceMemory, |q| {
+            dev.transport.consumed_cmd_seq(q)
+        })?;
+        let Some((slab_id, slab_off)) = mem.try_alloc_shm(mem_h, byte_len as u64, |q| {
+            dev.transport.consumed_cmd_seq(q)
+        }) else {
+            handles.free_quarantined(HandleType::DeviceMemory, mem_h, 0, 0);
+            return None;
+        };
+        let Some(buf_h) = handles.alloc(HandleType::Buffer, |q| dev.transport.consumed_cmd_seq(q))
+        else {
+            mem.free_memory(mem_h, 0, 0);
+            handles.free_quarantined(HandleType::DeviceMemory, mem_h, 0, 0);
+            return None;
+        };
+        (buf_h, mem_h, slab_id, slab_off)
+    };
+
+    // Register the SHM memory slice, create transfer-dst buffer, and bind on Queue 0.
+    let mut w1 = BinWriter::with_capacity(64);
+    RegisterShmMemoryReq {
+        memory_handle: mem_h,
+        super_slab_id: slab_id,
+        slab_offset: slab_off,
+        size: byte_len as u64,
+    }
+    .encode(&mut w1);
+    let _ = dev.transport.send_async_on_queue(
+        0,
+        OP_VK_REGISTER_SHM_MEMORY,
+        0,
+        dev.context_id,
+        w1.as_slice(),
+    );
+
+    let mut w2 = BinWriter::with_capacity(64);
+    CreateBufferReq {
+        buffer_handle: buf_h,
+        flags: 0,
+        size: byte_len as u64,
+        usage: vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
+        sharing_mode: vk::SharingMode::EXCLUSIVE.as_raw() as u32,
+        queue_family_indices: Vec::new(),
+    }
+    .encode(&mut w2);
+    let _ =
+        dev.transport
+            .send_async_on_queue(0, OP_VK_CREATE_BUFFER, 0, dev.context_id, w2.as_slice());
+
+    let mut w3 = BinWriter::with_capacity(64);
+    let bind_req = BindMemoryBatchReq {
+        binds: vec![BindMemoryEntry {
+            resource_handle: buf_h,
+            memory_handle: mem_h,
+            memory_offset: 0,
+        }],
+    };
+    if bind_req.encode(&mut w3).is_ok() {
+        let _ = dev.transport.send_async_on_queue(
+            0,
+            OP_VK_BIND_BUFFER_MEMORY2,
+            0,
+            dev.context_id,
+            w3.as_slice(),
+        );
+    }
+
+    Some(ReadbackShmBuffer {
+        buffer_handle: buf_h,
+        memory_handle: mem_h,
+        byte_len,
+    })
+}
+
+pub(super) fn choose_initial_present_mode(
+    target: SurfaceTarget,
+    policy: PresentPolicy,
+    has_readback_shm: bool,
+) -> PresentMode {
+    if matches!(target, SurfaceTarget::Headless) || policy == PresentPolicy::Direct {
+        return PresentMode::DirectZeroCopy;
+    }
+    if policy == PresentPolicy::Tcp {
+        return PresentMode::ReadbackStream;
+    }
+    if has_readback_shm {
+        PresentMode::ReadbackShm
+    } else {
+        PresentMode::ReadbackStream
+    }
+}
+
+fn cleanup_swapchain_allocations(
+    dev: &Arc<IcdDeviceInner>,
+    sc_handle: HeliosHandle,
+    image_handles: &[HeliosHandle],
+    readback_shm: Option<&ReadbackShmBuffer>,
+) {
+    if let Some(rb) = readback_shm {
+        let mut wb = BinWriter::with_capacity(16);
+        DestroyHandleReq {
+            handle: rb.buffer_handle,
+        }
+        .encode(&mut wb);
+        let _ = dev.transport.send_async_on_queue(
+            0,
+            OP_VK_DESTROY_BUFFER,
+            0,
+            dev.context_id,
+            wb.as_slice(),
+        );
+        let mut wm = BinWriter::with_capacity(16);
+        DestroyHandleReq {
+            handle: rb.memory_handle,
+        }
+        .encode(&mut wm);
+        let (mq, mseq) = dev
+            .transport
+            .send_async_on_queue(0, OP_VK_FREE_MEMORY, 0, dev.context_id, wm.as_slice())
+            .unwrap_or((0, 0));
+        dev.memory.lock().free_memory(rb.memory_handle, mq, mseq);
+        let mut h = dev.handles.lock();
+        h.free_quarantined(HandleType::Buffer, rb.buffer_handle, mq, mseq);
+        h.free_quarantined(HandleType::DeviceMemory, rb.memory_handle, mq, mseq);
+    }
+    let mut h = dev.handles.lock();
+    for &img in image_handles {
+        h.free_quarantined(HandleType::Image, img, 0, 0);
+    }
+    h.free_quarantined(HandleType::Swapchain, sc_handle, 0, 0);
+}
+
+pub(crate) unsafe extern "system" fn vk_create_swapchain_khr(
+    device: vk::Device,
+    p_create_info: *const vk::SwapchainCreateInfoKHR<'_>,
+    _p_allocator: *const vk::AllocationCallbacks<'_>,
+    p_swapchain: *mut vk::SwapchainKHR,
+) -> vk::Result {
+    ffi_guard(vk::Result::ERROR_INITIALIZATION_FAILED, || {
+        // SAFETY: `device` is a valid dispatchable `IcdDevice`.
+        let Some(dev) = (unsafe { device_inner_from_vk(device) }) else {
+            return vk::Result::ERROR_DEVICE_LOST;
+        };
+        if p_create_info.is_null() || p_swapchain.is_null() {
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        }
+        // SAFETY: `p_create_info` checked non-null above.
+        let ci = unsafe { &*p_create_info };
+        let Some(target) = (unsafe { inspect_surface(ci.surface) }) else {
+            return vk::Result::ERROR_SURFACE_LOST_KHR;
+        };
+        let width = ci.image_extent.width;
+        let height = ci.image_extent.height;
+        if width == 0 || height == 0 || width == u32::MAX || height == u32::MAX {
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        }
+        let image_count = ci.min_image_count.clamp(2, 8) as usize;
+        let policy = configured_present_policy();
+
+        let (sc_handle, image_handles) = {
+            let mut h = dev.handles.lock();
+            let Some(sc_h) = h.alloc(HandleType::Swapchain, |q| dev.transport.consumed_cmd_seq(q))
+            else {
+                return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
+            };
+            let mut imgs = Vec::with_capacity(image_count);
+            for _ in 0..image_count {
+                let Some(img_h) = h.alloc(HandleType::Image, |q| dev.transport.consumed_cmd_seq(q))
+                else {
+                    for prev in imgs {
+                        h.free_quarantined(HandleType::Image, prev, 0, 0);
+                    }
+                    h.free_quarantined(HandleType::Swapchain, sc_h, 0, 0);
+                    return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
+                };
+                imgs.push(img_h);
+            }
+            (sc_h, imgs)
+        };
+
+        let readback_shm = if !matches!(target, SurfaceTarget::Headless)
+            && policy != PresentPolicy::Direct
+            && policy != PresentPolicy::Tcp
+        {
+            try_alloc_readback_shm_buffer(&dev, width, height)
+        } else {
+            None
+        };
+        let initial_mode = choose_initial_present_mode(target, policy, readback_shm.is_some());
+
+        let req = WsiCreateSwapchainReq {
+            swapchain_handle: sc_handle,
+            old_swapchain: HeliosHandle(ci.old_swapchain.as_raw()),
+            image_handles: image_handles.clone(),
+            width,
+            height,
+            vk_format: ci.image_format.as_raw(),
+            image_usage: ci.image_usage.as_raw(),
+            present_mode_vk: ci.present_mode.as_raw(),
+            helios_present_mode: initial_mode,
+        };
+        let mut w = BinWriter::with_capacity(128);
+        if req.encode(&mut w).is_err() {
+            cleanup_swapchain_allocations(&dev, sc_handle, &image_handles, readback_shm.as_ref());
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        }
+        let Ok((_, resp_bytes)) = dev.transport.call_sync_on_queue(
+            0,
+            OP_WSI_CREATE_SWAPCHAIN,
+            0,
+            dev.context_id,
+            w.as_slice(),
+        ) else {
+            cleanup_swapchain_allocations(&dev, sc_handle, &image_handles, readback_shm.as_ref());
+            return vk::Result::ERROR_DEVICE_LOST;
+        };
+        let mut r = BinReader::new(&resp_bytes);
+        let Ok(resp) = WsiCreateSwapchainResp::decode(&mut r) else {
+            cleanup_swapchain_allocations(&dev, sc_handle, &image_handles, readback_shm.as_ref());
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        };
+        let vk_res = vk::Result::from_raw(resp.vk_result);
+        if vk_res != vk::Result::SUCCESS {
+            cleanup_swapchain_allocations(&dev, sc_handle, &image_handles, readback_shm.as_ref());
+            return vk_res;
+        }
+
+        let use_alpha = ci.composite_alpha == vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED;
+        let sc = Arc::new(IcdSwapchain {
+            dev,
+            swapchain_handle: sc_handle,
+            image_handles,
+            width,
+            height,
+            vk_format: ci.image_format.as_raw(),
+            timeline_sync_slot: resp.timeline_sync_slot,
+            present_id_sync_slot: resp.present_id_sync_slot,
+            policy,
+            target,
+            readback_shm,
+            readback_staging: Mutex::new(Vec::new()),
+            pacer: Mutex::new(FramePacer::new(
+                image_count,
+                ci.present_mode,
+                max_frames_in_flight(),
+            )),
+            hybrid: Mutex::new(HybridPromoteState {
+                currently_direct: initial_mode == PresentMode::DirectZeroCopy,
+                consecutive_matches: 0,
+            }),
+            presenter: Mutex::new(PlatformPresenter::from_target(target, use_alpha)),
+        });
+
+        swapchain_map().lock().insert(sc_handle.raw(), sc);
+        // SAFETY: `p_swapchain` checked non-null above.
+        unsafe {
+            *p_swapchain = vk::SwapchainKHR::from_raw(sc_handle.raw());
+        }
+        vk::Result::SUCCESS
+    })
+}
+
+pub(crate) unsafe extern "system" fn vk_destroy_swapchain_khr(
+    device: vk::Device,
+    swapchain: vk::SwapchainKHR,
+    _p_allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    ffi_guard((), || {
+        if swapchain == vk::SwapchainKHR::null() {
+            return;
+        }
+        let Some(sc) = swapchain_map().lock().remove(&swapchain.as_raw()) else {
+            return;
+        };
+        // SAFETY: `device` is valid or we fall back to `sc.dev`.
+        let dev = unsafe { device_inner_from_vk(device) }.unwrap_or_else(|| sc.dev.clone());
+        let mut deps = vec![sc.swapchain_handle];
+        if let Some(ref rb) = sc.readback_shm {
+            deps.push(rb.buffer_handle);
+            deps.push(rb.memory_handle);
+        }
+        crate::vk13::ensure_deps_on_queue(&dev, 0, &deps);
+        let mut w = BinWriter::with_capacity(16);
+        WsiDestroySwapchainReq {
+            swapchain_handle: sc.swapchain_handle,
+        }
+        .encode(&mut w);
+        let (q, seq) = dev
+            .transport
+            .send_async_on_queue(0, OP_WSI_DESTROY_SWAPCHAIN, 0, dev.context_id, w.as_slice())
+            .unwrap_or((0, 0));
+
+        if let Some(ref rb) = sc.readback_shm {
+            let mut wb = BinWriter::with_capacity(16);
+            DestroyHandleReq {
+                handle: rb.buffer_handle,
+            }
+            .encode(&mut wb);
+            let _ = dev.transport.send_async_on_queue(
+                q,
+                OP_VK_DESTROY_BUFFER,
+                0,
+                dev.context_id,
+                wb.as_slice(),
+            );
+            let mut wm = BinWriter::with_capacity(16);
+            DestroyHandleReq {
+                handle: rb.memory_handle,
+            }
+            .encode(&mut wm);
+            let (mq, mseq) = dev
+                .transport
+                .send_async_on_queue(q, OP_VK_FREE_MEMORY, 0, dev.context_id, wm.as_slice())
+                .unwrap_or((q, seq));
+            dev.memory.lock().free_memory(rb.memory_handle, mq, mseq);
+            let mut h = dev.handles.lock();
+            h.free_quarantined(HandleType::Buffer, rb.buffer_handle, mq, mseq);
+            h.free_quarantined(HandleType::DeviceMemory, rb.memory_handle, mq, mseq);
+        }
+
+        let mut h = dev.handles.lock();
+        for &img in &sc.image_handles {
+            h.free_quarantined(HandleType::Image, img, q, seq);
+        }
+        h.free_quarantined(HandleType::Swapchain, sc.swapchain_handle, q, seq);
+    });
+}
+
+pub(crate) unsafe extern "system" fn vk_get_swapchain_images_khr(
+    device: vk::Device,
+    swapchain: vk::SwapchainKHR,
+    p_swapchain_image_count: *mut u32,
+    p_swapchain_images: *mut vk::Image,
+) -> vk::Result {
+    ffi_guard(vk::Result::ERROR_INITIALIZATION_FAILED, || {
+        // SAFETY: `device` verified non-null dispatchable handle.
+        if unsafe { device_inner_from_vk(device).is_none() } {
+            return vk::Result::ERROR_DEVICE_LOST;
+        }
+        let Some(sc) = get_swapchain(swapchain) else {
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        };
+        let handles: Vec<vk::Image> = sc
+            .image_handles
+            .iter()
+            .map(|h| vk::Image::from_raw(h.raw()))
+            .collect();
+        // SAFETY: Output pointers validated by `enumerate_slice`.
+        unsafe { enumerate_slice(&handles, p_swapchain_image_count, p_swapchain_images) }
+    })
+}

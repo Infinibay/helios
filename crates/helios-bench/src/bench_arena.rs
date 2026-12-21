@@ -79,13 +79,9 @@ pub fn run(quick: bool) -> Result<ArenaBenchReport, String> {
         let h = host_hs.lock().expect("host lock poisoned");
         h.wait_guest_handshake(Duration::from_secs(5))
     });
-    let mut guest = ShmGuestSession::attach(
-        guest_region,
-        FEAT_BULK_ARENA,
-        1,
-        Duration::from_secs(5),
-    )
-    .map_err(|e| format!("ShmGuestSession::attach: {e}"))?;
+    let mut guest =
+        ShmGuestSession::attach(guest_region, FEAT_BULK_ARENA, 1, Duration::from_secs(5))
+            .map_err(|e| format!("ShmGuestSession::attach: {e}"))?;
     hs.join()
         .map_err(|_| "arena handshake panicked".to_string())?
         .map_err(|e| format!("arena handshake failed: {e}"))?;
@@ -300,8 +296,8 @@ pub fn run(quick: bool) -> Result<ArenaBenchReport, String> {
         if resp_hdr.seq_id != seq || (resp_hdr.flags & FLAG_BULK_REF) == 0 {
             return Err("rt missing H2G FLAG_BULK_REF or seq mismatch".into());
         }
-        let out_ref = decode_bulk_ref(&comp_buf[32..])
-            .map_err(|e| format!("rt decode H2G bulk ref: {e}"))?;
+        let out_ref =
+            decode_bulk_ref(&comp_buf[32..]).map_err(|e| format!("rt decode H2G bulk ref: {e}"))?;
         h2g_rx
             .read_copy_out(&out_ref, &mut h2g_copy)
             .map_err(|e| format!("rt h2g read_copy_out: {e}"))?;
@@ -321,7 +317,8 @@ pub fn run(quick: bool) -> Result<ArenaBenchReport, String> {
         .map_err(|_| "rt echo host panicked".to_string())??;
 
     // Bidirectional bytes moved = 2 * rt_size per round-trip (G2H + H2G).
-    let bidir_gb_s = (2.0 * rt_size as f64 * rt_iters as f64) / (1024.0 * 1024.0 * 1024.0) / rt_elapsed_s;
+    let bidir_gb_s =
+        (2.0 * rt_size as f64 * rt_iters as f64) / (1024.0 * 1024.0 * 1024.0) / rt_elapsed_s;
 
     Ok(ArenaBenchReport {
         sizes: results,

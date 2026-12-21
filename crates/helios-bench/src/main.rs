@@ -304,10 +304,9 @@ fn print_markdown_report(report: &FullBenchReport) {
                 g.async_vs_sync_speedup_x.unwrap_or(0.0)
             );
         }
-        if let (Some(ref brtt), Some(bgb)) = (
-            &g.live_bulk_spillover_rtt,
-            g.live_bulk_spillover_gb_per_sec,
-        ) {
+        if let (Some(ref brtt), Some(bgb)) =
+            (&g.live_bulk_spillover_rtt, g.live_bulk_spillover_gb_per_sec)
+        {
             println!(
                 "| Live SHM {} KiB G2H+H2G Bulk Spillover (C2) | **{:.2} GB/s** (p50 {:.1} µs) | p99 {:.1} µs (bit-exact) |",
                 g.live_bulk_spillover_bytes / 1024,

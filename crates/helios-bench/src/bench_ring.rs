@@ -164,7 +164,11 @@ fn create_shm_pair(queue_count: u32) -> Result<(ShmHostSession, ShmGuestSession)
     Ok((host, guest))
 }
 
-fn bench_shm_rtt(warmup: usize, iters: usize, payload_bytes: usize) -> Result<LatencyStats, String> {
+fn bench_shm_rtt(
+    warmup: usize,
+    iters: usize,
+    payload_bytes: usize,
+) -> Result<LatencyStats, String> {
     let (mut host, mut guest) = create_shm_pair(1)?;
     let mut hq = host
         .take_queue_channel(0, None)
@@ -246,9 +250,12 @@ fn bench_shm_rtt(warmup: usize, iters: usize, payload_bytes: usize) -> Result<La
     Ok(LatencyStats::from_samples_ns(samples))
 }
 
-fn bench_tcp_rtt(warmup: usize, iters: usize, payload_bytes: usize) -> Result<LatencyStats, String> {
-    let listener =
-        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("tcp bind failed: {e}"))?;
+fn bench_tcp_rtt(
+    warmup: usize,
+    iters: usize,
+    payload_bytes: usize,
+) -> Result<LatencyStats, String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("tcp bind failed: {e}"))?;
     let addr = listener
         .local_addr()
         .map_err(|e| format!("tcp local_addr failed: {e}"))?;
@@ -263,8 +270,16 @@ fn bench_tcp_rtt(warmup: usize, iters: usize, payload_bytes: usize) -> Result<La
         for _ in 0..total_msgs {
             let hdr = read_stream_packet(&mut sock, DEFAULT_POST_AUTH_LIMIT, false, &mut buf)
                 .map_err(|e| format!("tcp server read: {e}"))?;
-            write_stream_packet(&mut sock, hdr.opcode, 0, hdr.seq_id, hdr.context_id, &buf, false)
-                .map_err(|e| format!("tcp server write: {e}"))?;
+            write_stream_packet(
+                &mut sock,
+                hdr.opcode,
+                0,
+                hdr.seq_id,
+                hdr.context_id,
+                &buf,
+                false,
+            )
+            .map_err(|e| format!("tcp server write: {e}"))?;
         }
         Ok(())
     });
@@ -421,8 +436,7 @@ fn bench_shm_throughput(
 }
 
 fn bench_tcp_throughput(packets: usize, payload_bytes: usize) -> Result<(f64, f64), String> {
-    let listener =
-        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("tcp bind failed: {e}"))?;
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("tcp bind failed: {e}"))?;
     let addr = listener
         .local_addr()
         .map_err(|e| format!("tcp local_addr failed: {e}"))?;

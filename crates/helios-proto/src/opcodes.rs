@@ -191,19 +191,22 @@ pub fn encode_bulk_ref(r: &helios_shm::BulkArenaRef) -> [u8; 16] {
 
 /// Decodes the canonical 16-byte `BulkArenaRef` ring payload when `FLAG_BULK_REF` is set (C2).
 #[inline]
-pub fn decode_bulk_ref(pkt_payload: &[u8]) -> Result<helios_shm::BulkArenaRef, crate::codec::ProtoError> {
+pub fn decode_bulk_ref(
+    pkt_payload: &[u8],
+) -> Result<helios_shm::BulkArenaRef, crate::codec::ProtoError> {
     if pkt_payload.len() != helios_shm::BulkArenaRef::SIZE {
         return Err(crate::codec::ProtoError::StreamFraming(format!(
             "FLAG_BULK_REF ring payload must be exactly 16 bytes, got {}",
             pkt_payload.len()
         )));
     }
-    let arr: &[u8; 16] = pkt_payload
-        .try_into()
-        .map_err(|_| crate::codec::ProtoError::UnexpectedEof {
-            need: 16,
-            have: pkt_payload.len(),
-        })?;
+    let arr: &[u8; 16] =
+        pkt_payload
+            .try_into()
+            .map_err(|_| crate::codec::ProtoError::UnexpectedEof {
+                need: 16,
+                have: pkt_payload.len(),
+            })?;
     Ok(helios_shm::BulkArenaRef::from_le_bytes(arr))
 }
 

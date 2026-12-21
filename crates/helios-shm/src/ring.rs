@@ -5,9 +5,7 @@ use crate::doorbell::{
     notify_consumer_if_sleeping, notify_producer_if_waiting, wait_for_data, wait_for_space,
     DoorbellConfig, DoorbellKicker,
 };
-use crate::layout::{
-    HeliosPacketHeader, QueuePairControl, FLAG_COMPRESSED, OP_NOP_PAD,
-};
+use crate::layout::{HeliosPacketHeader, QueuePairControl, FLAG_COMPRESSED, OP_NOP_PAD};
 use crate::{align_up_8_u64, crc32c, ShmError, ShmFault};
 use core::ptr::addr_of;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -224,8 +222,12 @@ impl RingProducer {
         // SAFETY: `self.ctrl` is valid for lifetime of `self._keepalive`; project atomic field only.
         unsafe {
             match self.direction {
-                RingDirection::Cmd => (*addr_of!((*self.ctrl).consumed_cmd_seq)).load(Ordering::Acquire),
-                RingDirection::Comp => (*addr_of!((*self.ctrl).consumed_comp_seq)).load(Ordering::Acquire),
+                RingDirection::Cmd => {
+                    (*addr_of!((*self.ctrl).consumed_cmd_seq)).load(Ordering::Acquire)
+                }
+                RingDirection::Comp => {
+                    (*addr_of!((*self.ctrl).consumed_comp_seq)).load(Ordering::Acquire)
+                }
             }
         }
     }
@@ -279,7 +281,9 @@ impl RingProducer {
         payload: &[u8],
     ) -> Result<bool, ShmError> {
         if opcode == OP_NOP_PAD {
-            return Err(ShmError::InvalidPacket("OP_NOP_PAD cannot be pushed directly".into()));
+            return Err(ShmError::InvalidPacket(
+                "OP_NOP_PAD cannot be pushed directly".into(),
+            ));
         }
         if (flags & FLAG_COMPRESSED) != 0 {
             return Err(ShmError::InvalidPacket(
@@ -303,7 +307,11 @@ impl RingProducer {
         let off = (self.local_head & self.mask) as usize;
         let rem = self.capacity - off as u64;
         let wraps = (off as u64) + aligned_size > self.capacity;
-        let needed = if wraps { rem + aligned_size } else { aligned_size };
+        let needed = if wraps {
+            rem + aligned_size
+        } else {
+            aligned_size
+        };
 
         // SAFETY: `self.ctrl` stays valid for the lifetime of `self._keepalive`.
         let (head_a, tail_a, prod_seq_a, _prod_state_a, cons_state_a, kicks_a) =
@@ -324,7 +332,8 @@ impl RingProducer {
         let crc = if self.verify_crc { crc32c(payload) } else { 0 };
         let hdr = HeliosPacketHeader::new_shm(opcode, flags, seq_id, context_id, payload_len, crc);
         let hdr_bytes = hdr.to_le_bytes();
-        let pad_bytes = (aligned_size - (HeliosPacketHeader::SIZE as u64 + payload_len as u64)) as usize;
+        let pad_bytes =
+            (aligned_size - (HeliosPacketHeader::SIZE as u64 + payload_len as u64)) as usize;
 
         if wraps {
             // Write 8-byte OP_NOP_PAD wrap-around sentinel at `off`.
@@ -392,10 +401,10 @@ impl RingProducer {
             let aligned_size =
                 align_up_8_u64(HeliosPacketHeader::SIZE as u64 + payload.len() as u64);
             if (self.local_head & 7) != 0 {
-            return Err(ShmError::Fault(ShmFault::CorruptCursor));
-        }
+                return Err(ShmError::Fault(ShmFault::CorruptCursor));
+            }
 
-        let off = (self.local_head & self.mask) as usize;
+            let off = (self.local_head & self.mask) as usize;
             let needed = if (off as u64) + aligned_size > self.capacity {
                 (self.capacity - off as u64) + aligned_size
             } else {
@@ -522,12 +531,7 @@ impl RingConsumer {
             if aligned == raw_head {
                 break aligned;
             }
-            match head_a.compare_exchange(
-                raw_head,
-                aligned,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match head_a.compare_exchange(raw_head, aligned, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => break aligned,
                 Err(actual) => raw_head = actual,
             }
@@ -550,8 +554,12 @@ impl RingConsumer {
         // SAFETY: `self.ctrl` is valid for lifetime of `self._keepalive`; project atomic field only.
         unsafe {
             match self.direction {
-                RingDirection::Cmd => (*addr_of!((*self.ctrl).consumed_cmd_seq)).store(seq, Ordering::Release),
-                RingDirection::Comp => (*addr_of!((*self.ctrl).consumed_comp_seq)).store(seq, Ordering::Release),
+                RingDirection::Cmd => {
+                    (*addr_of!((*self.ctrl).consumed_cmd_seq)).store(seq, Ordering::Release)
+                }
+                RingDirection::Comp => {
+                    (*addr_of!((*self.ctrl).consumed_comp_seq)).store(seq, Ordering::Release)
+                }
             }
         }
         crate::wc_store_fence();
@@ -592,7 +600,10 @@ impl RingConsumer {
     /// - Validates `OP_NOP_PAD` or `total_len` strictly from private stack copy.
     /// - Copies bytes `8..total_len` ONCE into `out_buf` before parsing/validating `payload_len` and `crc32c`.
     /// - Publishes `tail` (`Release`) and wakes producer if `WAITING_FOR_SPACE`.
-    pub fn try_pop(&mut self, out_buf: &mut Vec<u8>) -> Result<Option<HeliosPacketHeader>, ShmFault> {
+    pub fn try_pop(
+        &mut self,
+        out_buf: &mut Vec<u8>,
+    ) -> Result<Option<HeliosPacketHeader>, ShmFault> {
         loop {
             // L1 fix: guarantee 8-byte alignment of `local_tail` before computing `off` and `rem`.
             if (self.local_tail & 7) != 0 {

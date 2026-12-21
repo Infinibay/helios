@@ -102,12 +102,7 @@ impl HeliosHandle {
     pub const NULL: Self = Self(0);
 
     #[inline]
-    pub const fn pack(
-        ty: HandleType,
-        device_slot: u8,
-        generation: u16,
-        slot_index: u32,
-    ) -> Self {
+    pub const fn pack(ty: HandleType, device_slot: u8, generation: u16, slot_index: u32) -> Self {
         debug_assert!(ty as u8 != 0);
         debug_assert!(generation != 0);
         let raw = ((ty as u64) << 56)
@@ -164,7 +159,11 @@ impl HeliosHandle {
 
     /// Validates non-null, expected type, expected device slot, and non-zero generation.
     #[inline]
-    pub fn validate(self, expected_ty: HandleType, expected_dev: u8) -> Result<(u32, u16), ProtoError> {
+    pub fn validate(
+        self,
+        expected_ty: HandleType,
+        expected_dev: u8,
+    ) -> Result<(u32, u16), ProtoError> {
         if self.is_null() {
             return Err(ProtoError::InvalidHandle(self.0));
         }

@@ -407,17 +407,17 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn handle_http_conn(
-    mut stream: TcpStream,
-    services: Arc<HostServices>,
-    registry: Arc<VmRegistry>,
-) {
+fn handle_http_conn(mut stream: TcpStream, services: Arc<HostServices>, registry: Arc<VmRegistry>) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
     let Some((method, path, secret_hdr, body)) = read_http_request(&mut stream) else {
-        write_json(&mut stream, 400, &serde_json::json!({"error": "bad request"}));
+        write_json(
+            &mut stream,
+            400,
+            &serde_json::json!({"error": "bad request"}),
+        );
         return;
     };
 

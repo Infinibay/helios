@@ -40,7 +40,9 @@ pub enum VramError {
         requested: u64,
         hard: u64,
     },
-    #[error("host physical VRAM pool exhausted: total={total} + req={requested} > host_cap={host_cap}")]
+    #[error(
+        "host physical VRAM pool exhausted: total={total} + req={requested} > host_cap={host_cap}"
+    )]
     HostPoolExhausted {
         total: u64,
         requested: u64,
@@ -120,7 +122,9 @@ impl HeliosVramLedger {
         hard_limit_bytes: u64,
     ) -> VmVramSnapshot {
         let mut g = self.inner.lock();
-        let hard = hard_limit_bytes.min(g.host_total_vram_bytes).max(16 * 1024 * 1024);
+        let hard = hard_limit_bytes
+            .min(g.host_total_vram_bytes)
+            .max(16 * 1024 * 1024);
         let soft = soft_limit_bytes.min(hard);
         let entry = g.vms.entry(vm_id.into()).or_insert(VmBudgetEntry {
             soft_limit_bytes: soft,
@@ -148,7 +152,9 @@ impl HeliosVramLedger {
         default_hard_bytes: u64,
     ) -> VmVramSnapshot {
         let mut g = self.inner.lock();
-        let hard = default_hard_bytes.min(g.host_total_vram_bytes).max(16 * 1024 * 1024);
+        let hard = default_hard_bytes
+            .min(g.host_total_vram_bytes)
+            .max(16 * 1024 * 1024);
         let soft = default_soft_bytes.min(hard);
         let key = vm_id.into();
         if let Some(entry) = g.vms.get_mut(&key) {
@@ -379,15 +385,23 @@ mod tests {
         // Cross soft limit -> Elevated with pressure event.
         let r2 = ledger.try_reserve("vm-a", 768 * 1024 * 1024, None).unwrap();
         assert_eq!(r2.snapshot.pressure_level, VramPressureLevel::Elevated);
-        assert_eq!(r2.pressure_event.unwrap().level, VramPressureLevel::Elevated as u32);
+        assert_eq!(
+            r2.pressure_event.unwrap().level,
+            VramPressureLevel::Elevated as u32
+        );
 
         // Cross 95% hard limit -> Critical.
         let r3 = ledger.try_reserve("vm-a", 700 * 1024 * 1024, None).unwrap();
         assert_eq!(r3.snapshot.pressure_level, VramPressureLevel::Critical);
-        assert_eq!(r3.pressure_event.unwrap().level, VramPressureLevel::Critical as u32);
+        assert_eq!(
+            r3.pressure_event.unwrap().level,
+            VramPressureLevel::Critical as u32
+        );
 
         // Exceed hard limit -> rejected cleanly without mutating balance.
-        let err = ledger.try_reserve("vm-a", 512 * 1024 * 1024, None).unwrap_err();
+        let err = ledger
+            .try_reserve("vm-a", 512 * 1024 * 1024, None)
+            .unwrap_err();
         assert!(matches!(err, VramError::HardQuotaExceeded { .. }));
 
         // Release returns to Normal.

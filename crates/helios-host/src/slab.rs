@@ -307,10 +307,16 @@ mod tests {
 
         // Wrong type, wrong device, zero gen, out-of-range slot (u32::MAX anti-OOM).
         let wrong_ty = HeliosHandle::pack(HandleType::Image, 1, 1, 0);
-        assert!(matches!(slab.get(wrong_ty), Err(SlabError::WrongType { .. })));
+        assert!(matches!(
+            slab.get(wrong_ty),
+            Err(SlabError::WrongType { .. })
+        ));
 
         let wrong_dev = HeliosHandle::pack(HandleType::Buffer, 2, 1, 0);
-        assert!(matches!(slab.get(wrong_dev), Err(SlabError::WrongDevice { .. })));
+        assert!(matches!(
+            slab.get(wrong_dev),
+            Err(SlabError::WrongDevice { .. })
+        ));
 
         let forged_huge = HeliosHandle::pack(HandleType::Buffer, 1, 1, u32::MAX);
         assert!(matches!(

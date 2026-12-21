@@ -18,24 +18,79 @@ pub const CUDA_ERROR_NOT_SUPPORTED: u32 = 801;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CudaRpcReq {
-    Init { flags: u32 },
+    Init {
+        flags: u32,
+    },
     DeviceGetCount,
-    DeviceGetName { ordinal: i32 },
-    DeviceTotalMem { ordinal: i32 },
-    DeviceGetAttribute { ordinal: i32, attribute: i32 },
-    CtxCreate { ordinal: i32, flags: u32 },
-    CtxDestroy { ctx_id: u64 },
-    CtxSynchronize { ctx_id: u64 },
-    MemAlloc { ctx_id: u64, byte_size: u64 },
-    MemFree { ctx_id: u64, dptr: u64 },
-    MemcpyHtoD { ctx_id: u64, dst_dptr: u64, data: Vec<u8> },
-    MemcpyDtoH { ctx_id: u64, src_dptr: u64, byte_size: u64 },
-    MemcpyDtoD { ctx_id: u64, dst_dptr: u64, src_dptr: u64, byte_size: u64 },
-    MemsetD8 { ctx_id: u64, dst_dptr: u64, value: u8, count: u64 },
-    MemsetD32 { ctx_id: u64, dst_dptr: u64, value: u32, count: u64 },
-    ModuleLoadData { ctx_id: u64, image: Vec<u8> },
-    ModuleUnload { ctx_id: u64, module_id: u64 },
-    ModuleGetFunction { ctx_id: u64, module_id: u64, name: String },
+    DeviceGetName {
+        ordinal: i32,
+    },
+    DeviceTotalMem {
+        ordinal: i32,
+    },
+    DeviceGetAttribute {
+        ordinal: i32,
+        attribute: i32,
+    },
+    CtxCreate {
+        ordinal: i32,
+        flags: u32,
+    },
+    CtxDestroy {
+        ctx_id: u64,
+    },
+    CtxSynchronize {
+        ctx_id: u64,
+    },
+    MemAlloc {
+        ctx_id: u64,
+        byte_size: u64,
+    },
+    MemFree {
+        ctx_id: u64,
+        dptr: u64,
+    },
+    MemcpyHtoD {
+        ctx_id: u64,
+        dst_dptr: u64,
+        data: Vec<u8>,
+    },
+    MemcpyDtoH {
+        ctx_id: u64,
+        src_dptr: u64,
+        byte_size: u64,
+    },
+    MemcpyDtoD {
+        ctx_id: u64,
+        dst_dptr: u64,
+        src_dptr: u64,
+        byte_size: u64,
+    },
+    MemsetD8 {
+        ctx_id: u64,
+        dst_dptr: u64,
+        value: u8,
+        count: u64,
+    },
+    MemsetD32 {
+        ctx_id: u64,
+        dst_dptr: u64,
+        value: u32,
+        count: u64,
+    },
+    ModuleLoadData {
+        ctx_id: u64,
+        image: Vec<u8>,
+    },
+    ModuleUnload {
+        ctx_id: u64,
+        module_id: u64,
+    },
+    ModuleGetFunction {
+        ctx_id: u64,
+        module_id: u64,
+        name: String,
+    },
     LaunchKernel {
         ctx_id: u64,
         func_id: u64,
@@ -48,27 +103,98 @@ pub enum CudaRpcReq {
         /// Optional packed parameter buffer (`CU_LAUNCH_PARAM_BUFFER_POINTER`).
         extra_buffer: Vec<u8>,
     },
-    StreamCreate { ctx_id: u64, flags: u32 },
-    StreamDestroy { ctx_id: u64, stream_id: u64 },
-    StreamSynchronize { ctx_id: u64, stream_id: u64 },
-    EventCreate { ctx_id: u64, flags: u32 },
-    EventDestroy { ctx_id: u64, event_id: u64 },
-    EventRecord { ctx_id: u64, event_id: u64, stream_id: u64 },
-    EventSynchronize { ctx_id: u64, event_id: u64 },
-    MemGetInfo { ctx_id: u64 },
-    DeviceGetUuid { ordinal: i32 },
-    DeviceGetPciBusId { ordinal: i32 },
-    StreamWaitEvent { ctx_id: u64, stream_id: u64, event_id: u64, flags: u32 },
-    StreamQuery { ctx_id: u64, stream_id: u64 },
-    EventQuery { ctx_id: u64, event_id: u64 },
-    EventElapsedTime { ctx_id: u64, start_event_id: u64, end_event_id: u64 },
-    CtxGetLimit { ctx_id: u64, limit: u32 },
-    CtxSetLimit { ctx_id: u64, limit: u32, value: u64 },
-    CtxGetStreamPriorityRange { ctx_id: u64 },
-    MemcpyHtoDAsync { ctx_id: u64, dst_dptr: u64, stream_id: u64, data: Vec<u8> },
-    MemcpyDtoHAsync { ctx_id: u64, src_dptr: u64, stream_id: u64, byte_size: u64 },
-    MemcpyDtoDAsync { ctx_id: u64, dst_dptr: u64, src_dptr: u64, stream_id: u64, byte_size: u64 },
-    FuncGetParamInfo { ctx_id: u64, func_id: u64 },
+    StreamCreate {
+        ctx_id: u64,
+        flags: u32,
+    },
+    StreamDestroy {
+        ctx_id: u64,
+        stream_id: u64,
+    },
+    StreamSynchronize {
+        ctx_id: u64,
+        stream_id: u64,
+    },
+    EventCreate {
+        ctx_id: u64,
+        flags: u32,
+    },
+    EventDestroy {
+        ctx_id: u64,
+        event_id: u64,
+    },
+    EventRecord {
+        ctx_id: u64,
+        event_id: u64,
+        stream_id: u64,
+    },
+    EventSynchronize {
+        ctx_id: u64,
+        event_id: u64,
+    },
+    MemGetInfo {
+        ctx_id: u64,
+    },
+    DeviceGetUuid {
+        ordinal: i32,
+    },
+    DeviceGetPciBusId {
+        ordinal: i32,
+    },
+    StreamWaitEvent {
+        ctx_id: u64,
+        stream_id: u64,
+        event_id: u64,
+        flags: u32,
+    },
+    StreamQuery {
+        ctx_id: u64,
+        stream_id: u64,
+    },
+    EventQuery {
+        ctx_id: u64,
+        event_id: u64,
+    },
+    EventElapsedTime {
+        ctx_id: u64,
+        start_event_id: u64,
+        end_event_id: u64,
+    },
+    CtxGetLimit {
+        ctx_id: u64,
+        limit: u32,
+    },
+    CtxSetLimit {
+        ctx_id: u64,
+        limit: u32,
+        value: u64,
+    },
+    CtxGetStreamPriorityRange {
+        ctx_id: u64,
+    },
+    MemcpyHtoDAsync {
+        ctx_id: u64,
+        dst_dptr: u64,
+        stream_id: u64,
+        data: Vec<u8>,
+    },
+    MemcpyDtoHAsync {
+        ctx_id: u64,
+        src_dptr: u64,
+        stream_id: u64,
+        byte_size: u64,
+    },
+    MemcpyDtoDAsync {
+        ctx_id: u64,
+        dst_dptr: u64,
+        src_dptr: u64,
+        stream_id: u64,
+        byte_size: u64,
+    },
+    FuncGetParamInfo {
+        ctx_id: u64,
+        func_id: u64,
+    },
 }
 
 impl CudaRpcReq {
@@ -534,15 +660,44 @@ impl CudaRpcReq {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum CudaRpcResp {
-    Status { cu_result: u32 },
-    I32 { cu_result: u32, value: i32 },
-    U64 { cu_result: u32, value: u64 },
-    MemInfo { cu_result: u32, free_bytes: u64, total_bytes: u64 },
-    Name { cu_result: u32, name: String },
-    Data { cu_result: u32, data: Vec<u8> },
-    F32 { cu_result: u32, value: f32 },
-    I32Pair { cu_result: u32, a: i32, b: i32 },
-    ParamInfo { cu_result: u32, offsets: Vec<u32>, sizes: Vec<u32> },
+    Status {
+        cu_result: u32,
+    },
+    I32 {
+        cu_result: u32,
+        value: i32,
+    },
+    U64 {
+        cu_result: u32,
+        value: u64,
+    },
+    MemInfo {
+        cu_result: u32,
+        free_bytes: u64,
+        total_bytes: u64,
+    },
+    Name {
+        cu_result: u32,
+        name: String,
+    },
+    Data {
+        cu_result: u32,
+        data: Vec<u8>,
+    },
+    F32 {
+        cu_result: u32,
+        value: f32,
+    },
+    I32Pair {
+        cu_result: u32,
+        a: i32,
+        b: i32,
+    },
+    ParamInfo {
+        cu_result: u32,
+        offsets: Vec<u32>,
+        sizes: Vec<u32>,
+    },
 }
 
 impl CudaRpcResp {

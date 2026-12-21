@@ -11,9 +11,7 @@ use std::io::Cursor;
 #[test]
 fn helios_handle_pack_unpack_and_validation() {
     assert!(HeliosHandle::NULL.is_null());
-    assert!(HeliosHandle::NULL
-        .validate(HandleType::Buffer, 0)
-        .is_err());
+    assert!(HeliosHandle::NULL.validate(HandleType::Buffer, 0).is_err());
 
     let h = HeliosHandle::pack(HandleType::Buffer, 3, 42, 0x0001_ABCD);
     assert!(!h.is_null());
@@ -21,7 +19,10 @@ fn helios_handle_pack_unpack_and_validation() {
     assert_eq!(h.device_slot(), 3);
     assert_eq!(h.generation(), 42);
     assert_eq!(h.slot_index(), 0x0001_ABCD);
-    assert_eq!(h.validate(HandleType::Buffer, 3).unwrap(), (0x0001_ABCD, 42));
+    assert_eq!(
+        h.validate(HandleType::Buffer, 3).unwrap(),
+        (0x0001_ABCD, 42)
+    );
     assert!(h.validate(HandleType::Image, 3).is_err());
     assert!(h.validate(HandleType::Buffer, 2).is_err());
 
@@ -114,7 +115,10 @@ fn hcmd_record_splice_and_zero_copy_reader() {
 
     let (h1, mut r1) = reader.next_record().unwrap().unwrap();
     assert_eq!(h1.opcode, cmd_op::BIND_PIPELINE);
-    assert_eq!(r1.read_pod::<CmdBindPipelineArgs>().unwrap().pipeline, pipe_h);
+    assert_eq!(
+        r1.read_pod::<CmdBindPipelineArgs>().unwrap().pipeline,
+        pipe_h
+    );
 
     let (h2, mut r2) = reader.next_record().unwrap().unwrap();
     assert_eq!(h2.opcode, cmd_op::SET_VIEWPORT_WITH_COUNT);
@@ -131,9 +135,27 @@ fn hcmd_record_splice_and_zero_copy_reader() {
 fn auth_hmac_and_vulkan_snapshot_and_req_table_roundtrip() {
     let secret = b"super-secret-helios-key";
     let ticket = sign_auth_ticket(secret, "vm-alpha", "jti-001", 1_900_000_000);
-    assert!(verify_auth_ticket(secret, "vm-alpha", "jti-001", 1_900_000_000, &ticket));
-    assert!(!verify_auth_ticket(secret, "vm-beta", "jti-001", 1_900_000_000, &ticket));
-    assert!(!verify_auth_ticket(secret, "vm-alpha", "jti-002", 1_900_000_000, &ticket));
+    assert!(verify_auth_ticket(
+        secret,
+        "vm-alpha",
+        "jti-001",
+        1_900_000_000,
+        &ticket
+    ));
+    assert!(!verify_auth_ticket(
+        secret,
+        "vm-beta",
+        "jti-001",
+        1_900_000_000,
+        &ticket
+    ));
+    assert!(!verify_auth_ticket(
+        secret,
+        "vm-alpha",
+        "jti-002",
+        1_900_000_000,
+        &ticket
+    ));
 
     let auth = AuthHelloReq {
         client_kind: ClientKind::GpuGuest,
@@ -235,7 +257,16 @@ fn wsi_queue_submit_and_stream_framing_roundtrip() {
     // Stream framing must forbid OP_NOP_PAD and FLAG_BULK_REF
     let mut sink = Vec::new();
     assert!(write_stream_packet(&mut sink, OP_NOP_PAD, 0, 1, 0, &[], false).is_err());
-    assert!(write_stream_packet(&mut sink, OP_CTRL_PING, crate::FLAG_BULK_REF, 1, 0, &[], false).is_err());
+    assert!(write_stream_packet(
+        &mut sink,
+        OP_CTRL_PING,
+        crate::FLAG_BULK_REF,
+        1,
+        0,
+        &[],
+        false
+    )
+    .is_err());
 
     // Pre-auth limit rejects 20 KiB packet
     let big = vec![0xABu8; 20 * 1024];
@@ -245,9 +276,18 @@ fn wsi_queue_submit_and_stream_framing_roundtrip() {
     assert!(read_stream_packet(&mut big_cur, DEFAULT_PRE_AUTH_LIMIT, false, &mut payload).is_err());
 
     // Verify 3-level VramPressureLevel
-    assert_eq!(VramPressureLevel::try_from(0).unwrap(), VramPressureLevel::Normal);
-    assert_eq!(VramPressureLevel::try_from(1).unwrap(), VramPressureLevel::Elevated);
-    assert_eq!(VramPressureLevel::try_from(2).unwrap(), VramPressureLevel::Critical);
+    assert_eq!(
+        VramPressureLevel::try_from(0).unwrap(),
+        VramPressureLevel::Normal
+    );
+    assert_eq!(
+        VramPressureLevel::try_from(1).unwrap(),
+        VramPressureLevel::Elevated
+    );
+    assert_eq!(
+        VramPressureLevel::try_from(2).unwrap(),
+        VramPressureLevel::Critical
+    );
     assert!(VramPressureLevel::try_from(3).is_err());
 
     // C2 canonical BulkArenaRef 16-byte ring payload helpers
@@ -440,24 +480,44 @@ fn full_vulkan_1_3_graphics_descriptors_renderpass_and_cuda_roundtrip() {
         rb.write_pod(&CmdBeginRenderPassHeader {
             render_pass: h_rp,
             framebuffer: h_fb,
-            render_area: CmdRect2DPod { x: 0, y: 0, width: 500, height: 500 },
+            render_area: CmdRect2DPod {
+                x: 0,
+                y: 0,
+                width: 500,
+                height: 500,
+            },
             contents: 0,
             _pad: 0,
         });
         rb.write_pod_slice(&[CmdClearValuePod::color_f32(0.0, 0.0, 0.0, 1.0)]);
     });
-    cw.push_pod(cmd_op::SET_CULL_FRONT_TOPOLOGY, 0, &CmdSetCullFrontTopologyArgs { field: 0, value: 2 });
+    cw.push_pod(
+        cmd_op::SET_CULL_FRONT_TOPOLOGY,
+        0,
+        &CmdSetCullFrontTopologyArgs { field: 0, value: 2 },
+    );
     let bytes = cw.finish().to_vec();
     let mut aligned = AlignedBuf::new();
     aligned.copy_from_slice(&bytes);
     let mut cr = CmdStreamReader::new(aligned.as_bytes()).unwrap();
     let (rec1, mut rr1) = cr.next_record().unwrap().unwrap();
     assert_eq!(rec1.opcode, cmd_op::BEGIN_RENDERING);
-    assert_eq!(*rr1.read_pod::<CmdBeginRenderingHeader>().unwrap(), begin_rend);
-    assert_eq!(rr1.read_pod_slice::<CmdRenderingAttachmentPod>(8).unwrap(), &[color_att]);
+    assert_eq!(
+        *rr1.read_pod::<CmdBeginRenderingHeader>().unwrap(),
+        begin_rend
+    );
+    assert_eq!(
+        rr1.read_pod_slice::<CmdRenderingAttachmentPod>(8).unwrap(),
+        &[color_att]
+    );
     let (rec2, mut rr2) = cr.next_record().unwrap().unwrap();
     assert_eq!(rec2.opcode, cmd_op::BEGIN_RENDER_PASS2);
-    assert_eq!(rr2.read_pod::<CmdBeginRenderPassHeader>().unwrap().framebuffer, h_fb);
+    assert_eq!(
+        rr2.read_pod::<CmdBeginRenderPassHeader>()
+            .unwrap()
+            .framebuffer,
+        h_fb
+    );
     let (rec3, _) = cr.next_record().unwrap().unwrap();
     assert_eq!(rec3.opcode, cmd_op::SET_CULL_FRONT_TOPOLOGY);
     assert!(cr.next_record().unwrap().is_none());
@@ -470,13 +530,19 @@ fn full_vulkan_1_3_graphics_descriptors_renderpass_and_cuda_roundtrip() {
         block_dim: [256, 1, 1],
         shared_mem_bytes: 1024,
         stream_id: 0,
-        params: vec![0x1000u64.to_le_bytes().to_vec(), 42u32.to_le_bytes().to_vec()],
+        params: vec![
+            0x1000u64.to_le_bytes().to_vec(),
+            42u32.to_le_bytes().to_vec(),
+        ],
         extra_buffer: Vec::new(),
     };
     w.clear();
     launch.encode(&mut w).unwrap();
     let mut rc = BinReader::new(w.as_slice());
-    assert_eq!(crate::cuda::CudaRpcReq::decode(launch.opcode(), &mut rc).unwrap(), launch);
+    assert_eq!(
+        crate::cuda::CudaRpcReq::decode(launch.opcode(), &mut rc).unwrap(),
+        launch
+    );
     rc.ensure_eof().unwrap();
 
     let resp = crate::cuda::CudaRpcResp::MemInfo {
@@ -507,7 +573,10 @@ fn full_vulkan_1_3_graphics_descriptors_renderpass_and_cuda_roundtrip() {
     w.clear();
     dsl_mut.encode(&mut w).unwrap();
     let mut r_dsl = BinReader::new(w.as_slice());
-    assert_eq!(CreateDescriptorSetLayoutReq::decode(&mut r_dsl).unwrap(), dsl_mut);
+    assert_eq!(
+        CreateDescriptorSetLayoutReq::decode(&mut r_dsl).unwrap(),
+        dsl_mut
+    );
     r_dsl.ensure_eof().unwrap();
 
     let pool_mut = CreateDescriptorPoolReq {
@@ -523,7 +592,10 @@ fn full_vulkan_1_3_graphics_descriptors_renderpass_and_cuda_roundtrip() {
     w.clear();
     pool_mut.encode(&mut w).unwrap();
     let mut r_pool = BinReader::new(w.as_slice());
-    assert_eq!(CreateDescriptorPoolReq::decode(&mut r_pool).unwrap(), pool_mut);
+    assert_eq!(
+        CreateDescriptorPoolReq::decode(&mut r_pool).unwrap(),
+        pool_mut
+    );
     r_pool.ensure_eof().unwrap();
 
     let snap = PhysicalDeviceSnapshot {

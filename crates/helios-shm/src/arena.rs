@@ -94,12 +94,8 @@ impl BulkArenaProducer {
         };
 
         // SAFETY: `self.ctrl` is valid for lifetime of `self._keepalive`; project atomic fields only.
-        let (head_a, tail_a) = unsafe {
-            (
-                &*addr_of!((*self.ctrl).head),
-                &*addr_of!((*self.ctrl).tail),
-            )
-        };
+        let (head_a, tail_a) =
+            unsafe { (&*addr_of!((*self.ctrl).head), &*addr_of!((*self.ctrl).tail)) };
         let used = self.local_head.wrapping_sub(self.cached_tail);
         if used > self.capacity || (self.capacity - used) < needed {
             self.cached_tail = tail_a.load(Ordering::Acquire);
@@ -213,12 +209,8 @@ impl BulkArenaConsumer {
     /// discarding unread slices after a per-queue fault in multi-queue mode.
     pub fn resync_drop_pending(&mut self) {
         // SAFETY: `self.ctrl` is valid for lifetime of `self._keepalive`; project atomic fields only.
-        let (head_a, tail_a) = unsafe {
-            (
-                &*addr_of!((*self.ctrl).head),
-                &*addr_of!((*self.ctrl).tail),
-            )
-        };
+        let (head_a, tail_a) =
+            unsafe { (&*addr_of!((*self.ctrl).head), &*addr_of!((*self.ctrl).tail)) };
         let obs_head = head_a.load(Ordering::Acquire);
         self.local_tail = obs_head;
         tail_a.store(obs_head, Ordering::Release);
@@ -252,12 +244,8 @@ impl BulkArenaConsumer {
 
         // Step 1: Snapshot `obs_head` ONCE with Acquire ordering and check `used <= capacity`.
         // SAFETY: `self.ctrl` is valid for lifetime of `self._keepalive`; project atomic fields only (C5).
-        let (head_a, tail_a) = unsafe {
-            (
-                &*addr_of!((*self.ctrl).head),
-                &*addr_of!((*self.ctrl).tail),
-            )
-        };
+        let (head_a, tail_a) =
+            unsafe { (&*addr_of!((*self.ctrl).head), &*addr_of!((*self.ctrl).tail)) };
         let obs_head = head_a.load(Ordering::Acquire);
         let used = obs_head.wrapping_sub(self.local_tail);
         if used > self.capacity {

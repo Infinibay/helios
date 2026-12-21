@@ -1,0 +1,525 @@
+//! WSI swapchain lifecycle, `ReadbackShm`, and zero-copy HPRS present handlers (`0x0801..=0x0805`).
+
+use super::*;
+
+impl VmVkDevice {
+    // -----------------------------------------------------------------------
+    // WSI & Zero-Copy Present (`0x0801..=0x0805`)
+    // -----------------------------------------------------------------------
+
+    pub(super) fn alloc_wsi_sync_slot_pair(&mut self) -> Option<(u16, u16)> {
+        self.wsi_pool.lock().alloc_pair()
+    }
+
+    pub(super) fn alloc_surface_id(&mut self) -> u64 {
+        self.wsi_pool.lock().alloc_surface_id()
+    }
+
+    pub(super) fn free_wsi_sync_slot_pair(&mut self, pair: (u16, u16)) {
+        self.wsi_pool.lock().free_pair(pair);
+    }
+
+    pub(super) fn handle_wsi_create_swapchain(
+        &mut self,
+        req: WsiCreateSwapchainReq,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        if req.width == 0
+            || req.height == 0
+            || req.width > MAX_SWAPCHAIN_DIM
+            || req.height > MAX_SWAPCHAIN_DIM
+            || req.image_handles.is_empty()
+            || req.image_handles.len() > MAX_SWAPCHAIN_IMAGES
+        {
+            return DispatchOutcome::err_reply(
+                vk::Result::ERROR_INITIALIZATION_FAILED.as_raw(),
+                HeliosErrorCode::MalformedPayload,
+                "invalid swapchain dimensions or image count",
+            );
+        }
+
+        let surface_id = self.alloc_surface_id();
+        let (timeline_sync_slot, present_id_sync_slot) = self
+            .alloc_wsi_sync_slot_pair()
+            .unwrap_or((u16::MAX, u16::MAX));
+        let want_dma_buf = req.helios_present_mode == PresentMode::DirectZeroCopy
+            && self.caps.vendor != crate::capabilities::GpuVendor::Nvidia
+            && self.caps.supports_external_memory_dma_buf
+            && self.caps.supports_external_memory_fd
+            && self.present_ipc.is_connected();
+        let export_mem = req.helios_present_mode == PresentMode::DirectZeroCopy
+            && self.caps.supports_external_memory_fd
+            && self.present_ipc.is_connected();
+        let mut use_dma_buf = want_dma_buf;
+        let mut export_handle_type = if use_dma_buf {
+            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT
+        } else {
+            vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
+        };
+
+        // Create per-swapchain timeline semaphore (optionally exportable via OPAQUE_FD).
+        let mut sem_type = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let mut ext_sem_ci = vk::ExportSemaphoreCreateInfo::default()
+            .handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+        let mut sem_ci = vk::SemaphoreCreateInfo::default();
+        if self.supports_timeline_sem {
+            sem_ci = sem_ci.push_next(&mut sem_type);
+        }
+        if export_mem && self.caps.supports_external_semaphore_fd {
+            sem_ci = sem_ci.push_next(&mut ext_sem_ci);
+        }
+        // SAFETY: `sem_ci` references valid stack data.
+        let timeline_sem = match unsafe { self.device.create_semaphore(&sem_ci, None) } {
+            Ok(s) => s,
+            Err(e) => {
+                self.free_wsi_sync_slot_pair((timeline_sync_slot, present_id_sync_slot));
+                return DispatchOutcome::err_reply(
+                    e.as_raw(),
+                    HeliosErrorCode::InternalError,
+                    format!("swapchain timeline semaphore failed: {e:?}"),
+                );
+            }
+        };
+
+        let exported_sem_fd = if export_mem && self.caps.supports_external_semaphore_fd {
+            let ext_sem = ash::khr::external_semaphore_fd::Device::new(
+                self.vk_instance.instance(),
+                &self.device,
+            );
+            let info = vk::SemaphoreGetFdInfoKHR::default()
+                .semaphore(timeline_sem)
+                .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+            // SAFETY: `timeline_sem` was created with `OPAQUE_FD` export handle type.
+            unsafe { ext_sem.get_semaphore_fd(&info) }.ok()
+        } else {
+            None
+        };
+
+        // M2: Rollback helper destroys any partially created images/memory/FDs/semaphore on error!
+        let mut images: Vec<SwapchainImageEntry> = Vec::with_capacity(req.image_handles.len());
+        let bpp = HostSwapchainEntry::bytes_per_pixel(req.vk_format);
+        let tight_stride = req.width.saturating_mul(bpp);
+
+        let mut fail_err: Option<(i32, HeliosErrorCode, String)> = None;
+        for (slot_idx, &img_handle) in req.image_handles.iter().enumerate() {
+            // For non-NVIDIA DMA-BUF export, use LINEAR tiling + queried subresource row_pitch so
+            // cross-vendor compositors/encoders receive an exact stride + DRM_FORMAT_MOD_LINEAR (0)
+            // instead of driver-private OPTIMAL tiling metadata. Fall back to OPAQUE_FD + OPTIMAL
+            // if LINEAR image creation isn't supported for this format/usage.
+            let mut img_tiling = if use_dma_buf {
+                vk::ImageTiling::LINEAR
+            } else {
+                vk::ImageTiling::OPTIMAL
+            };
+            let mut ext_img_ci =
+                vk::ExternalMemoryImageCreateInfo::default().handle_types(export_handle_type);
+            let mut ici = vk::ImageCreateInfo::default()
+                .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk::Format::from_raw(req.vk_format))
+                .extent(vk::Extent3D {
+                    width: req.width,
+                    height: req.height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(img_tiling)
+                .usage(
+                    vk::ImageUsageFlags::from_raw(req.image_usage)
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::TRANSFER_DST
+                        | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                )
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            if export_mem {
+                ici = ici.push_next(&mut ext_img_ci);
+            }
+
+            // SAFETY: `ici` is valid.
+            let vk_image = match unsafe { self.device.create_image(&ici, None) } {
+                Ok(img) => img,
+                Err(e) if use_dma_buf && slot_idx == 0 => {
+                    // Retry with OPTIMAL + OPAQUE_FD if LINEAR DMA-BUF is unsupported.
+                    use_dma_buf = false;
+                    export_handle_type = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
+                    img_tiling = vk::ImageTiling::OPTIMAL;
+                    let mut fallback_ext = vk::ExternalMemoryImageCreateInfo::default()
+                        .handle_types(export_handle_type);
+                    let mut fallback_ici = vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(vk::Format::from_raw(req.vk_format))
+                        .extent(vk::Extent3D {
+                            width: req.width,
+                            height: req.height,
+                            depth: 1,
+                        })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(img_tiling)
+                        .usage(
+                            vk::ImageUsageFlags::from_raw(req.image_usage)
+                                | vk::ImageUsageFlags::TRANSFER_SRC
+                                | vk::ImageUsageFlags::TRANSFER_DST
+                                | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                        )
+                        .initial_layout(vk::ImageLayout::UNDEFINED);
+                    if export_mem {
+                        fallback_ici = fallback_ici.push_next(&mut fallback_ext);
+                    }
+                    // SAFETY: `fallback_ici` is valid.
+                    match unsafe { self.device.create_image(&fallback_ici, None) } {
+                        Ok(img) => img,
+                        Err(e2) => {
+                            fail_err = Some((
+                                e2.as_raw(),
+                                HeliosErrorCode::InternalError,
+                                format!(
+                                    "swapchain image create failed (linear={e:?}, optimal={e2:?})"
+                                ),
+                            ));
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    fail_err = Some((
+                        e.as_raw(),
+                        HeliosErrorCode::InternalError,
+                        format!("swapchain image create failed: {e:?}"),
+                    ));
+                    break;
+                }
+            };
+            // SAFETY: `vk_image` belongs to `self.device`.
+            let mr = unsafe { self.device.get_image_memory_requirements(vk_image) };
+            let export_stride = if img_tiling == vk::ImageTiling::LINEAR {
+                let sub = vk::ImageSubresource {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    array_layer: 0,
+                };
+                // SAFETY: `vk_image` was created with `LINEAR` tiling.
+                let layout = unsafe { self.device.get_image_subresource_layout(vk_image, sub) };
+                (layout.row_pitch as u32).max(tight_stride)
+            } else {
+                tight_stride
+            };
+            if let Err(e) = self
+                .vram_ledger
+                .try_reserve(&self.vm_id, mr.size, status_block)
+            {
+                // SAFETY: Clean up image on VRAM quota rejection.
+                unsafe {
+                    self.device.destroy_image(vk_image, None);
+                }
+                fail_err = Some((
+                    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.as_raw(),
+                    HeliosErrorCode::VramQuotaExceeded,
+                    format!("swapchain VRAM quota exceeded: {e}"),
+                ));
+                break;
+            }
+
+            let mut export_alloc =
+                vk::ExportMemoryAllocateInfo::default().handle_types(export_handle_type);
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(vk_image);
+            let mem_type = if (mr.memory_type_bits & (1u32 << self.host_device_local_mem_type)) != 0
+            {
+                self.host_device_local_mem_type
+            } else {
+                mr.memory_type_bits.trailing_zeros().min(31)
+            };
+            let mut ai = vk::MemoryAllocateInfo::default()
+                .allocation_size(mr.size)
+                .memory_type_index(mem_type);
+            if export_mem {
+                ai = ai.push_next(&mut export_alloc).push_next(&mut dedicated);
+            }
+
+            // SAFETY: `ai` references valid stack data.
+            let vk_memory = match unsafe { self.device.allocate_memory(&ai, None) } {
+                Ok(m) => m,
+                Err(e) => {
+                    self.vram_ledger.release(&self.vm_id, mr.size, status_block);
+                    // SAFETY: Clean up image on allocation error.
+                    unsafe {
+                        self.device.destroy_image(vk_image, None);
+                    }
+                    fail_err = Some((
+                        e.as_raw(),
+                        HeliosErrorCode::VramQuotaExceeded,
+                        format!("swapchain memory alloc failed: {e:?}"),
+                    ));
+                    break;
+                }
+            };
+            // SAFETY: `vk_image` and `vk_memory` belong to `self.device`.
+            if let Err(e) = unsafe { self.device.bind_image_memory(vk_image, vk_memory, 0) } {
+                self.vram_ledger.release(&self.vm_id, mr.size, status_block);
+                // SAFETY: Clean up on bind failure.
+                unsafe {
+                    self.device.destroy_image(vk_image, None);
+                    self.device.free_memory(vk_memory, None);
+                }
+                fail_err = Some((
+                    e.as_raw(),
+                    HeliosErrorCode::InternalError,
+                    format!("swapchain bind failed: {e:?}"),
+                ));
+                break;
+            }
+
+            let exported_mem_fd = if export_mem {
+                let ext_mem = ash::khr::external_memory_fd::Device::new(
+                    self.vk_instance.instance(),
+                    &self.device,
+                );
+                let info = vk::MemoryGetFdInfoKHR::default()
+                    .memory(vk_memory)
+                    .handle_type(export_handle_type);
+                // SAFETY: `vk_memory` was created with matching `export_handle_type`.
+                unsafe { ext_mem.get_memory_fd(&info) }.ok()
+            } else {
+                None
+            };
+
+            if let Some(mfd) = exported_mem_fd {
+                let reg_msg = build_register_swapchain_msg(
+                    &self.vm_id,
+                    surface_id,
+                    slot_idx as u32,
+                    req.width,
+                    req.height,
+                    req.vk_format,
+                    export_stride,
+                    mr.size,
+                    mem_type,
+                    self.caps.gpu_index,
+                    exported_sem_fd.is_some(),
+                    0, // DRM_FORMAT_MOD_LINEAR when use_dma_buf is true
+                    use_dma_buf,
+                );
+                let _ = self
+                    .present_ipc
+                    .register_swapchain_image(&reg_msg, mfd, exported_sem_fd);
+            }
+
+            if let Err(e) = self.images.insert(
+                img_handle,
+                ImageEntry {
+                    vk_image,
+                    owned_by_swapchain: true,
+                    bound: true,
+                },
+            ) {
+                #[cfg(unix)]
+                if let Some(fd) = exported_mem_fd {
+                    // SAFETY: `fd` was just exported and is not stored anywhere.
+                    unsafe {
+                        libc::close(fd);
+                    }
+                }
+                self.vram_ledger.release(&self.vm_id, mr.size, status_block);
+                // SAFETY: Clean up image and memory on slab insert failure.
+                unsafe {
+                    self.device.destroy_image(vk_image, None);
+                    self.device.free_memory(vk_memory, None);
+                }
+                fail_err = Some((
+                    e.vk_result(),
+                    HeliosErrorCode::InvalidHandle,
+                    format!("swapchain image handle rejected: {e:?}"),
+                ));
+                break;
+            }
+            images.push(SwapchainImageEntry {
+                image_handle: img_handle,
+                vk_image,
+                vk_memory,
+                memory_size: mr.size,
+                exported_mem_fd,
+                initialized: false,
+            });
+        }
+
+        if let Some((vk_res, code, msg)) = fail_err {
+            let partial = HostSwapchainEntry {
+                surface_id,
+                width: req.width,
+                height: req.height,
+                vk_format: req.vk_format,
+                mode: req.helios_present_mode,
+                timeline_sync_slot,
+                present_id_sync_slot,
+                timeline_sem,
+                exported_sem_fd,
+                timeline_counter: 0,
+                last_completed_present_id: 0,
+                images,
+                stream_staging_buf: vk::Buffer::null(),
+                stream_staging_mem: vk::DeviceMemory::null(),
+                stream_staging_size: 0,
+            };
+            self.destroy_swapchain_entry(partial, status_block);
+            return DispatchOutcome::err_reply(vk_res, code, msg);
+        }
+
+        if let Some(sb) = status_block {
+            if (timeline_sync_slot as usize) < SYNC_SLOT_COUNT {
+                sb.reset_sync_slot(timeline_sync_slot, 0);
+            }
+            if (present_id_sync_slot as usize) < SYNC_SLOT_COUNT {
+                sb.reset_sync_slot(present_id_sync_slot, 0);
+            }
+        }
+
+        let image_count = images.len() as u32;
+        let sc = HostSwapchainEntry {
+            surface_id,
+            width: req.width,
+            height: req.height,
+            vk_format: req.vk_format,
+            mode: req.helios_present_mode,
+            timeline_sync_slot,
+            present_id_sync_slot,
+            timeline_sem,
+            exported_sem_fd,
+            timeline_counter: 0,
+            last_completed_present_id: 0,
+            images,
+            stream_staging_buf: vk::Buffer::null(),
+            stream_staging_mem: vk::DeviceMemory::null(),
+            stream_staging_size: 0,
+        };
+        if let Err((e, sc)) = self.swapchains.try_insert(req.swapchain_handle, sc) {
+            self.destroy_swapchain_entry(sc, status_block);
+            return DispatchOutcome::err_reply(
+                e.vk_result(),
+                HeliosErrorCode::InvalidHandle,
+                format!("swapchain handle rejected: {e:?}"),
+            );
+        }
+
+        let mut w = BinWriter::new();
+        WsiCreateSwapchainResp {
+            vk_result: 0,
+            timeline_sync_slot,
+            present_id_sync_slot,
+            image_count,
+        }
+        .encode(&mut w);
+        DispatchOutcome::ok_reply(w.into_vec())
+    }
+
+    pub(super) fn handle_wsi_destroy_swapchain(
+        &mut self,
+        handle: HeliosHandle,
+        wants_reply: bool,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        if let Ok(Some(sc)) = self.swapchains.remove(handle) {
+            self.destroy_swapchain_entry(sc, status_block);
+        }
+        self.ok_if_sync(wants_reply)
+    }
+
+    pub(super) fn destroy_swapchain_entry(
+        &mut self,
+        sc: HostSwapchainEntry,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) {
+        self.free_wsi_sync_slot_pair((sc.timeline_sync_slot, sc.present_id_sync_slot));
+        self.present_ipc
+            .unregister_surface(crate::present::hash_vm_id(&self.vm_id), sc.surface_id);
+        if sc.stream_staging_buf != vk::Buffer::null() {
+            // SAFETY: Staging buffer/memory belong to `self.device`.
+            unsafe {
+                self.device.destroy_buffer(sc.stream_staging_buf, None);
+                self.device.free_memory(sc.stream_staging_mem, None);
+            }
+        }
+        for img in sc.images {
+            let _ = self.images.remove(img.image_handle);
+            #[cfg(unix)]
+            if let Some(fd) = img.exported_mem_fd {
+                // SAFETY: `fd` was exported by `get_memory_fd` and owned by this entry.
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            // SAFETY: Image and memory belong to `self.device`.
+            unsafe {
+                self.device.destroy_image(img.vk_image, None);
+                self.device.free_memory(img.vk_memory, None);
+            }
+            self.vram_ledger
+                .release(&self.vm_id, img.memory_size, status_block);
+        }
+        #[cfg(unix)]
+        if let Some(fd) = sc.exported_sem_fd {
+            // SAFETY: `fd` was exported by `get_semaphore_fd` and owned by this entry.
+            unsafe {
+                libc::close(fd);
+            }
+        }
+        // SAFETY: `sc.timeline_sem` belongs to `self.device`.
+        unsafe {
+            self.device.destroy_semaphore(sc.timeline_sem, None);
+        }
+    }
+
+    pub(super) fn handle_wsi_acquire_sync(
+        &mut self,
+        req: WsiAcquireSyncReq,
+        wants_reply: bool,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) -> DispatchOutcome {
+        // Signal acquire binary semaphore & fence cleanly via an empty queue_submit on primary queue.
+        let vk_sem = if !req.semaphore_handle.is_null() {
+            self.semaphores
+                .get(req.semaphore_handle)
+                .ok()
+                .map(|s| s.vk_semaphore)
+        } else {
+            None
+        };
+        let (vk_fence, fence_slot) = if !req.fence_handle.is_null() {
+            match self.fences.get_mut(req.fence_handle) {
+                Ok(f) => {
+                    f.pending_epoch = req.fence_epoch;
+                    (f.vk_fence, f.sync_slot_idx)
+                }
+                Err(_) => (vk::Fence::null(), None),
+            }
+        } else {
+            (vk::Fence::null(), None)
+        };
+
+        let q = self.resolve_queue_handle(self.primary_queue_family, 0);
+        if vk_sem.is_some() || vk_fence != vk::Fence::null() {
+            let sems: Vec<vk::Semaphore> = vk_sem.into_iter().collect();
+            let si = vk::SubmitInfo::default().signal_semaphores(&sems);
+            // SAFETY: `q`, `sems`, and `vk_fence` belong to `self.device`.
+            let _ = unsafe { self.device.queue_submit(q, &[si], vk_fence) };
+            if vk_fence != vk::Fence::null() {
+                // SAFETY: `vk_fence` belongs to `self.device`.
+                if unsafe {
+                    self.device
+                        .wait_for_fences(&[vk_fence], true, 1_000_000_000)
+                }
+                .is_ok()
+                {
+                    if let (Some(slot), Some(sb)) = (fence_slot, status_block) {
+                        sb.write_sync_slot(slot, req.fence_epoch);
+                    }
+                }
+            }
+        }
+        self.ok_if_sync(wants_reply)
+    }
+}

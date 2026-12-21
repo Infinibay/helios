@@ -216,7 +216,8 @@ fn encode_batch(
 }
 
 fn parse_batch(bytes: &[u8], expected_cmds: usize) -> Result<u64, String> {
-    let mut reader = CmdStreamReader::new(bytes).map_err(|e| format!("CmdStreamReader::new: {e}"))?;
+    let mut reader =
+        CmdStreamReader::new(bytes).map_err(|e| format!("CmdStreamReader::new: {e}"))?;
     let mut parsed = 0usize;
     let mut acc = 0u64;
 

@@ -224,10 +224,7 @@ pub fn wait_for_data(
             }
             DoorbellMode::EventFd | DoorbellMode::IvshmemMsix => {
                 if let Some(k) = kicker {
-                    k.wait_kick(
-                        queue_id,
-                        remaining.unwrap_or(Duration::from_millis(5)),
-                    );
+                    k.wait_kick(queue_id, remaining.unwrap_or(Duration::from_millis(5)));
                 } else {
                     let sleep_for = Duration::from_micros(backoff_us);
                     std::thread::sleep(remaining.map_or(sleep_for, |r| r.min(sleep_for)));
@@ -236,10 +233,7 @@ pub fn wait_for_data(
             }
             DoorbellMode::SpinPoll => {
                 if let Some(k) = kicker {
-                    k.wait_kick(
-                        queue_id,
-                        remaining.unwrap_or(Duration::from_millis(5)),
-                    );
+                    k.wait_kick(queue_id, remaining.unwrap_or(Duration::from_millis(5)));
                 } else {
                     let sleep_for = Duration::from_micros(backoff_us);
                     std::thread::sleep(remaining.map_or(sleep_for, |r| r.min(sleep_for)));
@@ -344,7 +338,9 @@ pub fn wait_for_space(
         }
 
         let remaining = overall_deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-        let capped = remaining.map_or(Duration::from_millis(1), |r| r.min(Duration::from_millis(1)));
+        let capped = remaining.map_or(Duration::from_millis(1), |r| {
+            r.min(Duration::from_millis(1))
+        });
         match cfg.mode {
             DoorbellMode::Futex => {
                 futex_wait(prod_state, PROD_STATE_WAITING_FOR_SPACE, Some(capped));

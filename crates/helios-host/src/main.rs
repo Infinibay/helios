@@ -49,7 +49,10 @@ fn parse_config() -> Result<Option<HostConfig>, String> {
         cfg.vsock_port = if v.eq_ignore_ascii_case("none") || v.is_empty() {
             None
         } else {
-            Some(v.parse().map_err(|_| format!("bad HELIOS_VSOCK_PORT '{v}'"))?)
+            Some(
+                v.parse()
+                    .map_err(|_| format!("bad HELIOS_VSOCK_PORT '{v}'"))?,
+            )
         };
     }
     if let Ok(v) = std::env::var("HELIOS_REQUIRE_TLS") {
@@ -299,7 +302,12 @@ fn main() {
             cfg.shm_size_bytes / (1024 * 1024),
             cfg.shm_queues
         );
-        if let Err(e) = run_shm_session(shm_host, cfg.vm_id.clone(), Arc::clone(&services), Arc::clone(&stop)) {
+        if let Err(e) = run_shm_session(
+            shm_host,
+            cfg.vm_id.clone(),
+            Arc::clone(&services),
+            Arc::clone(&stop),
+        ) {
             eprintln!("SHM session error: {e}");
         }
     } else if !threads.is_empty() {

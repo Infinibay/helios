@@ -156,7 +156,9 @@ impl DrrScheduler {
         let contending_peers = g
             .vms
             .iter()
-            .filter(|(id, st)| id.as_str() != vm_id && now.duration_since(st.last_active) <= CONTENTION_WINDOW)
+            .filter(|(id, st)| {
+                id.as_str() != vm_id && now.duration_since(st.last_active) <= CONTENTION_WINDOW
+            })
             .count();
 
         let base_q = g.base_quantum_ns;

@@ -9,9 +9,7 @@
 //! - On-disk cache blobs carry an 80-byte `HeliosCacheBlobHeader` (`b"HLPC"`) partitioned by
 //!   hardware/driver/robustness fingerprint and verified via BLAKE3 on load.
 
-use helios_proto::events::{
-    HeliosCacheBlobHeader, HELIOS_CACHE_BLOB_ABI, HELIOS_CACHE_BLOB_MAGIC,
-};
+use helios_proto::events::{HeliosCacheBlobHeader, HELIOS_CACHE_BLOB_ABI, HELIOS_CACHE_BLOB_MAGIC};
 use parking_lot::RwLock;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -30,7 +28,13 @@ pub const MAX_SPIRV_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (Spec 03 §4.1)
 // ---------------------------------------------------------------------------
 
 const BLAKE3_IV: [u32; 8] = [
-    0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A, 0x510E_527F, 0x9B05_688C, 0x1F83_D9AB,
+    0x6A09_E667,
+    0xBB67_AE85,
+    0x3C6E_F372,
+    0xA54F_F53A,
+    0x510E_527F,
+    0x9B05_688C,
+    0x1F83_D9AB,
     0x5BE0_CD19,
 ];
 
@@ -211,7 +215,12 @@ fn chunk_output(chunk: &[u8], chunk_counter: u64) -> Output {
     let rem = &chunk[pos..];
     let mut last_blk = [0u8; BLOCK_LEN];
     last_blk[..rem.len()].copy_from_slice(rem);
-    let flags = CHUNK_END | if blocks_compressed == 0 { CHUNK_START } else { 0 };
+    let flags = CHUNK_END
+        | if blocks_compressed == 0 {
+            CHUNK_START
+        } else {
+            0
+        };
     Output {
         input_cv: cv,
         block_words: words_from_le_bytes(&last_blk),
@@ -600,7 +609,9 @@ mod tests {
         assert_eq!(cas2.read_initial_data(), b"HOST-DRIVER-PIPELINE-BLOB-v1");
 
         // Corrupt a byte on disk -> rejected cleanly (returns empty blob, never crashes).
-        let blob_path = dir.join(hex::encode(part.fingerprint_blake3())).join("merged.hlpc");
+        let blob_path = dir
+            .join(hex::encode(part.fingerprint_blake3()))
+            .join("merged.hlpc");
         let mut raw = fs::read(&blob_path).unwrap();
         let last = raw.len() - 1;
         raw[last] ^= 0x55;

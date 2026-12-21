@@ -35,7 +35,9 @@ pub fn write_stream_packet<W: Write>(
     if total > MAX_STREAM_PACKET_LEN as usize {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("stream packet {total} exceeds MAX_STREAM_PACKET_LEN ({MAX_STREAM_PACKET_LEN})"),
+            format!(
+                "stream packet {total} exceeds MAX_STREAM_PACKET_LEN ({MAX_STREAM_PACKET_LEN})"
+            ),
         ));
     }
     let crc = if enable_crc { crc32c(payload) } else { 0 };

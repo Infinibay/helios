@@ -138,13 +138,13 @@ impl CoherentShmImporter {
                 &mut ext_buf_props,
             );
         }
-        let ext_feats = ext_buf_props.external_memory_properties.external_memory_features;
+        let ext_feats = ext_buf_props
+            .external_memory_properties
+            .external_memory_features;
         if !ext_feats.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
             || ext_feats.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY)
         {
-            log::info!(
-                "COHERENT_SHM declined by external buffer properties: {ext_feats:?}"
-            );
+            log::info!("COHERENT_SHM declined by external buffer properties: {ext_feats:?}");
             return None;
         }
 
@@ -182,22 +182,16 @@ impl CoherentShmImporter {
             // SAFETY: `rel_off + super_slab_size <= coherent_heap_size`.
             let slab_ptr = unsafe { base_ptr.add(rel_off as usize) };
 
-            let mem = try_import_one_slab(
-                device,
-                slab_ptr,
-                super_slab_size,
-                t_shm,
-                bda_compatible,
-            )
-            .or_else(|e| {
-                if idx == 0 && bda_compatible {
-                    // Retry without DEVICE_ADDRESS_BIT in case driver forbids BDA on imported host RAM.
-                    bda_compatible = false;
-                    try_import_one_slab(device, slab_ptr, super_slab_size, t_shm, false)
-                } else {
-                    Err(e)
-                }
-            });
+            let mem = try_import_one_slab(device, slab_ptr, super_slab_size, t_shm, bda_compatible)
+                .or_else(|e| {
+                    if idx == 0 && bda_compatible {
+                        // Retry without DEVICE_ADDRESS_BIT in case driver forbids BDA on imported host RAM.
+                        bda_compatible = false;
+                        try_import_one_slab(device, slab_ptr, super_slab_size, t_shm, false)
+                    } else {
+                        Err(e)
+                    }
+                });
 
             match mem {
                 Ok(vk_memory) => {
