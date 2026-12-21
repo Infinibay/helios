@@ -352,34 +352,18 @@ pub(crate) fn get_device_proc_addr(name: &str) -> *mut c_void {
 pub(crate) fn ensure_deps_on_queue(dev: &crate::IcdDeviceInner, q: u16, deps: &[HeliosHandle]) {
     // Snapshot origins under `dev.handles.lock()` and DROP the lock BEFORE calling
     // `ensure_cross_queue_order`, which may block on SHM ring space or acquire a queue mutex.
-        let stamps: Vec<(HeliosHandle, Option<crate::handles::OriginStamp>)> = {
-            let h = dev.handles.lock();
-            deps.iter().map(|&dep| (dep, h.origin_of(dep))).collect()
-        };
-        for (dep, maybe_o) in stamps {
-            if let Some(o) = maybe_o {
-                let cseq = dev.transport.consumed_cmd_seq(o.origin_queue);
-                if crate::helios_profile_enabled() && o.origin_queue != q {
-                    eprintln!(
-                        "[HELIOS_TRACE] ensure_dep q={q} dep={:#x} origin=({},{}) consumed={cseq}",
-                        dep.raw(),
-                        o.origin_queue,
-                        o.origin_seq
-                    );
-                }
-                let _ = dev.transport.ensure_cross_queue_order(
-                    q,
-                    dev.context_id,
-                    o.origin_queue,
-                    o.origin_seq,
-                );
-            } else if crate::helios_profile_enabled() && !dep.is_null() {
-                eprintln!(
-                    "[HELIOS_TRACE] ensure_dep MISSING_ORIGIN q={q} dep={:#x}",
-                    dep.raw()
-                );
-            }
-        }
+    let origins: Vec<crate::handles::OriginStamp> = {
+        let h = dev.handles.lock();
+        deps.iter().filter_map(|&dep| h.origin_of(dep)).collect()
+    };
+    for o in origins {
+        let _ = dev.transport.ensure_cross_queue_order(
+            q,
+            dev.context_id,
+            o.origin_queue,
+            o.origin_seq,
+        );
+    }
 }
 
 fn destroy_simple_handle(device: vk::Device, ty: HandleType, opcode: u16, raw_handle: u64) {
@@ -1280,12 +1264,6 @@ unsafe extern "system" fn vk_create_descriptor_set_layout(
             return vk::Result::ERROR_DEVICE_LOST;
         };
         dev.handles.lock().stamp_origin(layout_h, q_used, seq);
-        if crate::helios_profile_enabled() {
-            eprintln!(
-                "[HELIOS_TRACE] CREATE_DSL h={:#x} q={q_used} seq={seq}",
-                layout_h.raw(),
-            );
-        }
         // SAFETY: `p_set_layout` checked non-null above.
         unsafe {
             *p_set_layout = vk::DescriptorSetLayout::from_raw(layout_h.raw());
@@ -2006,13 +1984,6 @@ unsafe extern "system" fn vk_create_pipeline_layout(
             return vk::Result::ERROR_DEVICE_LOST;
         };
         dev.handles.lock().stamp_origin(layout_h, q_used, seq);
-        if crate::helios_profile_enabled() {
-            eprintln!(
-                "[HELIOS_TRACE] CREATE_PL h={:#x} q={q_used} seq={seq} set_layouts={:?}",
-                layout_h.raw(),
-                req.set_layouts.iter().map(|x| format!("{:#x}", x.raw())).collect::<Vec<_>>()
-            );
-        }
         // SAFETY: `p_pipeline_layout` checked non-null above.
         unsafe {
             *p_pipeline_layout = vk::PipelineLayout::from_raw(layout_h.raw());

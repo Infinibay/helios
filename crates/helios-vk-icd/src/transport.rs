@@ -742,15 +742,26 @@ impl TransportClient {
     }
 
     /// Executes the mandatory pre-auth `OP_CTRL_AUTH_HELLO` (`0x0001`) handshake.
+    ///
+    /// On multi-queue SHM transports, sends the same unguessable client `jti` on every leased
+    /// queue so `helios-host` binds all of this process's queues to a shared ownership group
+    /// while remaining strictly isolated from sibling processes on other queues.
     pub fn send_auth_hello(&self) -> Result<AuthAckResp, TransportError> {
+        static NEXT_JTI_NONCE: AtomicU64 = AtomicU64::new(1);
         let vm_id = std::env::var("HELIOS_VM_ID").unwrap_or_else(|_| "local-vm".to_owned());
         let now_s = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let expires_unix_s = now_s.saturating_add(300);
-        let jti = std::env::var("HELIOS_JTI")
-            .unwrap_or_else(|_| format!("icd-{}-{}", std::process::id(), now_s));
+        let jti = std::env::var("HELIOS_JTI").unwrap_or_else(|_| {
+            use std::collections::hash_map::RandomState;
+            use std::hash::BuildHasher;
+            let seq = NEXT_JTI_NONCE.fetch_add(1, Ordering::Relaxed);
+            let r1 = RandomState::new().hash_one((std::process::id(), now_s, seq));
+            let r2 = RandomState::new().hash_one((r1, seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+            format!("icd-{}-{r1:016x}{r2:016x}", std::process::id())
+        });
         let ticket_hmac_hex = if let Ok(t) = std::env::var("HELIOS_TICKET") {
             t
         } else {
@@ -777,13 +788,19 @@ impl TransportClient {
         };
         let mut w = BinWriter::with_capacity(256);
         req.encode(&mut w)?;
-        let (_, resp_bytes) = self.call_sync_on_queue(0, OP_CTRL_AUTH_HELLO, 0, 0, w.as_slice())?;
-        let mut r = BinReader::new(&resp_bytes);
-        let ack = AuthAckResp::decode(&mut r)?;
-        if !ack.accepted {
-            return Err(TransportError::AuthRejected(ack.message));
+        let q_count = self.queue_count().max(1);
+        let mut last_ack: Option<AuthAckResp> = None;
+        for q in 0..q_count {
+            let (_, resp_bytes) =
+                self.call_sync_on_queue(q as u16, OP_CTRL_AUTH_HELLO, 0, 0, w.as_slice())?;
+            let mut r = BinReader::new(&resp_bytes);
+            let ack = AuthAckResp::decode(&mut r)?;
+            if !ack.accepted {
+                return Err(TransportError::AuthRejected(ack.message));
+            }
+            last_ack = Some(ack);
         }
-        Ok(ack)
+        Ok(last_ack.expect("q_count >= 1"))
     }
 
     #[inline]

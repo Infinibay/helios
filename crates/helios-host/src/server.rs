@@ -237,15 +237,15 @@ impl HostServices {
     }
 }
 
-/// Wrapper tracking which SHM queue owns a `VmVkDevice` and synchronizing concurrent blocking
-/// operations (`vkWaitForFences`, `vkWaitSemaphores`, `vkQueueWaitIdle`, `vkDeviceWaitIdle`,
+/// Wrapper tracking which client ownership group owns a `VmVkDevice` and synchronizing concurrent
+/// blocking operations (`vkWaitForFences`, `vkWaitSemaphores`, `vkQueueWaitIdle`, `vkDeviceWaitIdle`,
 /// `PresentIpcClient::send_present_slot`, `vkCreate*Pipelines`) against resource destruction
 /// without holding a global session mutex.
 ///
 /// Lock hierarchy (strictly ordered to prevent deadlock):
 /// `VmSession.devices` -> `OwnedVmDevice.alive` -> `sync_destroy_lock` / `pipeline_dep_lock` -> `dev`.
 struct OwnedVmDevice {
-    owner_queue_id: u16,
+    owner_group_id: u64,
     alive: RwLock<bool>,
     sync_destroy_lock: RwLock<()>,
     pipeline_dep_lock: RwLock<()>,
@@ -253,9 +253,9 @@ struct OwnedVmDevice {
 }
 
 impl OwnedVmDevice {
-    fn new(owner_queue_id: u16, dev: VmVkDevice) -> Self {
+    fn new(owner_group_id: u64, dev: VmVkDevice) -> Self {
         Self {
-            owner_queue_id,
+            owner_group_id,
             alive: RwLock::new(true),
             sync_destroy_lock: RwLock::new(()),
             pipeline_dep_lock: RwLock::new(()),
@@ -291,6 +291,13 @@ pub struct VmSession {
     /// strictly false on TCP/TLS or unregistered stream listeners (REAL-VM BUG #1).
     shm_hypervisor_bound: AtomicBool,
     next_context_id: AtomicU64,
+    next_owner_group: AtomicU64,
+    /// Maps `queue_id -> owner_group_id`. Queues that authenticate with the same unguessable
+    /// client `jti` join the same `owner_group_id` so multi-queue clients (e.g. Windows exclusive
+    /// BAR2 leasing 12 queues) can stripe commands across all of their own queues while remaining
+    /// strictly isolated from other guest processes. Unregistered queues default to `queue_id as u64`.
+    queue_groups: RwLock<HashMap<u16, u64>>,
+    shm_jti_groups: Mutex<HashMap<String, u64>>,
     shm_attachment: Option<(ShmRegion, u64, u64)>,
     /// Keyed by `(device_context_id, device_slot)` so concurrent guest processes (each starting
     /// at `device_slot = 1`) and multiple `VkDevice`s per instance never overwrite each other.
@@ -333,6 +340,9 @@ impl VmSession {
             authenticated: AtomicBool::new(false),
             shm_hypervisor_bound: AtomicBool::new(false),
             next_context_id: AtomicU64::new(1),
+            next_owner_group: AtomicU64::new(1u64 << 32),
+            queue_groups: RwLock::new(HashMap::new()),
+            shm_jti_groups: Mutex::new(HashMap::new()),
             shm_attachment,
             devices: RwLock::new(HashMap::new()),
             active_device_key: Mutex::new(None),
@@ -368,16 +378,21 @@ impl VmSession {
         self.devices.read().len()
     }
 
-    pub fn reclaim_devices_for_queue(
-        &self,
-        queue_id: u16,
-        status_block: Option<StatusBlockRef<'_>>,
-    ) {
+    #[inline]
+    fn owner_group_for_queue(&self, queue_id: u16) -> u64 {
+        self.queue_groups
+            .read()
+            .get(&queue_id)
+            .copied()
+            .unwrap_or(queue_id as u64)
+    }
+
+    fn reclaim_owner_group(&self, owner_group_id: u64, status_block: Option<StatusBlockRef<'_>>) {
         let removed: Vec<((u64, u8), Arc<OwnedVmDevice>)> = {
             let mut devs = self.devices.write();
             let stale_keys: Vec<(u64, u8)> = devs
                 .iter()
-                .filter_map(|(&k, o)| (o.owner_queue_id == queue_id).then_some(k))
+                .filter_map(|(&k, o)| (o.owner_group_id == owner_group_id).then_some(k))
                 .collect();
             let mut out = Vec::with_capacity(stale_keys.len());
             for k in stale_keys {
@@ -393,13 +408,78 @@ impl VmSession {
         };
         for (k, owned) in removed {
             log::debug!(
-                "reclaiming orphaned VkDevice key={k:?} on queue {queue_id} for vm {}",
+                "reclaiming orphaned VkDevice key={k:?} for group {owner_group_id} on vm {}",
                 self.vm_id
             );
             owned.destroy(status_block);
         }
-        // Also reclaim any CUDA contexts/allocations/modules/streams/events owned by `queue_id`.
-        self.cuda.reclaim_for_queue(queue_id, status_block);
+        self.cuda.reclaim_for_group(owner_group_id, status_block);
+    }
+
+    /// Binds `queue_id` to the client ownership group for `jti` on hypervisor-bound SHM sessions.
+    /// If `queue_id` previously belonged to a DIFFERENT client group (e.g. a crashed process),
+    /// reclaims that stale group's devices and detaches all of its stale queue mappings first.
+    fn bind_queue_to_auth_jti(
+        &self,
+        queue_id: u16,
+        jti: &str,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) {
+        let new_group = if jti.is_empty() {
+            self.next_owner_group.fetch_add(1, Ordering::Relaxed)
+        } else {
+            let mut jtis = self.shm_jti_groups.lock();
+            if let Some(&existing) = jtis.get(jti) {
+                existing
+            } else {
+                let g = self.next_owner_group.fetch_add(1, Ordering::Relaxed);
+                jtis.insert(jti.to_owned(), g);
+                g
+            }
+        };
+
+        let stale_group = {
+            let mut groups = self.queue_groups.write();
+            let prev = groups.get(&queue_id).copied();
+            if let Some(old_group) = prev {
+                if old_group != new_group {
+                    groups.retain(|_, &mut g| g != old_group);
+                    groups.insert(queue_id, new_group);
+                    Some(old_group)
+                } else {
+                    None
+                }
+            } else {
+                groups.insert(queue_id, new_group);
+                Some(queue_id as u64)
+            }
+        };
+
+        if let Some(old_group) = stale_group {
+            {
+                let mut jtis = self.shm_jti_groups.lock();
+                jtis.retain(|_, &mut g| g != old_group);
+            }
+            self.reclaim_owner_group(old_group, status_block);
+        }
+    }
+
+    pub fn reclaim_devices_for_queue(
+        &self,
+        queue_id: u16,
+        status_block: Option<StatusBlockRef<'_>>,
+    ) {
+        let group = {
+            let mut groups = self.queue_groups.write();
+            let g = groups.get(&queue_id).copied().unwrap_or(queue_id as u64);
+            groups.retain(|_, &mut mapped| mapped != g);
+            g
+        };
+        {
+            let mut jtis = self.shm_jti_groups.lock();
+            jtis.retain(|_, &mut mapped| mapped != group);
+        }
+        self.reclaim_owner_group(group, status_block);
     }
 
     fn resolve_target_key(
@@ -407,6 +487,7 @@ impl VmSession {
         context_id: u64,
         queue_id: u16,
     ) -> Option<((u64, u8), Arc<OwnedVmDevice>)> {
+        let owner_group = self.owner_group_for_queue(queue_id);
         let devs = self.devices.read();
         if context_id != 0 {
             let slot_hint = (context_id & 0xFF) as u8;
@@ -414,7 +495,7 @@ impl VmSession {
             if slot_hint != 0 {
                 let exact = (context_id, slot_hint);
                 if let Some(owned) = devs.get(&exact) {
-                    if owned.owner_queue_id == queue_id {
+                    if owned.owner_group_id == owner_group {
                         return Some((exact, Arc::clone(owned)));
                     }
                     return None;
@@ -423,7 +504,7 @@ impl VmSession {
             // 2. Plain `inst_ctx` match (e.g. callers passing unshifted `context_id`).
             if let Some((&k, owned)) = devs
                 .iter()
-                .find(|(&(ctx, _), o)| ctx == context_id && o.owner_queue_id == queue_id)
+                .find(|(&(ctx, _), o)| ctx == context_id && o.owner_group_id == owner_group)
             {
                 return Some((k, Arc::clone(owned)));
             }
@@ -431,23 +512,23 @@ impl VmSession {
             if slot_hint != 0 && (context_id >> 8) == 0 {
                 let legacy = (0, slot_hint);
                 if let Some(owned) = devs.get(&legacy) {
-                    if owned.owner_queue_id == queue_id {
+                    if owned.owner_group_id == owner_group {
                         return Some((legacy, Arc::clone(owned)));
                     }
                 }
             }
             return None;
         }
-        // When `context_id == 0`, NEVER fall back to a device owned by a different queue!
+        // When `context_id == 0`, NEVER fall back to a device owned by a different client group!
         if let Some(k) = *self.active_device_key.lock() {
             if let Some(owned) = devs.get(&k) {
-                if owned.owner_queue_id == queue_id {
+                if owned.owner_group_id == owner_group {
                     return Some((k, Arc::clone(owned)));
                 }
             }
         }
         devs.iter()
-            .find(|(_, o)| o.owner_queue_id == queue_id)
+            .find(|(_, o)| o.owner_group_id == owner_group)
             .map(|(&k, o)| (k, Arc::clone(o)))
     }
 
@@ -512,7 +593,8 @@ impl VmSession {
 
         // Unified CUDA Driver API proxy (`0x0A00..=0x0AFF`) sharing `HeliosVramLedger`!
         if (op::OP_CUDA_RANGE_START..=op::OP_CUDA_RANGE_END).contains(&opcode) {
-            let out = self.cuda.dispatch(opcode, queue_id, payload, status_block);
+            let owner_group = self.owner_group_for_queue(queue_id);
+            let out = self.cuda.dispatch(opcode, owner_group, payload, status_block);
             let async_event = out
                 .pressure_event
                 .map(|pe| (op::OP_EVT_VRAM_PRESSURE, bytemuck::bytes_of(&pe).to_vec()));
@@ -535,10 +617,13 @@ impl VmSession {
                 match auth_res {
                     Ok(()) => {
                         self.authenticated.store(true, Ordering::Release);
-                        // A brand-new guest client took ownership of this exclusive SHM queue:
-                        // reclaim any stale orphaned VkDevices & CUDA contexts left behind by a crashed prior client.
-                        if self.shm_attachment.is_some() {
-                            self.reclaim_devices_for_queue(queue_id, status_block);
+                        // Bind this SHM queue to the client's `jti` ownership group so all queues
+                        // belonging to the same process share its VkDevices & CUDA contexts while
+                        // reclaiming any orphaned resources from a previous process on this queue.
+                        if self.shm_attachment.is_some()
+                            || self.shm_hypervisor_bound.load(Ordering::Acquire)
+                        {
+                            self.bind_queue_to_auth_jti(queue_id, &req.jti, status_block);
                         }
                         let resp = AuthAckResp {
                             accepted: true,
@@ -619,8 +704,9 @@ impl VmSession {
                 if context_id == RECLAIM_QUEUE_CONTEXT_ID {
                     self.reclaim_devices_for_queue(queue_id, status_block);
                 } else {
-                    // Only destroy devices owned by BOTH `context_id` AND `queue_id` so one guest
+                    // Only destroy devices owned by BOTH `context_id` AND `owner_group` so one guest
                     // process can NEVER tear down another concurrent process's VkDevice!
+                    let owner_group = self.owner_group_for_queue(queue_id);
                     let to_destroy: Vec<Arc<OwnedVmDevice>> = {
                         let mut devs = self.devices.write();
                         let keys_to_remove: Vec<(u64, u8)> = devs
@@ -631,7 +717,8 @@ impl VmSession {
                                 } else {
                                     ctx == context_id || (ctx >> 8) == context_id
                                 };
-                                (ctx_match && o.owner_queue_id == queue_id).then_some((ctx, slot))
+                                (ctx_match && o.owner_group_id == owner_group)
+                                    .then_some((ctx, slot))
                             })
                             .collect();
                         let mut out = Vec::with_capacity(keys_to_remove.len());
@@ -717,11 +804,12 @@ impl VmSession {
                     );
                 }
                 let dev_key = (context_id, dev_slot);
-                // Ensure we do not overwrite a live device belonging to a DIFFERENT queue.
+                let owner_group = self.owner_group_for_queue(queue_id);
+                // Ensure we do not overwrite a live device belonging to a DIFFERENT client group.
                 let prev_owned = {
                     let mut devs = self.devices.write();
                     if let Some(existing) = devs.get(&dev_key) {
-                        if existing.owner_queue_id != queue_id {
+                        if existing.owner_group_id != owner_group {
                             return error_outcome(
                                 -3,
                                 HeliosErrorCode::AuthRejected,
@@ -758,7 +846,7 @@ impl VmSession {
                     Ok(mut dev) => {
                         dev.set_wsi_pool(Arc::clone(&self.wsi_pool));
                         let resp = dev.create_device_response();
-                        let owned = Arc::new(OwnedVmDevice::new(queue_id, dev));
+                        let owned = Arc::new(OwnedVmDevice::new(owner_group, dev));
                         {
                             let mut devs = self.devices.write();
                             devs.insert(dev_key, owned);
@@ -2060,6 +2148,137 @@ mod tests {
         assert_eq!(
             sess.resolve_target_key(dev2_ctx, 1).map(|(k, _)| k),
             Some((dev2_ctx, 1))
+        );
+    }
+
+    #[test]
+    fn multi_queue_client_shares_device_across_authenticated_queues_while_isolating_peers() {
+        let Ok(services) = HostServices::new(HostConfig::default()) else {
+            return;
+        };
+        let sess = VmSession::new("vm-multi-q", services, None);
+        sess.set_shm_hypervisor_bound(true);
+
+        let send_hello = |q: u16, jti: &str| {
+            let mut w = BinWriter::new();
+            AuthHelloReq {
+                client_kind: ClientKind::GpuGuest,
+                protocol_version: HELIOS_PROTO_VERSION,
+                vm_id: "vm-multi-q".to_owned(),
+                jti: jti.to_owned(),
+                expires_unix_s: u64::MAX,
+                ticket_hmac_hex: String::new(),
+                requested_features: FEAT_ALL_V1,
+            }
+            .encode(&mut w)
+            .unwrap();
+            let (flags, _) = sess
+                .handle_packet_with_drr(
+                    op::OP_CTRL_AUTH_HELLO,
+                    FLAG_SYNC_REPLY,
+                    1,
+                    q,
+                    0,
+                    w.as_slice(),
+                    None,
+                    None,
+                    None,
+                )
+                .reply
+                .unwrap();
+            assert_eq!(flags & FLAG_ERROR, 0);
+        };
+
+        // Client A leases queues 0 and 4; Client B leases queue 1.
+        send_hello(0, "client-a-secret-nonce");
+        send_hello(4, "client-a-secret-nonce");
+        send_hello(1, "client-b-secret-nonce");
+
+        let mut w_ctx = BinWriter::new();
+        CreateContextReq {
+            app_name: "blender".to_owned(),
+            api_version: ash::vk::API_VERSION_1_3,
+        }
+        .encode(&mut w_ctx)
+        .unwrap();
+        let (_, r_a) = sess
+            .handle_packet(op::OP_CTRL_CREATE_CONTEXT, FLAG_SYNC_REPLY, 2, 0, w_ctx.as_slice(), None, None)
+            .reply
+            .unwrap();
+        let ctx_a = CreateContextResp::decode(&mut BinReader::new(&r_a)).unwrap().context_id;
+        let (_, r_b) = sess
+            .handle_packet(op::OP_CTRL_CREATE_CONTEXT, FLAG_SYNC_REPLY, 2, 1, w_ctx.as_slice(), None, None)
+            .reply
+            .unwrap();
+        let ctx_b = CreateContextResp::decode(&mut BinReader::new(&r_b)).unwrap().context_id;
+
+        let dev_a_ctx = (ctx_a << 8) | 1;
+        let dev_b_ctx = (ctx_b << 8) | 1;
+        let dev_handle = helios_proto::handle::HeliosHandle::pack(
+            helios_proto::handle::HandleType::Device,
+            1,
+            1,
+            0,
+        );
+        let mut w_dev = BinWriter::new();
+        CreateDeviceReq {
+            device_handle: dev_handle,
+            physical_device_index: 0,
+            enabled_extensions: Vec::new(),
+            queue_families: vec![(0, 1)],
+            request_bda: false,
+        }
+        .encode(&mut w_dev)
+        .unwrap();
+
+        let (fa, _) = sess
+            .handle_packet_with_drr(
+                op::OP_VK_CREATE_DEVICE,
+                FLAG_SYNC_REPLY,
+                3,
+                0,
+                dev_a_ctx,
+                w_dev.as_slice(),
+                None,
+                None,
+                None,
+            )
+            .reply
+            .unwrap();
+        assert_eq!(fa & FLAG_ERROR, 0);
+
+        let (fb, _) = sess
+            .handle_packet_with_drr(
+                op::OP_VK_CREATE_DEVICE,
+                FLAG_SYNC_REPLY,
+                3,
+                1,
+                dev_b_ctx,
+                w_dev.as_slice(),
+                None,
+                None,
+                None,
+            )
+            .reply
+            .unwrap();
+        assert_eq!(fb & FLAG_ERROR, 0);
+
+        // Client A's sibling queue 4 CAN access dev_a, while Client B (queue 1) CANNOT!
+        assert_eq!(
+            sess.resolve_target_key(dev_a_ctx, 4).map(|(k, _)| k),
+            Some((dev_a_ctx, 1))
+        );
+        assert!(sess.resolve_target_key(dev_a_ctx, 1).is_none());
+        assert!(sess.resolve_target_key(dev_b_ctx, 0).is_none());
+        assert!(sess.resolve_target_key(dev_b_ctx, 4).is_none());
+
+        // New Client C taking over queue 0 reclaims Client A's device without harming Client B.
+        send_hello(0, "client-c-secret-nonce");
+        assert!(sess.resolve_target_key(dev_a_ctx, 0).is_none());
+        assert!(sess.resolve_target_key(dev_a_ctx, 4).is_none());
+        assert_eq!(
+            sess.resolve_target_key(dev_b_ctx, 1).map(|(k, _)| k),
+            Some((dev_b_ctx, 1))
         );
     }
 }

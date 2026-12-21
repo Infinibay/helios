@@ -281,7 +281,7 @@ impl CudaContextState {
 /// waits cleanly for any in-flight synchronize before destroying the native `CUcontext`.
 #[cfg(target_os = "linux")]
 struct CudaContextEntry {
-    owner_queue_id: u16,
+    owner_group_id: u64,
     cu_ctx: CuContext,
     alive: RwLock<bool>,
     state: Mutex<CudaContextState>,
@@ -373,8 +373,8 @@ impl CudaSessionDispatcher {
     }
 
     /// Reclaims all CUDA contexts (and their allocations, modules, functions, streams, events)
-    /// owned by `queue_id`, releasing their VRAM in `HeliosVramLedger`.
-    pub fn reclaim_for_queue(&self, queue_id: u16, status_block: Option<StatusBlockRef<'_>>) {
+    /// owned by `owner_group_id`, releasing their VRAM in `HeliosVramLedger`.
+    pub fn reclaim_for_group(&self, owner_group_id: u64, status_block: Option<StatusBlockRef<'_>>) {
         #[cfg(target_os = "linux")]
         {
             let victims: Vec<Arc<CudaContextEntry>> = {
@@ -382,7 +382,7 @@ impl CudaSessionDispatcher {
                 let ids: Vec<u64> = reg
                     .contexts
                     .iter()
-                    .filter_map(|(&id, entry)| (entry.owner_queue_id == queue_id).then_some(id))
+                    .filter_map(|(&id, entry)| (entry.owner_group_id == owner_group_id).then_some(id))
                     .collect();
                 ids.into_iter()
                     .filter_map(|id| reg.contexts.remove(&id))
@@ -396,7 +396,7 @@ impl CudaSessionDispatcher {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (queue_id, status_block);
+            let _ = (owner_group_id, status_block);
         }
     }
 
@@ -423,7 +423,7 @@ impl CudaSessionDispatcher {
     pub fn dispatch(
         &self,
         opcode: u16,
-        queue_id: u16,
+        owner_group_id: u64,
         payload: &[u8],
         status_block: Option<StatusBlockRef<'_>>,
     ) -> CudaDispatchOutput {
@@ -442,12 +442,12 @@ impl CudaSessionDispatcher {
 
         #[cfg(target_os = "linux")]
         {
-            let (resp, pressure) = self.handle_linux(req, queue_id, status_block);
+            let (resp, pressure) = self.handle_linux(req, owner_group_id, status_block);
             Self::encode_resp(resp, pressure)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (req, queue_id, status_block, &self.vm_id, &self.vram_ledger);
+            let _ = (req, owner_group_id, status_block, &self.vm_id, &self.vram_ledger);
             Self::encode_resp(
                 CudaRpcResp::Status {
                     cu_result: CUDA_ERROR_NO_DEVICE,
@@ -470,10 +470,10 @@ impl CudaSessionDispatcher {
     }
 
     #[cfg(target_os = "linux")]
-    fn get_owned_ctx(&self, ctx_id: u64, queue_id: u16) -> Option<Arc<CudaContextEntry>> {
+    fn get_owned_ctx(&self, ctx_id: u64, owner_group_id: u64) -> Option<Arc<CudaContextEntry>> {
         let reg = self.registry.lock();
         let entry = reg.contexts.get(&ctx_id)?;
-        if entry.owner_queue_id != queue_id {
+        if entry.owner_group_id != owner_group_id {
             return None;
         }
         Some(Arc::clone(entry))
@@ -594,7 +594,7 @@ impl CudaSessionDispatcher {
     fn handle_linux(
         &self,
         req: CudaRpcReq,
-        queue_id: u16,
+        queue_id: u64,
         status_block: Option<StatusBlockRef<'_>>,
     ) -> (CudaRpcResp, Option<VramPressureEvent>) {
         let Some(api) = cuda_api() else {
@@ -825,7 +825,7 @@ impl CudaSessionDispatcher {
                 reg.contexts.insert(
                     id,
                     Arc::new(CudaContextEntry {
-                        owner_queue_id: queue_id,
+                        owner_group_id: queue_id,
                         cu_ctx: ctx,
                         alive: RwLock::new(true),
                         state: Mutex::new(CudaContextState {
@@ -851,7 +851,7 @@ impl CudaSessionDispatcher {
                     if reg
                         .contexts
                         .get(&ctx_id)
-                        .is_some_and(|e| e.owner_queue_id == queue_id)
+                        .is_some_and(|e| e.owner_group_id == queue_id)
                     {
                         reg.contexts.remove(&ctx_id)
                     } else {
