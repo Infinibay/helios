@@ -312,13 +312,16 @@ cat >"${DESTDIR}${ICD_JSON_PATH}" <<EOF
 EOF
 chmod 0644 "${DESTDIR}${ICD_JSON_PATH}"
 
-# Non-root video/render group access to QEMU ivshmem-plain PCI BAR2 (1af4:1110)
+# Non-root video/render group access to /dev/helios-shm0 and QEMU ivshmem-plain PCI BAR2 (1af4:1110)
 cat >"${DESTDIR}${UDEV_RULE_PATH}" <<'EOF'
-# Grant video group read+write access to QEMU ivshmem-plain PCI BAR2 (1af4:1110)
-# so unprivileged desktop users can mmap Helios zero-copy SHM without sudo.
+# Grant video group read+write access to /dev/helios-shm0 (Write-Back kmod) and
+# QEMU ivshmem-plain PCI BAR2 (1af4:1110) fallback so unprivileged desktop users
+# can mmap Helios zero-copy SHM without sudo.
+KERNEL=="helios-shm*", GROUP="video", MODE="0660"
 ACTION=="add|change", SUBSYSTEM=="pci", ATTR{vendor}=="0x1af4", ATTR{device}=="0x1110", \
   RUN+="/bin/chgrp video /sys$devpath/resource2", \
-  RUN+="/bin/chmod 0660 /sys$devpath/resource2"
+  RUN+="/bin/chmod 0660 /sys$devpath/resource2", \
+  RUN+="/bin/sh -c 'if [ -e /sys$devpath/resource2_wc ]; then chgrp video /sys$devpath/resource2_wc && chmod 0660 /sys$devpath/resource2_wc; fi'"
 EOF
 chmod 0644 "${DESTDIR}${UDEV_RULE_PATH}"
 
@@ -341,6 +344,9 @@ fi
   fi
   echo "HELIOS_TRANSPORT=${TRANSPORT}"
   echo "HELIOS_PRESENT_MODE=${PRESENT_MODE}"
+  # Expose Helios SHM broker socket inside Steam Linux Runtime / pressure-vessel sandboxes
+  # so Steam UI (steamwebhelper) and Proton games use zero-copy COHERENT_SHM instead of AF_VSOCK.
+  echo "PRESSURE_VESSEL_FILESYSTEMS_RW=/run/helios"
   # Native GTK4 Vulkan rendering directly on Helios (skips EGL swrast -> Zink double translation).
   echo "GSK_RENDERER=vulkan"
   if [[ "${ENABLE_GLOBAL_ZINK}" -eq 1 ]]; then
@@ -386,6 +392,7 @@ fi
   fi
   echo "export HELIOS_TRANSPORT=\"${TRANSPORT}\""
   echo "export HELIOS_PRESENT_MODE=\"${PRESENT_MODE}\""
+  echo "export PRESSURE_VESSEL_FILESYSTEMS_RW=\"/run/helios\""
   echo "export GSK_RENDERER=\"vulkan\""
   if [[ "${ENABLE_GLOBAL_ZINK}" -eq 1 ]]; then
     echo "export MESA_LOADER_DRIVER_OVERRIDE=\"zink\""
@@ -436,6 +443,17 @@ if [[ -z "${DESTDIR}" ]]; then
   if command -v udevadm >/dev/null 2>&1; then
     udevadm control --reload-rules || true
     udevadm trigger --subsystem-match=pci --attr-match=vendor=0x1af4 --attr-match=device=0x1110 || true
+  fi
+  # Optional Write-Back PCI BAR2 DKMS driver (/dev/helios-shm0) for full ~18 GB/s host-coherent SHM
+  KMOD_SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/helios-shm-kmod"
+  if [[ -d "${KMOD_SRC_DIR}" ]] && command -v dkms >/dev/null 2>&1; then
+    rm -rf /usr/src/helios-shm-0.1.0
+    cp -r "${KMOD_SRC_DIR}" /usr/src/helios-shm-0.1.0
+    dkms remove helios-shm/0.1.0 --all 2>/dev/null || true
+    if dkms add -m helios-shm -v 0.1.0 && dkms build -m helios-shm -v 0.1.0 && dkms install -m helios-shm -v 0.1.0; then
+      echo "helios_shm" >/etc/modules-load.d/helios-shm.conf
+      modprobe helios_shm 2>/dev/null || true
+    fi
   fi
   if [[ -n "${TARGET_USER}" ]] && id "${TARGET_USER}" >/dev/null 2>&1; then
     usermod -aG video "${TARGET_USER}" 2>/dev/null || true

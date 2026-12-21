@@ -358,6 +358,10 @@ impl RingProducer {
         if seq_id != 0 {
             prod_seq_a.store(seq_id, Ordering::Relaxed);
         }
+        // Flush x86 Write-Combining buffers (e.g. PCIe BAR2 `resource2_wc` COHERENT_SHM + ring
+        // payload writes) before publishing `head_a`; `notify_consumer_if_sleeping` follows with a
+        // SeqCst fence that immediately drains `head_a` itself.
+        crate::wc_store_fence();
         // Single Release publish orders all ring writes and `prod_seq` before consumer Acquire load.
         head_a.store(new_head, Ordering::Release);
 
@@ -542,6 +546,7 @@ impl RingConsumer {
     /// peer knows async commands up to `seq` have been decoded & dispatched.
     #[inline]
     pub fn publish_consumed_seq(&self, seq: u64) {
+        crate::wc_store_fence();
         // SAFETY: `self.ctrl` is valid for lifetime of `self._keepalive`; project atomic field only.
         unsafe {
             match self.direction {
@@ -549,6 +554,7 @@ impl RingConsumer {
                 RingDirection::Comp => (*addr_of!((*self.ctrl).consumed_comp_seq)).store(seq, Ordering::Release),
             }
         }
+        crate::wc_store_fence();
     }
 
     /// # Safety

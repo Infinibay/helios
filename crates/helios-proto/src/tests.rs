@@ -380,6 +380,34 @@ fn full_vulkan_1_3_graphics_descriptors_renderpass_and_cuda_roundtrip() {
     assert_eq!(UpdateDescriptorSetsReq::decode(&mut r3).unwrap(), uds);
     r3.ensure_eof().unwrap();
 
+    // 2b. Large UpdateDescriptorSets batch (>8,192 writes, e.g. Blender EEVEE 64-sample render graph)
+    let large_uds = UpdateDescriptorSetsReq {
+        writes: (0..9000u32)
+            .map(|i| WriteDescriptorSetDesc {
+                dst_set: HeliosHandle::pack(HandleType::DescriptorSet, 1, 1, i),
+                dst_binding: 0,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: 1,
+                image_infos: vec![DescriptorImageInfoDesc {
+                    sampler: h_samp,
+                    image_view: h_view,
+                    image_layout: 5,
+                }],
+                buffer_infos: vec![],
+                texel_buffer_views: vec![],
+                inline_uniform_block: vec![],
+            })
+            .collect(),
+        copies: vec![],
+    };
+    w.clear();
+    large_uds.encode(&mut w).unwrap();
+    let mut r3b = BinReader::new(w.as_slice());
+    let decoded_large = UpdateDescriptorSetsReq::decode(&mut r3b).unwrap();
+    assert_eq!(decoded_large.writes.len(), 9000);
+    r3b.ensure_eof().unwrap();
+
     // 3. HCMD dynamic rendering + render pass + image copy POD roundtrip
     let mut cw = CmdStreamWriter::new(HCMD_FLAG_DYNAMIC_RENDERING);
     let begin_rend = CmdBeginRenderingHeader {

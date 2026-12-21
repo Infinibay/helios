@@ -991,6 +991,130 @@ impl CmdRecorder {
         self.writer.push_pod(cmd_op::BEGIN_END_QUERY, 1, &args);
     }
 
+    pub fn cmd_bind_transform_feedback_buffers(
+        &mut self,
+        first_binding: u32,
+        buffers: &[HeliosHandle],
+        offsets: &[u64],
+        sizes: &[u64],
+    ) {
+        for &h in buffers {
+            if !h.is_null() {
+                self.gpu_write_buffers.push(h);
+            }
+        }
+        let hdr = helios_proto::cmd_stream::CmdBindTransformFeedbackHeader {
+            first_binding,
+            has_sizes: u32::from(!sizes.is_empty()),
+        };
+        self.writer
+            .push_record_with(cmd_op::BIND_TRANSFORM_FEEDBACK_BUFFERS, 0, |rb| {
+                rb.write_pod(&hdr);
+                rb.write_pod_slice(buffers);
+                rb.write_pod_slice(offsets);
+                rb.write_pod_slice(sizes);
+            });
+    }
+
+    pub fn cmd_begin_transform_feedback(
+        &mut self,
+        first_counter_buffer: u32,
+        buffers: &[HeliosHandle],
+        offsets: &[u64],
+    ) {
+        let hdr = helios_proto::cmd_stream::CmdBeginEndTransformFeedbackHeader {
+            first_counter_buffer,
+            has_offsets: u32::from(!offsets.is_empty()),
+        };
+        self.writer
+            .push_record_with(cmd_op::BEGIN_TRANSFORM_FEEDBACK, 0, |rb| {
+                rb.write_pod(&hdr);
+                rb.write_pod_slice(buffers);
+                rb.write_pod_slice(offsets);
+            });
+    }
+
+    pub fn cmd_end_transform_feedback(
+        &mut self,
+        first_counter_buffer: u32,
+        buffers: &[HeliosHandle],
+        offsets: &[u64],
+    ) {
+        for &h in buffers {
+            if !h.is_null() {
+                self.gpu_write_buffers.push(h);
+            }
+        }
+        let hdr = helios_proto::cmd_stream::CmdBeginEndTransformFeedbackHeader {
+            first_counter_buffer,
+            has_offsets: u32::from(!offsets.is_empty()),
+        };
+        self.writer
+            .push_record_with(cmd_op::END_TRANSFORM_FEEDBACK, 0, |rb| {
+                rb.write_pod(&hdr);
+                rb.write_pod_slice(buffers);
+                rb.write_pod_slice(offsets);
+            });
+    }
+
+    pub fn cmd_begin_query_indexed(
+        &mut self,
+        query_pool: vk::QueryPool,
+        query: u32,
+        flags: u32,
+        index: u32,
+    ) {
+        let qph = HeliosHandle(query_pool.as_raw());
+        let args = helios_proto::cmd_stream::CmdQueryIndexedArgs {
+            query_pool: qph,
+            query,
+            flags,
+            index,
+            _pad: 0,
+        };
+        self.writer.push_pod(cmd_op::BEGIN_QUERY_INDEXED, 0, &args);
+    }
+
+    pub fn cmd_end_query_indexed(
+        &mut self,
+        query_pool: vk::QueryPool,
+        query: u32,
+        index: u32,
+    ) {
+        let qph = HeliosHandle(query_pool.as_raw());
+        let args = helios_proto::cmd_stream::CmdQueryIndexedArgs {
+            query_pool: qph,
+            query,
+            flags: 0,
+            index,
+            _pad: 0,
+        };
+        self.writer.push_pod(cmd_op::END_QUERY_INDEXED, 0, &args);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cmd_draw_indirect_byte_count(
+        &mut self,
+        instance_count: u32,
+        first_instance: u32,
+        counter_buffer: vk::Buffer,
+        counter_buffer_offset: u64,
+        counter_offset: u32,
+        vertex_stride: u32,
+    ) {
+        let bh = HeliosHandle(counter_buffer.as_raw());
+        let args = helios_proto::cmd_stream::CmdDrawIndirectByteCountArgs {
+            counter_buffer: bh,
+            counter_buffer_offset,
+            instance_count,
+            first_instance,
+            counter_offset,
+            vertex_stride,
+        };
+        self.writer
+            .push_pod(cmd_op::DRAW_INDIRECT_BYTE_COUNT, 0, &args);
+    }
+
     pub fn cmd_reset_query_pool(
         &mut self,
         query_pool: vk::QueryPool,

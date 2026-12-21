@@ -60,6 +60,7 @@ impl GpuVendor {
 /// (Spec 03 §3.1–§3.2). External-memory FD extensions are strictly host-internal.
 pub const GUEST_ALLOWED_DEVICE_EXTENSIONS: &[&str] = &[
     "VK_KHR_swapchain",
+    "VK_KHR_swapchain_mutable_format",
     "VK_KHR_dynamic_rendering",
     "VK_KHR_synchronization2",
     "VK_KHR_timeline_semaphore",
@@ -67,7 +68,47 @@ pub const GUEST_ALLOWED_DEVICE_EXTENSIONS: &[&str] = &[
     "VK_KHR_external_memory",
     "VK_KHR_external_fence",
     "VK_KHR_sampler_ycbcr_conversion",
+    "VK_KHR_load_store_op_none",
+    "VK_EXT_load_store_op_none",
+    "VK_KHR_index_type_uint8",
+    "VK_EXT_index_type_uint8",
+    "VK_KHR_line_rasterization",
+    "VK_KHR_vertex_attribute_divisor",
     "VK_KHR_maintenance5",
+    "VK_KHR_maintenance6",
+    "VK_KHR_map_memory2",
+    "VK_KHR_dynamic_rendering_local_read",
+    "VK_KHR_robustness2",
+    "VK_KHR_zero_initialize_workgroup_memory",
+    "VK_KHR_shader_integer_dot_product",
+    "VK_KHR_format_feature_flags2",
+    "VK_KHR_shader_subgroup_extended_types",
+    "VK_KHR_shader_terminate_invocation",
+    "VK_KHR_shader_non_semantic_info",
+    "VK_KHR_vulkan_memory_model",
+    "VK_KHR_shader_atomic_int64",
+    "VK_KHR_depth_clamp_zero_one",
+    "VK_EXT_depth_clamp_zero_one",
+    "VK_EXT_depth_clip_control",
+    "VK_EXT_non_seamless_cube_map",
+    "VK_EXT_4444_formats",
+    "VK_EXT_image_robustness",
+    "VK_EXT_image_2d_view_of_3d",
+    "VK_EXT_image_view_min_lod",
+    "VK_EXT_border_color_swizzle",
+    "VK_EXT_dynamic_rendering_unused_attachments",
+    "VK_EXT_attachment_feedback_loop_layout",
+    "VK_EXT_primitive_topology_list_restart",
+    "VK_EXT_transform_feedback",
+    "VK_EXT_shader_stencil_export",
+    "VK_EXT_shader_viewport_index_layer",
+    "VK_EXT_sampler_filter_minmax",
+    "VK_EXT_texel_buffer_alignment",
+    "VK_EXT_separate_stencil_usage",
+    "VK_EXT_depth_range_unrestricted",
+    "VK_EXT_post_depth_coverage",
+    "VK_EXT_pipeline_creation_feedback",
+    "VK_EXT_private_data",
     "VK_EXT_descriptor_indexing",
     "VK_KHR_buffer_device_address",
     "VK_EXT_extended_dynamic_state",
@@ -157,6 +198,13 @@ pub struct SupportedVulkan12Features {
     pub shader_int8: bool,
     pub storage_buffer_8bit_access: bool,
     pub storage_push_constant_8: bool,
+    pub vulkan_memory_model: bool,
+    pub vulkan_memory_model_device_scope: bool,
+    pub shader_buffer_int64_atomics: bool,
+    pub shader_shared_int64_atomics: bool,
+    pub shader_output_viewport_index: bool,
+    pub shader_output_layer: bool,
+    pub sampler_filter_minmax: bool,
 }
 
 /// Queried host Vulkan 1.3 feature support flags (plain POD, no lifetime pointers).
@@ -169,6 +217,10 @@ pub struct SupportedVulkan13Features {
     pub pipeline_creation_cache_control: bool,
     pub subgroup_size_control: bool,
     pub shader_demote_to_helper_invocation: bool,
+    pub shader_terminate_invocation: bool,
+    pub shader_zero_initialize_workgroup_memory: bool,
+    pub shader_integer_dot_product: bool,
+    pub robust_image_access: bool,
     pub private_data: bool,
 }
 
@@ -229,7 +281,23 @@ pub struct HostGpuCapabilities {
     pub supports_custom_border_color: bool,
     pub supports_custom_border_color_feature: bool,
     pub supports_custom_border_color_without_format: bool,
+    pub supports_index_type_uint8_feature: bool,
+    pub supports_depth_clip_control_feature: bool,
+    pub supports_depth_clamp_zero_one_feature: bool,
+    pub supports_non_seamless_cube_map_feature: bool,
+    pub supports_dynamic_rendering_unused_attachments_feature: bool,
+    pub supports_attachment_feedback_loop_layout_feature: bool,
+    pub supports_image_2d_view_of_3d_feature: bool,
+    pub supports_image_view_min_lod_feature: bool,
+    pub supports_border_color_swizzle_feature: bool,
+    pub supports_border_color_swizzle_from_image: bool,
+    pub supports_maintenance6_feature: bool,
+    pub supports_dynamic_rendering_local_read_feature: bool,
+    pub supports_primitive_topology_list_restart_feature: bool,
+    pub supports_4444_formats_a4r4g4b4: bool,
+    pub supports_4444_formats_a4b4g4r4: bool,
     pub supports_transform_feedback: bool,
+    pub supports_geometry_streams: bool,
     pub supports_device_fault_feature: bool,
     pub supported_features10: vk::PhysicalDeviceFeatures,
     pub supported_features11: SupportedVulkan11Features,
@@ -634,6 +702,35 @@ fn probe_physical_device(
     let mut fault_feats = vk::PhysicalDeviceFaultFeaturesEXT::default();
     let mut cwe_feats = vk::PhysicalDeviceColorWriteEnableFeaturesEXT::default();
     let mut cbc_feats = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
+    let has_idx_u8 = host_extensions.contains("VK_KHR_index_type_uint8")
+        || host_extensions.contains("VK_EXT_index_type_uint8");
+    let mut idx_u8_feats = vk::PhysicalDeviceIndexTypeUint8FeaturesKHR::default();
+    let has_dcc = host_extensions.contains("VK_EXT_depth_clip_control");
+    let mut dcc_feats = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default();
+    let has_dcz = host_extensions.contains("VK_KHR_depth_clamp_zero_one")
+        || host_extensions.contains("VK_EXT_depth_clamp_zero_one");
+    let mut dcz_feats = vk::PhysicalDeviceDepthClampZeroOneFeaturesEXT::default();
+    let has_nscm = host_extensions.contains("VK_EXT_non_seamless_cube_map");
+    let mut nscm_feats = vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT::default();
+    let has_drua = host_extensions.contains("VK_EXT_dynamic_rendering_unused_attachments");
+    let mut drua_feats = vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default();
+    let has_afll = host_extensions.contains("VK_EXT_attachment_feedback_loop_layout");
+    let mut afll_feats = vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::default();
+    let has_i2d3d = host_extensions.contains("VK_EXT_image_2d_view_of_3d");
+    let mut i2d3d_feats = vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT::default();
+    let has_min_lod = host_extensions.contains("VK_EXT_image_view_min_lod");
+    let mut min_lod_feats = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default();
+    let has_bcs = host_extensions.contains("VK_EXT_border_color_swizzle");
+    let mut bcs_feats = vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT::default();
+    let has_m6 = host_extensions.contains("VK_KHR_maintenance6");
+    let mut m6_feats = vk::PhysicalDeviceMaintenance6FeaturesKHR::default();
+    let has_drlr = host_extensions.contains("VK_KHR_dynamic_rendering_local_read");
+    let mut drlr_feats = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default();
+    let has_ptlr = host_extensions.contains("VK_EXT_primitive_topology_list_restart");
+    let mut ptlr_feats = vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default();
+    let has_4444 = host_extensions.contains("VK_EXT_4444_formats");
+    let mut f4444_feats = vk::PhysicalDevice4444FormatsFeaturesEXT::default();
+    let mut tf_feats = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default();
     let mut features2 = vk::PhysicalDeviceFeatures2::default();
     if supports_1_2 {
         features2 = features2.push_next(&mut f11).push_next(&mut f12);
@@ -652,6 +749,48 @@ fn probe_physical_device(
     }
     if supports_custom_border_color {
         features2 = features2.push_next(&mut cbc_feats);
+    }
+    if has_idx_u8 {
+        features2 = features2.push_next(&mut idx_u8_feats);
+    }
+    if has_dcc {
+        features2 = features2.push_next(&mut dcc_feats);
+    }
+    if has_dcz {
+        features2 = features2.push_next(&mut dcz_feats);
+    }
+    if has_nscm {
+        features2 = features2.push_next(&mut nscm_feats);
+    }
+    if has_drua {
+        features2 = features2.push_next(&mut drua_feats);
+    }
+    if has_afll {
+        features2 = features2.push_next(&mut afll_feats);
+    }
+    if has_i2d3d {
+        features2 = features2.push_next(&mut i2d3d_feats);
+    }
+    if has_min_lod {
+        features2 = features2.push_next(&mut min_lod_feats);
+    }
+    if has_bcs {
+        features2 = features2.push_next(&mut bcs_feats);
+    }
+    if has_m6 {
+        features2 = features2.push_next(&mut m6_feats);
+    }
+    if has_drlr {
+        features2 = features2.push_next(&mut drlr_feats);
+    }
+    if has_ptlr {
+        features2 = features2.push_next(&mut ptlr_feats);
+    }
+    if has_4444 {
+        features2 = features2.push_next(&mut f4444_feats);
+    }
+    if supports_transform_feedback {
+        features2 = features2.push_next(&mut tf_feats);
     }
     // SAFETY: All feature structs live on the stack for the duration of the call.
     unsafe {
@@ -696,6 +835,13 @@ fn probe_physical_device(
         shader_int8: supports_1_2 && f12.shader_int8 != 0,
         storage_buffer_8bit_access: supports_1_2 && f12.storage_buffer8_bit_access != 0,
         storage_push_constant_8: supports_1_2 && f12.storage_push_constant8 != 0,
+        vulkan_memory_model: supports_1_2 && f12.vulkan_memory_model != 0,
+        vulkan_memory_model_device_scope: supports_1_2 && f12.vulkan_memory_model_device_scope != 0,
+        shader_buffer_int64_atomics: supports_1_2 && f12.shader_buffer_int64_atomics != 0,
+        shader_shared_int64_atomics: supports_1_2 && f12.shader_shared_int64_atomics != 0,
+        shader_output_viewport_index: supports_1_2 && f12.shader_output_viewport_index != 0,
+        shader_output_layer: supports_1_2 && f12.shader_output_layer != 0,
+        sampler_filter_minmax: supports_1_2 && f12.sampler_filter_minmax != 0,
     };
     let supported_features13 = SupportedVulkan13Features {
         dynamic_rendering: supports_1_3 && f13.dynamic_rendering != 0,
@@ -706,6 +852,11 @@ fn probe_physical_device(
         subgroup_size_control: supports_1_3 && f13.subgroup_size_control != 0,
         shader_demote_to_helper_invocation: supports_1_3
             && f13.shader_demote_to_helper_invocation != 0,
+        shader_terminate_invocation: supports_1_3 && f13.shader_terminate_invocation != 0,
+        shader_zero_initialize_workgroup_memory: supports_1_3
+            && f13.shader_zero_initialize_workgroup_memory != 0,
+        shader_integer_dot_product: supports_1_3 && f13.shader_integer_dot_product != 0,
+        robust_image_access: supports_1_3 && f13.robust_image_access != 0,
         private_data: supports_1_3 && f13.private_data != 0,
     };
 
@@ -820,7 +971,28 @@ fn probe_physical_device(
             && cbc_feats.custom_border_colors != 0,
         supports_custom_border_color_without_format: supports_custom_border_color
             && cbc_feats.custom_border_color_without_format != 0,
-        supports_transform_feedback,
+        supports_index_type_uint8_feature: has_idx_u8 && idx_u8_feats.index_type_uint8 != 0,
+        supports_depth_clip_control_feature: has_dcc && dcc_feats.depth_clip_control != 0,
+        supports_depth_clamp_zero_one_feature: has_dcz && dcz_feats.depth_clamp_zero_one != 0,
+        supports_non_seamless_cube_map_feature: has_nscm && nscm_feats.non_seamless_cube_map != 0,
+        supports_dynamic_rendering_unused_attachments_feature: has_drua
+            && drua_feats.dynamic_rendering_unused_attachments != 0,
+        supports_attachment_feedback_loop_layout_feature: has_afll
+            && afll_feats.attachment_feedback_loop_layout != 0,
+        supports_image_2d_view_of_3d_feature: has_i2d3d && i2d3d_feats.image2_d_view_of3_d != 0,
+        supports_image_view_min_lod_feature: has_min_lod && min_lod_feats.min_lod != 0,
+        supports_border_color_swizzle_feature: has_bcs && bcs_feats.border_color_swizzle != 0,
+        supports_border_color_swizzle_from_image: has_bcs
+            && bcs_feats.border_color_swizzle_from_image != 0,
+        supports_maintenance6_feature: has_m6 && m6_feats.maintenance6 != 0,
+        supports_dynamic_rendering_local_read_feature: has_drlr
+            && drlr_feats.dynamic_rendering_local_read != 0,
+        supports_primitive_topology_list_restart_feature: has_ptlr
+            && ptlr_feats.primitive_topology_list_restart != 0,
+        supports_4444_formats_a4r4g4b4: has_4444 && f4444_feats.format_a4r4g4b4 != 0,
+        supports_4444_formats_a4b4g4r4: has_4444 && f4444_feats.format_a4b4g4r4 != 0,
+        supports_transform_feedback: supports_transform_feedback && tf_feats.transform_feedback != 0,
+        supports_geometry_streams: supports_transform_feedback && tf_feats.geometry_streams != 0,
         supports_device_fault_feature: supports_device_fault && fault_feats.device_fault != 0,
         supported_features10,
         supported_features11,

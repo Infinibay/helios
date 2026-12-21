@@ -4,7 +4,9 @@
 
 use helios_proto::handle::{handle_caps, HandleType, HeliosHandle};
 use helios_shm::layout::SYNC_SLOT_COUNT;
+use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 /// Per-type generational slab allocator on the guest ICD side.
 ///
@@ -158,19 +160,84 @@ pub struct ImageMeta {
     pub origin: OriginStamp,
 }
 
+/// Process-shared pool of `HostStatusBlock::sync_slots[start..end]` so multiple `VkDevice`s
+/// sharing one `TransportClient` within the same guest process never collide on fence/semaphore slots.
+#[derive(Debug)]
+pub struct SharedSyncSlotPool {
+    sync_slot_start: u16,
+    sync_slot_end: u16,
+    free_sync_slots: Vec<u16>,
+    quarantined_sync_slots: HashMap<u16, VecDeque<(u16, u64)>>,
+}
+
+impl SharedSyncSlotPool {
+    pub fn new(sync_start: u16, sync_end: u16) -> Self {
+        let max_limit = (GUEST_SYNC_SLOT_LIMIT as usize).min(SYNC_SLOT_COUNT) as u16;
+        let clamped_start = sync_start.min(max_limit);
+        let clamped_end = sync_end.min(max_limit).max(clamped_start);
+        let free_sync_slots: Vec<u16> = (clamped_start..clamped_end).rev().collect();
+        Self {
+            sync_slot_start: clamped_start,
+            sync_slot_end: clamped_end,
+            free_sync_slots,
+            quarantined_sync_slots: HashMap::new(),
+        }
+    }
+
+    pub fn drain_quarantine(&mut self, mut consumed_fn: impl FnMut(u16) -> u64) {
+        let start = self.sync_slot_start;
+        let end = self.sync_slot_end;
+        let free = &mut self.free_sync_slots;
+        self.quarantined_sync_slots.retain(|&q, deque| {
+            let consumed = consumed_fn(q);
+            while let Some(&(slot, destroy_seq)) = deque.front() {
+                if consumed >= destroy_seq {
+                    deque.pop_front();
+                    if slot >= start && slot < end && !free.contains(&slot) {
+                        free.push(slot);
+                    }
+                } else {
+                    break;
+                }
+            }
+            !deque.is_empty()
+        });
+    }
+
+    pub fn alloc_with_consumed(&mut self, consumed_fn: impl FnMut(u16) -> u64) -> u16 {
+        self.drain_quarantine(consumed_fn);
+        self.free_sync_slots.pop().unwrap_or(u16::MAX)
+    }
+
+    pub fn alloc(&mut self) -> u16 {
+        self.free_sync_slots.pop().unwrap_or(u16::MAX)
+    }
+
+    pub fn free_quarantined(&mut self, slot: u16, destroy_queue: u16, destroy_seq: u64) {
+        if slot >= self.sync_slot_start && slot < self.sync_slot_end {
+            self.quarantined_sync_slots
+                .entry(destroy_queue)
+                .or_default()
+                .push_back((slot, destroy_seq));
+        }
+    }
+
+    pub fn free_immediate(&mut self, slot: u16) {
+        if slot >= self.sync_slot_start
+            && slot < self.sync_slot_end
+            && !self.free_sync_slots.contains(&slot)
+        {
+            self.free_sync_slots.push(slot);
+        }
+    }
+}
+
 /// Device-scoped handle, sync-slot, and causal-origin registry.
 pub struct DeviceHandleTable {
     device_slot: u8,
     allocators: HashMap<u8, TypeAllocator>,
-    /// Free indices in `HostStatusBlock::sync_slots[sync_slot_start..sync_slot_end]`.
-    /// Note: slots `0..384` are partitioned across brokered guest processes for fences/semaphores;
-    /// slots `384..480` are reserved for host-assigned swapchain `timeline_sync_slot` / `present_id_sync_slot`.
-    sync_slot_start: u16,
-    sync_slot_end: u16,
-    free_sync_slots: Vec<u16>,
-    /// Per-queue quarantine for freed `sync_slot`s so a slot is NEVER reused before the host
-    /// processes `DestroyFence`/`DestroySemaphore` (eliminating `sync_slot` ABA races!).
-    quarantined_sync_slots: HashMap<u16, VecDeque<(u16, u64)>>,
+    /// Shared pool of indices in `HostStatusBlock::sync_slots[sync_slot_start..sync_slot_end]`.
+    sync_slots: Arc<Mutex<SharedSyncSlotPool>>,
     pub fences: HashMap<u64, FenceState>,
     pub semaphores: HashMap<u64, SemaphoreState>,
     pub buffers: HashMap<u64, BufferMeta>,
@@ -194,6 +261,14 @@ impl DeviceHandleTable {
     }
 
     pub fn new_with_sync_slot_range(device_slot: u8, sync_start: u16, sync_end: u16) -> Self {
+        let pool = Arc::new(Mutex::new(SharedSyncSlotPool::new(sync_start, sync_end)));
+        Self::new_with_shared_sync_slots(device_slot, pool)
+    }
+
+    pub fn new_with_shared_sync_slots(
+        device_slot: u8,
+        sync_slots: Arc<Mutex<SharedSyncSlotPool>>,
+    ) -> Self {
         let mut allocators = HashMap::new();
         let specs: &[(HandleType, usize)] = &[
             (HandleType::DeviceMemory, handle_caps::MAX_DEVICE_MEMORY),
@@ -225,17 +300,10 @@ impl DeviceHandleTable {
         for &(ty, cap) in specs {
             allocators.insert(ty as u8, TypeAllocator::new(ty, device_slot, cap));
         }
-        let max_limit = (GUEST_SYNC_SLOT_LIMIT as usize).min(SYNC_SLOT_COUNT) as u16;
-        let clamped_start = sync_start.min(max_limit);
-        let clamped_end = sync_end.min(max_limit).max(clamped_start);
-        let free_sync_slots: Vec<u16> = (clamped_start..clamped_end).rev().collect();
         Self {
             device_slot,
             allocators,
-            sync_slot_start: clamped_start,
-            sync_slot_end: clamped_end,
-            free_sync_slots,
-            quarantined_sync_slots: HashMap::new(),
+            sync_slots,
             fences: HashMap::new(),
             semaphores: HashMap::new(),
             buffers: HashMap::new(),
@@ -268,51 +336,26 @@ impl DeviceHandleTable {
         }
     }
 
-    pub fn drain_sync_slot_quarantine(&mut self, mut consumed_fn: impl FnMut(u16) -> u64) {
-        let start = self.sync_slot_start;
-        let end = self.sync_slot_end;
-        let free = &mut self.free_sync_slots;
-        self.quarantined_sync_slots.retain(|&q, deque| {
-            let consumed = consumed_fn(q);
-            while let Some(&(slot, destroy_seq)) = deque.front() {
-                if consumed >= destroy_seq {
-                    deque.pop_front();
-                    if slot >= start && slot < end && !free.contains(&slot) {
-                        free.push(slot);
-                    }
-                } else {
-                    break;
-                }
-            }
-            !deque.is_empty()
-        });
+    pub fn drain_sync_slot_quarantine(&mut self, consumed_fn: impl FnMut(u16) -> u64) {
+        self.sync_slots.lock().drain_quarantine(consumed_fn);
     }
 
     pub fn alloc_sync_slot_with_consumed(&mut self, consumed_fn: impl FnMut(u16) -> u64) -> u16 {
-        self.drain_sync_slot_quarantine(consumed_fn);
-        self.free_sync_slots.pop().unwrap_or(u16::MAX)
+        self.sync_slots.lock().alloc_with_consumed(consumed_fn)
     }
 
     pub fn alloc_sync_slot(&mut self) -> u16 {
-        self.free_sync_slots.pop().unwrap_or(u16::MAX)
+        self.sync_slots.lock().alloc()
     }
 
     pub fn free_sync_slot_quarantined(&mut self, slot: u16, destroy_queue: u16, destroy_seq: u64) {
-        if slot >= self.sync_slot_start && slot < self.sync_slot_end {
-            self.quarantined_sync_slots
-                .entry(destroy_queue)
-                .or_default()
-                .push_back((slot, destroy_seq));
-        }
+        self.sync_slots
+            .lock()
+            .free_quarantined(slot, destroy_queue, destroy_seq);
     }
 
     pub fn free_sync_slot(&mut self, slot: u16) {
-        if slot >= self.sync_slot_start
-            && slot < self.sync_slot_end
-            && !self.free_sync_slots.contains(&slot)
-        {
-            self.free_sync_slots.push(slot);
-        }
+        self.sync_slots.lock().free_immediate(slot);
     }
 
     /// Quarantine-frees all descriptor sets currently owned by `pool_handle`.
@@ -351,6 +394,23 @@ impl DeviceHandleTable {
     pub fn origin_of(&self, handle: HeliosHandle) -> Option<OriginStamp> {
         self.handle_origins.get(&handle.raw()).copied()
     }
+}
+
+impl Drop for DeviceHandleTable {
+    fn drop(&mut self) {
+        // Return any sync slots still held by live fences/semaphores to the process-shared pool
+        // when this VkDevice is destroyed so sibling VkDevices in the same process never leak slots.
+        let mut pool = self.sync_slots.lock();
+        for f in self.fences.values() {
+            pool.free_immediate(f.sync_slot);
+        }
+        for s in self.semaphores.values() {
+            pool.free_immediate(s.sync_slot);
+        }
+    }
+}
+
+impl DeviceHandleTable {
 
     #[cfg(test)]
     pub fn quarantined_count(&self, ty: HandleType) -> usize {

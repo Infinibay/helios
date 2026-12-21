@@ -738,6 +738,41 @@ pub struct CmdSetColorBlendEquationPod {
     pub alpha_blend_op: i32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct CmdBindTransformFeedbackHeader {
+    pub first_binding: u32,
+    pub has_sizes: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct CmdBeginEndTransformFeedbackHeader {
+    pub first_counter_buffer: u32,
+    pub has_offsets: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct CmdQueryIndexedArgs {
+    pub query_pool: HeliosHandle,
+    pub query: u32,
+    pub flags: u32,
+    pub index: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct CmdDrawIndirectByteCountArgs {
+    pub counter_buffer: HeliosHandle,
+    pub counter_buffer_offset: u64,
+    pub instance_count: u32,
+    pub first_instance: u32,
+    pub counter_offset: u32,
+    pub vertex_stride: u32,
+}
+
 // ---------------------------------------------------------------------------
 // 8-Byte-Aligned Reusable Host/Guest Buffer (`AlignedBuf`, `#![forbid(unsafe_code)]`)
 // ---------------------------------------------------------------------------

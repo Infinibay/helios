@@ -121,7 +121,9 @@ impl BulkArenaProducer {
         let new_head = self.local_head.wrapping_add(needed);
         let epoch = (new_head / self.capacity) as u16;
         self.local_head = new_head;
+        crate::wc_store_fence();
         head_a.store(new_head, Ordering::Release);
+        crate::wc_store_fence();
 
         Ok(Some(BulkArenaRef {
             offset: write_off,
@@ -220,6 +222,7 @@ impl BulkArenaConsumer {
         let obs_head = head_a.load(Ordering::Acquire);
         self.local_tail = obs_head;
         tail_a.store(obs_head, Ordering::Release);
+        crate::wc_store_fence();
     }
 
     /// Validates `arena_ref` (parsed from host-private memory!) against `obs_head` and FIFO
@@ -295,6 +298,7 @@ impl BulkArenaConsumer {
         // Step 5: Advance host-private `local_tail` and publish `tail` with Release ordering.
         self.local_tail = new_tail;
         tail_a.store(self.local_tail, Ordering::Release);
+        crate::wc_store_fence();
         Ok(())
     }
 }

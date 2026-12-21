@@ -122,6 +122,8 @@ pub const FLAG_ERROR: u16 = 1 << 3;
 pub const FLAG_ASYNC_EVENT: u16 = 1 << 4;
 pub const FLAG_COMPRESSED: u16 = 1 << 5;
 pub const FLAG_END_OF_FRAME: u16 = 1 << 6;
+/// Multi-chunk H2G bulk reply continuation flag: more fragments for the same `seq_id` follow.
+pub const FLAG_MORE_FRAGMENTS: u16 = 1 << 7;
 
 // ---------------------------------------------------------------------------
 // HPRS Present IPC Constants (Specs 04 §2.5 & 05 §4.3)

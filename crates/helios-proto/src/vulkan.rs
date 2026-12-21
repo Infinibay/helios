@@ -995,7 +995,7 @@ impl QueueSubmit2Req {
                     stage_mask: r.read_u64()?,
                 })
             })?,
-            cmd_streams: r.read_vec_capped(256, |r| Ok(r.read_bytes()?.to_vec()))?,
+            cmd_streams: r.read_vec_capped(4096, |r| Ok(r.read_bytes()?.to_vec()))?,
         })
     }
 }
@@ -1347,7 +1347,7 @@ impl CreateDescriptorPoolReq {
             pool_handle: r.read_handle()?,
             flags: r.read_u32()?,
             max_sets: r.read_u32()?,
-            pool_sizes: r.read_vec_capped(256, |r| {
+            pool_sizes: r.read_vec_capped(4096, |r| {
                 Ok(DescriptorPoolSizeDesc {
                     descriptor_type: r.read_i32()?,
                     descriptor_count: r.read_u32()?,
@@ -1404,9 +1404,9 @@ impl AllocateDescriptorSetsReq {
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
         Ok(Self {
             pool_handle: r.read_handle()?,
-            set_handles: r.read_vec_capped(4096, |r| r.read_handle())?,
-            set_layouts: r.read_vec_capped(4096, |r| r.read_handle())?,
-            variable_descriptor_counts: r.read_vec_capped(4096, |r| r.read_u32())?,
+            set_handles: r.read_vec_capped(MAX_CODEC_ARRAY_LEN, |r| r.read_handle())?,
+            set_layouts: r.read_vec_capped(MAX_CODEC_ARRAY_LEN, |r| r.read_handle())?,
+            variable_descriptor_counts: r.read_vec_capped(MAX_CODEC_ARRAY_LEN, |r| r.read_u32())?,
         })
     }
 }
@@ -1428,7 +1428,7 @@ impl FreeDescriptorSetsReq {
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
         Ok(Self {
             pool_handle: r.read_handle()?,
-            set_handles: r.read_vec_capped(4096, |r| r.read_handle())?,
+            set_handles: r.read_vec_capped(MAX_CODEC_ARRAY_LEN, |r| r.read_handle())?,
         })
     }
 }
@@ -1517,7 +1517,7 @@ impl UpdateDescriptorSetsReq {
 
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
         Ok(Self {
-            writes: r.read_vec_capped(8192, |r| {
+            writes: r.read_vec_capped(MAX_CODEC_ARRAY_LEN, |r| {
                 Ok(WriteDescriptorSetDesc {
                     dst_set: r.read_handle()?,
                     dst_binding: r.read_u32()?,
@@ -1542,7 +1542,7 @@ impl UpdateDescriptorSetsReq {
                     inline_uniform_block: r.read_bytes_capped(65_536)?.to_vec(),
                 })
             })?,
-            copies: r.read_vec_capped(8192, |r| {
+            copies: r.read_vec_capped(MAX_CODEC_ARRAY_LEN, |r| {
                 Ok(CopyDescriptorSetDesc {
                     src_set: r.read_handle()?,
                     src_binding: r.read_u32()?,
@@ -1719,7 +1719,7 @@ impl PipelineShaderStageDesc {
             stage: r.read_u32()?,
             module: r.read_handle()?,
             entry_name: r.read_str_capped(256)?.to_owned(),
-            spec_map_entries: r.read_vec_capped(256, |r| {
+            spec_map_entries: r.read_vec_capped(4096, |r| {
                 Ok(SpecializationMapEntryDesc {
                     constant_id: r.read_u32()?,
                     offset: r.read_u32()?,
@@ -1949,7 +1949,7 @@ impl CreateGraphicsPipelinesReq {
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
         Ok(Self {
             pipeline_cache: r.read_handle()?,
-            pipelines: r.read_vec_capped(256, |r| {
+            pipelines: r.read_vec_capped(4096, |r| {
                 Ok(GraphicsPipelineDesc {
                     pipeline_handle: r.read_handle()?,
                     flags: r.read_u32()?,
@@ -2058,7 +2058,7 @@ impl CreateComputePipelinesReq {
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
         Ok(Self {
             pipeline_cache: r.read_handle()?,
-            pipelines: r.read_vec_capped(256, |r| {
+            pipelines: r.read_vec_capped(4096, |r| {
                 Ok(ComputePipelineDesc {
                     pipeline_handle: r.read_handle()?,
                     flags: r.read_u32()?,
@@ -2233,7 +2233,7 @@ impl CreateRenderPassReq {
                     preserve_attachments: r.read_vec_capped(64, |r| r.read_u32())?,
                 })
             })?,
-            dependencies: r.read_vec_capped(256, |r| {
+            dependencies: r.read_vec_capped(4096, |r| {
                 Ok(SubpassDependencyDesc {
                     src_subpass: r.read_u32()?,
                     dst_subpass: r.read_u32()?,

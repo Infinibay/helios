@@ -60,7 +60,7 @@ use helios_proto::vulkan::{
 use std::ffi::c_void;
 use std::ptr;
 use std::slice;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) fn get_device_proc_addr(name: &str) -> *mut c_void {
     match name {
@@ -212,13 +212,13 @@ pub(crate) fn get_device_proc_addr(name: &str) -> *mut c_void {
         "vkCmdBeginConditionalRenderingEXT" => vk_cmd_begin_conditional_rendering_noop as *mut c_void,
         "vkCmdEndConditionalRenderingEXT" => vk_cmd_end_conditional_rendering_noop as *mut c_void,
         "vkCmdBindTransformFeedbackBuffersEXT" => {
-            vk_cmd_bind_transform_feedback_buffers_noop as *mut c_void
+            vk_cmd_bind_transform_feedback_buffers as *mut c_void
         }
-        "vkCmdBeginTransformFeedbackEXT" => vk_cmd_begin_transform_feedback_noop as *mut c_void,
-        "vkCmdEndTransformFeedbackEXT" => vk_cmd_end_transform_feedback_noop as *mut c_void,
+        "vkCmdBeginTransformFeedbackEXT" => vk_cmd_begin_transform_feedback as *mut c_void,
+        "vkCmdEndTransformFeedbackEXT" => vk_cmd_end_transform_feedback as *mut c_void,
         "vkCmdBeginQueryIndexedEXT" => vk_cmd_begin_query_indexed as *mut c_void,
         "vkCmdEndQueryIndexedEXT" => vk_cmd_end_query_indexed as *mut c_void,
-        "vkCmdDrawIndirectByteCountEXT" => vk_cmd_draw_indirect_byte_count_noop as *mut c_void,
+        "vkCmdDrawIndirectByteCountEXT" => vk_cmd_draw_indirect_byte_count as *mut c_void,
         "vkCmdBeginQuery" => vk_cmd_begin_query as *mut c_void,
         "vkCmdEndQuery" => vk_cmd_end_query as *mut c_void,
         "vkCmdResetQueryPool" => vk_cmd_reset_query_pool as *mut c_void,
@@ -288,6 +288,25 @@ pub(crate) fn get_device_proc_addr(name: &str) -> *mut c_void {
         }
         "vkCmdBindIndexBuffer2" | "vkCmdBindIndexBuffer2KHR" => {
             vk_cmd_bind_index_buffer2_khr as *mut c_void
+        }
+        "vkCmdBindDescriptorSets2" | "vkCmdBindDescriptorSets2KHR" => {
+            vk_cmd_bind_descriptor_sets2 as *mut c_void
+        }
+        "vkCmdPushConstants2" | "vkCmdPushConstants2KHR" => {
+            vk_cmd_push_constants2 as *mut c_void
+        }
+        "vkCmdPushDescriptorSet2" | "vkCmdPushDescriptorSet2KHR" => {
+            vk_cmd_push_descriptor_set2 as *mut c_void
+        }
+        "vkCmdPushDescriptorSetWithTemplate2" | "vkCmdPushDescriptorSetWithTemplate2KHR" => {
+            vk_cmd_push_descriptor_set_with_template2 as *mut c_void
+        }
+        "vkCmdSetRenderingAttachmentLocations" | "vkCmdSetRenderingAttachmentLocationsKHR" => {
+            vk_cmd_set_rendering_attachment_locations as *mut c_void
+        }
+        "vkCmdSetRenderingInputAttachmentIndices"
+        | "vkCmdSetRenderingInputAttachmentIndicesKHR" => {
+            vk_cmd_set_rendering_input_attachment_indices as *mut c_void
         }
         "vkTrimCommandPool" | "vkTrimCommandPoolKHR" => vk_trim_command_pool as *mut c_void,
         "vkGetDescriptorSetLayoutSupport" | "vkGetDescriptorSetLayoutSupportKHR" => {
@@ -1394,20 +1413,28 @@ unsafe extern "system" fn vk_allocate_descriptor_sets(
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
         // Class C Sync because pool exhaustion (`VK_ERROR_OUT_OF_POOL_MEMORY`) is a normal
-        // application control-flow signal (e.g. DXVK/VKD3D allocate a new pool on OOM!).
-        let Ok((_, resp_bytes)) = dev.transport.call_sync_on_queue(
+        // application control-flow signal (e.g. Blender/DXVK/VKD3D allocate a new pool on OOM!).
+        let res = match dev.transport.call_sync_on_queue(
             q,
             OP_VK_ALLOCATE_DESC_SETS,
             0,
             dev.context_id,
             w.as_slice(),
-        ) else {
-            return vk::Result::ERROR_DEVICE_LOST;
+        ) {
+            Ok((_, resp_bytes)) => {
+                let mut r = BinReader::new(&resp_bytes);
+                VkResultResp::decode(&mut r)
+                    .map(|vr| vk::Result::from_raw(vr.vk_result))
+                    .unwrap_or(vk::Result::ERROR_DEVICE_LOST)
+            }
+            Err(crate::transport::TransportError::HostError { payload, .. }) => {
+                let mut r = BinReader::new(&payload);
+                helios_proto::ErrorReplyPayload::decode(&mut r)
+                    .map(|ep| vk::Result::from_raw(ep.vk_result))
+                    .unwrap_or(vk::Result::ERROR_OUT_OF_POOL_MEMORY)
+            }
+            Err(_) => vk::Result::ERROR_DEVICE_LOST,
         };
-        let mut r = BinReader::new(&resp_bytes);
-        let res = VkResultResp::decode(&mut r)
-            .map(|vr| vk::Result::from_raw(vr.vk_result))
-            .unwrap_or(vk::Result::ERROR_DEVICE_LOST);
         if res != vk::Result::SUCCESS {
             let mut h = dev.handles.lock();
             for sh in set_handles {
@@ -1560,23 +1587,134 @@ unsafe extern "system" fn vk_update_descriptor_sets(
         }
         ensure_deps_on_queue(&dev, q, &deps);
 
-        let req = UpdateDescriptorSetsReq { writes, copies };
-        let mut w = BinWriter::with_capacity(256);
-        if req.encode(&mut w).is_ok() {
-            if let Ok((q_used, seq)) = dev.transport.send_async_on_queue(
+        // Split arbitrarily large `vkUpdateDescriptorSets` calls (e.g. Blender EEVEE render-graph
+        // batches with >8,192 writes across 16-64+ TAA samples) into bounded chunks that stay
+        // comfortably within a single SHM bulk arena (<= 512 KiB, <= 1024 entries per packet).
+        // Per the Vulkan spec, all writes are emitted strictly before all copies.
+        const MAX_DESC_WRITES_PER_CHUNK: usize = 1024;
+        const MAX_DESC_INFOS_PER_WRITE: usize = 1024;
+        const MAX_DESC_BYTES_PER_CHUNK: usize = 512 * 1024;
+
+        let mut normalized_writes: Vec<WriteDescriptorSetDesc> = Vec::with_capacity(writes.len());
+        for wr in writes {
+            if wr.image_infos.len() > MAX_DESC_INFOS_PER_WRITE {
+                let mut elem = wr.dst_array_element;
+                for chunk in wr.image_infos.chunks(MAX_DESC_INFOS_PER_WRITE) {
+                    normalized_writes.push(WriteDescriptorSetDesc {
+                        dst_set: wr.dst_set,
+                        dst_binding: wr.dst_binding,
+                        dst_array_element: elem,
+                        descriptor_count: chunk.len() as u32,
+                        descriptor_type: wr.descriptor_type,
+                        image_infos: chunk.to_vec(),
+                        buffer_infos: Vec::new(),
+                        texel_buffer_views: Vec::new(),
+                        inline_uniform_block: Vec::new(),
+                    });
+                    elem = elem.saturating_add(chunk.len() as u32);
+                }
+            } else if wr.buffer_infos.len() > MAX_DESC_INFOS_PER_WRITE {
+                let mut elem = wr.dst_array_element;
+                for chunk in wr.buffer_infos.chunks(MAX_DESC_INFOS_PER_WRITE) {
+                    normalized_writes.push(WriteDescriptorSetDesc {
+                        dst_set: wr.dst_set,
+                        dst_binding: wr.dst_binding,
+                        dst_array_element: elem,
+                        descriptor_count: chunk.len() as u32,
+                        descriptor_type: wr.descriptor_type,
+                        image_infos: Vec::new(),
+                        buffer_infos: chunk.to_vec(),
+                        texel_buffer_views: Vec::new(),
+                        inline_uniform_block: Vec::new(),
+                    });
+                    elem = elem.saturating_add(chunk.len() as u32);
+                }
+            } else if wr.texel_buffer_views.len() > MAX_DESC_INFOS_PER_WRITE {
+                let mut elem = wr.dst_array_element;
+                for chunk in wr.texel_buffer_views.chunks(MAX_DESC_INFOS_PER_WRITE) {
+                    normalized_writes.push(WriteDescriptorSetDesc {
+                        dst_set: wr.dst_set,
+                        dst_binding: wr.dst_binding,
+                        dst_array_element: elem,
+                        descriptor_count: chunk.len() as u32,
+                        descriptor_type: wr.descriptor_type,
+                        image_infos: Vec::new(),
+                        buffer_infos: Vec::new(),
+                        texel_buffer_views: chunk.to_vec(),
+                        inline_uniform_block: Vec::new(),
+                    });
+                    elem = elem.saturating_add(chunk.len() as u32);
+                }
+            } else {
+                normalized_writes.push(wr);
+            }
+        }
+
+        let flush_chunk = |chunk_writes: Vec<WriteDescriptorSetDesc>,
+                           chunk_copies: Vec<CopyDescriptorSetDesc>| {
+            if chunk_writes.is_empty() && chunk_copies.is_empty() {
+                return;
+            }
+            let req = UpdateDescriptorSetsReq {
+                writes: chunk_writes,
+                copies: chunk_copies,
+            };
+            let mut w = BinWriter::with_capacity(1024);
+            if let Err(e) = req.encode(&mut w) {
+                log::warn!("helios-vk-icd: UpdateDescriptorSetsReq encode failed: {e:?}");
+                return;
+            }
+            match dev.transport.send_async_on_queue(
                 q,
                 OP_VK_UPDATE_DESC_SETS,
                 0,
                 dev.context_id,
                 w.as_slice(),
             ) {
-                let mut h = dev.handles.lock();
-                for wr in &req.writes {
-                    h.stamp_origin(wr.dst_set, q_used, seq);
+                Ok((q_used, seq)) => {
+                    let mut h = dev.handles.lock();
+                    for wr in &req.writes {
+                        h.stamp_origin(wr.dst_set, q_used, seq);
+                    }
+                    for c in &req.copies {
+                        h.stamp_origin(c.dst_set, q_used, seq);
+                    }
                 }
-                for c in &req.copies {
-                    h.stamp_origin(c.dst_set, q_used, seq);
+                Err(e) => {
+                    log::warn!("helios-vk-icd: OP_VK_UPDATE_DESC_SETS send failed: {e:?}");
                 }
+            }
+        };
+
+        let mut cur_writes: Vec<WriteDescriptorSetDesc> = Vec::new();
+        let mut cur_bytes: usize = 16;
+        for wr in normalized_writes {
+            let est = 48
+                + wr.image_infos.len() * 20
+                + wr.buffer_infos.len() * 24
+                + wr.texel_buffer_views.len() * 8
+                + wr.inline_uniform_block.len();
+            if !cur_writes.is_empty()
+                && (cur_writes.len() >= MAX_DESC_WRITES_PER_CHUNK
+                    || cur_bytes.saturating_add(est) > MAX_DESC_BYTES_PER_CHUNK)
+            {
+                flush_chunk(std::mem::take(&mut cur_writes), Vec::new());
+                cur_bytes = 16;
+            }
+            cur_bytes = cur_bytes.saturating_add(est);
+            cur_writes.push(wr);
+        }
+
+        if copies.is_empty() {
+            flush_chunk(cur_writes, Vec::new());
+        } else if cur_writes.len() + copies.len() <= MAX_DESC_WRITES_PER_CHUNK
+            && cur_bytes + copies.len() * 36 <= MAX_DESC_BYTES_PER_CHUNK
+        {
+            flush_chunk(cur_writes, copies);
+        } else {
+            flush_chunk(cur_writes, Vec::new());
+            for chunk in copies.chunks(MAX_DESC_WRITES_PER_CHUNK) {
+                flush_chunk(Vec::new(), chunk.to_vec());
             }
         }
     });
@@ -3073,9 +3211,9 @@ unsafe extern "system" fn vk_wait_semaphores(
                 .collect();
         let values: Vec<u64> = unsafe { slice::from_raw_parts(wi.p_values, count) }.to_vec();
 
-        // ~15 ns SHM sync_slot fast check for timeline semaphores — ONLY trusted after the host
-        // has consumed each semaphore's creation/signal origin command so a recycled slot or
-        // uninitialized 0 can never cause a premature wakeup or false timeout!
+        // ~15 ns SHM sync_slot local wait for timeline semaphores — NEVER blocks the host SHM
+        // queue worker thread, eliminating Vulkan 1.2 wait-before-signal & multithreaded
+        // submission deadlocks (e.g. Blender EEVEE background shader compilation).
         let wait_any = wi.flags.contains(vk::SemaphoreWaitFlags::ANY);
         if dev.transport.is_shm() {
             let slot_states: Vec<Option<(u16, crate::handles::OriginStamp)>> = {
@@ -3090,20 +3228,20 @@ unsafe extern "system" fn vk_wait_semaphores(
                     })
                     .collect()
             };
-            let all_host_ready = slot_states.iter().all(|opt| {
-                opt.is_some_and(|(_, origin)| {
-                    dev.transport.consumed_cmd_seq(origin.origin_queue) >= origin.origin_seq
-                })
-            });
-            if all_host_ready {
+            if slot_states.iter().all(|opt| opt.is_some()) {
+                let slots: Vec<(u16, crate::handles::OriginStamp)> =
+                    slot_states.into_iter().flatten().collect();
                 let satisfied = || -> bool {
                     let mut any_ok = false;
                     let mut all_ok = true;
-                    for (slot_opt, &target) in slot_states.iter().zip(values.iter()) {
-                        let cur = slot_opt
-                            .and_then(|(s, _)| dev.transport.read_sync_slot(s))
-                            .unwrap_or(0);
-                        let ok = cur >= target;
+                    for (&(slot, origin), &target) in slots.iter().zip(values.iter()) {
+                        let ready = dev.transport.consumed_cmd_seq(origin.origin_queue)
+                            >= origin.origin_seq;
+                        let ok = ready
+                            && dev
+                                .transport
+                                .read_sync_slot(slot)
+                                .is_some_and(|cur| cur >= target);
                         any_ok |= ok;
                         all_ok &= ok;
                     }
@@ -3117,45 +3255,103 @@ unsafe extern "system" fn vk_wait_semaphores(
                 if timeout == 0 {
                     return vk::Result::TIMEOUT;
                 }
+                let start = Instant::now();
+                let spin_deadline = start.checked_add(Duration::from_micros(100));
+                let total_deadline = if timeout == u64::MAX {
+                    None
+                } else {
+                    start.checked_add(Duration::from_nanos(timeout))
+                };
+                let mut yields = 0u32;
+                let mut sleep_us = 100u64;
+                loop {
+                    if dev.transport.is_device_lost() {
+                        return vk::Result::ERROR_DEVICE_LOST;
+                    }
+                    if satisfied() {
+                        let q = dev.transport.select_thread_queue();
+                        crate::sync_mapped_shadows_from_host(&dev, q);
+                        return vk::Result::SUCCESS;
+                    }
+                    let now = Instant::now();
+                    if let Some(dl) = total_deadline {
+                        if now >= dl {
+                            return vk::Result::TIMEOUT;
+                        }
+                    }
+                    if spin_deadline.is_some_and(|sd| now < sd) {
+                        std::hint::spin_loop();
+                    } else if yields < 16 {
+                        yields += 1;
+                        std::thread::yield_now();
+                    } else {
+                        let nap = Duration::from_micros(sleep_us);
+                        let capped = total_deadline
+                            .map_or(nap, |dl| nap.min(dl.saturating_duration_since(now)));
+                        if !capped.is_zero() {
+                            std::thread::sleep(capped);
+                        }
+                        sleep_us = (sleep_us * 2).min(500);
+                    }
+                }
             }
         }
 
         let q = dev.transport.select_thread_queue();
         ensure_deps_on_queue(&dev, q, &semaphores);
-        let req = WaitSemaphoresReq {
-            flags: wi.flags.as_raw(),
-            semaphores,
-            values,
-            timeout_ns: timeout,
-        };
-        let mut w = BinWriter::with_capacity(32 + count * 16);
-        if req.encode(&mut w).is_err() {
-            return vk::Result::ERROR_INITIALIZATION_FAILED;
-        }
-        let rpc_timeout = if timeout == u64::MAX {
+        let total_deadline = if timeout == u64::MAX {
             None
         } else {
-            Some(Duration::from_nanos(timeout).saturating_add(Duration::from_secs(5)))
+            Instant::now().checked_add(Duration::from_nanos(timeout))
         };
-        match dev.transport.call_sync_on_queue_with_timeout(
-            q,
-            OP_VK_WAIT_SEMAPHORES,
-            0,
-            dev.context_id,
-            w.as_slice(),
-            rpc_timeout,
-        ) {
-            Ok((_, bytes)) => {
-                let mut r = BinReader::new(&bytes);
-                let vr = VkResultResp::decode(&mut r)
-                    .map(|vr| vk::Result::from_raw(vr.vk_result))
-                    .unwrap_or(vk::Result::ERROR_DEVICE_LOST);
-                if vr == vk::Result::EVENT_SET {
-                    crate::sync_mapped_shadows_from_host(&dev, q);
-                }
-                vr
+        const MAX_SLICE_NS: u64 = 25_000_000;
+        loop {
+            if dev.transport.is_device_lost() {
+                return vk::Result::ERROR_DEVICE_LOST;
             }
-            Err(_) => vk::Result::ERROR_DEVICE_LOST,
+            let slice_ns = match total_deadline {
+                None => MAX_SLICE_NS,
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() && timeout != 0 {
+                        return vk::Result::TIMEOUT;
+                    }
+                    (rem.as_nanos().min(MAX_SLICE_NS as u128)) as u64
+                }
+            };
+            let req = WaitSemaphoresReq {
+                flags: wi.flags.as_raw(),
+                semaphores: semaphores.clone(),
+                values: values.clone(),
+                timeout_ns: slice_ns,
+            };
+            let mut w = BinWriter::with_capacity(32 + count * 16);
+            if req.encode(&mut w).is_err() {
+                return vk::Result::ERROR_INITIALIZATION_FAILED;
+            }
+            match dev.transport.call_sync_on_queue_with_timeout(
+                q,
+                OP_VK_WAIT_SEMAPHORES,
+                0,
+                dev.context_id,
+                w.as_slice(),
+                Some(Duration::from_secs(5)),
+            ) {
+                Ok((_, bytes)) => {
+                    let mut r = BinReader::new(&bytes);
+                    let vr = VkResultResp::decode(&mut r)
+                        .map(|vr| vk::Result::from_raw(vr.vk_result))
+                        .unwrap_or(vk::Result::ERROR_DEVICE_LOST);
+                    if vr == vk::Result::SUCCESS {
+                        crate::sync_mapped_shadows_from_host(&dev, q);
+                        return vk::Result::SUCCESS;
+                    }
+                    if vr != vk::Result::TIMEOUT || timeout == 0 {
+                        return vr;
+                    }
+                }
+                Err(_) => return vk::Result::ERROR_DEVICE_LOST,
+            }
         }
     })
 }
@@ -5671,32 +5867,112 @@ unsafe extern "system" fn vk_cmd_begin_conditional_rendering_noop(
 
 unsafe extern "system" fn vk_cmd_end_conditional_rendering_noop(_command_buffer: vk::CommandBuffer) {}
 
-unsafe extern "system" fn vk_cmd_bind_transform_feedback_buffers_noop(
-    _command_buffer: vk::CommandBuffer,
-    _first_binding: u32,
-    _binding_count: u32,
-    _p_buffers: *const vk::Buffer,
-    _p_offsets: *const vk::DeviceSize,
-    _p_sizes: *const vk::DeviceSize,
+unsafe extern "system" fn vk_cmd_bind_transform_feedback_buffers(
+    command_buffer: vk::CommandBuffer,
+    first_binding: u32,
+    binding_count: u32,
+    p_buffers: *const vk::Buffer,
+    p_offsets: *const vk::DeviceSize,
+    p_sizes: *const vk::DeviceSize,
 ) {
+    ffi_guard((), || {
+        if binding_count == 0 || p_buffers.is_null() || p_offsets.is_null() {
+            return;
+        }
+        let Some(cmd) = (unsafe { cb_ref(command_buffer) }) else {
+            return;
+        };
+        let n = (binding_count as usize).min(32);
+        // SAFETY: Caller supplies `binding_count` buffers/offsets (and optional sizes).
+        let raw_bufs = unsafe { std::slice::from_raw_parts(p_buffers, n) };
+        let offsets = unsafe { std::slice::from_raw_parts(p_offsets, n) };
+        let sizes: &[u64] = if p_sizes.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(p_sizes, n) }
+        };
+        let handles: Vec<HeliosHandle> = raw_bufs
+            .iter()
+            .map(|b| HeliosHandle(b.as_raw()))
+            .collect();
+        cmd.recorder
+            .lock()
+            .cmd_bind_transform_feedback_buffers(first_binding, &handles, offsets, sizes);
+    })
 }
 
-unsafe extern "system" fn vk_cmd_begin_transform_feedback_noop(
-    _command_buffer: vk::CommandBuffer,
-    _first_counter_buffer: u32,
-    _counter_buffer_count: u32,
-    _p_counter_buffers: *const vk::Buffer,
-    _p_counter_buffer_offsets: *const vk::DeviceSize,
+unsafe extern "system" fn vk_cmd_begin_transform_feedback(
+    command_buffer: vk::CommandBuffer,
+    first_counter_buffer: u32,
+    counter_buffer_count: u32,
+    p_counter_buffers: *const vk::Buffer,
+    p_counter_buffer_offsets: *const vk::DeviceSize,
 ) {
+    ffi_guard((), || {
+        let Some(cmd) = (unsafe { cb_ref(command_buffer) }) else {
+            return;
+        };
+        let n = if p_counter_buffers.is_null() {
+            0
+        } else {
+            (counter_buffer_count as usize).min(32)
+        };
+        let handles: Vec<HeliosHandle> = if n > 0 {
+            // SAFETY: Caller supplies `counter_buffer_count` buffer handles.
+            unsafe { std::slice::from_raw_parts(p_counter_buffers, n) }
+                .iter()
+                .map(|b| HeliosHandle(b.as_raw()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let offsets: &[u64] = if n > 0 && !p_counter_buffer_offsets.is_null() {
+            // SAFETY: Caller supplies `counter_buffer_count` offsets.
+            unsafe { std::slice::from_raw_parts(p_counter_buffer_offsets, n) }
+        } else {
+            &[]
+        };
+        cmd.recorder
+            .lock()
+            .cmd_begin_transform_feedback(first_counter_buffer, &handles, offsets);
+    })
 }
 
-unsafe extern "system" fn vk_cmd_end_transform_feedback_noop(
-    _command_buffer: vk::CommandBuffer,
-    _first_counter_buffer: u32,
-    _counter_buffer_count: u32,
-    _p_counter_buffers: *const vk::Buffer,
-    _p_counter_buffer_offsets: *const vk::DeviceSize,
+unsafe extern "system" fn vk_cmd_end_transform_feedback(
+    command_buffer: vk::CommandBuffer,
+    first_counter_buffer: u32,
+    counter_buffer_count: u32,
+    p_counter_buffers: *const vk::Buffer,
+    p_counter_buffer_offsets: *const vk::DeviceSize,
 ) {
+    ffi_guard((), || {
+        let Some(cmd) = (unsafe { cb_ref(command_buffer) }) else {
+            return;
+        };
+        let n = if p_counter_buffers.is_null() {
+            0
+        } else {
+            (counter_buffer_count as usize).min(32)
+        };
+        let handles: Vec<HeliosHandle> = if n > 0 {
+            // SAFETY: Caller supplies `counter_buffer_count` buffer handles.
+            unsafe { std::slice::from_raw_parts(p_counter_buffers, n) }
+                .iter()
+                .map(|b| HeliosHandle(b.as_raw()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let offsets: &[u64] = if n > 0 && !p_counter_buffer_offsets.is_null() {
+            // SAFETY: Caller supplies `counter_buffer_count` offsets.
+            unsafe { std::slice::from_raw_parts(p_counter_buffer_offsets, n) }
+        } else {
+            &[]
+        };
+        cmd.recorder
+            .lock()
+            .cmd_end_transform_feedback(first_counter_buffer, &handles, offsets);
+    })
 }
 
 unsafe extern "system" fn vk_cmd_begin_query_indexed(
@@ -5704,33 +5980,171 @@ unsafe extern "system" fn vk_cmd_begin_query_indexed(
     query_pool: vk::QueryPool,
     query: u32,
     flags: vk::QueryControlFlags,
-    _index: u32,
+    index: u32,
 ) {
-    // SAFETY: Forwards to `vk_cmd_begin_query`.
-    unsafe {
-        vk_cmd_begin_query(command_buffer, query_pool, query, flags);
-    }
+    ffi_guard((), || {
+        if let Some(cmd) = unsafe { cb_ref(command_buffer) } {
+            cmd.recorder
+                .lock()
+                .cmd_begin_query_indexed(query_pool, query, flags.as_raw(), index);
+        }
+    })
 }
 
 unsafe extern "system" fn vk_cmd_end_query_indexed(
     command_buffer: vk::CommandBuffer,
     query_pool: vk::QueryPool,
     query: u32,
-    _index: u32,
+    index: u32,
 ) {
-    // SAFETY: Forwards to `vk_cmd_end_query`.
-    unsafe {
-        vk_cmd_end_query(command_buffer, query_pool, query);
+    ffi_guard((), || {
+        if let Some(cmd) = unsafe { cb_ref(command_buffer) } {
+            cmd.recorder
+                .lock()
+                .cmd_end_query_indexed(query_pool, query, index);
+        }
+    })
+}
+
+unsafe extern "system" fn vk_cmd_draw_indirect_byte_count(
+    command_buffer: vk::CommandBuffer,
+    instance_count: u32,
+    first_instance: u32,
+    counter_buffer: vk::Buffer,
+    counter_buffer_offset: vk::DeviceSize,
+    counter_offset: u32,
+    vertex_stride: u32,
+) {
+    ffi_guard((), || {
+        if let Some(cmd) = unsafe { cb_ref(command_buffer) } {
+            cmd.recorder.lock().cmd_draw_indirect_byte_count(
+                instance_count,
+                first_instance,
+                counter_buffer,
+                counter_buffer_offset,
+                counter_offset,
+                vertex_stride,
+            );
+        }
+    })
+}
+
+#[inline]
+fn stage_flags_to_bind_point(stage_flags: vk::ShaderStageFlags) -> vk::PipelineBindPoint {
+    if stage_flags == vk::ShaderStageFlags::COMPUTE {
+        vk::PipelineBindPoint::COMPUTE
+    } else {
+        vk::PipelineBindPoint::GRAPHICS
     }
 }
 
-unsafe extern "system" fn vk_cmd_draw_indirect_byte_count_noop(
+unsafe extern "system" fn vk_cmd_bind_descriptor_sets2(
+    command_buffer: vk::CommandBuffer,
+    p_bind_descriptor_sets_info: *const vk::BindDescriptorSetsInfoKHR<'_>,
+) {
+    ffi_guard((), || {
+        if p_bind_descriptor_sets_info.is_null() {
+            return;
+        }
+        // SAFETY: `p_bind_descriptor_sets_info` checked non-null above.
+        let info = unsafe { &*p_bind_descriptor_sets_info };
+        let bp = stage_flags_to_bind_point(info.stage_flags);
+        // SAFETY: Delegates to `vk_cmd_bind_descriptor_sets`.
+        unsafe {
+            crate::vk_cmd_bind_descriptor_sets(
+                command_buffer,
+                bp,
+                info.layout,
+                info.first_set,
+                info.descriptor_set_count,
+                info.p_descriptor_sets,
+                info.dynamic_offset_count,
+                info.p_dynamic_offsets,
+            );
+        }
+    });
+}
+
+unsafe extern "system" fn vk_cmd_push_constants2(
+    command_buffer: vk::CommandBuffer,
+    p_push_constants_info: *const vk::PushConstantsInfoKHR<'_>,
+) {
+    ffi_guard((), || {
+        if p_push_constants_info.is_null() {
+            return;
+        }
+        // SAFETY: `p_push_constants_info` checked non-null above.
+        let info = unsafe { &*p_push_constants_info };
+        // SAFETY: Delegates to `vk_cmd_push_constants`.
+        unsafe {
+            crate::vk_cmd_push_constants(
+                command_buffer,
+                info.layout,
+                info.stage_flags,
+                info.offset,
+                info.size,
+                info.p_values,
+            );
+        }
+    });
+}
+
+unsafe extern "system" fn vk_cmd_push_descriptor_set2(
+    command_buffer: vk::CommandBuffer,
+    p_push_descriptor_set_info: *const vk::PushDescriptorSetInfoKHR<'_>,
+) {
+    ffi_guard((), || {
+        if p_push_descriptor_set_info.is_null() {
+            return;
+        }
+        // SAFETY: `p_push_descriptor_set_info` checked non-null above.
+        let info = unsafe { &*p_push_descriptor_set_info };
+        let bp = stage_flags_to_bind_point(info.stage_flags);
+        // SAFETY: Delegates to `vk_cmd_push_descriptor_set_khr`.
+        unsafe {
+            vk_cmd_push_descriptor_set_khr(
+                command_buffer,
+                bp,
+                info.layout,
+                info.set,
+                info.descriptor_write_count,
+                info.p_descriptor_writes,
+            );
+        }
+    });
+}
+
+unsafe extern "system" fn vk_cmd_push_descriptor_set_with_template2(
+    command_buffer: vk::CommandBuffer,
+    p_push_descriptor_set_with_template_info: *const vk::PushDescriptorSetWithTemplateInfoKHR<'_>,
+) {
+    ffi_guard((), || {
+        if p_push_descriptor_set_with_template_info.is_null() {
+            return;
+        }
+        // SAFETY: `p_push_descriptor_set_with_template_info` checked non-null above.
+        let info = unsafe { &*p_push_descriptor_set_with_template_info };
+        // SAFETY: Delegates to `vk_cmd_push_descriptor_set_with_template`.
+        unsafe {
+            vk_cmd_push_descriptor_set_with_template(
+                command_buffer,
+                info.descriptor_update_template,
+                info.layout,
+                info.set,
+                info.p_data,
+            );
+        }
+    });
+}
+
+unsafe extern "system" fn vk_cmd_set_rendering_attachment_locations(
     _command_buffer: vk::CommandBuffer,
-    _instance_count: u32,
-    _first_instance: u32,
-    _counter_buffer: vk::Buffer,
-    _counter_buffer_offset: vk::DeviceSize,
-    _counter_offset: u32,
-    _vertex_stride: u32,
+    _p_location_info: *const vk::RenderingAttachmentLocationInfoKHR<'_>,
+) {
+}
+
+unsafe extern "system" fn vk_cmd_set_rendering_input_attachment_indices(
+    _command_buffer: vk::CommandBuffer,
+    _p_input_attachment_index_info: *const vk::RenderingInputAttachmentIndexInfoKHR<'_>,
 ) {
 }

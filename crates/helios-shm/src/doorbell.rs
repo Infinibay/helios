@@ -204,6 +204,7 @@ pub fn wait_for_data(
         if let Some(dl) = overall_deadline {
             if Instant::now() >= dl {
                 cons_state.store(CONS_STATE_POLLING, Ordering::Release);
+                crate::wc_store_fence();
                 return head.load(Ordering::Acquire) != local_tail;
             }
         }
@@ -212,6 +213,7 @@ pub fn wait_for_data(
         // Critical Dekker re-check closing the lost-wakeup window
         if head.load(Ordering::SeqCst) != local_tail {
             cons_state.store(CONS_STATE_POLLING, Ordering::Release);
+            crate::wc_store_fence();
             return true;
         }
 
@@ -247,6 +249,7 @@ pub fn wait_for_data(
         }
 
         cons_state.store(CONS_STATE_POLLING, Ordering::Release);
+        crate::wc_store_fence();
         if head.load(Ordering::Acquire) != local_tail {
             return true;
         }
@@ -328,6 +331,7 @@ pub fn wait_for_space(
         if let Some(dl) = overall_deadline {
             if Instant::now() >= dl {
                 prod_state.store(PROD_STATE_ACTIVE, Ordering::Release);
+                crate::wc_store_fence();
                 return has_space(tail.load(Ordering::Acquire));
             }
         }
@@ -335,6 +339,7 @@ pub fn wait_for_space(
         prod_state.store(PROD_STATE_WAITING_FOR_SPACE, Ordering::SeqCst);
         if has_space(tail.load(Ordering::SeqCst)) {
             prod_state.store(PROD_STATE_ACTIVE, Ordering::Release);
+            crate::wc_store_fence();
             return true;
         }
 
@@ -359,6 +364,7 @@ pub fn wait_for_space(
         }
 
         prod_state.store(PROD_STATE_ACTIVE, Ordering::Release);
+        crate::wc_store_fence();
         if has_space(tail.load(Ordering::Acquire)) {
             return true;
         }

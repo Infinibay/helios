@@ -97,6 +97,24 @@ pub const fn align_up_u64(v: u64, align: u64) -> u64 {
     (v + (align - 1)) & !(align - 1)
 }
 
+/// Flushes x86 Write-Combining (WC) store buffers and orders all prior stores
+/// (including `COHERENT_SHM` writes and ring/arena payloads) before or after an
+/// atomic cursor publish on PCIe `resource2_wc` mappings.
+/// No-op on non-x86 architectures where `Ordering::Release` already emits a store barrier.
+#[inline]
+pub fn wc_store_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `sfence` is mandatory in the x86-64 baseline (SSE2).
+    unsafe {
+        core::arch::x86_64::_mm_sfence();
+    }
+    #[cfg(all(target_arch = "x86", target_feature = "sse"))]
+    // SAFETY: `sfence` is available whenever SSE is enabled.
+    unsafe {
+        core::arch::x86::_mm_sfence();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fast Table-Driven Castagnoli CRC32C (Polynomial 0x82F63B78, Zero External Deps)
 // ---------------------------------------------------------------------------

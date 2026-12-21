@@ -318,7 +318,15 @@ impl VmSession {
         if let Some((ref reg, _, _)) = shm_attachment {
             mirror_snapshot(reg.status_block(), &snap);
         }
-        let cuda = CudaSessionDispatcher::new(vm_id.clone(), Arc::clone(&services.vram_ledger));
+        let assigned_gpu = {
+            let g = services.vk_instance.select_gpu(services.cfg.gpu_index);
+            Some((g.gpu_index, g.device_uuid))
+        };
+        let cuda = CudaSessionDispatcher::with_assigned_gpu(
+            vm_id.clone(),
+            Arc::clone(&services.vram_ledger),
+            assigned_gpu,
+        );
         Self {
             vm_id,
             services,
@@ -1050,6 +1058,7 @@ fn run_shm_queue_worker(
 ) {
     let mut payload_buf = Vec::with_capacity(4096);
     let mut bulk_buf = Vec::new();
+    let mut g2h_assembled: Vec<u8> = Vec::new();
     let qid = ch.queue_id as u16;
     let max_inline_reply_payload = (ch.comp_tx.max_inline_packet_bytes() as usize)
         .saturating_sub(helios_shm::HeliosPacketHeader::SIZE);
@@ -1062,6 +1071,7 @@ fn run_shm_queue_worker(
             Ok(Some(h)) => h,
             Ok(None) => continue,
             Err(e) => {
+                g2h_assembled.clear();
                 if queue_count <= 1 {
                     log::warn!("SHM queue {qid} read fault: {e}");
                     region.status_block().set_device_lost();
@@ -1132,6 +1142,7 @@ fn run_shm_queue_worker(
                 continue;
             };
             if let Err(e) = bulk_rx.read_copy_out(&bref, &mut bulk_buf) {
+                g2h_assembled.clear();
                 if queue_count <= 1 {
                     log::warn!("SHM queue {qid} forged BulkArenaRef rejected: {e}");
                     region.status_block().set_device_lost();
@@ -1148,6 +1159,38 @@ fn run_shm_queue_worker(
             bulk_buf.as_slice()
         } else {
             pkt_payload
+        };
+
+        // Symmetric Multi-Chunk G2H Reassembly (`FLAG_MORE_FRAGMENTS`): allows arbitrarily large
+        // guest-to-host RPCs (e.g. >1 MiB `OP_VK_QUEUE_SUBMIT2` command streams, large SPIR-V
+        // shaders, or pipeline caches) to stream over a bounded G2H bulk arena without ever failing
+        // with `PacketTooLarge`!
+        let max_g2h_bytes = helios_shm::layout::MAX_STREAM_PACKET_LEN as usize;
+        if (hdr.flags & helios_shm::layout::FLAG_MORE_FRAGMENTS) != 0 {
+            if g2h_assembled.len().saturating_add(eff_payload.len()) > max_g2h_bytes {
+                log::warn!(
+                    "SHM queue {qid} multi-chunk G2H packet exceeds max {max_g2h_bytes} bytes; dropping"
+                );
+                g2h_assembled.clear();
+                ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+                continue;
+            }
+            g2h_assembled.extend_from_slice(eff_payload);
+            continue;
+        }
+        let final_payload: &[u8] = if g2h_assembled.is_empty() {
+            eff_payload
+        } else {
+            if g2h_assembled.len().saturating_add(eff_payload.len()) > max_g2h_bytes {
+                log::warn!(
+                    "SHM queue {qid} final G2H fragment exceeds max {max_g2h_bytes} bytes; dropping"
+                );
+                g2h_assembled.clear();
+                ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+                continue;
+            }
+            g2h_assembled.extend_from_slice(eff_payload);
+            g2h_assembled.as_slice()
         };
 
         // H5: Perform work-conserving DRR admission & throttle sleep outside any device lock!
@@ -1167,11 +1210,14 @@ fn run_shm_queue_worker(
             hdr.seq_id,
             qid,
             hdr.context_id,
-            eff_payload,
+            final_payload,
             None,
             Some(region.status_block()),
             pre_admitted_drr_ns,
         );
+        if !g2h_assembled.is_empty() {
+            g2h_assembled.clear();
+        }
 
         // Advance `QueuePairControl[qid].consumed_cmd_seq` with Release ordering AFTER execution!
         ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
@@ -1189,27 +1235,86 @@ fn run_shm_queue_worker(
 
         if let Some((reply_flags, reply_bytes)) = outcome.reply {
             // Canonical C2 H2G Bulk Arena spillover: replies exceeding inline ring limit spill
-            // into `ch.bulk_tx` and push ONLY the 16-byte `BulkArenaRef` with `FLAG_BULK_REF`!
+            // into `ch.bulk_tx` and push ONLY the 16-byte `BulkArenaRef` with `FLAG_BULK_REF`.
+            // Replies larger than `bulk_tx.max_slice_len()` (e.g. 1080p/4K readback frames or
+            // multi-MiB blobs) stream seamlessly as `FLAG_MORE_FRAGMENTS` chunks on the same
+            // `seq_id`, so arbitrary reply sizes NEVER fail with `PacketTooLarge`!
             if reply_bytes.len() > max_inline_reply_payload {
                 if let Some(ref mut bulk_tx) = ch.bulk_tx {
-                    match bulk_tx.write_blocking(&reply_bytes, Some(Duration::from_secs(2))) {
-                        Ok(bref) => {
-                            let ref_bytes = encode_bulk_ref(&bref);
-                            let _ = ch.comp_tx.push_blocking(
-                                hdr.opcode,
-                                reply_flags | FLAG_BULK_REF,
-                                hdr.seq_id,
-                                hdr.context_id,
-                                &ref_bytes,
-                                Some(Duration::from_secs(2)),
-                            );
+                    let max_slice = (bulk_tx.max_slice_len() as usize).max(4096);
+                    if reply_bytes.len() <= max_slice {
+                        match bulk_tx.write_blocking(&reply_bytes, Some(Duration::from_secs(2))) {
+                            Ok(bref) => {
+                                let ref_bytes = encode_bulk_ref(&bref);
+                                let _ = ch.comp_tx.push_blocking(
+                                    hdr.opcode,
+                                    reply_flags | FLAG_BULK_REF,
+                                    hdr.seq_id,
+                                    hdr.context_id,
+                                    &ref_bytes,
+                                    Some(Duration::from_secs(2)),
+                                );
+                            }
+                            Err(e) => {
+                                log::warn!("SHM queue {qid} H2G bulk spillover failed: {e}");
+                                let err_bytes = encode_error(
+                                    -1,
+                                    HeliosErrorCode::InternalError,
+                                    format!("H2G bulk arena write failed: {e}"),
+                                );
+                                let _ = ch.comp_tx.push_blocking(
+                                    hdr.opcode,
+                                    FLAG_ERROR,
+                                    hdr.seq_id,
+                                    hdr.context_id,
+                                    &err_bytes,
+                                    Some(Duration::from_secs(2)),
+                                );
+                            }
                         }
-                        Err(e) => {
-                            log::warn!("SHM queue {qid} H2G bulk spillover failed: {e}");
+                    } else {
+                        // Stream in <= 512 KiB chunks so the 1 MiB H2G bulk arena drains cleanly
+                        // as the guest pops each fragment without ever deadlocking.
+                        let chunk_len = (max_slice / 2).clamp(64 * 1024, 512 * 1024);
+                        let total_chunks = reply_bytes.len().div_ceil(chunk_len);
+                        let mut stream_err: Option<String> = None;
+                        for (idx, chunk) in reply_bytes.chunks(chunk_len).enumerate() {
+                            let is_last = idx + 1 == total_chunks;
+                            let frag_flag = if is_last {
+                                0
+                            } else {
+                                helios_shm::layout::FLAG_MORE_FRAGMENTS
+                            };
+                            match bulk_tx.write_blocking(chunk, Some(Duration::from_secs(5))) {
+                                Ok(bref) => {
+                                    let ref_bytes = encode_bulk_ref(&bref);
+                                    if let Err(e) = ch.comp_tx.push_blocking(
+                                        hdr.opcode,
+                                        reply_flags | FLAG_BULK_REF | frag_flag,
+                                        hdr.seq_id,
+                                        hdr.context_id,
+                                        &ref_bytes,
+                                        Some(Duration::from_secs(5)),
+                                    ) {
+                                        stream_err = Some(format!("comp_tx push failed: {e}"));
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    stream_err = Some(format!("{e}"));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(e) = stream_err {
+                            log::warn!(
+                                "SHM queue {qid} H2G chunked spillover failed ({} bytes): {e}",
+                                reply_bytes.len()
+                            );
                             let err_bytes = encode_error(
                                 -1,
                                 HeliosErrorCode::InternalError,
-                                format!("H2G bulk arena write failed: {e}"),
+                                format!("H2G chunked bulk write failed: {e}"),
                             );
                             let _ = ch.comp_tx.push_blocking(
                                 hdr.opcode,
@@ -1658,7 +1763,7 @@ pub fn create_shm_host_session(
             .map_err(|e| format!("create SHM file '{}' failed: {e}", path.display()))?;
         let cfg = ShmLayoutConfig {
             total_shm_size: size_bytes,
-            queue_count: queue_count.clamp(1, 8),
+            queue_count: queue_count.clamp(1, 16),
             ..ShmLayoutConfig::default()
         };
         ShmHostSession::init(region, cfg).map_err(|e| format!("ShmHostSession::init failed: {e}"))

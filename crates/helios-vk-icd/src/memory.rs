@@ -3,11 +3,105 @@
 //! dirty-range shadow-buffer fallback (Spec 03 §2).
 
 use helios_proto::handle::HeliosHandle;
+use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 pub const SLAB_GRANULARITY: u64 = 4096;
 pub const MIN_SUPER_SLAB_SIZE: u64 = 16 * 1024 * 1024;
-pub const MAX_SUPER_SLAB_SIZE: u64 = 64 * 1024 * 1024;
+pub const MAX_SUPER_SLAB_SIZE: u64 = 32 * 1024 * 1024;
+const SHADOW_PAGE_SIZE: usize = 4096;
+
+/// Fast, non-cryptographic 64-bit word-mixing hash for 4 KiB `HostShadow` dirty-page tracking.
+#[inline]
+fn hash_shadow_page(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for c in chunks {
+        let w = u64::from_le_bytes(*c);
+        h ^= w;
+        h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(27);
+    }
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= (b as u64) << (i * 8);
+        }
+        h ^= tail;
+        h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(27);
+    }
+    h ^ (h >> 33)
+}
+
+fn compute_page_hashes(buf: &[u8]) -> Vec<u64> {
+    let pages = buf.len().div_ceil(SHADOW_PAGE_SIZE);
+    let mut hashes = Vec::with_capacity(pages);
+    for page in buf.chunks(SHADOW_PAGE_SIZE) {
+        hashes.push(hash_shadow_page(page));
+    }
+    hashes
+}
+
+fn update_page_hashes_range(buf: &[u8], page_hashes: &mut [u64], start: usize, end: usize) {
+    if start >= end || buf.is_empty() {
+        return;
+    }
+    let first_page = start / SHADOW_PAGE_SIZE;
+    let last_page = (end - 1) / SHADOW_PAGE_SIZE;
+    for p in first_page..=last_page.min(page_hashes.len().saturating_sub(1)) {
+        let ps = p * SHADOW_PAGE_SIZE;
+        let pe = (ps + SHADOW_PAGE_SIZE).min(buf.len());
+        page_hashes[p] = hash_shadow_page(&buf[ps..pe]);
+    }
+}
+
+/// Scans `buf[start..end]` in 4 KiB pages, updates `page_hashes` for any changed pages, and
+/// returns minimal coalesced `(byte_offset, bytes)` ranges strictly within `[start..end]`.
+fn collect_dirty_shadow_ranges(
+    buf: &[u8],
+    page_hashes: &mut [u64],
+    start: usize,
+    end: usize,
+) -> Vec<(u64, Vec<u8>)> {
+    let end = end.min(buf.len());
+    if start >= end || page_hashes.is_empty() {
+        return Vec::new();
+    }
+    let first_page = start / SHADOW_PAGE_SIZE;
+    let last_page = (end - 1) / SHADOW_PAGE_SIZE;
+    let mut ranges: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut run_start: Option<usize> = None;
+    let mut run_end: usize = 0;
+
+    for p in first_page..=last_page.min(page_hashes.len().saturating_sub(1)) {
+        let ps = p * SHADOW_PAGE_SIZE;
+        let pe = (ps + SHADOW_PAGE_SIZE).min(buf.len());
+        let h = hash_shadow_page(&buf[ps..pe]);
+        if h != page_hashes[p] {
+            page_hashes[p] = h;
+            let cs = ps.max(start);
+            let ce = pe.min(end);
+            match run_start {
+                Some(_) if cs <= run_end => {
+                    run_end = run_end.max(ce);
+                }
+                Some(rs) => {
+                    ranges.push((rs as u64, buf[rs..run_end].to_vec()));
+                    run_start = Some(cs);
+                    run_end = ce;
+                }
+                None => {
+                    run_start = Some(cs);
+                    run_end = ce;
+                }
+            }
+        }
+    }
+    if let Some(rs) = run_start {
+        ranges.push((rs as u64, buf[rs..run_end].to_vec()));
+    }
+    ranges
+}
 
 /// Computes the canonical `COHERENT_SHM` `super_slab_size` (`16..=64 MiB`, power-of-two)
 /// and count for a given `coherent_heap_size` (Spec 03 §2.1.1 & `00-SPEC-REVIEW-SIGN-OFF.md` §2.4).
@@ -44,20 +138,26 @@ pub fn compute_tier2_min_slot(
 #[derive(Debug)]
 struct SuperSlabBuddy {
     slab_id: u16,
+    base_offset: u64,
     slab_size: u64,
     max_order: usize,
-    /// `free_lists[order]` holds byte offsets within this super-slab for blocks of size `4096 << order`.
+    /// `free_lists[order]` holds byte offsets (relative to `base_offset`) for blocks of size `4096 << order`.
     free_lists: Vec<Vec<u64>>,
 }
 
 impl SuperSlabBuddy {
     fn new(slab_id: u16, slab_size: u64) -> Self {
+        Self::new_at(slab_id, 0, slab_size)
+    }
+
+    fn new_at(slab_id: u16, base_offset: u64, slab_size: u64) -> Self {
         debug_assert!(slab_size.is_power_of_two() && slab_size >= SLAB_GRANULARITY);
         let max_order = (slab_size / SLAB_GRANULARITY).trailing_zeros() as usize;
         let mut free_lists = vec![Vec::new(); max_order + 1];
         free_lists[max_order].push(0);
         Self {
             slab_id,
+            base_offset,
             slab_size,
             max_order,
             free_lists,
@@ -96,10 +196,11 @@ impl SuperSlabBuddy {
             let buddy_offset = offset + (SLAB_GRANULARITY << cur);
             self.free_lists[cur].push(buddy_offset);
         }
-        Some((offset, target))
+        Some((self.base_offset + offset, target))
     }
 
-    fn free(&mut self, mut offset: u64, mut order: usize) {
+    fn free(&mut self, offset: u64, mut order: usize) {
+        let mut offset = offset.saturating_sub(self.base_offset);
         debug_assert!(offset < self.slab_size);
         while order < self.max_order {
             let block_size = SLAB_GRANULARITY << order;
@@ -115,7 +216,6 @@ impl SuperSlabBuddy {
         self.free_lists[order].push(offset);
     }
 
-    #[cfg(test)]
     fn is_fully_coalesced(&self) -> bool {
         self.free_lists[self.max_order].len() == 1
             && self.free_lists[self.max_order][0] == 0
@@ -174,6 +274,262 @@ enum ShmBlockKind {
     },
 }
 
+/// Callback used by `SharedShmPool` to lease an aligned sub-slab chunk (`(slab_id, base_offset, size)`)
+/// on demand from `helios-guest-agent` when existing buddies cannot satisfy an allocation.
+pub type ShmChunkAcquirer = Arc<dyn Fn(u64) -> Option<(u16, u64, u64)> + Send + Sync>;
+/// Callback used by `SharedShmPool` to return a completely coalesced excess chunk back to
+/// `helios-guest-agent` so sibling processes can reuse it immediately.
+pub type ShmChunkReleaser = Arc<dyn Fn(u16, u64, u64) + Send + Sync>;
+
+/// Process-shared `COHERENT_SHM` super-slab buddy & Tier 2 sub-page allocator so multiple
+/// `VkDevice`s sharing a single `TransportClient` within the same guest process never collide
+/// on SHM slab offsets.
+pub struct SharedShmPool {
+    super_slab_size: u64,
+    tier2_min_slot: Option<u64>,
+    buddies: Vec<SuperSlabBuddy>,
+    sub_bins: HashMap<u64, Vec<SubPageBin>>,
+    quarantine_by_queue: HashMap<u16, VecDeque<(ShmBlockKind, u64)>>,
+    chunk_acquirer: Option<ShmChunkAcquirer>,
+    chunk_releaser: Option<ShmChunkReleaser>,
+}
+
+impl SharedShmPool {
+    pub fn new(
+        slab_size: u64,
+        slab_id_base: u16,
+        slab_count: u32,
+        max_coherent_buffer_alignment: u64,
+        min_memory_map_alignment: u64,
+    ) -> Self {
+        Self::new_with_dynamic_chunks(
+            slab_size,
+            slab_id_base,
+            slab_count,
+            max_coherent_buffer_alignment,
+            min_memory_map_alignment,
+            None,
+            None,
+        )
+    }
+
+    pub fn new_with_dynamic_chunks(
+        slab_size: u64,
+        slab_id_base: u16,
+        slab_count: u32,
+        max_coherent_buffer_alignment: u64,
+        min_memory_map_alignment: u64,
+        chunk_acquirer: Option<ShmChunkAcquirer>,
+        chunk_releaser: Option<ShmChunkReleaser>,
+    ) -> Self {
+        let buddies = (0..slab_count as u16)
+            .map(|i| SuperSlabBuddy::new(slab_id_base.saturating_add(i), slab_size))
+            .collect();
+        let tier2_min_slot =
+            compute_tier2_min_slot(max_coherent_buffer_alignment, min_memory_map_alignment);
+        Self {
+            super_slab_size: slab_size,
+            tier2_min_slot,
+            buddies,
+            sub_bins: HashMap::new(),
+            quarantine_by_queue: HashMap::new(),
+            chunk_acquirer,
+            chunk_releaser,
+        }
+    }
+
+    pub fn drain_quarantine(&mut self, mut consumed_fn: impl FnMut(u16) -> u64) {
+        let mut ready = Vec::new();
+        self.quarantine_by_queue.retain(|&q, deque| {
+            let consumed = consumed_fn(q);
+            while let Some(&(block, destroy_seq)) = deque.front() {
+                if consumed >= destroy_seq {
+                    deque.pop_front();
+                    ready.push(block);
+                } else {
+                    break;
+                }
+            }
+            !deque.is_empty()
+        });
+        for block in ready {
+            self.release_block_now(block);
+        }
+        // Release excess completely-coalesced dynamic chunks back to the broker, keeping at most
+        // one warm chunk per active process so steady-state frame allocations stay zero-syscall.
+        if let Some(ref releaser) = self.chunk_releaser {
+            let mut idx = 0;
+            while idx < self.buddies.len() && self.buddies.len() > 1 {
+                if self.buddies[idx].is_fully_coalesced() {
+                    let b = self.buddies.swap_remove(idx);
+                    releaser(b.slab_id, b.base_offset, b.slab_size);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+    }
+
+    fn find_buddy_mut(&mut self, slab_id: u16, offset: u64) -> Option<&mut SuperSlabBuddy> {
+        self.buddies.iter_mut().find(|b| {
+            b.slab_id == slab_id
+                && offset >= b.base_offset
+                && offset < b.base_offset.saturating_add(b.slab_size)
+        })
+    }
+
+    fn release_block_now(&mut self, block: ShmBlockKind) {
+        match block {
+            ShmBlockKind::Buddy {
+                slab_id,
+                offset,
+                order,
+            } => {
+                if let Some(b) = self.find_buddy_mut(slab_id, offset) {
+                    b.free(offset, order);
+                }
+            }
+            ShmBlockKind::SubPage {
+                slab_id,
+                page_offset,
+                slot_size,
+                slot_idx,
+            } => {
+                let mut recycle_page = false;
+                if let Some(bins) = self.sub_bins.get_mut(&slot_size) {
+                    if let Some(pos) = bins
+                        .iter()
+                        .position(|b| b.slab_id == slab_id && b.page_offset == page_offset)
+                    {
+                        if bins[pos].free_slot(slot_idx) {
+                            bins.swap_remove(pos);
+                            recycle_page = true;
+                        }
+                    }
+                }
+                if recycle_page {
+                    if let Some(b) = self.find_buddy_mut(slab_id, page_offset) {
+                        b.free(page_offset, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    fn try_grow_dynamic_chunk(&mut self, min_bytes: u64) -> bool {
+        let Some(ref acq) = self.chunk_acquirer else {
+            return false;
+        };
+        let Some((slab_id, base_offset, chunk_size)) = acq(min_bytes) else {
+            return false;
+        };
+        if !chunk_size.is_power_of_two() || chunk_size < SLAB_GRANULARITY {
+            return false;
+        }
+        self.buddies
+            .push(SuperSlabBuddy::new_at(slab_id, base_offset, chunk_size));
+        true
+    }
+
+    fn alloc_block(
+        &mut self,
+        size: u64,
+        consumed_fn: impl FnMut(u16) -> u64,
+    ) -> Option<(u16, u64, ShmBlockKind)> {
+        if size == 0 || size > self.super_slab_size {
+            return None;
+        }
+        self.drain_quarantine(consumed_fn);
+
+        // Tier 2 sub-page slab fast path for small allocations (`<= 2048 B`).
+        if let Some(min_slot) = self.tier2_min_slot {
+            if size <= SLAB_GRANULARITY / 2 {
+                let slot_size = size.max(min_slot).next_power_of_two();
+                if slot_size < SLAB_GRANULARITY {
+                    for attempt in 0..2 {
+                        let bins = self.sub_bins.entry(slot_size).or_default();
+                        for bin in bins.iter_mut() {
+                            if let Some((slot_idx, slab_offset)) = bin.alloc_slot() {
+                                return Some((
+                                    bin.slab_id,
+                                    slab_offset,
+                                    ShmBlockKind::SubPage {
+                                        slab_id: bin.slab_id,
+                                        page_offset: bin.page_offset,
+                                        slot_size,
+                                        slot_idx,
+                                    },
+                                ));
+                            }
+                        }
+                        for buddy in &mut self.buddies {
+                            if let Some((page_offset, _)) = buddy.alloc(SLAB_GRANULARITY) {
+                                let slab_id = buddy.slab_id;
+                                let mut new_bin =
+                                    SubPageBin::new(slab_id, page_offset, slot_size);
+                                let (slot_idx, slab_offset) = new_bin.alloc_slot()?;
+                                bins.push(new_bin);
+                                return Some((
+                                    slab_id,
+                                    slab_offset,
+                                    ShmBlockKind::SubPage {
+                                        slab_id,
+                                        page_offset,
+                                        slot_size,
+                                        slot_idx,
+                                    },
+                                ));
+                            }
+                        }
+                        if attempt == 0 && self.try_grow_dynamic_chunk(SLAB_GRANULARITY) {
+                            continue;
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
+
+        // Tier 1 power-of-two buddy allocation (`4 KiB ..= super_slab_size`), leasing a new
+        // on-demand 8/16/32 MiB chunk from the broker if existing buddies are full.
+        for attempt in 0..2 {
+            for buddy in &mut self.buddies {
+                if let Some((slab_offset, order)) = buddy.alloc(size) {
+                    let slab_id = buddy.slab_id;
+                    return Some((
+                        slab_id,
+                        slab_offset,
+                        ShmBlockKind::Buddy {
+                            slab_id,
+                            offset: slab_offset,
+                            order,
+                        },
+                    ));
+                }
+            }
+            if attempt == 0 && self.try_grow_dynamic_chunk(size) {
+                continue;
+            }
+            break;
+        }
+        None
+    }
+
+    fn quarantine_block(&mut self, block: ShmBlockKind, origin_queue: u16, destroy_seq: u64) {
+        self.quarantine_by_queue
+            .entry(origin_queue)
+            .or_default()
+            .push_back((block, destroy_seq));
+    }
+
+    #[cfg(test)]
+    pub fn is_fully_coalesced(&self) -> bool {
+        self.quarantine_by_queue.is_empty()
+            && self.sub_bins.values().all(|v| v.is_empty())
+            && self.buddies.iter().all(|b| b.is_fully_coalesced())
+    }
+}
+
 /// A live guest `VkDeviceMemory` allocation record (either zero-copy `COHERENT_SHM` or host VRAM/shadow).
 #[derive(Debug)]
 enum GuestMemoryBacking {
@@ -189,25 +545,26 @@ enum GuestMemoryBacking {
         storage_writable: bool,
         pending_gpu_readback: bool,
         shadow: Option<Box<[u8]>>,
+        /// 4 KiB page hashes for zero-waste dirty-range synchronization.
+        page_hashes: Vec<u64>,
+        /// For small `<= 64 KiB` buffers, flush once on first submit even if written all-zeros.
+        initial_flush_pending: bool,
         mapped_offset: u64,
         mapped_size: u64,
     },
 }
 
-/// Manages all guest `COHERENT_SHM` buddy/sub-page allocations (with `consumed_cmd_seq`
-/// quarantine) plus transparent shadow-buffer fallback for non-SHM `HOST_VISIBLE` allocations.
+/// Manages all guest `COHERENT_SHM` buddy/sub-page allocations (backed by a process-shared
+/// `SharedShmPool` with `consumed_cmd_seq` quarantine) plus page-granular dirty-range shadow
+/// fallback for non-SHM `HOST_VISIBLE` allocations.
 pub struct GuestMemoryManager {
     heap_base: *mut u8,
     heap_len: usize,
     super_slab_size: u64,
-    slab_id_base: u16,
     coherent_shm_active: bool,
     coherent_memory_type_index: u32,
     tier2_min_slot: Option<u64>,
-    buddies: Vec<SuperSlabBuddy>,
-    /// Keyed by `slot_size` (`256`, `512`, `1024`, `2048`).
-    sub_bins: HashMap<u64, Vec<SubPageBin>>,
-    quarantine_by_queue: HashMap<u16, VecDeque<(ShmBlockKind, u64)>>, // queue -> (block, destroy_seq)
+    shm_pool: Option<Arc<Mutex<SharedShmPool>>>,
     allocations: HashMap<u64, GuestMemoryBacking>,
 }
 
@@ -270,31 +627,46 @@ impl GuestMemoryManager {
             };
 
         let active = slab_size > 0 && slab_count > 0;
-        let buddies = if active {
-            (0..slab_count as u16)
-                .map(|i| SuperSlabBuddy::new(eff_base.saturating_add(i), slab_size))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let shm_pool = active.then(|| {
+            Arc::new(Mutex::new(SharedShmPool::new(
+                slab_size,
+                eff_base,
+                slab_count,
+                max_coherent_buffer_alignment,
+                min_memory_map_alignment,
+            )))
+        });
+        Self::new_with_shared_pool(
+            heap_raw,
+            coherent_memory_type_index,
+            shm_pool,
+        )
+    }
 
-        let tier2_min_slot = if active {
-            compute_tier2_min_slot(max_coherent_buffer_alignment, min_memory_map_alignment)
-        } else {
-            None
+    pub fn new_with_shared_pool(
+        heap_raw: Option<(*mut u8, usize)>,
+        coherent_memory_type_index: u32,
+        shm_pool: Option<Arc<Mutex<SharedShmPool>>>,
+    ) -> Self {
+        let (heap_base, heap_len) = heap_raw.unwrap_or((core::ptr::null_mut(), 0));
+        let (active, super_slab_size, tier2_min_slot, shm_pool) = match shm_pool {
+            Some(pool) if !heap_base.is_null() && heap_len > 0 => {
+                let (ss, t2) = {
+                    let g = pool.lock();
+                    (g.super_slab_size, g.tier2_min_slot)
+                };
+                (ss > 0, ss, t2, Some(pool))
+            }
+            _ => (false, 0, None, None),
         };
-
         Self {
             heap_base,
             heap_len,
-            super_slab_size: slab_size,
-            slab_id_base: eff_base,
+            super_slab_size,
             coherent_shm_active: active,
             coherent_memory_type_index,
             tier2_min_slot,
-            buddies,
-            sub_bins: HashMap::new(),
-            quarantine_by_queue: HashMap::new(),
+            shm_pool,
             allocations: HashMap::new(),
         }
     }
@@ -319,64 +691,9 @@ impl GuestMemoryManager {
         self.tier2_min_slot
     }
 
-    fn drain_quarantine(&mut self, mut consumed_fn: impl FnMut(u16) -> u64) {
-        let mut ready = Vec::new();
-        self.quarantine_by_queue.retain(|&q, deque| {
-            let consumed = consumed_fn(q);
-            while let Some(&(block, destroy_seq)) = deque.front() {
-                if consumed >= destroy_seq {
-                    deque.pop_front();
-                    ready.push(block);
-                } else {
-                    break;
-                }
-            }
-            !deque.is_empty()
-        });
-        for block in ready {
-            self.release_block_now(block);
-        }
-    }
-
-    fn release_block_now(&mut self, block: ShmBlockKind) {
-        match block {
-            ShmBlockKind::Buddy {
-                slab_id,
-                offset,
-                order,
-            } => {
-                if let Some(idx) = slab_id.checked_sub(self.slab_id_base) {
-                    if let Some(b) = self.buddies.get_mut(idx as usize) {
-                        b.free(offset, order);
-                    }
-                }
-            }
-            ShmBlockKind::SubPage {
-                slab_id,
-                page_offset,
-                slot_size,
-                slot_idx,
-            } => {
-                let mut recycle_page = false;
-                if let Some(bins) = self.sub_bins.get_mut(&slot_size) {
-                    if let Some(pos) = bins
-                        .iter()
-                        .position(|b| b.slab_id == slab_id && b.page_offset == page_offset)
-                    {
-                        if bins[pos].free_slot(slot_idx) {
-                            bins.swap_remove(pos);
-                            recycle_page = true;
-                        }
-                    }
-                }
-                if recycle_page {
-                    if let Some(idx) = slab_id.checked_sub(self.slab_id_base) {
-                        if let Some(b) = self.buddies.get_mut(idx as usize) {
-                            b.free(page_offset, 0);
-                        }
-                    }
-                }
-            }
+    pub fn drain_quarantine(&mut self, consumed_fn: impl FnMut(u16) -> u64) {
+        if let Some(ref pool) = self.shm_pool {
+            pool.lock().drain_quarantine(consumed_fn);
         }
     }
 
@@ -391,87 +708,19 @@ impl GuestMemoryManager {
         if !self.coherent_shm_active || size == 0 || size > self.super_slab_size {
             return None;
         }
-        self.drain_quarantine(consumed_fn);
-
-        // Tier 2 sub-page slab fast path for small allocations (`<= 2048 B`).
-        if let Some(min_slot) = self.tier2_min_slot {
-            if size <= SLAB_GRANULARITY / 2 {
-                let slot_size = size.max(min_slot).next_power_of_two();
-                if slot_size < SLAB_GRANULARITY {
-                    let bins = self.sub_bins.entry(slot_size).or_default();
-                    for bin in bins.iter_mut() {
-                        if let Some((slot_idx, slab_offset)) = bin.alloc_slot() {
-                            let slab_id = bin.slab_id;
-                            let heap_offset = (slab_id as u64) * self.super_slab_size + slab_offset;
-                            self.allocations.insert(
-                                handle.raw(),
-                                GuestMemoryBacking::CoherentShm {
-                                    heap_offset,
-                                    size,
-                                    block: ShmBlockKind::SubPage {
-                                        slab_id,
-                                        page_offset: bin.page_offset,
-                                        slot_size,
-                                        slot_idx,
-                                    },
-                                    mapped: false,
-                                },
-                            );
-                            return Some((slab_id, slab_offset));
-                        }
-                    }
-                    // Carve a fresh 4 KiB page from any super-slab buddy.
-                    for buddy in &mut self.buddies {
-                        if let Some((page_offset, _)) = buddy.alloc(SLAB_GRANULARITY) {
-                            let slab_id = buddy.slab_id;
-                            let mut new_bin = SubPageBin::new(slab_id, page_offset, slot_size);
-                            let (slot_idx, slab_offset) = new_bin.alloc_slot()?;
-                            bins.push(new_bin);
-                            let heap_offset = (slab_id as u64) * self.super_slab_size + slab_offset;
-                            self.allocations.insert(
-                                handle.raw(),
-                                GuestMemoryBacking::CoherentShm {
-                                    heap_offset,
-                                    size,
-                                    block: ShmBlockKind::SubPage {
-                                        slab_id,
-                                        page_offset,
-                                        slot_size,
-                                        slot_idx,
-                                    },
-                                    mapped: false,
-                                },
-                            );
-                            return Some((slab_id, slab_offset));
-                        }
-                    }
-                    return None;
-                }
-            }
-        }
-
-        // Tier 1 power-of-two buddy allocation (`4 KiB ..= super_slab_size`).
-        for buddy in &mut self.buddies {
-            if let Some((slab_offset, order)) = buddy.alloc(size) {
-                let slab_id = buddy.slab_id;
-                let heap_offset = (slab_id as u64) * self.super_slab_size + slab_offset;
-                self.allocations.insert(
-                    handle.raw(),
-                    GuestMemoryBacking::CoherentShm {
-                        heap_offset,
-                        size,
-                        block: ShmBlockKind::Buddy {
-                            slab_id,
-                            offset: slab_offset,
-                            order,
-                        },
-                        mapped: false,
-                    },
-                );
-                return Some((slab_id, slab_offset));
-            }
-        }
-        None
+        let pool = self.shm_pool.as_ref()?;
+        let (slab_id, slab_offset, block) = pool.lock().alloc_block(size, consumed_fn)?;
+        let heap_offset = (slab_id as u64) * self.super_slab_size + slab_offset;
+        self.allocations.insert(
+            handle.raw(),
+            GuestMemoryBacking::CoherentShm {
+                heap_offset,
+                size,
+                block,
+                mapped: false,
+            },
+        );
+        Some((slab_id, slab_offset))
     }
 
     /// Registers a non-SHM (host VRAM or shadow-buffered `HOST_VISIBLE`) allocation.
@@ -490,6 +739,8 @@ impl GuestMemoryManager {
                 storage_writable: false,
                 pending_gpu_readback: false,
                 shadow: None,
+                page_hashes: Vec::new(),
+                initial_flush_pending: size > 0 && size <= 64 * 1024,
                 mapped_offset: 0,
                 mapped_size: 0,
             },
@@ -548,6 +799,7 @@ impl GuestMemoryManager {
                 size: alloc_size,
                 host_visible,
                 shadow,
+                page_hashes,
                 mapped_offset,
                 mapped_size,
                 ..
@@ -571,6 +823,9 @@ impl GuestMemoryManager {
                 let off_usize = usize::try_from(offset)
                     .map_err(|_| ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw())?;
                 let buf = shadow.get_or_insert_with(|| vec![0u8; alloc_usize].into_boxed_slice());
+                if page_hashes.is_empty() && !buf.is_empty() {
+                    *page_hashes = compute_page_hashes(buf);
+                }
                 *mapped_offset = offset;
                 *mapped_size = eff_size;
                 // SAFETY: `off_usize <= alloc_usize == buf.len()` verified above.
@@ -580,16 +835,21 @@ impl GuestMemoryManager {
         }
     }
 
-    /// Unmaps `memory`. Returns `Some((offset, bytes_to_flush))` if a shadow-mapped buffer needs flushing.
-    pub fn unmap_memory(&mut self, handle: HeliosHandle) -> Option<(u64, Vec<u8>)> {
-        let entry = self.allocations.get_mut(&handle.raw())?;
+    /// Unmaps `memory`. Returns dirty `(offset, bytes)` page ranges that changed since the last sync.
+    pub fn unmap_memory(&mut self, handle: HeliosHandle) -> Vec<(u64, Vec<u8>)> {
+        let Some(entry) = self.allocations.get_mut(&handle.raw()) else {
+            return Vec::new();
+        };
         match entry {
             GuestMemoryBacking::CoherentShm { mapped, .. } => {
                 *mapped = false;
-                None
+                Vec::new()
             }
             GuestMemoryBacking::HostShadow {
+                pending_gpu_readback,
                 shadow,
+                page_hashes,
+                initial_flush_pending,
                 mapped_offset,
                 mapped_size,
                 ..
@@ -599,29 +859,52 @@ impl GuestMemoryManager {
                 *mapped_offset = 0;
                 *mapped_size = 0;
                 if sz == 0 {
-                    return None;
+                    return Vec::new();
                 }
-                let start = usize::try_from(off).ok()?;
-                let end = off.checked_add(sz).and_then(|e| usize::try_from(e).ok())?;
-                let slice = shadow.as_ref()?.get(start..end)?;
-                Some((off, slice.to_vec()))
+                let (Ok(start), Some(end)) = (
+                    usize::try_from(off),
+                    off.checked_add(sz).and_then(|e| usize::try_from(e).ok()),
+                ) else {
+                    return Vec::new();
+                };
+                let Some(buf) = shadow.as_ref() else {
+                    return Vec::new();
+                };
+                if page_hashes.is_empty() && !buf.is_empty() {
+                    *page_hashes = compute_page_hashes(buf);
+                }
+                let dirty = collect_dirty_shadow_ranges(buf, page_hashes, start, end);
+                if !dirty.is_empty() {
+                    *initial_flush_pending = false;
+                    return dirty;
+                }
+                if *initial_flush_pending && !*pending_gpu_readback {
+                    *initial_flush_pending = false;
+                    if let Some(slice) = buf.get(start..end) {
+                        return vec![(off, slice.to_vec())];
+                    }
+                }
+                Vec::new()
             }
         }
     }
 
-    /// Extracts dirty bytes for `vkFlushMappedMemoryRanges` on a shadow allocation.
+    /// Extracts dirty bytes for `vkFlushMappedMemoryRanges` on a shadow allocation and updates
+    /// page hashes so the flushed range is not redundantly re-sent on the next `vkQueueSubmit`.
     /// Returns `None` for `COHERENT_SHM` (already hardware-coherent -> 0 wire traffic!).
     pub fn read_shadow_range(
-        &self,
+        &mut self,
         handle: HeliosHandle,
         offset: u64,
         size: u64,
     ) -> Option<(u64, Vec<u8>)> {
-        match self.allocations.get(&handle.raw())? {
+        match self.allocations.get_mut(&handle.raw())? {
             GuestMemoryBacking::CoherentShm { .. } => None,
             GuestMemoryBacking::HostShadow {
                 size: alloc_size,
                 shadow,
+                page_hashes,
+                initial_flush_pending,
                 ..
             } => {
                 let eff_size = if size == ash::vk::WHOLE_SIZE {
@@ -633,16 +916,27 @@ impl GuestMemoryManager {
                 let end = offset
                     .checked_add(eff_size)
                     .and_then(|e| usize::try_from(e).ok())?;
-                let slice = shadow.as_ref()?.get(start..end)?;
+                let buf = shadow.as_ref()?;
+                let slice = buf.get(start..end)?;
+                if page_hashes.is_empty() && !buf.is_empty() {
+                    *page_hashes = compute_page_hashes(buf);
+                } else {
+                    update_page_hashes_range(buf, page_hashes, start, end);
+                }
+                *initial_flush_pending = false;
                 Some((offset, slice.to_vec()))
             }
         }
     }
 
-    /// Writes freshly invalidated host bytes into a shadow allocation (`vkInvalidateMappedMemoryRanges`).
+    /// Writes freshly invalidated host bytes into a shadow allocation (`vkInvalidateMappedMemoryRanges`)
+    /// and refreshes page hashes so GPU-produced bytes are never falsely re-uploaded on submit.
     pub fn write_shadow_range(&mut self, handle: HeliosHandle, offset: u64, data: &[u8]) {
         if let Some(GuestMemoryBacking::HostShadow {
-            shadow: Some(buf), ..
+            shadow: Some(buf),
+            page_hashes,
+            initial_flush_pending,
+            ..
         }) = self.allocations.get_mut(&handle.raw())
         {
             if let Some((start, end)) = usize::try_from(offset)
@@ -651,6 +945,12 @@ impl GuestMemoryManager {
             {
                 if let Some(dst) = buf.get_mut(start..end) {
                     dst.copy_from_slice(data);
+                    if page_hashes.is_empty() && !buf.is_empty() {
+                        *page_hashes = compute_page_hashes(buf);
+                    } else {
+                        update_page_hashes_range(buf, page_hashes, start, end);
+                    }
+                    *initial_flush_pending = false;
                 }
             }
         }
@@ -745,33 +1045,50 @@ impl GuestMemoryManager {
         out
     }
 
-    /// Collects all currently mapped `HostShadow` ranges so persistent `HOST_COHERENT` mappings
-    /// (which may never call `vkFlushMappedMemoryRanges` or `vkUnmapMemory`) are synchronized
-    /// to the host before `vkQueueSubmit` / `vkQueueSubmit2` (H8 fix).
+    /// Collects only the 4 KiB pages that actually changed across all currently mapped `HostShadow`
+    /// allocations so persistent `HOST_COHERENT` mappings (e.g. 16–64 MiB DXVK/Unity staging rings)
+    /// synchronize with minimal wire traffic before `vkQueueSubmit` / `vkQueueSubmit2`.
     ///
-    /// Skips allocations with `pending_gpu_readback == true` so stale CPU shadow buffers NEVER
-    /// overwrite fresh GPU-written transfer/compute output buffers before readback completes!
-    pub fn flush_all_mapped_shadows(&self) -> Vec<(HeliosHandle, u64, Vec<u8>)> {
+    /// Because untouched pages are skipped automatically, GPU-written pages with
+    /// `pending_gpu_readback == true` are never overwritten by stale shadow bytes, while sibling
+    /// CPU-written sub-allocations inside the same `VkDeviceMemory` chunk are still flushed cleanly!
+    pub fn flush_all_mapped_shadows(&mut self) -> Vec<(HeliosHandle, u64, Vec<u8>)> {
         let mut out = Vec::new();
-        for (&raw_handle, backing) in &self.allocations {
+        for (&raw_handle, backing) in &mut self.allocations {
             if let GuestMemoryBacking::HostShadow {
-                pending_gpu_readback: false,
+                pending_gpu_readback,
                 shadow: Some(buf),
+                page_hashes,
+                initial_flush_pending,
                 mapped_offset,
                 mapped_size,
                 ..
             } = backing
             {
-                if *mapped_size > 0 {
-                    if let (Ok(start), Some(end)) = (
-                        usize::try_from(*mapped_offset),
-                        mapped_offset
-                            .checked_add(*mapped_size)
-                            .and_then(|e| usize::try_from(e).ok()),
-                    ) {
-                        if let Some(slice) = buf.get(start..end) {
-                            out.push((HeliosHandle(raw_handle), *mapped_offset, slice.to_vec()));
-                        }
+                if *mapped_size == 0 {
+                    continue;
+                }
+                let (Ok(start), Some(end)) = (
+                    usize::try_from(*mapped_offset),
+                    mapped_offset
+                        .checked_add(*mapped_size)
+                        .and_then(|e| usize::try_from(e).ok()),
+                ) else {
+                    continue;
+                };
+                if page_hashes.is_empty() && !buf.is_empty() {
+                    *page_hashes = compute_page_hashes(buf);
+                }
+                let dirty = collect_dirty_shadow_ranges(buf, page_hashes, start, end);
+                if !dirty.is_empty() {
+                    *initial_flush_pending = false;
+                    for (off, data) in dirty {
+                        out.push((HeliosHandle(raw_handle), off, data));
+                    }
+                } else if *initial_flush_pending && !*pending_gpu_readback {
+                    *initial_flush_pending = false;
+                    if let Some(slice) = buf.get(start..end) {
+                        out.push((HeliosHandle(raw_handle), *mapped_offset, slice.to_vec()));
                     }
                 }
             }
@@ -833,7 +1150,7 @@ impl GuestMemoryManager {
         if len > 0 {
             // SAFETY: Validated non-overlapping SHM `src` and private `dst` of `len` bytes.
             unsafe {
-                core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), len);
+                crate::wsi::stream_copy_from_shm(src, dst.as_mut_ptr(), len, false);
             }
         }
         true
@@ -850,19 +1167,33 @@ impl GuestMemoryManager {
             return false;
         };
         if let GuestMemoryBacking::CoherentShm { block, .. } = entry {
-            self.quarantine_by_queue
-                .entry(origin_queue)
-                .or_default()
-                .push_back((block, destroy_seq));
+            if let Some(ref pool) = self.shm_pool {
+                pool.lock().quarantine_block(block, origin_queue, destroy_seq);
+            }
         }
         true
     }
 
     #[cfg(test)]
     pub fn is_fully_coalesced(&self) -> bool {
-        self.quarantine_by_queue.is_empty()
-            && self.sub_bins.values().all(|v| v.is_empty())
-            && self.buddies.iter().all(|b| b.is_fully_coalesced())
+        self.shm_pool
+            .as_ref()
+            .is_none_or(|p| p.lock().is_fully_coalesced())
+    }
+}
+
+impl Drop for GuestMemoryManager {
+    fn drop(&mut self) {
+        // Release any still-live COHERENT_SHM blocks back to the process-shared pool when
+        // this VkDevice is destroyed so sibling VkDevices in the same process reclaim the space.
+        if let Some(ref pool) = self.shm_pool {
+            let mut g = pool.lock();
+            for (_, backing) in self.allocations.drain() {
+                if let GuestMemoryBacking::CoherentShm { block, .. } = backing {
+                    g.release_block_now(block);
+                }
+            }
+        }
     }
 }
 
@@ -877,8 +1208,8 @@ mod tests {
         assert_eq!(compute_super_slab_geometry(36 * 1024 * 1024), (32 * 1024 * 1024, 1));
         // 24 MiB heap -> 1 x 16 MiB slab
         assert_eq!(compute_super_slab_geometry(24 * 1024 * 1024), (16 * 1024 * 1024, 1));
-        // 228 MiB heap inside a 256 MiB SHM -> 3 x 64 MiB slabs
-        assert_eq!(compute_super_slab_geometry(228 * 1024 * 1024), (64 * 1024 * 1024, 3));
+        // 228 MiB heap inside a 256 MiB SHM -> 7 x 32 MiB slabs
+        assert_eq!(compute_super_slab_geometry(228 * 1024 * 1024), (32 * 1024 * 1024, 7));
         // < 16 MiB disables COHERENT_SHM cleanly
         assert_eq!(compute_super_slab_geometry(8 * 1024 * 1024), (0, 0));
     }
@@ -1038,5 +1369,118 @@ mod tests {
         let readbacks = mgr.take_pending_gpu_readback_shadows();
         assert_eq!(readbacks.len(), 1);
         assert_eq!(readbacks[0].0, h_gpu_out);
+    }
+
+    #[test]
+    fn page_dirty_shadow_flush_uploads_only_modified_pages_and_allows_sibling_suballoc() {
+        let mut mgr = GuestMemoryManager::new(None, false, 0, 0, 0, 256, 64);
+        let h_chunk = HeliosHandle::pack(HandleType::DeviceMemory, 1, 1, 0);
+        // Large 128 KiB sub-allocated DXVK chunk (32 pages of 4 KiB).
+        mgr.register_host_alloc(h_chunk, 128 * 1024, 0, true);
+        let (ptr, is_shm) = mgr.map_memory(h_chunk, 0, 128 * 1024).unwrap();
+        assert!(!is_shm);
+
+        // First submit with 0 CPU writes -> 0 bytes uploaded!
+        assert!(mgr.flush_all_mapped_shadows().is_empty());
+
+        // Mark pending GPU readback on chunk (e.g. sub-buffer A at page 0), while CPU writes
+        // a new texture into sibling sub-buffer B at pages 10..12!
+        mgr.mark_pending_gpu_readback(h_chunk);
+        unsafe {
+            core::ptr::write_bytes(ptr.add(10 * 4096), 0xEE, 2 * 4096);
+        }
+        let flushes = mgr.flush_all_mapped_shadows();
+        assert_eq!(flushes.len(), 1);
+        assert_eq!(flushes[0].1, 10 * 4096);
+        assert_eq!(flushes[0].2.len(), 2 * 4096);
+
+        // Next submit with no new CPU writes -> 0 bytes uploaded!
+        assert!(mgr.flush_all_mapped_shadows().is_empty());
+    }
+
+    #[test]
+    fn shared_shm_pool_prevents_offset_collisions_across_devices() {
+        let mut backing = vec![0u8; 32 * 1024 * 1024];
+        let pool = Arc::new(Mutex::new(SharedShmPool::new(
+            32 * 1024 * 1024,
+            0,
+            1,
+            256,
+            64,
+        )));
+        let mut dev1 = GuestMemoryManager::new_with_shared_pool(
+            Some((backing.as_mut_ptr(), backing.len())),
+            1,
+            Some(pool.clone()),
+        );
+        let mut dev2 = GuestMemoryManager::new_with_shared_pool(
+            Some((backing.as_mut_ptr(), backing.len())),
+            1,
+            Some(pool.clone()),
+        );
+        let h1 = HeliosHandle::pack(HandleType::DeviceMemory, 1, 1, 0);
+        let h2 = HeliosHandle::pack(HandleType::DeviceMemory, 2, 1, 0);
+        let (s1, o1) = dev1.try_alloc_shm(h1, 8 * 1024 * 1024, |_| 0).unwrap();
+        let (s2, o2) = dev2.try_alloc_shm(h2, 8 * 1024 * 1024, |_| 0).unwrap();
+        assert_eq!(s1, 0);
+        assert_eq!(s2, 0);
+        assert_ne!(o1, o2, "sibling VkDevices in same process must get disjoint SHM offsets");
+        drop(dev1);
+        drop(dev2);
+        assert!(pool.lock().is_fully_coalesced());
+    }
+
+    #[test]
+    fn shared_shm_pool_dynamic_chunk_growth_and_reclaim() {
+        let next_off = Arc::new(Mutex::new(0u64));
+        let released = Arc::new(Mutex::new(Vec::<(u16, u64, u64)>::new()));
+        let next_off_c = next_off.clone();
+        let released_c = released.clone();
+        let acq: ShmChunkAcquirer = Arc::new(move |min_bytes: u64| {
+            let chunk_sz = (min_bytes.div_ceil(8 * 1024 * 1024).next_power_of_two()) * 8 * 1024 * 1024;
+            let mut off = next_off_c.lock();
+            if *off + chunk_sz > 32 * 1024 * 1024 {
+                return None;
+            }
+            let base = *off;
+            *off += chunk_sz;
+            Some((0u16, base, chunk_sz))
+        });
+        let rel: ShmChunkReleaser = Arc::new(move |slab_id, base, size| {
+            released_c.lock().push((slab_id, base, size));
+        });
+
+        let mut backing = vec![0u8; 32 * 1024 * 1024];
+        let pool = Arc::new(Mutex::new(SharedShmPool::new_with_dynamic_chunks(
+            32 * 1024 * 1024,
+            0,
+            0, // Start with 0 upfront chunks!
+            256,
+            64,
+            Some(acq),
+            Some(rel),
+        )));
+        let mut dev = GuestMemoryManager::new_with_shared_pool(
+            Some((backing.as_mut_ptr(), backing.len())),
+            1,
+            Some(pool.clone()),
+        );
+        // Idle device acquired 0 chunks so far!
+        assert_eq!(*next_off.lock(), 0);
+
+        // Two 8 MiB allocations grow dynamically to two 8 MiB chunks!
+        let h1 = HeliosHandle::pack(HandleType::DeviceMemory, 1, 1, 0);
+        let h2 = HeliosHandle::pack(HandleType::DeviceMemory, 2, 1, 0);
+        let (s1, o1) = dev.try_alloc_shm(h1, 8 * 1024 * 1024, |_| 0).unwrap();
+        let (s2, o2) = dev.try_alloc_shm(h2, 8 * 1024 * 1024, |_| 0).unwrap();
+        assert_eq!((s1, o1), (0, 0));
+        assert_eq!((s2, o2), (0, 8 * 1024 * 1024));
+
+        // Free both and drain quarantine -> excess 2nd chunk released back to broker, 1 warm kept!
+        dev.free_memory(h1, 0, 1);
+        dev.free_memory(h2, 0, 1);
+        dev.drain_quarantine(|_| 1);
+        assert_eq!(released.lock().len(), 1);
+        assert!(pool.lock().is_fully_coalesced());
     }
 }

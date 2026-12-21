@@ -178,7 +178,7 @@ impl VmRegistry {
             .unwrap_or(services.cfg.shm_size_bytes / (1024 * 1024))
             .clamp(64, 4096);
         let shm_size_bytes = shm_size_mib * 1024 * 1024;
-        let queues = req.queues.unwrap_or(services.cfg.shm_queues).clamp(1, 8);
+        let queues = req.queues.unwrap_or(services.cfg.shm_queues).clamp(1, 16);
         let soft_bytes = req
             .vram_soft_mb
             .map(|mb| mb.saturating_mul(1024 * 1024))

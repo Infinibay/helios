@@ -387,31 +387,50 @@ impl ShmRegion {
         Self::map_fd(file.into(), len)
     }
 
-    /// Opens an existing SHM file, `ivshmem-plain` PCI `resource2`, or `/dev/uio*` device.
+    /// Opens an existing SHM file, `/dev/helios-shm0` char device, `ivshmem-plain` PCI `resource2`, or `/dev/uio*` device.
     #[cfg(unix)]
     pub fn open_file(path: &Path) -> Result<Self, ShmError> {
+        use std::os::fd::AsRawFd;
         let file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
         let meta_len = file.metadata()?.len();
         let raw_len = if meta_len > 0 {
             meta_len
         } else {
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| ShmError::InvalidConfig("invalid uio device path".into()))?;
-            let sysfs = format!("/sys/class/uio/{name}/maps/map0/size");
-            let text = std::fs::read_to_string(&sysfs)?;
-            let trimmed = text.trim();
-            if let Some(hex) = trimmed
-                .strip_prefix("0x")
-                .or_else(|| trimmed.strip_prefix("0X"))
-            {
-                u64::from_str_radix(hex, 16)
-                    .map_err(|_| ShmError::InvalidConfig(format!("bad sysfs size '{trimmed}'")))?
+            // Try `lseek(SEEK_END)` first (supported by `/dev/helios-shm0` misc driver),
+            // then fall back to `/sys/class/misc/<name>/size` and `/sys/class/uio/<name>/maps/map0/size`.
+            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor.
+            let seek_len = unsafe {
+                let end = libc::lseek(file.as_raw_fd(), 0, libc::SEEK_END);
+                if end > 0 {
+                    let _ = libc::lseek(file.as_raw_fd(), 0, libc::SEEK_SET);
+                    Some(end as u64)
+                } else {
+                    None
+                }
+            };
+            if let Some(len) = seek_len {
+                len
             } else {
-                trimmed
-                    .parse::<u64>()
-                    .map_err(|_| ShmError::InvalidConfig(format!("bad sysfs size '{trimmed}'")))?
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| ShmError::InvalidConfig("invalid device path".into()))?;
+                let misc_sysfs = format!("/sys/class/misc/{name}/size");
+                let uio_sysfs = format!("/sys/class/uio/{name}/maps/map0/size");
+                let text = std::fs::read_to_string(&misc_sysfs)
+                    .or_else(|_| std::fs::read_to_string(&uio_sysfs))?;
+                let trimmed = text.trim();
+                if let Some(hex) = trimmed
+                    .strip_prefix("0x")
+                    .or_else(|| trimmed.strip_prefix("0X"))
+                {
+                    u64::from_str_radix(hex, 16)
+                        .map_err(|_| ShmError::InvalidConfig(format!("bad sysfs size '{trimmed}'")))?
+                } else {
+                    trimmed
+                        .parse::<u64>()
+                        .map_err(|_| ShmError::InvalidConfig(format!("bad sysfs size '{trimmed}'")))?
+                }
             }
         };
         let len = usize::try_from(raw_len & !(PAGE_SIZE as u64 - 1))
@@ -1018,8 +1037,10 @@ impl ShmGuestSession {
                 GUEST_OS_UNKNOWN
             };
             sb.guest_os_kind().store(os_kind, Ordering::Relaxed);
+            crate::wc_store_fence();
             sb.guest_state()
                 .store(GUEST_STATE_NEGOTIATING, Ordering::Release);
+            crate::wc_store_fence();
 
             loop {
                 let st = sb.host_state().load(Ordering::Acquire);
@@ -1037,8 +1058,10 @@ impl ShmGuestSession {
         }
 
         let active_features = sb.active_features().load(Ordering::Acquire);
+        crate::wc_store_fence();
         sb.guest_state()
             .store(GUEST_STATE_ACTIVE, Ordering::Release);
+        crate::wc_store_fence();
 
         let doorbell_cfg = DoorbellConfig {
             mode: DoorbellMode::from_raw(sb.host_doorbell_mode().load(Ordering::Acquire)),

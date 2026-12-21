@@ -67,6 +67,106 @@ pub fn reclaim_queues_on_disconnect(region: &ShmRegion, queue_start: u32, queue_
 pub const BROKER_LEASE_MAGIC: [u8; 4] = *b"HLBR";
 pub const BROKER_STATUS_GRANTED: u32 = 0;
 pub const BROKER_STATUS_OVERFLOW_VSOCK: u32 = 1;
+/// Sentinel `slab_start` in `BrokerLeaseReply` (paired with `slab_count = 0`) signaling that the
+/// broker manages the `COHERENT_SHM` heap dynamically in `SUB_SLAB_CHUNK_SIZE` (8 MiB) on-demand
+/// chunks over the persistent client socket (`BrokerChunkReq` / `BrokerChunkResp`).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub const BROKER_ONDEMAND_SLAB_MARKER: u32 = u32::MAX;
+
+/// Granularity of on-demand sub-slab chunks leased within each host `32 MiB` super-slab.
+/// `8 MiB` fits a full `1920x1080` BGRA frame (`8,294,400 B <= 8,388,608 B`) in a single chunk
+/// and multiplies concurrency 4× (e.g. `20 × 8 MiB` chunks in a `256 MiB` VM BAR2) while still
+/// coalescing contiguous `16 MiB` / `32 MiB` runs for huge allocations!
+pub const SUB_SLAB_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
+
+#[cfg_attr(not(unix), allow(dead_code))]
+pub const BROKER_CHUNK_MAGIC: [u8; 4] = *b"HLBC";
+#[cfg_attr(not(unix), allow(dead_code))]
+pub const BROKER_CHUNK_OP_ACQUIRE: u32 = 1;
+#[cfg_attr(not(unix), allow(dead_code))]
+pub const BROKER_CHUNK_OP_RELEASE: u32 = 2;
+#[cfg_attr(not(unix), allow(dead_code))]
+pub const BROKER_CHUNK_STATUS_GRANTED: u32 = 0;
+#[cfg_attr(not(unix), allow(dead_code))]
+pub const BROKER_CHUNK_STATUS_EXHAUSTED: u32 = 1;
+
+/// Fixed 16-byte little-endian on-demand SHM chunk request sent by `helios-vk-icd` over its
+/// persistent broker socket.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct BrokerChunkReq {
+    pub magic: [u8; 4],
+    pub op: u32,
+    pub arg0: u32,
+    pub arg1: u32,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl BrokerChunkReq {
+    pub const SIZE: usize = 16;
+
+    pub fn from_le_bytes(raw: &[u8; Self::SIZE]) -> Self {
+        let mut magic = [0u8; 4];
+        magic.copy_from_slice(&raw[0..4]);
+        Self {
+            magic,
+            op: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            arg0: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+            arg1: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn to_le_bytes(self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..4].copy_from_slice(&self.magic);
+        out[4..8].copy_from_slice(&self.op.to_le_bytes());
+        out[8..12].copy_from_slice(&self.arg0.to_le_bytes());
+        out[12..16].copy_from_slice(&self.arg1.to_le_bytes());
+        out
+    }
+}
+
+/// Fixed 16-byte little-endian reply to `BrokerChunkReq`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct BrokerChunkResp {
+    pub magic: [u8; 4],
+    pub status: u32,
+    pub slab_id: u16,
+    pub chunk_count: u16,
+    pub base_offset: u32,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl BrokerChunkResp {
+    pub const SIZE: usize = 16;
+
+    pub fn to_le_bytes(self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..4].copy_from_slice(&self.magic);
+        out[4..8].copy_from_slice(&self.status.to_le_bytes());
+        out[8..10].copy_from_slice(&self.slab_id.to_le_bytes());
+        out[10..12].copy_from_slice(&self.chunk_count.to_le_bytes());
+        out[12..16].copy_from_slice(&self.base_offset.to_le_bytes());
+        out
+    }
+
+    #[cfg(test)]
+    pub fn from_le_bytes(raw: &[u8; Self::SIZE]) -> Self {
+        let mut magic = [0u8; 4];
+        magic.copy_from_slice(&raw[0..4]);
+        Self {
+            magic,
+            status: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            slab_id: u16::from_le_bytes([raw[8], raw[9]]),
+            chunk_count: u16::from_le_bytes([raw[10], raw[11]]),
+            base_offset: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+        }
+    }
+}
 
 /// Fixed 32-byte little-endian lease grant exchanged between `helios-guest-agent` and `helios-vk-icd`.
 #[repr(C)]
@@ -127,61 +227,105 @@ impl BrokerLeaseReply {
 }
 
 /// Computes `(super_slab_size, super_slab_count)` matching Spec 03 §2.1.1 & `helios-vk-icd`.
-pub fn compute_super_slab_count(coherent_heap_size: u64) -> u32 {
+pub fn compute_super_slab_geometry(coherent_heap_size: u64) -> (u64, u32) {
     const MIN_SLAB: u64 = 16 * 1024 * 1024;
-    const MAX_SLAB: u64 = 64 * 1024 * 1024;
+    const MAX_SLAB: u64 = 32 * 1024 * 1024;
     if coherent_heap_size < MIN_SLAB {
-        return 0;
+        return (0, 0);
     }
     let largest_pow2 = 1u64 << (63 - coherent_heap_size.leading_zeros());
     let slab_size = largest_pow2.clamp(MIN_SLAB, MAX_SLAB);
-    (coherent_heap_size / slab_size) as u32
+    (slab_size, (coherent_heap_size / slab_size) as u32)
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Computes `super_slab_count` matching Spec 03 §2.1.1 & `helios-vk-icd`.
+#[allow(dead_code)]
+pub fn compute_super_slab_count(coherent_heap_size: u64) -> u32 {
+    compute_super_slab_geometry(coherent_heap_size).1
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LeasedChunk {
+    slab_id: u16,
+    start_chunk: u8,
+    chunk_count: u8,
+}
+
+#[derive(Clone, Debug)]
 struct ActiveLease {
     queue_id: u32,
     slab_id: Option<u32>,
+    chunks: Vec<LeasedChunk>,
 }
 
-/// Tracks disjoint SPSC queue indices and `COHERENT_SHM` super-slab partitions across guest processes.
+/// Tracks disjoint SPSC queue indices and `COHERENT_SHM` super-slab / 8 MiB sub-slab partitions
+/// across guest processes.
 #[derive(Debug)]
 pub struct LeaseManager {
     shm_len: u64,
     has_slabs: bool,
+    chunks_per_slab: u8,
     next_lease_id: u64,
     free_queues: Vec<u32>,
     free_slabs: Vec<u32>,
+    /// Per-slab bitmask of free `SUB_SLAB_CHUNK_SIZE` (8 MiB) chunks (`bit c == 1` => free).
+    slab_chunk_free: Vec<u32>,
     active: HashMap<u64, ActiveLease>,
 }
 
 impl LeaseManager {
+    #[allow(dead_code)]
     pub fn new(total_queues: u32, total_slabs: u32, shm_len: u64) -> Self {
+        Self::new_with_slab_size(total_queues, total_slabs, 32 * 1024 * 1024, shm_len)
+    }
+
+    pub fn new_with_slab_size(
+        total_queues: u32,
+        total_slabs: u32,
+        super_slab_size: u64,
+        shm_len: u64,
+    ) -> Self {
+        let chunks_per_slab = ((super_slab_size / SUB_SLAB_CHUNK_SIZE).clamp(1, 16)) as u8;
+        let full_mask = (1u32 << chunks_per_slab) - 1;
         Self {
             shm_len,
             has_slabs: total_slabs > 0,
+            chunks_per_slab,
             next_lease_id: 1,
             free_queues: (0..total_queues).rev().collect(),
             free_slabs: (0..total_slabs).rev().collect(),
+            slab_chunk_free: vec![full_mask; total_slabs as usize],
             active: HashMap::new(),
         }
     }
 
-    /// Attempts to grant a disjoint SPSC queue (and a disjoint super-slab when `COHERENT_SHM`
-    /// slabs are configured). Returns `(None, overflow_reply)` when SHM queues or super-slabs
-    /// are exhausted so overflow clients automatically route over `AF_VSOCK` (16 MiB packets)
-    /// rather than hitting small SHM H2G readback limits without a super-slab.
+    /// Attempts to grant a disjoint SPSC SHM queue (plus a disjoint `COHERENT_SHM` super-slab
+    /// whenever one is available). Used by static-slab clients (e.g. Windows Named Pipe broker).
+    #[allow(dead_code)]
     pub fn acquire(&mut self) -> (Option<u64>, BrokerLeaseReply) {
-        if self.free_queues.is_empty() || (self.has_slabs && self.free_slabs.is_empty()) {
-            return (None, BrokerLeaseReply::overflow(self.shm_len));
-        }
         let Some(queue_id) = self.free_queues.pop() else {
             return (None, BrokerLeaseReply::overflow(self.shm_len));
         };
-        let slab_id = self.free_slabs.pop();
+        let slab_id = if self.has_slabs {
+            self.free_slabs.pop()
+        } else {
+            None
+        };
+        if let Some(s) = slab_id {
+            if let Some(mask) = self.slab_chunk_free.get_mut(s as usize) {
+                *mask = 0;
+            }
+        }
         let lease_id = self.next_lease_id;
         self.next_lease_id = self.next_lease_id.saturating_add(1);
-        self.active.insert(lease_id, ActiveLease { queue_id, slab_id });
+        self.active.insert(
+            lease_id,
+            ActiveLease {
+                queue_id,
+                slab_id,
+                chunks: Vec::new(),
+            },
+        );
         let reply = BrokerLeaseReply {
             magic: BROKER_LEASE_MAGIC,
             status: BROKER_STATUS_GRANTED,
@@ -194,7 +338,112 @@ impl LeaseManager {
         (Some(lease_id), reply)
     }
 
-    /// Reclaims a lease when its client disconnects or crashes.
+    /// Grants a disjoint SPSC SHM queue with **zero** upfront SHM slab reservation: processes that
+    /// only probe GPUs or stay idle hold `0 B` of `COHERENT_SHM`, while active processes lease
+    /// aligned `8 / 16 / 32 MiB` sub-slab chunks on demand via `acquire_chunk()`.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn acquire_ondemand(&mut self) -> (Option<u64>, BrokerLeaseReply) {
+        let Some(queue_id) = self.free_queues.pop() else {
+            return (None, BrokerLeaseReply::overflow(self.shm_len));
+        };
+        let lease_id = self.next_lease_id;
+        self.next_lease_id = self.next_lease_id.saturating_add(1);
+        self.active.insert(
+            lease_id,
+            ActiveLease {
+                queue_id,
+                slab_id: None,
+                chunks: Vec::new(),
+            },
+        );
+        let reply = BrokerLeaseReply {
+            magic: BROKER_LEASE_MAGIC,
+            status: BROKER_STATUS_GRANTED,
+            queue_start: queue_id,
+            queue_count: 1,
+            slab_start: if self.has_slabs {
+                BROKER_ONDEMAND_SLAB_MARKER
+            } else {
+                0
+            },
+            slab_count: 0,
+            shm_len: self.shm_len,
+        };
+        (Some(lease_id), reply)
+    }
+
+    /// Dynamically leases a naturally-aligned power-of-two run of `SUB_SLAB_CHUNK_SIZE` (8 MiB)
+    /// chunks within a single host super-slab for `lease_id`.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn acquire_chunk(&mut self, lease_id: u64, min_bytes: u64) -> Option<(u16, u32, u16)> {
+        if !self.has_slabs || !self.active.contains_key(&lease_id) {
+            return None;
+        }
+        let raw_chunks = min_bytes.max(1).div_ceil(SUB_SLAB_CHUNK_SIZE);
+        let need_u64 = raw_chunks.next_power_of_two();
+        if need_u64 > self.chunks_per_slab as u64 {
+            return None;
+        }
+        let need = need_u64 as u8;
+        let run_mask = (1u32 << need) - 1;
+
+        for (s_idx, mask) in self.slab_chunk_free.iter_mut().enumerate() {
+            let mut c = 0u8;
+            while c.saturating_add(need) <= self.chunks_per_slab {
+                let bits = run_mask << c;
+                if (*mask & bits) == bits {
+                    *mask &= !bits;
+                    let chunk = LeasedChunk {
+                        slab_id: s_idx as u16,
+                        start_chunk: c,
+                        chunk_count: need,
+                    };
+                    if let Some(lease) = self.active.get_mut(&lease_id) {
+                        lease.chunks.push(chunk);
+                    }
+                    let base_offset = (c as u32) * (SUB_SLAB_CHUNK_SIZE as u32);
+                    return Some((s_idx as u16, base_offset, need as u16));
+                }
+                // Step by `need` so `base_offset` is naturally aligned to `need * 8 MiB`.
+                c = c.saturating_add(need);
+            }
+        }
+        None
+    }
+
+    /// Releases a previously leased sub-slab chunk range back to the shared free pool.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn release_chunk(
+        &mut self,
+        lease_id: u64,
+        slab_id: u16,
+        base_offset: u32,
+        chunk_count: u16,
+    ) -> bool {
+        if !base_offset.is_multiple_of(SUB_SLAB_CHUNK_SIZE as u32) {
+            return false;
+        }
+        let start_chunk = (base_offset / (SUB_SLAB_CHUNK_SIZE as u32)) as u8;
+        let target = LeasedChunk {
+            slab_id,
+            start_chunk,
+            chunk_count: chunk_count as u8,
+        };
+        let Some(lease) = self.active.get_mut(&lease_id) else {
+            return false;
+        };
+        let Some(pos) = lease.chunks.iter().position(|c| *c == target) else {
+            return false;
+        };
+        lease.chunks.swap_remove(pos);
+        if let Some(mask) = self.slab_chunk_free.get_mut(slab_id as usize) {
+            let bits = ((1u32 << target.chunk_count) - 1) << target.start_chunk;
+            *mask |= bits;
+        }
+        true
+    }
+
+    /// Reclaims a lease (queue + static slab + ALL dynamic chunks) on client disconnect/crash.
     pub fn release(&mut self, lease_id: u64) {
         if let Some(lease) = self.active.remove(&lease_id) {
             self.free_queues.push(lease.queue_id);
@@ -202,6 +451,15 @@ impl LeaseManager {
             if let Some(s) = lease.slab_id {
                 self.free_slabs.push(s);
                 self.free_slabs.sort_unstable_by(|a, b| b.cmp(a));
+                if let Some(mask) = self.slab_chunk_free.get_mut(s as usize) {
+                    *mask = (1u32 << self.chunks_per_slab) - 1;
+                }
+            }
+            for ch in lease.chunks {
+                if let Some(mask) = self.slab_chunk_free.get_mut(ch.slab_id as usize) {
+                    let bits = ((1u32 << ch.chunk_count) - 1) << ch.start_chunk;
+                    *mask |= bits;
+                }
             }
         }
     }
@@ -212,13 +470,14 @@ impl LeaseManager {
     }
 }
 
-/// RAII lease guard ensuring crashed or exiting client threads always release their SHM queue/slab.
+/// RAII lease guard ensuring crashed or exiting client threads always release their SHM queue/slabs.
 pub struct LeaseGuard {
     mgr: Arc<Mutex<LeaseManager>>,
     lease_id: u64,
 }
 
 impl LeaseGuard {
+    #[allow(dead_code)]
     pub fn acquire(mgr: Arc<Mutex<LeaseManager>>) -> (Option<Self>, BrokerLeaseReply) {
         let (id_opt, reply) = mgr
             .lock()
@@ -226,6 +485,21 @@ impl LeaseGuard {
             .acquire();
         let guard = id_opt.map(|lease_id| Self { mgr, lease_id });
         (guard, reply)
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn acquire_ondemand(mgr: Arc<Mutex<LeaseManager>>) -> (Option<Self>, BrokerLeaseReply) {
+        let (id_opt, reply) = mgr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .acquire_ondemand();
+        let guard = id_opt.map(|lease_id| Self { mgr, lease_id });
+        (guard, reply)
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn lease_id(&self) -> u64 {
+        self.lease_id
     }
 }
 
@@ -243,15 +517,17 @@ impl Drop for LeaseGuard {
 #[cfg(unix)]
 pub mod unix_server {
     use super::{
-        compute_super_slab_count, reclaim_queues_on_disconnect, BrokerLeaseReply, LeaseGuard,
-        LeaseManager,
+        compute_super_slab_geometry, reclaim_queues_on_disconnect, BrokerChunkReq, BrokerChunkResp,
+        BrokerLeaseReply, LeaseGuard, LeaseManager, BROKER_CHUNK_MAGIC, BROKER_CHUNK_OP_ACQUIRE,
+        BROKER_CHUNK_OP_RELEASE, BROKER_CHUNK_STATUS_EXHAUSTED, BROKER_CHUNK_STATUS_GRANTED,
+        SUB_SLAB_CHUNK_SIZE,
     };
     use helios_shm::layout::{
         FEAT_BULK_ARENA, FEAT_COHERENT_SHM, FEAT_MULTI_QUEUE, FEAT_TIMELINE_SLOTS,
         FEAT_VRAM_PRESSURE,
     };
     use helios_shm::region::{ShmGuestSession, ShmOwnerLock, ShmRegion};
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, RawFd};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -285,6 +561,13 @@ pub mod unix_server {
                 if v.trim().eq_ignore_ascii_case("0x1af4")
                     && d.trim().eq_ignore_ascii_case("0x1110")
                 {
+                    // Prefer Write-Combining (`resource2_wc`) so COHERENT_SHM writes and
+                    // VMOVNTDQA streaming reads run at full memory bandwidth (~10-20 GB/s)
+                    // instead of uncached (`UC-`) ~240 MB/s.
+                    let res2_wc = p.join("resource2_wc");
+                    if res2_wc.exists() {
+                        return Some(res2_wc);
+                    }
                     let res2 = p.join("resource2");
                     if res2.exists() {
                         return Some(res2);
@@ -349,11 +632,30 @@ pub mod unix_server {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn serve_region(
         socket_path: &Path,
         region: ShmRegion,
         total_queues: u32,
         total_slabs: u32,
+        stop: Arc<AtomicBool>,
+    ) -> std::io::Result<()> {
+        serve_region_with_slab_size(
+            socket_path,
+            region,
+            total_queues,
+            total_slabs,
+            32 * 1024 * 1024,
+            stop,
+        )
+    }
+
+    pub fn serve_region_with_slab_size(
+        socket_path: &Path,
+        region: ShmRegion,
+        total_queues: u32,
+        total_slabs: u32,
+        super_slab_size: u64,
         stop: Arc<AtomicBool>,
     ) -> std::io::Result<()> {
         if let Some(parent) = socket_path.parent() {
@@ -369,17 +671,21 @@ pub mod unix_server {
         listener.set_nonblocking(true)?;
 
         let bar2_fd = region.as_raw_fd();
-        let mgr = Arc::new(Mutex::new(LeaseManager::new(
+        let mgr = Arc::new(Mutex::new(LeaseManager::new_with_slab_size(
             total_queues,
             total_slabs,
+            super_slab_size,
             region.len() as u64,
         )));
 
+        let total_chunks =
+            total_slabs * ((super_slab_size / SUB_SLAB_CHUNK_SIZE).clamp(1, 16) as u32);
         log::info!(
-            "helios-guest-agent listening on {} (queues={}, super_slabs={}, shm_bytes={})",
+            "helios-guest-agent listening on {} (queues={}, super_slabs={}, ondemand_8mib_chunks={}, shm_bytes={})",
             socket_path.display(),
             total_queues,
             total_slabs,
+            total_chunks,
             region.len()
         );
 
@@ -391,14 +697,13 @@ pub mod unix_server {
                     let region_keepalive = region.clone();
                     thread::spawn(move || {
                         let _region = region_keepalive;
-                        let (guard, reply) = LeaseGuard::acquire(mgr_clone);
+                        let (guard, reply) = LeaseGuard::acquire_ondemand(mgr_clone.clone());
                         let fd_opt = if guard.is_some() { bar2_fd } else { None };
                         if guard.is_some() {
                             log::info!(
-                                "helios-guest-agent granted SHM lease: queue={} slab={}..+{}",
+                                "helios-guest-agent granted SHM lease: queue={} (on-demand 8 MiB chunks enabled={})",
                                 reply.queue_start,
-                                reply.slab_start,
-                                reply.slab_count
+                                total_slabs > 0
                             );
                         } else {
                             log::info!(
@@ -409,13 +714,81 @@ pub mod unix_server {
                             log::warn!("broker send_lease_reply failed: {e}");
                             return;
                         }
-                        if guard.is_some() {
-                            // Hold lease until client closes socket or exits/crashes (EOF).
-                            let mut buf = [0u8; 16];
+                        if let Some(ref g) = guard {
+                            let lease_id = g.lease_id();
+                            // Serve on-demand 8/16/32 MiB chunk acquire/release RPCs until the
+                            // client closes its socket or exits/crashes (EOF).
+                            let mut buf = [0u8; BrokerChunkReq::SIZE];
                             loop {
-                                match stream.read(&mut buf) {
-                                    Ok(0) => break,
-                                    Ok(_) => continue,
+                                match stream.read_exact(&mut buf) {
+                                    Ok(()) => {
+                                        let req = BrokerChunkReq::from_le_bytes(&buf);
+                                        if req.magic != BROKER_CHUNK_MAGIC {
+                                            continue;
+                                        }
+                                        let resp = match req.op {
+                                            BROKER_CHUNK_OP_ACQUIRE => {
+                                                let min_bytes = (req.arg0 as u64).max(1);
+                                                let granted = mgr_clone
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .acquire_chunk(lease_id, min_bytes);
+                                                match granted {
+                                                    Some((slab_id, base_offset, chunk_count)) => {
+                                                        BrokerChunkResp {
+                                                            magic: BROKER_CHUNK_MAGIC,
+                                                            status: BROKER_CHUNK_STATUS_GRANTED,
+                                                            slab_id,
+                                                            chunk_count,
+                                                            base_offset,
+                                                        }
+                                                    }
+                                                    None => BrokerChunkResp {
+                                                        magic: BROKER_CHUNK_MAGIC,
+                                                        status: BROKER_CHUNK_STATUS_EXHAUSTED,
+                                                        slab_id: 0,
+                                                        chunk_count: 0,
+                                                        base_offset: 0,
+                                                    },
+                                                }
+                                            }
+                                            BROKER_CHUNK_OP_RELEASE => {
+                                                let slab_id = (req.arg0 & 0xFFFF) as u16;
+                                                let chunk_count = ((req.arg0 >> 16) & 0xFFFF) as u16;
+                                                let base_offset = req.arg1;
+                                                let ok = mgr_clone
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .release_chunk(
+                                                        lease_id,
+                                                        slab_id,
+                                                        base_offset,
+                                                        chunk_count,
+                                                    );
+                                                BrokerChunkResp {
+                                                    magic: BROKER_CHUNK_MAGIC,
+                                                    status: if ok {
+                                                        BROKER_CHUNK_STATUS_GRANTED
+                                                    } else {
+                                                        BROKER_CHUNK_STATUS_EXHAUSTED
+                                                    },
+                                                    slab_id,
+                                                    chunk_count,
+                                                    base_offset,
+                                                }
+                                            }
+                                            _ => BrokerChunkResp {
+                                                magic: BROKER_CHUNK_MAGIC,
+                                                status: BROKER_CHUNK_STATUS_EXHAUSTED,
+                                                slab_id: 0,
+                                                chunk_count: 0,
+                                                base_offset: 0,
+                                            },
+                                        };
+                                        if stream.write_all(&resp.to_le_bytes()).is_err() {
+                                            break;
+                                        }
+                                    }
                                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
                                         continue;
                                     }
@@ -425,17 +798,15 @@ pub mod unix_server {
                             // Immediately tell `helios-host` to reclaim any orphaned `VkDevice`s
                             // and CUDA resources owned by this queue (even if the client crashed
                             // or was SIGKILL'd!), wait for ack, and drain/resync rings BEFORE
-                            // returning `queue_start` to the free pool.
+                            // returning `queue_start` and all chunks to the free pool.
                             reclaim_queues_on_disconnect(
                                 &_region,
                                 reply.queue_start,
                                 reply.queue_count,
                             );
                             log::info!(
-                                "helios-guest-agent reclaimed SHM queue {} (slab={}..+{}) on client disconnect",
+                                "helios-guest-agent reclaimed SHM queue {} and dynamic chunks on client disconnect",
                                 reply.queue_start,
-                                reply.slab_start,
-                                reply.slab_count
                             );
                         }
                         drop(guard);
@@ -454,9 +825,98 @@ pub mod unix_server {
         Ok(())
     }
 
+    /// On x86_64 OVMF KVM VMs, firmware installs a blanket `uncachable` MTRR over the
+    /// 64-bit PCI aperture (`base >= 4 GiB`), which overrides PAT `Write-Back` on
+    /// `/dev/helios-shm0` (dropping BAR2 read bandwidth from ~18 GB/s to ~240 MB/s).
+    /// All standard Linux PCI MMIO drivers already request explicit PAT `UC-` via `ioremap()`,
+    /// so disabling a 64-bit `uncachable` MTRR covering ivshmem BAR2 is safe and enables
+    /// hardware-coherent Write-Back caching for `/dev/helios-shm0`.
+    #[cfg(target_os = "linux")]
+    fn ensure_writeback_mtrr_for_ivshmem() {
+        let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") else {
+            return;
+        };
+        let mut bar2_phys: Option<u64> = None;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let v = std::fs::read_to_string(p.join("vendor")).unwrap_or_default();
+            let d = std::fs::read_to_string(p.join("device")).unwrap_or_default();
+            if v.trim().eq_ignore_ascii_case("0x1af4") && d.trim().eq_ignore_ascii_case("0x1110") {
+                if let Ok(res_txt) = std::fs::read_to_string(p.join("resource")) {
+                    if let Some(line) = res_txt.lines().nth(2) {
+                        if let Some(start_hex) = line.split_whitespace().next() {
+                            if let Ok(addr) =
+                                u64::from_str_radix(start_hex.trim_start_matches("0x"), 16)
+                            {
+                                if addr >= (1u64 << 32) {
+                                    bar2_phys = Some(addr);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let Some(bar2_addr) = bar2_phys else {
+            return;
+        };
+        let Ok(mtrr_txt) = std::fs::read_to_string("/proc/mtrr") else {
+            return;
+        };
+        for line in mtrr_txt.lines() {
+            if !line.contains("uncachable") {
+                continue;
+            }
+            // Format: `reg01: base=0x380000000000 (58720256MB), size=8388608MB, count=1: uncachable`
+            let Some(reg_part) = line.strip_prefix("reg").and_then(|s| s.split(':').next()) else {
+                continue;
+            };
+            let Ok(reg_num) = reg_part.trim().parse::<u32>() else {
+                continue;
+            };
+            let Some(base_str) = line
+                .split("base=0x")
+                .nth(1)
+                .and_then(|s| s.split_whitespace().next())
+            else {
+                continue;
+            };
+            let Ok(base) = u64::from_str_radix(base_str, 16) else {
+                continue;
+            };
+            if base < (1u64 << 32) {
+                continue;
+            }
+            let Some(size_mb_str) = line
+                .split("size=")
+                .nth(1)
+                .and_then(|s| s.split("MB").next())
+            else {
+                continue;
+            };
+            let Ok(size_mb) = size_mb_str.trim().parse::<u64>() else {
+                continue;
+            };
+            let end = base.saturating_add(size_mb.saturating_mul(1024 * 1024));
+            if bar2_addr >= base
+                && bar2_addr < end
+                && std::fs::write("/proc/mtrr", format!("disable={reg_num}\n")).is_ok()
+            {
+                log::info!(
+                    "helios-guest-agent disabled 64-bit uncachable MTRR reg{reg_num:02} (base=0x{base:x}) for Write-Back /dev/helios-shm0"
+                );
+            }
+        }
+    }
+
     pub fn run(socket_path: &Path, explicit_shm: Option<&Path>) -> Result<(), String> {
         let shm_path = discover_shm_path(explicit_shm)
             .ok_or_else(|| "no Helios SHM BAR2 or /dev/helios-shm0 found".to_owned())?;
+        #[cfg(target_os = "linux")]
+        if shm_path == Path::new("/dev/helios-shm0") {
+            ensure_writeback_mtrr_for_ivshmem();
+        }
         let lock_path = socket_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -479,10 +939,18 @@ pub mod unix_server {
             })
             .map_err(|e| format!("SHM attach/handshake failed: {e}"))?;
         let total_queues = session.geometry().queue_count;
-        let total_slabs = compute_super_slab_count(session.geometry().coherent_heap_size);
+        let (super_slab_size, total_slabs) =
+            compute_super_slab_geometry(session.geometry().coherent_heap_size);
         let stop = Arc::new(AtomicBool::new(false));
-        serve_region(socket_path, region, total_queues, total_slabs, stop)
-            .map_err(|e| format!("broker server error: {e}"))
+        serve_region_with_slab_size(
+            socket_path,
+            region,
+            total_queues,
+            total_slabs,
+            super_slab_size.max(SUB_SLAB_CHUNK_SIZE),
+            stop,
+        )
+        .map_err(|e| format!("broker server error: {e}"))
     }
 }
 
@@ -670,7 +1138,7 @@ mod tests {
 
     #[test]
     fn lease_manager_disjoint_allocation_overflow_and_reclaim() {
-        let mgr = Arc::new(Mutex::new(LeaseManager::new(2, 2, 64 * 1024 * 1024)));
+        let mgr = Arc::new(Mutex::new(LeaseManager::new(4, 2, 64 * 1024 * 1024)));
 
         let (g1, r1) = LeaseGuard::acquire(mgr.clone());
         assert!(g1.is_some());
@@ -685,11 +1153,25 @@ mod tests {
         assert_eq!(r2.queue_start, 1);
         assert_eq!(r2.slab_start, 1);
 
-        // 3rd client overflows cleanly to AF_VSOCK!
+        // 3rd client still receives queue 2 with slab_count=0 (decoupled SHM queue!)
         let (g3, r3) = LeaseGuard::acquire(mgr.clone());
-        assert!(g3.is_none());
-        assert_eq!(r3.status, BROKER_STATUS_OVERFLOW_VSOCK);
-        assert_eq!(r3.queue_count, 0);
+        assert!(g3.is_some());
+        assert_eq!(r3.status, BROKER_STATUS_GRANTED);
+        assert_eq!(r3.queue_start, 2);
+        assert_eq!(r3.queue_count, 1);
+        assert_eq!(r3.slab_count, 0);
+
+        // 4th client still receives queue 3 with slab_count=0
+        let (g4_q, r4_q) = LeaseGuard::acquire(mgr.clone());
+        assert!(g4_q.is_some());
+        assert_eq!(r4_q.queue_start, 3);
+        assert_eq!(r4_q.slab_count, 0);
+
+        // 5th client overflows cleanly to AF_VSOCK once all 4 queues are leased!
+        let (g5, r5) = LeaseGuard::acquire(mgr.clone());
+        assert!(g5.is_none());
+        assert_eq!(r5.status, BROKER_STATUS_OVERFLOW_VSOCK);
+        assert_eq!(r5.queue_count, 0);
 
         // Drop client 1 -> queue 0 and slab 0 are immediately reclaimed!
         drop(g1);
@@ -698,9 +1180,12 @@ mod tests {
         assert_eq!(r4.status, BROKER_STATUS_GRANTED);
         assert_eq!(r4.queue_start, 0);
         assert_eq!(r4.slab_start, 0);
-        assert_eq!(mgr.lock().unwrap().active_count(), 2);
+        assert_eq!(r4.slab_count, 1);
+        assert_eq!(mgr.lock().unwrap().active_count(), 4);
 
         drop(g2);
+        drop(g3);
+        drop(g4_q);
         drop(g4);
         assert_eq!(mgr.lock().unwrap().active_count(), 0);
     }
@@ -817,5 +1302,80 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn ondemand_subslab_chunks_acquire_coalesce_release_and_reclaim() {
+        // 5 × 32 MiB super-slabs = 20 × 8 MiB chunks!
+        let mgr = Arc::new(Mutex::new(LeaseManager::new_with_slab_size(
+            10,
+            5,
+            32 * 1024 * 1024,
+            256 * 1024 * 1024,
+        )));
+
+        let (g1, r1) = LeaseGuard::acquire_ondemand(mgr.clone());
+        let g1 = g1.unwrap();
+        assert_eq!(r1.slab_start, BROKER_ONDEMAND_SLAB_MARKER);
+        assert_eq!(r1.slab_count, 0);
+
+        let (g2, _) = LeaseGuard::acquire_ondemand(mgr.clone());
+        let g2 = g2.unwrap();
+
+        // Client 1 leases one 8 MiB chunk (slab 0, offset 0) and one 16 MiB aligned run (slab 0, offset 16 MiB).
+        let c1 = mgr.lock().unwrap().acquire_chunk(g1.lease_id(), 1024).unwrap();
+        assert_eq!(c1, (0, 0, 1));
+        let c2 = mgr
+            .lock()
+            .unwrap()
+            .acquire_chunk(g1.lease_id(), 12 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(c2, (0, 16 * 1024 * 1024, 2));
+
+        // Client 2 leases the remaining 8 MiB slot in slab 0 (offset 8 MiB) without colliding!
+        let c3 = mgr
+            .lock()
+            .unwrap()
+            .acquire_chunk(g2.lease_id(), 8 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(c3, (0, 8 * 1024 * 1024, 1));
+
+        // Explicit release of c2 frees slab 0's upper 16 MiB immediately.
+        assert!(mgr.lock().unwrap().release_chunk(g1.lease_id(), 0, 16 * 1024 * 1024, 2));
+        let c4 = mgr
+            .lock()
+            .unwrap()
+            .acquire_chunk(g2.lease_id(), 16 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(c4, (0, 16 * 1024 * 1024, 2));
+
+        // Dropping g1 and g2 reclaims all chunks so a full 32 MiB run in slab 0 can be leased!
+        drop(g1);
+        drop(g2);
+        let (g3, _) = LeaseGuard::acquire_ondemand(mgr.clone());
+        let g3 = g3.unwrap();
+        let full = mgr
+            .lock()
+            .unwrap()
+            .acquire_chunk(g3.lease_id(), 32 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(full, (0, 0, 4));
+
+        // Verify 16-byte wire codec round-trips cleanly.
+        let req = BrokerChunkReq {
+            magic: BROKER_CHUNK_MAGIC,
+            op: BROKER_CHUNK_OP_ACQUIRE,
+            arg0: 8 * 1024 * 1024,
+            arg1: 0,
+        };
+        assert_eq!(BrokerChunkReq::from_le_bytes(&req.to_le_bytes()), req);
+        let resp = BrokerChunkResp {
+            magic: BROKER_CHUNK_MAGIC,
+            status: BROKER_CHUNK_STATUS_GRANTED,
+            slab_id: 2,
+            chunk_count: 1,
+            base_offset: 8 * 1024 * 1024,
+        };
+        assert_eq!(BrokerChunkResp::from_le_bytes(&resp.to_le_bytes()), resp);
     }
 }

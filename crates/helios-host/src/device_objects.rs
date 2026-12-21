@@ -573,6 +573,17 @@ impl VmVkDevice {
             if let Ok(entry) = self.descriptor_pools.get_mut(req.pool_handle) {
                 let sets: Vec<HeliosHandle> = entry.owned_sets.drain().collect();
                 let flags = vk::DescriptorPoolResetFlags::from_raw(req.flags);
+                // Destroy chained overflow pools on reset and keep the primary pool clean
+                // so `entry.pools.len()` never saturates at the cap after repeated resets.
+                if entry.pools.len() > 1 {
+                    for overflow in entry.pools.drain(1..) {
+                        // SAFETY: `overflow` belongs to `self.device` and all its sets are
+                        // being implicitly freed by `vkResetDescriptorPool`.
+                        unsafe {
+                            self.device.destroy_descriptor_pool(overflow, None);
+                        }
+                    }
+                }
                 for &pool in &entry.pools {
                     // SAFETY: `pool` belongs to `self.device`.
                     let _ = unsafe { self.device.reset_descriptor_pool(pool, flags) };
@@ -599,6 +610,7 @@ impl VmVkDevice {
         if req.set_handles.len() != req.set_layouts.len() {
             return self.malformed(wants_reply);
         }
+        let mut allocated_this_batch: Vec<HeliosHandle> = Vec::new();
         for (idx, (&set_h, &layout_h)) in req
             .set_handles
             .iter()
@@ -650,8 +662,46 @@ impl VmVkDevice {
                     if let Ok(pool_entry) = self.descriptor_pools.get_mut(req.pool_handle) {
                         pool_entry.owned_sets.insert(set_h);
                     }
+                    allocated_this_batch.push(set_h);
                 }
                 Err(e) => {
+                    // Per Vulkan spec, `VK_ERROR_OUT_OF_POOL_MEMORY` / `VK_ERROR_FRAGMENTED_POOL`
+                    // is normal application control flow (app creates a new pool and retries) —
+                    // never poison handles or send `FLAG_ERROR` on a sync reply!
+                    if wants_reply
+                        && matches!(
+                            e,
+                            vk::Result::ERROR_OUT_OF_POOL_MEMORY
+                                | vk::Result::ERROR_FRAGMENTED_POOL
+                        )
+                    {
+                        let can_free = self.descriptor_pools.get(req.pool_handle).is_ok_and(|p| {
+                            p.flags
+                                .contains(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+                        });
+                        for prev_h in allocated_this_batch {
+                            if let Ok(Some(ds)) = self.descriptor_sets.remove(prev_h) {
+                                if let Ok(pool_entry) =
+                                    self.descriptor_pools.get_mut(ds.pool_handle)
+                                {
+                                    pool_entry.owned_sets.remove(&prev_h);
+                                }
+                                if can_free {
+                                    // SAFETY: `ds.actual_vk_pool` has `FREE_DESCRIPTOR_SET`.
+                                    let _ = unsafe {
+                                        self.device
+                                            .free_descriptor_sets(ds.actual_vk_pool, &[ds.vk_set])
+                                    };
+                                }
+                            }
+                        }
+                        let mut w = BinWriter::with_capacity(8);
+                        VkResultResp {
+                            vk_result: e.as_raw(),
+                        }
+                        .encode(&mut w);
+                        return DispatchOutcome::ok_reply(w.into_vec());
+                    }
                     let _ = self.descriptor_sets.insert_poisoned(set_h, e.as_raw());
                     return self.fail_or_poison(
                         wants_reply,
@@ -2332,8 +2382,13 @@ impl VmVkDevice {
         msg: impl Into<String>,
         status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
+        let msg_str = msg.into();
+        log::warn!(
+            "helios-host op={opcode:#06x} handle={:#x} failed (vk_result={vk_result}, wants_reply={wants_reply}): {msg_str}",
+            handle.raw()
+        );
         if wants_reply {
-            DispatchOutcome::err_reply(vk_result, code, msg)
+            DispatchOutcome::err_reply(vk_result, code, msg_str)
         } else {
             DispatchOutcome {
                 reply: None,

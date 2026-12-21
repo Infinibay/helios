@@ -123,7 +123,20 @@ struct StreamTelemetryMirror {
 }
 
 #[cfg(unix)]
-struct BrokerKeepalive(#[allow(dead_code)] std::os::unix::net::UnixStream);
+const BROKER_ONDEMAND_SLAB_MARKER: u32 = u32::MAX;
+#[cfg(unix)]
+const BROKER_CHUNK_MAGIC: [u8; 4] = *b"HLBC";
+#[cfg(unix)]
+const BROKER_CHUNK_OP_ACQUIRE: u32 = 1;
+#[cfg(unix)]
+const BROKER_CHUNK_OP_RELEASE: u32 = 2;
+#[cfg(unix)]
+const BROKER_CHUNK_STATUS_GRANTED: u32 = 0;
+#[cfg(unix)]
+const SUB_SLAB_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
+
+#[cfg(unix)]
+struct BrokerKeepalive(std::sync::Arc<Mutex<std::os::unix::net::UnixStream>>);
 
 #[cfg(target_os = "windows")]
 struct BrokerKeepalive(#[allow(dead_code)] std::fs::File);
@@ -239,14 +252,198 @@ enum TransportBackend {
     Stream(StreamTransport),
 }
 
-/// Thread-safe guest transport client shared across a Vulkan instance/device.
+/// Thread-safe guest transport client shared across all Vulkan instances/devices in a process.
 pub struct TransportClient {
     backend: TransportBackend,
     local_device_lost: AtomicBool,
     stream_telemetry: StreamTelemetryMirror,
+    shared_shm_pool: Mutex<Option<std::sync::Arc<Mutex<crate::memory::SharedShmPool>>>>,
+    shared_sync_slots: std::sync::Arc<Mutex<crate::handles::SharedSyncSlotPool>>,
+}
+
+static PROCESS_SHARED_TRANSPORT: Mutex<Option<std::sync::Weak<TransportClient>>> = Mutex::new(None);
+
+fn build_sync_slot_pool(
+    leased_queue_range: Option<(u32, u32, u32)>,
+) -> std::sync::Arc<Mutex<crate::handles::SharedSyncSlotPool>> {
+    let (s_start, s_end) = match leased_queue_range {
+        Some((q_start, q_count, total_q)) if total_q > 0 => {
+            let stride = crate::handles::GUEST_SYNC_SLOT_LIMIT / (total_q as u16).max(1);
+            let s_start = (q_start as u16).saturating_mul(stride);
+            let s_end = s_start
+                .saturating_add((q_count as u16).max(1).saturating_mul(stride))
+                .min(crate::handles::GUEST_SYNC_SLOT_LIMIT);
+            (s_start, s_end)
+        }
+        _ => (0, crate::handles::GUEST_SYNC_SLOT_LIMIT),
+    };
+    std::sync::Arc::new(Mutex::new(crate::handles::SharedSyncSlotPool::new(
+        s_start, s_end,
+    )))
 }
 
 impl TransportClient {
+    fn from_backend(backend: TransportBackend) -> Self {
+        let q_range = match &backend {
+            TransportBackend::Shm(shm) => shm.leased_queue_range,
+            TransportBackend::Stream(_) => None,
+        };
+        Self {
+            backend,
+            local_device_lost: AtomicBool::new(false),
+            stream_telemetry: StreamTelemetryMirror::default(),
+            shared_shm_pool: Mutex::new(None),
+            shared_sync_slots: build_sync_slot_pool(q_range),
+        }
+    }
+
+    /// Returns the single process-wide shared `Arc<TransportClient>`, creating one on demand.
+    /// Multiple `VkInstance` / `VkDevice` objects within the same process (e.g. Unity/DXVK +
+    /// Wine OpenGL/Zink + DXGI probes) share ONE broker lease (one SHM queue + one 32 MiB slab),
+    /// releasing it cleanly back to `helios-guest-agent` as soon as the last instance/device drops.
+    pub fn connect_shared() -> Result<std::sync::Arc<Self>, TransportError> {
+        let mut guard = PROCESS_SHARED_TRANSPORT.lock();
+        if let Some(weak) = guard.as_ref() {
+            if let Some(existing) = weak.upgrade() {
+                if !existing.is_device_lost() {
+                    return Ok(existing);
+                }
+            }
+        }
+        let client = std::sync::Arc::new(Self::connect_auto()?);
+        *guard = Some(std::sync::Arc::downgrade(&client));
+        Ok(client)
+    }
+
+    /// Returns the process-shared fence/semaphore `HostStatusBlock::sync_slots` pool.
+    pub fn shared_sync_slots(&self) -> std::sync::Arc<Mutex<crate::handles::SharedSyncSlotPool>> {
+        std::sync::Arc::clone(&self.shared_sync_slots)
+    }
+
+    /// Returns `true` when the broker manages `COHERENT_SHM` via on-demand 8/16/32 MiB sub-slab
+    /// chunks (`slab_start == u32::MAX, slab_count == 0` over the persistent broker socket).
+    pub fn supports_ondemand_chunks(&self) -> bool {
+        #[cfg(unix)]
+        {
+            matches!(
+                &self.backend,
+                TransportBackend::Shm(s)
+                    if s.leased_slab_range == Some((BROKER_ONDEMAND_SLAB_MARKER, 0))
+                        && s._broker_keepalive.is_some()
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    /// Returns (initializing lazily on the first coherent `VkDevice`) the process-shared
+    /// `COHERENT_SHM` super-slab buddy pool so sibling `VkDevice`s in the same process never
+    /// collide on super-slab offsets.
+    pub fn get_or_init_shm_pool(
+        &self,
+        slab_size: u64,
+        slab_id_base: u16,
+        slab_count: u32,
+        max_coherent_buffer_alignment: u64,
+        min_memory_map_alignment: u64,
+    ) -> Option<std::sync::Arc<Mutex<crate::memory::SharedShmPool>>> {
+        let ondemand = self.supports_ondemand_chunks();
+        if slab_size == 0 || (slab_count == 0 && !ondemand) {
+            return None;
+        }
+        let mut guard = self.shared_shm_pool.lock();
+        if let Some(ref existing) = *guard {
+            return Some(std::sync::Arc::clone(existing));
+        }
+
+        #[cfg(unix)]
+        let (acquirer, releaser): (
+            Option<crate::memory::ShmChunkAcquirer>,
+            Option<crate::memory::ShmChunkReleaser>,
+        ) = if ondemand {
+            if let TransportBackend::Shm(ref s) = self.backend {
+                if let Some(ref bk) = s._broker_keepalive {
+                    let sock_acq = std::sync::Arc::clone(&bk.0);
+                    let sock_rel = std::sync::Arc::clone(&bk.0);
+                    let acq: crate::memory::ShmChunkAcquirer =
+                        std::sync::Arc::new(move |min_bytes: u64| {
+                            let mut st = sock_acq.lock();
+                            let mut req = [0u8; 16];
+                            req[0..4].copy_from_slice(&BROKER_CHUNK_MAGIC);
+                            req[4..8].copy_from_slice(&BROKER_CHUNK_OP_ACQUIRE.to_le_bytes());
+                            req[8..12].copy_from_slice(&(min_bytes.min(u32::MAX as u64) as u32).to_le_bytes());
+                            if st.write_all(&req).is_err() {
+                                return None;
+                            }
+                            let mut resp = [0u8; 16];
+                            if st.read_exact(&mut resp).is_err() {
+                                return None;
+                            }
+                            if resp[0..4] != BROKER_CHUNK_MAGIC {
+                                return None;
+                            }
+                            let status = u32::from_le_bytes([resp[4], resp[5], resp[6], resp[7]]);
+                            if status != BROKER_CHUNK_STATUS_GRANTED {
+                                return None;
+                            }
+                            let slab_id = u16::from_le_bytes([resp[8], resp[9]]);
+                            let chunk_count = u16::from_le_bytes([resp[10], resp[11]]);
+                            let base_offset =
+                                u32::from_le_bytes([resp[12], resp[13], resp[14], resp[15]]) as u64;
+                            let size = (chunk_count as u64).saturating_mul(SUB_SLAB_CHUNK_SIZE);
+                            (size > 0).then_some((slab_id, base_offset, size))
+                        });
+                    let rel: crate::memory::ShmChunkReleaser =
+                        std::sync::Arc::new(move |slab_id: u16, base_offset: u64, size: u64| {
+                            let chunk_count = (size / SUB_SLAB_CHUNK_SIZE) as u16;
+                            if chunk_count == 0 {
+                                return;
+                            }
+                            let mut st = sock_rel.lock();
+                            let mut req = [0u8; 16];
+                            req[0..4].copy_from_slice(&BROKER_CHUNK_MAGIC);
+                            req[4..8].copy_from_slice(&BROKER_CHUNK_OP_RELEASE.to_le_bytes());
+                            let arg0 = (slab_id as u32) | ((chunk_count as u32) << 16);
+                            req[8..12].copy_from_slice(&arg0.to_le_bytes());
+                            req[12..16].copy_from_slice(&(base_offset as u32).to_le_bytes());
+                            if st.write_all(&req).is_ok() {
+                                let mut resp = [0u8; 16];
+                                let _ = st.read_exact(&mut resp);
+                            }
+                        });
+                    (Some(acq), Some(rel))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        #[cfg(not(unix))]
+        let (acquirer, releaser): (
+            Option<crate::memory::ShmChunkAcquirer>,
+            Option<crate::memory::ShmChunkReleaser>,
+        ) = (None, None);
+
+        let pool = std::sync::Arc::new(Mutex::new(
+            crate::memory::SharedShmPool::new_with_dynamic_chunks(
+                slab_size,
+                slab_id_base,
+                slab_count,
+                max_coherent_buffer_alignment,
+                min_memory_map_alignment,
+                acquirer,
+                releaser,
+            ),
+        ));
+        *guard = Some(std::sync::Arc::clone(&pool));
+        Some(pool)
+    }
+
     /// Connects using `HELIOS_TRANSPORT` (`auto` [default], `shm`, `vsock`, `tcp`).
     pub fn connect_auto() -> Result<Self, TransportError> {
         let mode = std::env::var("HELIOS_TRANSPORT")
@@ -273,19 +470,15 @@ impl TransportClient {
             queues.push(Mutex::new(ch));
         }
         let last_sent_seq = (0..queues.len()).map(|_| AtomicU64::new(0)).collect();
-        Ok(Self {
-            backend: TransportBackend::Shm(Box::new(ShmTransport {
-                session,
-                queues,
-                last_sent_seq,
-                leased_slab_range: None,
-                leased_queue_range: None,
-                _owner_lock: None,
-                _broker_keepalive: None,
-            })),
-            local_device_lost: AtomicBool::new(false),
-            stream_telemetry: StreamTelemetryMirror::default(),
-        })
+        Ok(Self::from_backend(TransportBackend::Shm(Box::new(ShmTransport {
+            session,
+            queues,
+            last_sent_seq,
+            leased_slab_range: None,
+            leased_queue_range: None,
+            _owner_lock: None,
+            _broker_keepalive: None,
+        }))))
     }
 
     /// Connects to a Helios SHM file / `ivshmem` PCI BAR2 (`helios-guest-agent` broker first,
@@ -327,19 +520,15 @@ impl TransportClient {
                 let slab_range = Some((lease.slab_start, lease.slab_count));
                 let queue_range = Some((q_start, queues.len() as u32, total_q));
                 let last_sent_seq = (0..queues.len()).map(|_| AtomicU64::new(0)).collect();
-                let client = Self {
-                    backend: TransportBackend::Shm(Box::new(ShmTransport {
-                        session,
-                        queues,
-                        last_sent_seq,
-                        leased_slab_range: slab_range,
-                        leased_queue_range: queue_range,
-                        _owner_lock: None,
-                        _broker_keepalive: Some(keepalive),
-                    })),
-                    local_device_lost: AtomicBool::new(false),
-                    stream_telemetry: StreamTelemetryMirror::default(),
-                };
+                let client = Self::from_backend(TransportBackend::Shm(Box::new(ShmTransport {
+                    session,
+                    queues,
+                    last_sent_seq,
+                    leased_slab_range: slab_range,
+                    leased_queue_range: queue_range,
+                    _owner_lock: None,
+                    _broker_keepalive: Some(keepalive),
+                })));
                 client.send_auth_hello()?;
                 return Ok(client);
             }
@@ -389,19 +578,15 @@ impl TransportClient {
                 queues.push(Mutex::new(session.take_queue_channel(q, None)?));
             }
             let last_sent_seq = (0..queues.len()).map(|_| AtomicU64::new(0)).collect();
-            let client = Self {
-                backend: TransportBackend::Shm(Box::new(ShmTransport {
-                    session,
-                    queues,
-                    last_sent_seq,
-                    leased_slab_range: None,
-                    leased_queue_range: None,
-                    _owner_lock: owner_lock,
-                    _broker_keepalive: None,
-                })),
-                local_device_lost: AtomicBool::new(false),
-                stream_telemetry: StreamTelemetryMirror::default(),
-            };
+            let client = Self::from_backend(TransportBackend::Shm(Box::new(ShmTransport {
+                session,
+                queues,
+                last_sent_seq,
+                leased_slab_range: None,
+                leased_queue_range: None,
+                _owner_lock: owner_lock,
+                _broker_keepalive: None,
+            })));
             client.send_auth_hello()?;
             Ok(client)
         }
@@ -465,19 +650,15 @@ impl TransportClient {
             }
             let effective_queue_range = leased_queue_range.map(|_| (q_start, queues.len() as u32, total_q));
             let last_sent_seq = (0..queues.len()).map(|_| AtomicU64::new(0)).collect();
-            let client = Self {
-                backend: TransportBackend::Shm(Box::new(ShmTransport {
-                    session,
-                    queues,
-                    last_sent_seq,
-                    leased_slab_range,
-                    leased_queue_range: effective_queue_range,
-                    _owner_lock: owner_lock,
-                    _broker_keepalive: broker_keepalive,
-                })),
-                local_device_lost: AtomicBool::new(false),
-                stream_telemetry: StreamTelemetryMirror::default(),
-            };
+            let client = Self::from_backend(TransportBackend::Shm(Box::new(ShmTransport {
+                session,
+                queues,
+                last_sent_seq,
+                leased_slab_range,
+                leased_queue_range: effective_queue_range,
+                _owner_lock: owner_lock,
+                _broker_keepalive: broker_keepalive,
+            })));
             client.send_auth_hello()?;
             Ok(client)
         }
@@ -497,30 +678,22 @@ impl TransportClient {
         #[cfg(target_os = "linux")]
         {
             let file = connect_linux_vsock(cid, port)?;
-            let client = Self {
-                backend: TransportBackend::Stream(StreamTransport {
-                    stream: Mutex::new(StreamIo::Vsock(file)),
-                    next_seq: AtomicU64::new(1),
-                    broken: AtomicBool::new(false),
-                }),
-                local_device_lost: AtomicBool::new(false),
-                stream_telemetry: StreamTelemetryMirror::default(),
-            };
+            let client = Self::from_backend(TransportBackend::Stream(StreamTransport {
+                stream: Mutex::new(StreamIo::Vsock(file)),
+                next_seq: AtomicU64::new(1),
+                broken: AtomicBool::new(false),
+            }));
             client.send_auth_hello()?;
             Ok(client)
         }
         #[cfg(target_os = "windows")]
         {
             let sock = win_vsock::WinVsockStream::connect(cid, port)?;
-            let client = Self {
-                backend: TransportBackend::Stream(StreamTransport {
-                    stream: Mutex::new(StreamIo::WinVsock(sock)),
-                    next_seq: AtomicU64::new(1),
-                    broken: AtomicBool::new(false),
-                }),
-                local_device_lost: AtomicBool::new(false),
-                stream_telemetry: StreamTelemetryMirror::default(),
-            };
+            let client = Self::from_backend(TransportBackend::Stream(StreamTransport {
+                stream: Mutex::new(StreamIo::WinVsock(sock)),
+                next_seq: AtomicU64::new(1),
+                broken: AtomicBool::new(false),
+            }));
             client.send_auth_hello()?;
             Ok(client)
         }
@@ -557,15 +730,11 @@ impl TransportClient {
             StreamIo::Tcp(sock)
         };
 
-        let client = Self {
-            backend: TransportBackend::Stream(StreamTransport {
-                stream: Mutex::new(io),
-                next_seq: AtomicU64::new(1),
-                broken: AtomicBool::new(false),
-            }),
-            local_device_lost: AtomicBool::new(false),
-            stream_telemetry: StreamTelemetryMirror::default(),
-        };
+        let client = Self::from_backend(TransportBackend::Stream(StreamTransport {
+            stream: Mutex::new(io),
+            next_seq: AtomicU64::new(1),
+            broken: AtomicBool::new(false),
+        }));
         client.send_auth_hello()?;
         Ok(client)
     }
@@ -1033,6 +1202,7 @@ impl TransportClient {
                     .load(Ordering::Acquire);
                 let mut hb_stale_since = std::time::Instant::now();
                 let mut raw = Vec::new();
+                let mut assembled: Vec<u8> = Vec::new();
                 loop {
                     let poll_slice = match deadline {
                         Some(dl) => {
@@ -1101,7 +1271,18 @@ impl TransportClient {
                             payload: body,
                         });
                     }
-                    return Ok((hdr, body));
+                    // Multi-chunk H2G reassembly (`FLAG_MORE_FRAGMENTS`): accumulate chunks until final packet.
+                    if (hdr.flags & helios_shm::layout::FLAG_MORE_FRAGMENTS) != 0 {
+                        assembled.extend_from_slice(&body);
+                        continue;
+                    }
+                    let final_body = if assembled.is_empty() {
+                        body
+                    } else {
+                        assembled.extend_from_slice(&body);
+                        assembled
+                    };
+                    return Ok((hdr, final_body));
                 }
             }
             TransportBackend::Stream(st) => {
@@ -1202,22 +1383,51 @@ fn push_shm_packet(
         return Ok(());
     }
     // Canonical C2 Bulk Arena spillover: ring payload is strictly the 16-byte `BulkArenaRef`.
+    // When a single G2H packet exceeds `bulk_tx.max_slice_len()` (e.g. >1 MiB Vulkan command
+    // streams or large SPIR-V shaders / pipeline caches), stream it symmetrically using
+    // `FLAG_MORE_FRAGMENTS` chunks on the same `seq` so it NEVER fails with `PacketTooLarge`!
     let Some(bulk_tx) = ch.bulk_tx.as_mut() else {
         return Err(TransportError::Shm(ShmError::PacketTooLarge {
             size: aligned_total as u64,
             max: max_inline as u64,
         }));
     };
-    let bulk_ref = bulk_tx.write_blocking(payload, Some(DEFAULT_SYNC_TIMEOUT))?;
-    let ref_bytes = encode_bulk_ref(&bulk_ref);
-    ch.cmd_tx.push_blocking(
-        opcode,
-        flags | FLAG_BULK_REF,
-        seq,
-        context_id,
-        &ref_bytes,
-        Some(DEFAULT_SYNC_TIMEOUT),
-    )?;
+    let max_slice = (bulk_tx.max_slice_len() as usize).max(4096);
+    if payload.len() <= max_slice {
+        let bulk_ref = bulk_tx.write_blocking(payload, Some(DEFAULT_SYNC_TIMEOUT))?;
+        let ref_bytes = encode_bulk_ref(&bulk_ref);
+        ch.cmd_tx.push_blocking(
+            opcode,
+            flags | FLAG_BULK_REF,
+            seq,
+            context_id,
+            &ref_bytes,
+            Some(DEFAULT_SYNC_TIMEOUT),
+        )?;
+        return Ok(());
+    }
+    let chunk_size = (max_slice / 2).clamp(4096, 512 * 1024);
+    let mut off = 0usize;
+    while off < payload.len() {
+        let end = (off + chunk_size).min(payload.len());
+        let is_last = end == payload.len();
+        let bulk_ref = bulk_tx.write_blocking(&payload[off..end], Some(DEFAULT_SYNC_TIMEOUT))?;
+        let ref_bytes = encode_bulk_ref(&bulk_ref);
+        let chunk_flags = if is_last {
+            flags | FLAG_BULK_REF
+        } else {
+            (flags & !FLAG_SYNC_REPLY) | FLAG_BULK_REF | helios_shm::layout::FLAG_MORE_FRAGMENTS
+        };
+        ch.cmd_tx.push_blocking(
+            opcode,
+            chunk_flags,
+            seq,
+            context_id,
+            &ref_bytes,
+            Some(DEFAULT_SYNC_TIMEOUT),
+        )?;
+        off = end;
+    }
     Ok(())
 }
 
@@ -1307,6 +1517,11 @@ fn discover_shm_path() -> Option<PathBuf> {
             let v = std::fs::read_to_string(p.join("vendor")).unwrap_or_default();
             let d = std::fs::read_to_string(p.join("device")).unwrap_or_default();
             if v.trim().eq_ignore_ascii_case("0x1af4") && d.trim().eq_ignore_ascii_case("0x1110") {
+                // Prefer Write-Combining (`resource2_wc`) over uncached `resource2`.
+                let res2_wc = p.join("resource2_wc");
+                if res2_wc.exists() {
+                    return Some(res2_wc);
+                }
                 let res2 = p.join("resource2");
                 if res2.exists() {
                     return Some(res2);
@@ -1345,7 +1560,7 @@ fn try_connect_unix_broker(
         msg.msg_control = cmsg_space.as_mut_ptr().cast::<libc::c_void>();
         msg.msg_controllen = core::mem::size_of_val(&cmsg_space) as _;
         let n = loop {
-            let rc = libc::recvmsg(stream.as_raw_fd(), &mut msg, 0);
+            let rc = libc::recvmsg(stream.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC);
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted {
@@ -1397,7 +1612,11 @@ fn try_connect_unix_broker(
         return Some(Err(TransportError::ShmBusyOverflow));
     };
     match ShmRegion::from_owned_fd(fd, len) {
-        Ok(region) => Some(Ok((region, lease, BrokerKeepalive(stream)))),
+        Ok(region) => Some(Ok((
+            region,
+            lease,
+            BrokerKeepalive(std::sync::Arc::new(Mutex::new(stream))),
+        ))),
         Err(e) => Some(Err(TransportError::Shm(e))),
     }
 }
@@ -1835,19 +2054,15 @@ mod tests {
         .unwrap();
         let q2 = Mutex::new(guest.take_queue_channel(2, None).unwrap());
         let q3 = Mutex::new(guest.take_queue_channel(3, None).unwrap());
-        let client = TransportClient {
-            backend: TransportBackend::Shm(Box::new(ShmTransport {
-                session: guest,
-                queues: vec![q2, q3],
-                last_sent_seq: vec![AtomicU64::new(0), AtomicU64::new(0)],
-                leased_slab_range: None,
-                leased_queue_range: Some((2, 2, 4)),
-                _owner_lock: None,
-                _broker_keepalive: None,
-            })),
-            local_device_lost: AtomicBool::new(false),
-            stream_telemetry: StreamTelemetryMirror::default(),
-        };
+        let client = TransportClient::from_backend(TransportBackend::Shm(Box::new(ShmTransport {
+            session: guest,
+            queues: vec![q2, q3],
+            last_sent_seq: vec![AtomicU64::new(0), AtomicU64::new(0)],
+            leased_slab_range: None,
+            leased_queue_range: Some((2, 2, 4)),
+            _owner_lock: None,
+            _broker_keepalive: None,
+        })));
         assert_eq!(client.global_queue_id(0), 2);
         assert_eq!(client.global_queue_id(1), 3);
         client
@@ -1855,5 +2070,141 @@ mod tests {
             .expect("emit OP_CTRL_WAIT_QUEUE_SEQ");
 
         host_thread.join().unwrap();
+    }
+
+    #[test]
+    fn multi_chunk_h2g_reply_streams_payload_larger_than_bulk_arena() {
+        let cfg = ShmLayoutConfig::compact_for_testing(1);
+        let region = ShmRegion::create_memfd("helios-h2g-chunk-test", cfg.total_shm_size).unwrap();
+        let guest_region = region.clone();
+        let mut host = ShmHostSession::init(region, cfg).unwrap();
+
+        // Construct a 1 MiB reply payload that is 8x larger than the 128 KiB compact H2G bulk arena!
+        let expected: Vec<u8> = (0..(1024 * 1024))
+            .map(|i| ((i * 31 + 17) & 0xFF) as u8)
+            .collect();
+        let host_payload = expected.clone();
+
+        let host_thread = std::thread::spawn(move || {
+            host.wait_guest_handshake(Duration::from_secs(3)).unwrap();
+            let mut ch = host.take_queue_channel(0, None).unwrap();
+            let mut raw = Vec::new();
+            let hdr = ch
+                .cmd_rx
+                .pop_blocking(&mut raw, Some(Duration::from_secs(3)))
+                .unwrap()
+                .unwrap();
+            let bulk_tx = ch.bulk_tx.as_mut().unwrap();
+            let chunk_len = ((bulk_tx.max_slice_len() as usize) / 2).max(4096);
+            let total = host_payload.len().div_ceil(chunk_len);
+            for (idx, chunk) in host_payload.chunks(chunk_len).enumerate() {
+                let bref = bulk_tx
+                    .write_blocking(chunk, Some(Duration::from_secs(3)))
+                    .unwrap();
+                let ref_bytes = bytemuck::bytes_of(&bref);
+                let frag_flag = if idx + 1 == total {
+                    0
+                } else {
+                    helios_shm::layout::FLAG_MORE_FRAGMENTS
+                };
+                ch.comp_tx
+                    .push_blocking(
+                        hdr.opcode,
+                        FLAG_BULK_REF | frag_flag,
+                        hdr.seq_id,
+                        hdr.context_id,
+                        ref_bytes,
+                        Some(Duration::from_secs(3)),
+                    )
+                    .unwrap();
+            }
+        });
+
+        let guest = ShmGuestSession::attach(
+            guest_region,
+            FEAT_BULK_ARENA,
+            1,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let client = TransportClient::from_shm_session(guest).unwrap();
+        let (_, received) = client
+            .call_sync_on_queue(0, 0x0002, 0, 1, b"ping")
+            .expect("multi-chunk H2G reply must reassemble cleanly");
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
+
+        host_thread.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_chunk_g2h_packet_streams_payload_larger_than_bulk_arena() {
+        use helios_shm::layout::{ShmLayoutConfig, FEAT_BULK_ARENA, FLAG_MORE_FRAGMENTS};
+        use helios_shm::region::{ShmGuestSession, ShmHostSession, ShmRegion};
+
+        let host_region = ShmRegion::create_memfd("helios-g2h-frag-test", 4 * 1024 * 1024).unwrap();
+        let guest_region = host_region.clone();
+        let cfg = ShmLayoutConfig::compact_for_testing(1);
+        let mut host = ShmHostSession::init(host_region, cfg).unwrap();
+
+        // Construct a 512 KiB G2H payload (4× larger than the 128 KiB compact G2H bulk arena!).
+        let expected: Vec<u8> = (0..(512 * 1024))
+            .map(|i| ((i * 19 + 7) & 0xFF) as u8)
+            .collect();
+
+        let host_thread = std::thread::spawn(move || {
+            host.wait_guest_handshake(Duration::from_secs(3)).unwrap();
+            let mut ch = host.take_queue_channel(0, None).unwrap();
+            let mut raw = Vec::new();
+            let mut bulk_buf = Vec::new();
+            let mut assembled = Vec::new();
+            let final_hdr = loop {
+                let hdr = ch
+                    .cmd_rx
+                    .pop_blocking(&mut raw, Some(Duration::from_secs(3)))
+                    .unwrap()
+                    .unwrap();
+                let body = &raw[HeliosPacketHeader::SIZE..HeliosPacketHeader::SIZE + hdr.payload_len as usize];
+                let frag = if (hdr.flags & FLAG_BULK_REF) != 0 {
+                    let bref = decode_bulk_ref(body).unwrap();
+                    ch.bulk_rx.as_mut().unwrap().read_copy_out(&bref, &mut bulk_buf).unwrap();
+                    bulk_buf.as_slice()
+                } else {
+                    body
+                };
+                assembled.extend_from_slice(frag);
+                if (hdr.flags & FLAG_MORE_FRAGMENTS) == 0 {
+                    break hdr;
+                }
+            };
+            ch.comp_tx
+                .push_blocking(
+                    final_hdr.opcode,
+                    0,
+                    final_hdr.seq_id,
+                    final_hdr.context_id,
+                    b"ok",
+                    Some(Duration::from_secs(3)),
+                )
+                .unwrap();
+            assembled
+        });
+
+        let guest = ShmGuestSession::attach(
+            guest_region,
+            FEAT_BULK_ARENA,
+            1,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let client = TransportClient::from_shm_session(guest).unwrap();
+        let (_, ack) = client
+            .call_sync_on_queue(0, 0x0002, 0, 1, &expected)
+            .expect("multi-chunk G2H packet must stream without PacketTooLarge");
+        assert_eq!(ack, b"ok");
+        let received = host_thread.join().unwrap();
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
     }
 }

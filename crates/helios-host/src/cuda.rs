@@ -317,20 +317,40 @@ pub struct CudaDispatchOutput {
     pub pressure_event: Option<VramPressureEvent>,
 }
 
+/// CUDA error code when a guest requests a device ordinal outside its assigned GPU(s).
+#[cfg(target_os = "linux")]
+const CUDA_ERROR_INVALID_DEVICE: u32 = 101;
+
 /// Per-VM CUDA session state sharing `HeliosVramLedger` with Vulkan.
 /// Uses fine-grained internal locking so blocking synchronizations never block sibling queues.
 pub struct CudaSessionDispatcher {
     vm_id: String,
     vram_ledger: Arc<HeliosVramLedger>,
+    /// Optional `(gpu_index, vulkan_device_uuid)` binding this VM strictly to its assigned GPU
+    /// so multi-GPU or mixed-vendor hosts never expose another tenant's CUDA device.
+    #[cfg(target_os = "linux")]
+    assigned_gpu: Option<(u32, [u8; 16])>,
     #[cfg(target_os = "linux")]
     registry: Mutex<CudaRegistry>,
 }
 
 impl CudaSessionDispatcher {
     pub fn new(vm_id: String, vram_ledger: Arc<HeliosVramLedger>) -> Self {
+        Self::with_assigned_gpu(vm_id, vram_ledger, None)
+    }
+
+    pub fn with_assigned_gpu(
+        vm_id: String,
+        vram_ledger: Arc<HeliosVramLedger>,
+        assigned_gpu: Option<(u32, [u8; 16])>,
+    ) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = assigned_gpu;
         Self {
             vm_id,
             vram_ledger,
+            #[cfg(target_os = "linux")]
+            assigned_gpu,
             #[cfg(target_os = "linux")]
             registry: Mutex::new(CudaRegistry {
                 initialized: false,
@@ -505,6 +525,72 @@ impl CudaSessionDispatcher {
     }
 
     #[cfg(target_os = "linux")]
+    fn resolve_assigned_cuda_device(&self, api: &CudaDriverApi) -> Result<Option<CuDevice>, CuResult> {
+        let Some((fallback_idx, target_uuid)) = self.assigned_gpu else {
+            return Ok(None);
+        };
+        let mut count: c_int = 0;
+        // SAFETY: `count` is a valid stack `c_int`.
+        let rc = unsafe { (api.cuDeviceGetCount)(&mut count) };
+        if rc != CUDA_SUCCESS {
+            return Err(rc);
+        }
+        if count <= 0 {
+            return Ok(None);
+        }
+        if let Some(get_uuid) = api.cuDeviceGetUuid {
+            if target_uuid != [0u8; 16] {
+                for host_ord in 0..count {
+                    let mut dev: CuDevice = 0;
+                    // SAFETY: `dev` is a valid stack output.
+                    if unsafe { (api.cuDeviceGet)(&mut dev, host_ord) } == CUDA_SUCCESS {
+                        let mut uuid = [0u8; 16];
+                        // SAFETY: `uuid` is a 16-byte writable buffer matching `CUuuid`.
+                        if unsafe { get_uuid(uuid.as_mut_ptr(), dev) } == CUDA_SUCCESS
+                            && uuid == target_uuid
+                        {
+                            return Ok(Some(dev));
+                        }
+                    }
+                }
+                // Assigned GPU is not a CUDA device (e.g. AMD/Intel GPU on a mixed-vendor host).
+                return Ok(None);
+            }
+        }
+        if (fallback_idx as c_int) < count {
+            let mut dev: CuDevice = 0;
+            // SAFETY: `dev` is a valid stack output.
+            let rc = unsafe { (api.cuDeviceGet)(&mut dev, fallback_idx as c_int) };
+            if rc == CUDA_SUCCESS {
+                return Ok(Some(dev));
+            }
+            return Err(rc);
+        }
+        Ok(None)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resolve_guest_ordinal(&self, api: &CudaDriverApi, ordinal: i32) -> Result<CuDevice, CuResult> {
+        if self.assigned_gpu.is_some() {
+            if ordinal != 0 {
+                return Err(CUDA_ERROR_INVALID_DEVICE);
+            }
+            return match self.resolve_assigned_cuda_device(api)? {
+                Some(dev) => Ok(dev),
+                None => Err(CUDA_ERROR_NO_DEVICE),
+            };
+        }
+        let mut dev: CuDevice = 0;
+        // SAFETY: `dev` is a valid stack output.
+        let rc = unsafe { (api.cuDeviceGet)(&mut dev, ordinal) };
+        if rc == CUDA_SUCCESS {
+            Ok(dev)
+        } else {
+            Err(rc)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn handle_linux(
         &self,
         req: CudaRpcReq,
@@ -531,6 +617,20 @@ impl CudaSessionDispatcher {
             }
             CudaRpcReq::DeviceGetCount => {
                 self.ensure_initialized(api);
+                if self.assigned_gpu.is_some() {
+                    let (rc, count) = match self.resolve_assigned_cuda_device(api) {
+                        Ok(Some(_)) => (CUDA_SUCCESS, 1),
+                        Ok(None) => (CUDA_SUCCESS, 0),
+                        Err(err_rc) => (err_rc, 0),
+                    };
+                    return (
+                        CudaRpcResp::I32 {
+                            cu_result: rc,
+                            value: count,
+                        },
+                        None,
+                    );
+                }
                 let mut count: c_int = 0;
                 // SAFETY: `count` is a valid stack `c_int`.
                 let rc = unsafe { (api.cuDeviceGetCount)(&mut count) };
@@ -544,18 +644,18 @@ impl CudaSessionDispatcher {
             }
             CudaRpcReq::DeviceGetName { ordinal } => {
                 self.ensure_initialized(api);
-                let mut dev: CuDevice = 0;
-                // SAFETY: `dev` is a valid stack output.
-                let rc = unsafe { (api.cuDeviceGet)(&mut dev, ordinal) };
-                if rc != CUDA_SUCCESS {
-                    return (
-                        CudaRpcResp::Name {
-                            cu_result: rc,
-                            name: String::new(),
-                        },
-                        None,
-                    );
-                }
+                let dev = match self.resolve_guest_ordinal(api, ordinal) {
+                    Ok(dev) => dev,
+                    Err(rc) => {
+                        return (
+                            CudaRpcResp::Name {
+                                cu_result: rc,
+                                name: String::new(),
+                            },
+                            None,
+                        );
+                    }
+                };
                 let mut buf = [0u8; 256];
                 // SAFETY: `buf` is a 256-byte writable buffer for `cuDeviceGetName`.
                 let rc = unsafe {
@@ -567,18 +667,18 @@ impl CudaSessionDispatcher {
             }
             CudaRpcReq::DeviceTotalMem { ordinal } => {
                 self.ensure_initialized(api);
-                let mut dev: CuDevice = 0;
-                // SAFETY: `dev` is a valid stack output.
-                let rc = unsafe { (api.cuDeviceGet)(&mut dev, ordinal) };
-                if rc != CUDA_SUCCESS {
-                    return (
-                        CudaRpcResp::U64 {
-                            cu_result: rc,
-                            value: 0,
-                        },
-                        None,
-                    );
-                }
+                let dev = match self.resolve_guest_ordinal(api, ordinal) {
+                    Ok(dev) => dev,
+                    Err(rc) => {
+                        return (
+                            CudaRpcResp::U64 {
+                                cu_result: rc,
+                                value: 0,
+                            },
+                            None,
+                        );
+                    }
+                };
                 let mut bytes: usize = 0;
                 // SAFETY: `bytes` is a valid stack `usize`.
                 let rc = unsafe { (api.cuDeviceTotalMem)(&mut bytes, dev) };
@@ -597,18 +697,18 @@ impl CudaSessionDispatcher {
             }
             CudaRpcReq::DeviceGetAttribute { ordinal, attribute } => {
                 self.ensure_initialized(api);
-                let mut dev: CuDevice = 0;
-                // SAFETY: `dev` is a valid stack output.
-                let rc = unsafe { (api.cuDeviceGet)(&mut dev, ordinal) };
-                if rc != CUDA_SUCCESS {
-                    return (
-                        CudaRpcResp::I32 {
-                            cu_result: rc,
-                            value: 0,
-                        },
-                        None,
-                    );
-                }
+                let dev = match self.resolve_guest_ordinal(api, ordinal) {
+                    Ok(dev) => dev,
+                    Err(rc) => {
+                        return (
+                            CudaRpcResp::I32 {
+                                cu_result: rc,
+                                value: 0,
+                            },
+                            None,
+                        );
+                    }
+                };
                 let mut val: c_int = 0;
                 // SAFETY: `val` is a valid stack `c_int`.
                 let rc = unsafe { (api.cuDeviceGetAttribute)(&mut val, attribute, dev) };
@@ -631,18 +731,18 @@ impl CudaSessionDispatcher {
                         None,
                     );
                 };
-                let mut dev: CuDevice = 0;
-                // SAFETY: `dev` is a valid stack output.
-                let rc = unsafe { (api.cuDeviceGet)(&mut dev, ordinal) };
-                if rc != CUDA_SUCCESS {
-                    return (
-                        CudaRpcResp::Data {
-                            cu_result: rc,
-                            data: Vec::new(),
-                        },
-                        None,
-                    );
-                }
+                let dev = match self.resolve_guest_ordinal(api, ordinal) {
+                    Ok(dev) => dev,
+                    Err(rc) => {
+                        return (
+                            CudaRpcResp::Data {
+                                cu_result: rc,
+                                data: Vec::new(),
+                            },
+                            None,
+                        );
+                    }
+                };
                 let mut uuid = [0u8; 16];
                 // SAFETY: `uuid` is a 16-byte writable buffer matching `CUuuid`.
                 let rc = unsafe { get_uuid(uuid.as_mut_ptr(), dev) };
@@ -669,18 +769,18 @@ impl CudaSessionDispatcher {
                         None,
                     );
                 };
-                let mut dev: CuDevice = 0;
-                // SAFETY: `dev` is a valid stack output.
-                let rc = unsafe { (api.cuDeviceGet)(&mut dev, ordinal) };
-                if rc != CUDA_SUCCESS {
-                    return (
-                        CudaRpcResp::Name {
-                            cu_result: rc,
-                            name: String::new(),
-                        },
-                        None,
-                    );
-                }
+                let dev = match self.resolve_guest_ordinal(api, ordinal) {
+                    Ok(dev) => dev,
+                    Err(rc) => {
+                        return (
+                            CudaRpcResp::Name {
+                                cu_result: rc,
+                                name: String::new(),
+                            },
+                            None,
+                        );
+                    }
+                };
                 let mut buf = [0u8; 64];
                 // SAFETY: `buf` is a 64-byte writable buffer for `cuDeviceGetPCIBusId`.
                 let rc = unsafe {
@@ -692,18 +792,18 @@ impl CudaSessionDispatcher {
             }
             CudaRpcReq::CtxCreate { ordinal, flags } => {
                 self.ensure_initialized(api);
-                let mut dev: CuDevice = 0;
-                // SAFETY: `dev` is a valid stack output.
-                let rc = unsafe { (api.cuDeviceGet)(&mut dev, ordinal) };
-                if rc != CUDA_SUCCESS {
-                    return (
-                        CudaRpcResp::U64 {
-                            cu_result: rc,
-                            value: 0,
-                        },
-                        None,
-                    );
-                }
+                let dev = match self.resolve_guest_ordinal(api, ordinal) {
+                    Ok(dev) => dev,
+                    Err(rc) => {
+                        return (
+                            CudaRpcResp::U64 {
+                                cu_result: rc,
+                                value: 0,
+                            },
+                            None,
+                        );
+                    }
+                };
                 let mut ctx: CuContext = core::ptr::null_mut();
                 // SAFETY: `ctx` is a valid output pointer for `cuCtxCreate`.
                 let rc = unsafe { (api.cuCtxCreate)(&mut ctx, flags, dev) };

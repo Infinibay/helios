@@ -4,23 +4,24 @@
 use crate::device::VmVkDevice;
 use ash::vk;
 use helios_proto::cmd_stream::{
-    cmd_op, CmdBeginQueryArgs, CmdBeginRenderPassHeader, CmdBeginRenderingHeader,
-    CmdBindDescriptorSetsHeader, CmdBindIndexBufferArgs, CmdBindPipelineArgs, CmdBlitImageHeader,
-    CmdBufferBarrier2Pod, CmdBufferCopyRegion, CmdBufferImageCopyRegion, CmdClearAttachmentPod,
+    cmd_op, CmdBeginEndTransformFeedbackHeader, CmdBeginQueryArgs, CmdBeginRenderPassHeader,
+    CmdBeginRenderingHeader, CmdBindDescriptorSetsHeader, CmdBindIndexBufferArgs,
+    CmdBindPipelineArgs, CmdBindTransformFeedbackHeader, CmdBlitImageHeader, CmdBufferBarrier2Pod,
+    CmdBufferCopyRegion, CmdBufferImageCopyRegion, CmdClearAttachmentPod,
     CmdClearAttachmentsHeader, CmdClearColorImageHeader, CmdClearDepthStencilImageHeader,
     CmdClearRectPod, CmdClearValuePod, CmdCopyBufferHeader, CmdCopyBufferImageHeader,
     CmdCopyImageHeader, CmdCopyQueryPoolResultsArgs, CmdDispatchArgs, CmdDispatchIndirectArgs,
     CmdDrawArgs, CmdDrawIndexedArgs, CmdDrawIndexedIndirectArgs, CmdDrawIndirectArgs,
-    CmdDrawIndirectCountArgs, CmdEndQueryArgs, CmdFillBufferArgs, CmdImageBarrier2Pod,
-    CmdImageBlitRegion, CmdImageCopyRegion, CmdImageResolveRegion, CmdImageSubresourceLayersPod,
-    CmdImageSubresourceRangePod, CmdMemoryBarrier2Pod, CmdNextSubpassArgs, CmdPushConstantsHeader,
-    CmdPushDescriptorSetHeader, CmdRect2DPod, CmdRenderingAttachmentPod, CmdResetEvent2Args,
-    CmdResetQueryPoolArgs, CmdResolveImageHeader, CmdSetBlendConstantsArgs,
-    CmdSetColorBlendEquationPod, CmdSetCullFrontTopologyArgs, CmdSetDepthBiasArgs,
-    CmdSetDepthBoundsArgs, CmdSetDepthStencilEnableOpsArgs, CmdSetEds2StateArgs,
-    CmdSetEvent2Header, CmdSetLineWidthArgs, CmdSetStencilRefMaskArgs, CmdSetU32Arg,
-    CmdStreamReader, CmdUpdateBufferHeader, CmdViewportPod, CmdWaitEvents2Header,
-    CmdWriteTimestamp2Args,
+    CmdDrawIndirectByteCountArgs, CmdDrawIndirectCountArgs, CmdEndQueryArgs, CmdFillBufferArgs,
+    CmdImageBarrier2Pod, CmdImageBlitRegion, CmdImageCopyRegion, CmdImageResolveRegion,
+    CmdImageSubresourceLayersPod, CmdImageSubresourceRangePod, CmdMemoryBarrier2Pod,
+    CmdNextSubpassArgs, CmdPushConstantsHeader, CmdPushDescriptorSetHeader, CmdQueryIndexedArgs,
+    CmdRect2DPod, CmdRenderingAttachmentPod, CmdResetEvent2Args, CmdResetQueryPoolArgs,
+    CmdResolveImageHeader, CmdSetBlendConstantsArgs, CmdSetColorBlendEquationPod,
+    CmdSetCullFrontTopologyArgs, CmdSetDepthBiasArgs, CmdSetDepthBoundsArgs,
+    CmdSetDepthStencilEnableOpsArgs, CmdSetEds2StateArgs, CmdSetEvent2Header, CmdSetLineWidthArgs,
+    CmdSetStencilRefMaskArgs, CmdSetU32Arg, CmdStreamReader, CmdUpdateBufferHeader, CmdViewportPod,
+    CmdWaitEvents2Header, CmdWriteTimestamp2Args,
 };
 use helios_proto::codec::BinReader;
 use helios_proto::handle::HeliosHandle;
@@ -280,7 +281,7 @@ impl VmVkDevice {
                     let set_handles: &[HeliosHandle] =
                         rec.read_pod_slice(64).map_err(|e| e.to_string())?;
                     let dyn_offsets: &[u32] =
-                        rec.read_pod_slice(256).map_err(|e| e.to_string())?;
+                        rec.read_pod_slice(4096).map_err(|e| e.to_string())?;
                     if let Ok(&layout) = self.pipeline_layouts.get(h.layout) {
                         self.scratch.vk_desc_sets.clear();
                         let mut all_valid = true;
@@ -309,7 +310,7 @@ impl VmVkDevice {
                 }
                 cmd_op::PUSH_CONSTANTS => {
                     let h: &CmdPushConstantsHeader = rec.read_pod().map_err(|e| e.to_string())?;
-                    let data = rec.read_bytes(256).map_err(|e| e.to_string())?;
+                    let data = rec.read_bytes(1024).map_err(|e| e.to_string())?;
                     if let Ok(&layout) = self.pipeline_layouts.get(h.layout) {
                         // SAFETY: `layout` belongs to `self.device`.
                         unsafe {
@@ -563,11 +564,11 @@ impl VmVkDevice {
                 // -----------------------------------------------------------
                 cmd_op::PIPELINE_BARRIER2 => {
                     let mems: &[CmdMemoryBarrier2Pod] =
-                        rec.read_pod_slice(64).map_err(|e| e.to_string())?;
+                        rec.read_pod_slice(4096).map_err(|e| e.to_string())?;
                     let bufs: &[CmdBufferBarrier2Pod] =
-                        rec.read_pod_slice(256).map_err(|e| e.to_string())?;
+                        rec.read_pod_slice(16_384).map_err(|e| e.to_string())?;
                     let imgs: &[CmdImageBarrier2Pod] =
-                        rec.read_pod_slice(256).map_err(|e| e.to_string())?;
+                        rec.read_pod_slice(16_384).map_err(|e| e.to_string())?;
                     self.scratch.mem_barriers.clear();
                     for m in mems {
                         self.scratch.mem_barriers.push(
@@ -704,11 +705,11 @@ impl VmVkDevice {
                 cmd_op::SET_EVENT2 => {
                     let h: &CmdSetEvent2Header = rec.read_pod().map_err(|e| e.to_string())?;
                     let mems: &[CmdMemoryBarrier2Pod] =
-                        rec.read_pod_slice(64).map_err(|e| e.to_string())?;
+                        rec.read_pod_slice(4096).map_err(|e| e.to_string())?;
                     let bufs: &[CmdBufferBarrier2Pod] =
-                        rec.read_pod_slice(256).map_err(|e| e.to_string())?;
+                        rec.read_pod_slice(16_384).map_err(|e| e.to_string())?;
                     let imgs: &[CmdImageBarrier2Pod] =
-                        rec.read_pod_slice(256).map_err(|e| e.to_string())?;
+                        rec.read_pod_slice(16_384).map_err(|e| e.to_string())?;
                     if let Ok(&ev) = self.events.get(h.event) {
                         self.scratch.mem_barriers.clear();
                         for m in mems {
@@ -852,11 +853,11 @@ impl VmVkDevice {
                         Vec::with_capacity(dep_count);
                     for _ in 0..dep_count {
                         let mems: &[CmdMemoryBarrier2Pod] =
-                            rec.read_pod_slice(64).map_err(|e| e.to_string())?;
+                            rec.read_pod_slice(4096).map_err(|e| e.to_string())?;
                         let bufs: &[CmdBufferBarrier2Pod] =
-                            rec.read_pod_slice(256).map_err(|e| e.to_string())?;
+                            rec.read_pod_slice(16_384).map_err(|e| e.to_string())?;
                         let imgs: &[CmdImageBarrier2Pod] =
-                            rec.read_pod_slice(256).map_err(|e| e.to_string())?;
+                            rec.read_pod_slice(16_384).map_err(|e| e.to_string())?;
                         dep_mems.push(
                             mems.iter()
                                 .map(|m| {
@@ -1217,7 +1218,7 @@ impl VmVkDevice {
                 cmd_op::COPY_BUFFER2 => {
                     let h: &CmdCopyBufferHeader = rec.read_pod().map_err(|e| e.to_string())?;
                     let regions: &[CmdBufferCopyRegion] =
-                        rec.read_pod_slice(4096).map_err(|e| e.to_string())?;
+                        rec.read_pod_slice(16_384).map_err(|e| e.to_string())?;
                     if let (Some(src), Some(dst)) = (
                         self.buffers.get(h.src_buffer).ok().and_then(|b| b.vk_buffer),
                         self.buffers.get(h.dst_buffer).ok().and_then(|b| b.vk_buffer),
@@ -1238,7 +1239,7 @@ impl VmVkDevice {
                 cmd_op::COPY_IMAGE2 => {
                     let h: &CmdCopyImageHeader = rec.read_pod().map_err(|e| e.to_string())?;
                     let regs_pod: &[CmdImageCopyRegion] =
-                        rec.read_pod_slice(256).map_err(|e| e.to_string())?;
+                        rec.read_pod_slice(16_384).map_err(|e| e.to_string())?;
                     if let (Ok(src), Ok(dst)) = (
                         self.images.get(h.src_image),
                         self.images.get(h.dst_image),
@@ -1284,7 +1285,7 @@ impl VmVkDevice {
                     let h: &CmdCopyBufferImageHeader =
                         rec.read_pod().map_err(|e| e.to_string())?;
                     let regs_pod: &[CmdBufferImageCopyRegion] =
-                        rec.read_pod_slice(256).map_err(|e| e.to_string())?;
+                        rec.read_pod_slice(16_384).map_err(|e| e.to_string())?;
                     if let (Some(buf), Ok(img)) = (
                         self.buffers.get(h.buffer).ok().and_then(|b| b.vk_buffer),
                         self.images.get(h.image),
@@ -1326,7 +1327,7 @@ impl VmVkDevice {
                     let h: &CmdCopyBufferImageHeader =
                         rec.read_pod().map_err(|e| e.to_string())?;
                     let regs_pod: &[CmdBufferImageCopyRegion] =
-                        rec.read_pod_slice(256).map_err(|e| e.to_string())?;
+                        rec.read_pod_slice(16_384).map_err(|e| e.to_string())?;
                     if let (Some(buf), Ok(img)) = (
                         self.buffers.get(h.buffer).ok().and_then(|b| b.vk_buffer),
                         self.images.get(h.image),
@@ -1367,7 +1368,7 @@ impl VmVkDevice {
                 cmd_op::BLIT_IMAGE2 => {
                     let h: &CmdBlitImageHeader = rec.read_pod().map_err(|e| e.to_string())?;
                     let regs_pod: &[CmdImageBlitRegion] =
-                        rec.read_pod_slice(256).map_err(|e| e.to_string())?;
+                        rec.read_pod_slice(16_384).map_err(|e| e.to_string())?;
                     if let (Ok(src), Ok(dst)) = (
                         self.images.get(h.src_image),
                         self.images.get(h.dst_image),
@@ -1422,7 +1423,7 @@ impl VmVkDevice {
                 cmd_op::RESOLVE_IMAGE2 => {
                     let h: &CmdResolveImageHeader = rec.read_pod().map_err(|e| e.to_string())?;
                     let regs_pod: &[CmdImageResolveRegion] =
-                        rec.read_pod_slice(256).map_err(|e| e.to_string())?;
+                        rec.read_pod_slice(16_384).map_err(|e| e.to_string())?;
                     if let (Ok(src), Ok(dst)) = (
                         self.images.get(h.src_image),
                         self.images.get(h.dst_image),
@@ -1504,7 +1505,7 @@ impl VmVkDevice {
                     let h: &CmdClearColorImageHeader =
                         rec.read_pod().map_err(|e| e.to_string())?;
                     let ranges_pod: &[CmdImageSubresourceRangePod] =
-                        rec.read_pod_slice(64).map_err(|e| e.to_string())?;
+                        rec.read_pod_slice(4096).map_err(|e| e.to_string())?;
                     if let Ok(img) = self.images.get(h.image) {
                         let ranges: Vec<vk::ImageSubresourceRange> = ranges_pod
                             .iter()
@@ -1532,7 +1533,7 @@ impl VmVkDevice {
                     let h: &CmdClearDepthStencilImageHeader =
                         rec.read_pod().map_err(|e| e.to_string())?;
                     let ranges_pod: &[CmdImageSubresourceRangePod] =
-                        rec.read_pod_slice(64).map_err(|e| e.to_string())?;
+                        rec.read_pod_slice(4096).map_err(|e| e.to_string())?;
                     if let Ok(img) = self.images.get(h.image) {
                         let ranges: Vec<vk::ImageSubresourceRange> = ranges_pod
                             .iter()
@@ -1876,6 +1877,192 @@ impl VmVkDevice {
                                     a.dst_offset,
                                     a.stride,
                                     vk::QueryResultFlags::from_raw(a.flags),
+                                );
+                            }
+                        }
+                    }
+                }
+                cmd_op::BIND_TRANSFORM_FEEDBACK_BUFFERS => {
+                    let h: &CmdBindTransformFeedbackHeader =
+                        rec.read_pod().map_err(|e| e.to_string())?;
+                    let buf_handles: &[HeliosHandle] =
+                        rec.read_pod_slice(32).map_err(|e| e.to_string())?;
+                    let offsets: &[u64] = rec.read_pod_slice(32).map_err(|e| e.to_string())?;
+                    let sizes: &[u64] = rec.read_pod_slice(32).map_err(|e| e.to_string())?;
+                    if let Some(ref ext) = self.transform_feedback_ext {
+                        let mut vk_bufs = Vec::with_capacity(buf_handles.len());
+                        let mut all_ok = true;
+                        for &bh in buf_handles {
+                            if let Some(vb) =
+                                self.buffers.get(bh).ok().and_then(|b| b.vk_buffer)
+                            {
+                                vk_bufs.push(vb);
+                            } else {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        if all_ok && !vk_bufs.is_empty() && offsets.len() == vk_bufs.len() {
+                            let sz_ptr = if h.has_sizes != 0 && sizes.len() == vk_bufs.len() {
+                                sizes.as_ptr()
+                            } else {
+                                std::ptr::null()
+                            };
+                            // SAFETY: Extension is enabled and all handles belong to `self.device`.
+                            unsafe {
+                                (ext.fp().cmd_bind_transform_feedback_buffers_ext)(
+                                    cmd_buf,
+                                    h.first_binding,
+                                    vk_bufs.len() as u32,
+                                    vk_bufs.as_ptr(),
+                                    offsets.as_ptr(),
+                                    sz_ptr,
+                                );
+                            }
+                        }
+                    }
+                }
+                cmd_op::BEGIN_TRANSFORM_FEEDBACK => {
+                    let h: &CmdBeginEndTransformFeedbackHeader =
+                        rec.read_pod().map_err(|e| e.to_string())?;
+                    let buf_handles: &[HeliosHandle] =
+                        rec.read_pod_slice(32).map_err(|e| e.to_string())?;
+                    let offsets: &[u64] = rec.read_pod_slice(32).map_err(|e| e.to_string())?;
+                    if let Some(ref ext) = self.transform_feedback_ext {
+                        let mut vk_bufs = Vec::with_capacity(buf_handles.len());
+                        for &bh in buf_handles {
+                            let vb = if bh.is_null() {
+                                vk::Buffer::null()
+                            } else {
+                                self.buffers
+                                    .get(bh)
+                                    .ok()
+                                    .and_then(|b| b.vk_buffer)
+                                    .unwrap_or(vk::Buffer::null())
+                            };
+                            vk_bufs.push(vb);
+                        }
+                        let bufs_ptr = if vk_bufs.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            vk_bufs.as_ptr()
+                        };
+                        let off_ptr = if h.has_offsets != 0 && offsets.len() == vk_bufs.len() {
+                            offsets.as_ptr()
+                        } else {
+                            std::ptr::null()
+                        };
+                        // SAFETY: Extension is enabled and all non-null handles belong to `self.device`.
+                        unsafe {
+                            (ext.fp().cmd_begin_transform_feedback_ext)(
+                                cmd_buf,
+                                h.first_counter_buffer,
+                                vk_bufs.len() as u32,
+                                bufs_ptr,
+                                off_ptr,
+                            );
+                        }
+                    }
+                }
+                cmd_op::END_TRANSFORM_FEEDBACK => {
+                    let h: &CmdBeginEndTransformFeedbackHeader =
+                        rec.read_pod().map_err(|e| e.to_string())?;
+                    let buf_handles: &[HeliosHandle] =
+                        rec.read_pod_slice(32).map_err(|e| e.to_string())?;
+                    let offsets: &[u64] = rec.read_pod_slice(32).map_err(|e| e.to_string())?;
+                    if let Some(ref ext) = self.transform_feedback_ext {
+                        let mut vk_bufs = Vec::with_capacity(buf_handles.len());
+                        for &bh in buf_handles {
+                            let vb = if bh.is_null() {
+                                vk::Buffer::null()
+                            } else {
+                                self.buffers
+                                    .get(bh)
+                                    .ok()
+                                    .and_then(|b| b.vk_buffer)
+                                    .unwrap_or(vk::Buffer::null())
+                            };
+                            vk_bufs.push(vb);
+                        }
+                        let bufs_ptr = if vk_bufs.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            vk_bufs.as_ptr()
+                        };
+                        let off_ptr = if h.has_offsets != 0 && offsets.len() == vk_bufs.len() {
+                            offsets.as_ptr()
+                        } else {
+                            std::ptr::null()
+                        };
+                        // SAFETY: Extension is enabled and all non-null handles belong to `self.device`.
+                        unsafe {
+                            (ext.fp().cmd_end_transform_feedback_ext)(
+                                cmd_buf,
+                                h.first_counter_buffer,
+                                vk_bufs.len() as u32,
+                                bufs_ptr,
+                                off_ptr,
+                            );
+                        }
+                    }
+                }
+                cmd_op::BEGIN_QUERY_INDEXED => {
+                    let a: &CmdQueryIndexedArgs = rec.read_pod().map_err(|e| e.to_string())?;
+                    if let Some(ref ext) = self.transform_feedback_ext {
+                        if let Ok(qp) = self.query_pools.get(a.query_pool) {
+                            if a.query < qp.query_count {
+                                // SAFETY: Extension is enabled and `qp.vk_pool` belongs to `self.device`.
+                                unsafe {
+                                    (ext.fp().cmd_begin_query_indexed_ext)(
+                                        cmd_buf,
+                                        qp.vk_pool,
+                                        a.query,
+                                        vk::QueryControlFlags::from_raw(a.flags),
+                                        a.index,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                cmd_op::END_QUERY_INDEXED => {
+                    let a: &CmdQueryIndexedArgs = rec.read_pod().map_err(|e| e.to_string())?;
+                    if let Some(ref ext) = self.transform_feedback_ext {
+                        if let Ok(qp) = self.query_pools.get(a.query_pool) {
+                            if a.query < qp.query_count {
+                                // SAFETY: Extension is enabled and `qp.vk_pool` belongs to `self.device`.
+                                unsafe {
+                                    (ext.fp().cmd_end_query_indexed_ext)(
+                                        cmd_buf,
+                                        qp.vk_pool,
+                                        a.query,
+                                        a.index,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                cmd_op::DRAW_INDIRECT_BYTE_COUNT => {
+                    let a: &CmdDrawIndirectByteCountArgs =
+                        rec.read_pod().map_err(|e| e.to_string())?;
+                    if let Some(ref ext) = self.transform_feedback_ext {
+                        if let Some(buf) = self
+                            .buffers
+                            .get(a.counter_buffer)
+                            .ok()
+                            .and_then(|b| b.vk_buffer)
+                        {
+                            // SAFETY: Extension is enabled and `buf` belongs to `self.device`.
+                            unsafe {
+                                (ext.fp().cmd_draw_indirect_byte_count_ext)(
+                                    cmd_buf,
+                                    a.instance_count,
+                                    a.first_instance,
+                                    buf,
+                                    a.counter_buffer_offset,
+                                    a.counter_offset,
+                                    a.vertex_stride,
                                 );
                             }
                         }

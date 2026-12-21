@@ -11,7 +11,7 @@ use ash::vk;
 use helios_shm::ShmRegion;
 
 pub const MIN_SUPER_SLAB_SIZE: u64 = 16 * 1024 * 1024; // 16 MiB
-pub const MAX_SUPER_SLAB_SIZE: u64 = 64 * 1024 * 1024; // 64 MiB
+pub const MAX_SUPER_SLAB_SIZE: u64 = 32 * 1024 * 1024; // 32 MiB clean super-slabs (6x32 MiB in 256 MiB SHM)
 const TWO_MIB: u64 = 2 * 1024 * 1024;
 
 /// Computes `super_slab_size = min(64 MiB, largest_pow2_le(coherent_heap_size))` clamped down
@@ -330,10 +330,10 @@ mod tests {
             compute_super_slab_geometry(36 * 1024 * 1024, 4096),
             Some((32 * 1024 * 1024, 1))
         );
-        // 256 MiB SHM leaves ~228 MiB coherent heap -> 3x64 MiB.
+        // 256 MiB SHM leaves ~228 MiB coherent heap -> 7x32 MiB.
         assert_eq!(
             compute_super_slab_geometry(228 * 1024 * 1024, 4096),
-            Some((64 * 1024 * 1024, 3))
+            Some((32 * 1024 * 1024, 7))
         );
         // 16 MiB heap -> 1x16 MiB.
         assert_eq!(
