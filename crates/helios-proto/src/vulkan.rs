@@ -207,6 +207,68 @@ pub struct ExtensionSnapshot {
     pub spec_version: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DescriptorIndexingLimitsSnapshot {
+    pub max_update_after_bind_descriptors_in_all_pools: u32,
+    pub max_per_stage_descriptor_update_after_bind_samplers: u32,
+    pub max_per_stage_descriptor_update_after_bind_uniform_buffers: u32,
+    pub max_per_stage_descriptor_update_after_bind_storage_buffers: u32,
+    pub max_per_stage_descriptor_update_after_bind_sampled_images: u32,
+    pub max_per_stage_descriptor_update_after_bind_storage_images: u32,
+    pub max_per_stage_descriptor_update_after_bind_input_attachments: u32,
+    pub max_per_stage_update_after_bind_resources: u32,
+    pub max_descriptor_set_update_after_bind_samplers: u32,
+    pub max_descriptor_set_update_after_bind_uniform_buffers: u32,
+    pub max_descriptor_set_update_after_bind_uniform_buffers_dynamic: u32,
+    pub max_descriptor_set_update_after_bind_storage_buffers: u32,
+    pub max_descriptor_set_update_after_bind_storage_buffers_dynamic: u32,
+    pub max_descriptor_set_update_after_bind_sampled_images: u32,
+    pub max_descriptor_set_update_after_bind_storage_images: u32,
+    pub max_descriptor_set_update_after_bind_input_attachments: u32,
+}
+
+impl DescriptorIndexingLimitsSnapshot {
+    pub fn encode(&self, w: &mut BinWriter) {
+        w.write_u32(self.max_update_after_bind_descriptors_in_all_pools);
+        w.write_u32(self.max_per_stage_descriptor_update_after_bind_samplers);
+        w.write_u32(self.max_per_stage_descriptor_update_after_bind_uniform_buffers);
+        w.write_u32(self.max_per_stage_descriptor_update_after_bind_storage_buffers);
+        w.write_u32(self.max_per_stage_descriptor_update_after_bind_sampled_images);
+        w.write_u32(self.max_per_stage_descriptor_update_after_bind_storage_images);
+        w.write_u32(self.max_per_stage_descriptor_update_after_bind_input_attachments);
+        w.write_u32(self.max_per_stage_update_after_bind_resources);
+        w.write_u32(self.max_descriptor_set_update_after_bind_samplers);
+        w.write_u32(self.max_descriptor_set_update_after_bind_uniform_buffers);
+        w.write_u32(self.max_descriptor_set_update_after_bind_uniform_buffers_dynamic);
+        w.write_u32(self.max_descriptor_set_update_after_bind_storage_buffers);
+        w.write_u32(self.max_descriptor_set_update_after_bind_storage_buffers_dynamic);
+        w.write_u32(self.max_descriptor_set_update_after_bind_sampled_images);
+        w.write_u32(self.max_descriptor_set_update_after_bind_storage_images);
+        w.write_u32(self.max_descriptor_set_update_after_bind_input_attachments);
+    }
+
+    pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            max_update_after_bind_descriptors_in_all_pools: r.read_u32()?,
+            max_per_stage_descriptor_update_after_bind_samplers: r.read_u32()?,
+            max_per_stage_descriptor_update_after_bind_uniform_buffers: r.read_u32()?,
+            max_per_stage_descriptor_update_after_bind_storage_buffers: r.read_u32()?,
+            max_per_stage_descriptor_update_after_bind_sampled_images: r.read_u32()?,
+            max_per_stage_descriptor_update_after_bind_storage_images: r.read_u32()?,
+            max_per_stage_descriptor_update_after_bind_input_attachments: r.read_u32()?,
+            max_per_stage_update_after_bind_resources: r.read_u32()?,
+            max_descriptor_set_update_after_bind_samplers: r.read_u32()?,
+            max_descriptor_set_update_after_bind_uniform_buffers: r.read_u32()?,
+            max_descriptor_set_update_after_bind_uniform_buffers_dynamic: r.read_u32()?,
+            max_descriptor_set_update_after_bind_storage_buffers: r.read_u32()?,
+            max_descriptor_set_update_after_bind_storage_buffers_dynamic: r.read_u32()?,
+            max_descriptor_set_update_after_bind_sampled_images: r.read_u32()?,
+            max_descriptor_set_update_after_bind_storage_images: r.read_u32()?,
+            max_descriptor_set_update_after_bind_input_attachments: r.read_u32()?,
+        })
+    }
+}
+
 /// Complete physical device snapshot sent once at instance/context creation (`Class A` local cache).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PhysicalDeviceSnapshot {
@@ -242,6 +304,8 @@ pub struct PhysicalDeviceSnapshot {
     pub supported_extensions: Vec<ExtensionSnapshot>,
     /// Optional raw `VkPhysicalDeviceLimits` byte blob for exact 1:1 guest reporting.
     pub raw_limits_bytes: Vec<u8>,
+    /// Host-probed Vulkan 1.2 / `VK_EXT_descriptor_indexing` limits (multi-vendor).
+    pub descriptor_indexing_limits: DescriptorIndexingLimitsSnapshot,
 }
 
 impl PhysicalDeviceSnapshot {
@@ -303,7 +367,9 @@ impl PhysicalDeviceSnapshot {
             w.write_u32(e.spec_version);
             Ok(())
         })?;
-        w.write_bytes(&self.raw_limits_bytes)
+        w.write_bytes(&self.raw_limits_bytes)?;
+        self.descriptor_indexing_limits.encode(w);
+        Ok(())
     }
 
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
@@ -368,6 +434,11 @@ impl PhysicalDeviceSnapshot {
                 })
             })?,
             raw_limits_bytes: r.read_bytes_capped(4096)?.to_vec(),
+            descriptor_indexing_limits: if r.remaining() > 0 {
+                DescriptorIndexingLimitsSnapshot::decode(r)?
+            } else {
+                DescriptorIndexingLimitsSnapshot::default()
+            },
         })
     }
 }
@@ -1281,6 +1352,8 @@ pub struct CreateDescriptorSetLayoutReq {
     pub layout_handle: HeliosHandle,
     pub flags: u32,
     pub bindings: Vec<DescriptorSetLayoutBindingDesc>,
+    /// Optional `VkMutableDescriptorTypeCreateInfoEXT` per-binding allowed descriptor type lists.
+    pub mutable_descriptor_type_lists: Vec<Vec<i32>>,
 }
 
 impl CreateDescriptorSetLayoutReq {
@@ -1295,6 +1368,12 @@ impl CreateDescriptorSetLayoutReq {
             w.write_u32(b.binding_flags);
             w.write_slice_with(&b.immutable_samplers, |w, h| {
                 w.write_handle(*h);
+                Ok(())
+            })
+        })?;
+        w.write_slice_with(&self.mutable_descriptor_type_lists, |w, list| {
+            w.write_slice_with(list, |w, ty| {
+                w.write_i32(*ty);
                 Ok(())
             })
         })
@@ -1313,6 +1392,11 @@ impl CreateDescriptorSetLayoutReq {
                     immutable_samplers: r.read_vec_capped(1024, |r| r.read_handle())?,
                 })
             })?,
+            mutable_descriptor_type_lists: if r.remaining() > 0 {
+                r.read_vec_capped(4096, |r| r.read_vec_capped(64, |r| r.read_i32()))?
+            } else {
+                Vec::new()
+            },
         })
     }
 }
@@ -1329,6 +1413,8 @@ pub struct CreateDescriptorPoolReq {
     pub flags: u32,
     pub max_sets: u32,
     pub pool_sizes: Vec<DescriptorPoolSizeDesc>,
+    /// Optional `VkMutableDescriptorTypeCreateInfoEXT` per-pool-size allowed descriptor type lists.
+    pub mutable_descriptor_type_lists: Vec<Vec<i32>>,
 }
 
 impl CreateDescriptorPoolReq {
@@ -1340,6 +1426,12 @@ impl CreateDescriptorPoolReq {
             w.write_i32(s.descriptor_type);
             w.write_u32(s.descriptor_count);
             Ok(())
+        })?;
+        w.write_slice_with(&self.mutable_descriptor_type_lists, |w, list| {
+            w.write_slice_with(list, |w, ty| {
+                w.write_i32(*ty);
+                Ok(())
+            })
         })
     }
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
@@ -1353,6 +1445,11 @@ impl CreateDescriptorPoolReq {
                     descriptor_count: r.read_u32()?,
                 })
             })?,
+            mutable_descriptor_type_lists: if r.remaining() > 0 {
+                r.read_vec_capped(4096, |r| r.read_vec_capped(64, |r| r.read_i32()))?
+            } else {
+                Vec::new()
+            },
         })
     }
 }

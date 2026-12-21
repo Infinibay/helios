@@ -318,6 +318,17 @@ pub(crate) fn get_device_proc_addr(name: &str) -> *mut c_void {
         "vkGetDeviceImageMemoryRequirements" | "vkGetDeviceImageMemoryRequirementsKHR" => {
             vk_get_device_image_memory_requirements as *mut c_void
         }
+        "vkGetImageSparseMemoryRequirements" => {
+            vk_get_image_sparse_memory_requirements as *mut c_void
+        }
+        "vkGetImageSparseMemoryRequirements2" | "vkGetImageSparseMemoryRequirements2KHR" => {
+            vk_get_image_sparse_memory_requirements2 as *mut c_void
+        }
+        "vkGetDeviceImageSparseMemoryRequirements"
+        | "vkGetDeviceImageSparseMemoryRequirementsKHR" => {
+            vk_get_device_image_sparse_memory_requirements as *mut c_void
+        }
+        "vkQueueBindSparse" => vk_queue_bind_sparse as *mut c_void,
         "vkCreatePrivateDataSlot" | "vkCreatePrivateDataSlotEXT" => {
             vk_create_private_data_slot as *mut c_void
         }
@@ -1162,10 +1173,15 @@ unsafe extern "system" fn vk_create_descriptor_set_layout(
         let q = dev.transport.select_thread_queue();
         ensure_deps_on_queue(&dev, q, &deps);
 
+        // SAFETY: `ci.p_next` is a valid Vulkan `pNext` chain.
+        let mutable_descriptor_type_lists =
+            unsafe { extract_mutable_descriptor_type_lists(ci.p_next) };
+
         let req = CreateDescriptorSetLayoutReq {
             layout_handle: layout_h,
             flags: ci.flags.as_raw(),
             bindings,
+            mutable_descriptor_type_lists,
         };
         let mut w = BinWriter::with_capacity(128);
         if req.encode(&mut w).is_err() {
@@ -1187,6 +1203,45 @@ unsafe extern "system" fn vk_create_descriptor_set_layout(
         }
         vk::Result::SUCCESS
     })
+}
+
+/// Extracts optional `VkMutableDescriptorTypeCreateInfoEXT` (`_VALVE` shares the exact same
+/// `sType` and ABI layout) from a `VkDescriptorSetLayoutCreateInfo` or `VkDescriptorPoolCreateInfo`
+/// `pNext` chain.
+unsafe fn extract_mutable_descriptor_type_lists(p_next: *const c_void) -> Vec<Vec<i32>> {
+    // SAFETY: Caller passes a valid Vulkan `pNext` chain.
+    let Some(mdt) = (unsafe {
+        find_pnext_const::<vk::MutableDescriptorTypeCreateInfoEXT<'_>>(
+            p_next,
+            vk::StructureType::MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT,
+        )
+    }) else {
+        return Vec::new();
+    };
+    if mdt.mutable_descriptor_type_list_count == 0 || mdt.p_mutable_descriptor_type_lists.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: Caller supplies `mutable_descriptor_type_list_count` list descriptors.
+    let lists = unsafe {
+        slice::from_raw_parts(
+            mdt.p_mutable_descriptor_type_lists,
+            mdt.mutable_descriptor_type_list_count as usize,
+        )
+    };
+    lists
+        .iter()
+        .map(|l| {
+            if l.descriptor_type_count > 0 && !l.p_descriptor_types.is_null() {
+                // SAFETY: Each list supplies `descriptor_type_count` `VkDescriptorType` entries.
+                unsafe { slice::from_raw_parts(l.p_descriptor_types, l.descriptor_type_count as usize) }
+                    .iter()
+                    .map(|t| t.as_raw())
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
 }
 
 unsafe extern "system" fn vk_destroy_descriptor_set_layout(
@@ -1241,11 +1296,15 @@ unsafe extern "system" fn vk_create_descriptor_pool(
         } else {
             Vec::new()
         };
+        // SAFETY: `ci.p_next` is a valid Vulkan `pNext` chain.
+        let mutable_descriptor_type_lists =
+            unsafe { extract_mutable_descriptor_type_lists(ci.p_next) };
         let req = CreateDescriptorPoolReq {
             pool_handle: pool_h,
             flags: ci.flags.as_raw(),
             max_sets: ci.max_sets,
             pool_sizes,
+            mutable_descriptor_type_lists,
         };
         let mut w = BinWriter::with_capacity(64);
         if req.encode(&mut w).is_err() {
@@ -5121,6 +5180,69 @@ unsafe extern "system" fn vk_get_device_image_memory_requirements(
             }
         }
     });
+}
+
+unsafe extern "system" fn vk_get_image_sparse_memory_requirements(
+    _device: vk::Device,
+    _image: vk::Image,
+    p_sparse_memory_requirement_count: *mut u32,
+    _p_sparse_memory_requirements: *mut vk::SparseImageMemoryRequirements,
+) {
+    ffi_guard((), || {
+        if !p_sparse_memory_requirement_count.is_null() {
+            // SAFETY: Non-null output count; sparseBinding is disabled on Helios.
+            unsafe {
+                *p_sparse_memory_requirement_count = 0;
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn vk_get_image_sparse_memory_requirements2(
+    _device: vk::Device,
+    _p_info: *const vk::ImageSparseMemoryRequirementsInfo2<'_>,
+    p_sparse_memory_requirement_count: *mut u32,
+    _p_sparse_memory_requirements: *mut vk::SparseImageMemoryRequirements2<'_>,
+) {
+    ffi_guard((), || {
+        if !p_sparse_memory_requirement_count.is_null() {
+            // SAFETY: Non-null output count; sparseBinding is disabled on Helios.
+            unsafe {
+                *p_sparse_memory_requirement_count = 0;
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn vk_get_device_image_sparse_memory_requirements(
+    _device: vk::Device,
+    _p_info: *const vk::DeviceImageMemoryRequirements<'_>,
+    p_sparse_memory_requirement_count: *mut u32,
+    _p_sparse_memory_requirements: *mut vk::SparseImageMemoryRequirements2<'_>,
+) {
+    ffi_guard((), || {
+        if !p_sparse_memory_requirement_count.is_null() {
+            // SAFETY: Non-null output count; sparseBinding is disabled on Helios.
+            unsafe {
+                *p_sparse_memory_requirement_count = 0;
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn vk_queue_bind_sparse(
+    _queue: vk::Queue,
+    bind_info_count: u32,
+    _p_bind_info: *const vk::BindSparseInfo<'_>,
+    _fence: vk::Fence,
+) -> vk::Result {
+    ffi_guard(vk::Result::ERROR_FEATURE_NOT_PRESENT, || {
+        if bind_info_count == 0 {
+            vk::Result::SUCCESS
+        } else {
+            vk::Result::ERROR_FEATURE_NOT_PRESENT
+        }
+    })
 }
 
 unsafe extern "system" fn vk_create_private_data_slot(

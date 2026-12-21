@@ -1082,7 +1082,10 @@ unsafe extern "system" fn vk_get_physical_device_properties2(
                 };
                 p12.denorm_behavior_independence = vk::ShaderFloatControlsIndependence::ALL;
                 p12.rounding_mode_independence = vk::ShaderFloatControlsIndependence::ALL;
-                p12.max_update_after_bind_descriptors_in_all_pools = 1_048_576;
+                let dil = pd.snapshot.descriptor_indexing_limits;
+                let nz = |v: u32, fallback: u32| if v != 0 { v } else { fallback };
+                p12.max_update_after_bind_descriptors_in_all_pools =
+                    nz(dil.max_update_after_bind_descriptors_in_all_pools, 1_048_576);
                 p12.shader_uniform_buffer_array_non_uniform_indexing_native = vk::TRUE;
                 p12.shader_sampled_image_array_non_uniform_indexing_native = vk::TRUE;
                 p12.shader_storage_buffer_array_non_uniform_indexing_native = vk::TRUE;
@@ -1090,21 +1093,62 @@ unsafe extern "system" fn vk_get_physical_device_properties2(
                 p12.shader_input_attachment_array_non_uniform_indexing_native = vk::TRUE;
                 p12.robust_buffer_access_update_after_bind = vk::TRUE;
                 p12.quad_divergent_implicit_lod = vk::TRUE;
-                p12.max_per_stage_descriptor_update_after_bind_samplers = 500_000;
-                p12.max_per_stage_descriptor_update_after_bind_uniform_buffers = 500_000;
-                p12.max_per_stage_descriptor_update_after_bind_storage_buffers = 500_000;
-                p12.max_per_stage_descriptor_update_after_bind_sampled_images = 500_000;
-                p12.max_per_stage_descriptor_update_after_bind_storage_images = 500_000;
-                p12.max_per_stage_descriptor_update_after_bind_input_attachments = 500_000;
-                p12.max_per_stage_update_after_bind_resources = 1_048_576;
-                p12.max_descriptor_set_update_after_bind_samplers = 500_000;
-                p12.max_descriptor_set_update_after_bind_uniform_buffers = 500_000;
-                p12.max_descriptor_set_update_after_bind_uniform_buffers_dynamic = 16;
-                p12.max_descriptor_set_update_after_bind_storage_buffers = 500_000;
-                p12.max_descriptor_set_update_after_bind_storage_buffers_dynamic = 16;
-                p12.max_descriptor_set_update_after_bind_sampled_images = 500_000;
-                p12.max_descriptor_set_update_after_bind_storage_images = 500_000;
-                p12.max_descriptor_set_update_after_bind_input_attachments = 500_000;
+                p12.max_per_stage_descriptor_update_after_bind_samplers = nz(
+                    dil.max_per_stage_descriptor_update_after_bind_samplers,
+                    500_000,
+                );
+                p12.max_per_stage_descriptor_update_after_bind_uniform_buffers = nz(
+                    dil.max_per_stage_descriptor_update_after_bind_uniform_buffers,
+                    500_000,
+                );
+                p12.max_per_stage_descriptor_update_after_bind_storage_buffers = nz(
+                    dil.max_per_stage_descriptor_update_after_bind_storage_buffers,
+                    500_000,
+                );
+                p12.max_per_stage_descriptor_update_after_bind_sampled_images = nz(
+                    dil.max_per_stage_descriptor_update_after_bind_sampled_images,
+                    500_000,
+                );
+                p12.max_per_stage_descriptor_update_after_bind_storage_images = nz(
+                    dil.max_per_stage_descriptor_update_after_bind_storage_images,
+                    500_000,
+                );
+                p12.max_per_stage_descriptor_update_after_bind_input_attachments = nz(
+                    dil.max_per_stage_descriptor_update_after_bind_input_attachments,
+                    500_000,
+                );
+                p12.max_per_stage_update_after_bind_resources =
+                    nz(dil.max_per_stage_update_after_bind_resources, 1_048_576);
+                p12.max_descriptor_set_update_after_bind_samplers =
+                    nz(dil.max_descriptor_set_update_after_bind_samplers, 500_000);
+                p12.max_descriptor_set_update_after_bind_uniform_buffers = nz(
+                    dil.max_descriptor_set_update_after_bind_uniform_buffers,
+                    500_000,
+                );
+                p12.max_descriptor_set_update_after_bind_uniform_buffers_dynamic = nz(
+                    dil.max_descriptor_set_update_after_bind_uniform_buffers_dynamic,
+                    15,
+                );
+                p12.max_descriptor_set_update_after_bind_storage_buffers = nz(
+                    dil.max_descriptor_set_update_after_bind_storage_buffers,
+                    500_000,
+                );
+                p12.max_descriptor_set_update_after_bind_storage_buffers_dynamic = nz(
+                    dil.max_descriptor_set_update_after_bind_storage_buffers_dynamic,
+                    16,
+                );
+                p12.max_descriptor_set_update_after_bind_sampled_images = nz(
+                    dil.max_descriptor_set_update_after_bind_sampled_images,
+                    500_000,
+                );
+                p12.max_descriptor_set_update_after_bind_storage_images = nz(
+                    dil.max_descriptor_set_update_after_bind_storage_images,
+                    500_000,
+                );
+                p12.max_descriptor_set_update_after_bind_input_attachments = nz(
+                    dil.max_descriptor_set_update_after_bind_input_attachments,
+                    500_000,
+                );
                 p12.supported_depth_resolve_modes = vk::ResolveModeFlags::SAMPLE_ZERO
                     | vk::ResolveModeFlags::AVERAGE
                     | vk::ResolveModeFlags::MIN
@@ -1188,22 +1232,73 @@ unsafe extern "system" fn vk_get_physical_device_properties2(
                     vk::StructureType::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES,
                 )
             {
-                di.max_update_after_bind_descriptors_in_all_pools = 1_048_576;
-                di.max_per_stage_descriptor_update_after_bind_samplers = 500_000;
-                di.max_per_stage_descriptor_update_after_bind_uniform_buffers = 500_000;
-                di.max_per_stage_descriptor_update_after_bind_storage_buffers = 500_000;
-                di.max_per_stage_descriptor_update_after_bind_sampled_images = 500_000;
-                di.max_per_stage_descriptor_update_after_bind_storage_images = 500_000;
-                di.max_per_stage_descriptor_update_after_bind_input_attachments = 500_000;
-                di.max_per_stage_update_after_bind_resources = 1_048_576;
-                di.max_descriptor_set_update_after_bind_samplers = 500_000;
-                di.max_descriptor_set_update_after_bind_uniform_buffers = 500_000;
-                di.max_descriptor_set_update_after_bind_uniform_buffers_dynamic = 16;
-                di.max_descriptor_set_update_after_bind_storage_buffers = 500_000;
-                di.max_descriptor_set_update_after_bind_storage_buffers_dynamic = 16;
-                di.max_descriptor_set_update_after_bind_sampled_images = 500_000;
-                di.max_descriptor_set_update_after_bind_storage_images = 500_000;
-                di.max_descriptor_set_update_after_bind_input_attachments = 500_000;
+                let dil = pd.snapshot.descriptor_indexing_limits;
+                let nz = |v: u32, fallback: u32| if v != 0 { v } else { fallback };
+                di.max_update_after_bind_descriptors_in_all_pools =
+                    nz(dil.max_update_after_bind_descriptors_in_all_pools, 1_048_576);
+                di.shader_uniform_buffer_array_non_uniform_indexing_native = vk::TRUE;
+                di.shader_sampled_image_array_non_uniform_indexing_native = vk::TRUE;
+                di.shader_storage_buffer_array_non_uniform_indexing_native = vk::TRUE;
+                di.shader_storage_image_array_non_uniform_indexing_native = vk::TRUE;
+                di.shader_input_attachment_array_non_uniform_indexing_native = vk::TRUE;
+                di.robust_buffer_access_update_after_bind = vk::TRUE;
+                di.quad_divergent_implicit_lod = vk::TRUE;
+                di.max_per_stage_descriptor_update_after_bind_samplers = nz(
+                    dil.max_per_stage_descriptor_update_after_bind_samplers,
+                    500_000,
+                );
+                di.max_per_stage_descriptor_update_after_bind_uniform_buffers = nz(
+                    dil.max_per_stage_descriptor_update_after_bind_uniform_buffers,
+                    500_000,
+                );
+                di.max_per_stage_descriptor_update_after_bind_storage_buffers = nz(
+                    dil.max_per_stage_descriptor_update_after_bind_storage_buffers,
+                    500_000,
+                );
+                di.max_per_stage_descriptor_update_after_bind_sampled_images = nz(
+                    dil.max_per_stage_descriptor_update_after_bind_sampled_images,
+                    500_000,
+                );
+                di.max_per_stage_descriptor_update_after_bind_storage_images = nz(
+                    dil.max_per_stage_descriptor_update_after_bind_storage_images,
+                    500_000,
+                );
+                di.max_per_stage_descriptor_update_after_bind_input_attachments = nz(
+                    dil.max_per_stage_descriptor_update_after_bind_input_attachments,
+                    500_000,
+                );
+                di.max_per_stage_update_after_bind_resources =
+                    nz(dil.max_per_stage_update_after_bind_resources, 1_048_576);
+                di.max_descriptor_set_update_after_bind_samplers =
+                    nz(dil.max_descriptor_set_update_after_bind_samplers, 500_000);
+                di.max_descriptor_set_update_after_bind_uniform_buffers = nz(
+                    dil.max_descriptor_set_update_after_bind_uniform_buffers,
+                    500_000,
+                );
+                di.max_descriptor_set_update_after_bind_uniform_buffers_dynamic = nz(
+                    dil.max_descriptor_set_update_after_bind_uniform_buffers_dynamic,
+                    15,
+                );
+                di.max_descriptor_set_update_after_bind_storage_buffers = nz(
+                    dil.max_descriptor_set_update_after_bind_storage_buffers,
+                    500_000,
+                );
+                di.max_descriptor_set_update_after_bind_storage_buffers_dynamic = nz(
+                    dil.max_descriptor_set_update_after_bind_storage_buffers_dynamic,
+                    16,
+                );
+                di.max_descriptor_set_update_after_bind_sampled_images = nz(
+                    dil.max_descriptor_set_update_after_bind_sampled_images,
+                    500_000,
+                );
+                di.max_descriptor_set_update_after_bind_storage_images = nz(
+                    dil.max_descriptor_set_update_after_bind_storage_images,
+                    500_000,
+                );
+                di.max_descriptor_set_update_after_bind_input_attachments = nz(
+                    dil.max_descriptor_set_update_after_bind_input_attachments,
+                    500_000,
+                );
             }
             if let Some(iub) =
                 find_pnext_mut::<vk::PhysicalDeviceInlineUniformBlockProperties<'_>>(
@@ -1505,6 +1600,7 @@ unsafe extern "system" fn vk_get_physical_device_features2(
                 f12.shader_input_attachment_array_non_uniform_indexing = vk::TRUE;
                 f12.shader_uniform_texel_buffer_array_non_uniform_indexing = vk::TRUE;
                 f12.shader_storage_texel_buffer_array_non_uniform_indexing = vk::TRUE;
+                f12.descriptor_binding_uniform_buffer_update_after_bind = vk::TRUE;
                 f12.descriptor_binding_sampled_image_update_after_bind = vk::TRUE;
                 f12.descriptor_binding_storage_image_update_after_bind = vk::TRUE;
                 f12.descriptor_binding_storage_buffer_update_after_bind = vk::TRUE;
@@ -1629,6 +1725,7 @@ unsafe extern "system" fn vk_get_physical_device_features2(
                 di.shader_input_attachment_array_non_uniform_indexing = vk::TRUE;
                 di.shader_uniform_texel_buffer_array_non_uniform_indexing = vk::TRUE;
                 di.shader_storage_texel_buffer_array_non_uniform_indexing = vk::TRUE;
+                di.descriptor_binding_uniform_buffer_update_after_bind = vk::TRUE;
                 di.descriptor_binding_sampled_image_update_after_bind = vk::TRUE;
                 di.descriptor_binding_storage_image_update_after_bind = vk::TRUE;
                 di.descriptor_binding_storage_buffer_update_after_bind = vk::TRUE;
@@ -1638,6 +1735,18 @@ unsafe extern "system" fn vk_get_physical_device_features2(
                 di.descriptor_binding_partially_bound = vk::TRUE;
                 di.descriptor_binding_variable_descriptor_count = vk::TRUE;
                 di.runtime_descriptor_array = vk::TRUE;
+            }
+            if let Some(mdt) =
+                find_pnext_mut::<vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT<'_>>(
+                    f2.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT,
+                )
+            {
+                let has_mdt = pd.snapshot.supported_extensions.iter().any(|e| {
+                    e.name == "VK_EXT_mutable_descriptor_type"
+                        || e.name == "VK_VALVE_mutable_descriptor_type"
+                });
+                mdt.mutable_descriptor_type = vk::Bool32::from(has_mdt);
             }
             if let Some(ub) =
                 find_pnext_mut::<vk::PhysicalDeviceUniformBufferStandardLayoutFeatures<'_>>(
@@ -6255,5 +6364,21 @@ mod tests {
             vk_destroy_instance(instance, ptr::null());
         }
         host_thread.join().expect("host thread clean exit");
+    }
+
+    #[test]
+    fn vk13_core_sparse_procs_and_descriptor_indexing_entry_points_resolve() {
+        // vkd3d-proton 3.2+ aborts device init if any core Vulkan 1.0-1.3 sparse proc returns NULL.
+        for name in [
+            "vkGetImageSparseMemoryRequirements",
+            "vkGetImageSparseMemoryRequirements2",
+            "vkGetImageSparseMemoryRequirements2KHR",
+            "vkGetDeviceImageSparseMemoryRequirements",
+            "vkGetDeviceImageSparseMemoryRequirementsKHR",
+            "vkQueueBindSparse",
+        ] {
+            let p = vk13::get_device_proc_addr(name);
+            assert!(!p.is_null(), "core Vulkan 1.0-1.3 sparse proc {name} must resolve non-NULL");
+        }
     }
 }

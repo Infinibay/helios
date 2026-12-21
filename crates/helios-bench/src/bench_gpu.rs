@@ -744,6 +744,7 @@ fn setup_compute_pipeline_via_rpc(
             binding_flags: 0,
             immutable_samplers: vec![],
         }],
+        mutable_descriptor_type_lists: vec![],
     }
     .encode(&mut w)
     .map_err(|e| format!("encode CreateDescriptorSetLayoutReq: {e}"))?;
@@ -841,6 +842,7 @@ fn setup_compute_pipeline_via_rpc(
             descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             descriptor_count: 4,
         }],
+        mutable_descriptor_type_lists: vec![],
     }
     .encode(&mut w)
     .map_err(|e| format!("encode CreateDescriptorPoolReq: {e}"))?;

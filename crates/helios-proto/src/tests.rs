@@ -490,6 +490,57 @@ fn full_vulkan_1_3_graphics_descriptors_renderpass_and_cuda_roundtrip() {
     assert_eq!(crate::cuda::CudaRpcResp::decode(&mut rcr).unwrap(), resp);
     rcr.ensure_eof().unwrap();
 
+    // 5. VK_EXT_mutable_descriptor_type + DescriptorIndexingLimitsSnapshot roundtrip
+    let dsl_mut = CreateDescriptorSetLayoutReq {
+        layout_handle: h_dsl,
+        flags: 0x2, // UPDATE_AFTER_BIND_POOL
+        bindings: vec![DescriptorSetLayoutBindingDesc {
+            binding: 0,
+            descriptor_type: 1000351000, // VK_DESCRIPTOR_TYPE_MUTABLE_EXT
+            descriptor_count: 1_000_000,
+            stage_flags: 0x7FFF_FFFF,
+            binding_flags: 0xF,
+            immutable_samplers: vec![],
+        }],
+        mutable_descriptor_type_lists: vec![vec![1, 2, 3, 4, 5, 6, 7]],
+    };
+    w.clear();
+    dsl_mut.encode(&mut w).unwrap();
+    let mut r_dsl = BinReader::new(w.as_slice());
+    assert_eq!(CreateDescriptorSetLayoutReq::decode(&mut r_dsl).unwrap(), dsl_mut);
+    r_dsl.ensure_eof().unwrap();
+
+    let pool_mut = CreateDescriptorPoolReq {
+        pool_handle: HeliosHandle::pack(HandleType::DescriptorPool, 1, 1, 9),
+        flags: 0x2,
+        max_sets: 1,
+        pool_sizes: vec![DescriptorPoolSizeDesc {
+            descriptor_type: 1000351000,
+            descriptor_count: 1_000_000,
+        }],
+        mutable_descriptor_type_lists: vec![vec![1, 2, 3, 4, 5, 6, 7]],
+    };
+    w.clear();
+    pool_mut.encode(&mut w).unwrap();
+    let mut r_pool = BinReader::new(w.as_slice());
+    assert_eq!(CreateDescriptorPoolReq::decode(&mut r_pool).unwrap(), pool_mut);
+    r_pool.ensure_eof().unwrap();
+
+    let snap = PhysicalDeviceSnapshot {
+        descriptor_indexing_limits: DescriptorIndexingLimitsSnapshot {
+            max_update_after_bind_descriptors_in_all_pools: u32::MAX,
+            max_per_stage_descriptor_update_after_bind_uniform_buffers: 1_048_576,
+            max_descriptor_set_update_after_bind_uniform_buffers_dynamic: 15,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    w.clear();
+    snap.encode(&mut w).unwrap();
+    let mut r_snap = BinReader::new(w.as_slice());
+    assert_eq!(PhysicalDeviceSnapshot::decode(&mut r_snap).unwrap(), snap);
+    r_snap.ensure_eof().unwrap();
+
     // Suppress unused warnings for extra handles
     assert!(!h_img.is_null() && !h_dsl.is_null());
 }

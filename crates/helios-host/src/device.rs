@@ -196,6 +196,8 @@ pub(crate) struct HostDescriptorPoolEntry {
     pub(crate) flags: vk::DescriptorPoolCreateFlags,
     pub(crate) max_sets: u32,
     pub(crate) pool_sizes: Vec<vk::DescriptorPoolSize>,
+    /// Optional `VK_EXT_mutable_descriptor_type` lists preserved for chained overflow pools.
+    pub(crate) mutable_type_lists: Vec<Vec<vk::DescriptorType>>,
     pub(crate) pools: Vec<vk::DescriptorPool>,
     /// Tracks all descriptor set handles currently allocated from this pool so reset/destroy
     /// evicts them from `VmVkDevice::descriptor_sets` immediately (preventing host UAF).
@@ -623,6 +625,7 @@ impl VmVkDevice {
             "VK_KHR_map_memory2",
             "VK_KHR_dynamic_rendering_local_read",
             "VK_EXT_transform_feedback",
+            "VK_EXT_mutable_descriptor_type",
         ] {
             if caps.host_extensions.contains(ext) {
                 enabled_ext_set.insert(ext.to_owned());
@@ -707,6 +710,38 @@ impl VmVkDevice {
             f12.timeline_semaphore = vk::Bool32::from(sf12.timeline_semaphore);
             f12.buffer_device_address = vk::Bool32::from(bda_active && sf12.buffer_device_address);
             f12.descriptor_indexing = vk::Bool32::from(sf12.descriptor_indexing);
+            f12.shader_input_attachment_array_dynamic_indexing =
+                vk::Bool32::from(sf12.shader_input_attachment_array_dynamic_indexing);
+            f12.shader_uniform_texel_buffer_array_dynamic_indexing =
+                vk::Bool32::from(sf12.shader_uniform_texel_buffer_array_dynamic_indexing);
+            f12.shader_storage_texel_buffer_array_dynamic_indexing =
+                vk::Bool32::from(sf12.shader_storage_texel_buffer_array_dynamic_indexing);
+            f12.shader_uniform_buffer_array_non_uniform_indexing =
+                vk::Bool32::from(sf12.shader_uniform_buffer_array_non_uniform_indexing);
+            f12.shader_sampled_image_array_non_uniform_indexing =
+                vk::Bool32::from(sf12.shader_sampled_image_array_non_uniform_indexing);
+            f12.shader_storage_buffer_array_non_uniform_indexing =
+                vk::Bool32::from(sf12.shader_storage_buffer_array_non_uniform_indexing);
+            f12.shader_storage_image_array_non_uniform_indexing =
+                vk::Bool32::from(sf12.shader_storage_image_array_non_uniform_indexing);
+            f12.shader_input_attachment_array_non_uniform_indexing =
+                vk::Bool32::from(sf12.shader_input_attachment_array_non_uniform_indexing);
+            f12.shader_uniform_texel_buffer_array_non_uniform_indexing =
+                vk::Bool32::from(sf12.shader_uniform_texel_buffer_array_non_uniform_indexing);
+            f12.shader_storage_texel_buffer_array_non_uniform_indexing =
+                vk::Bool32::from(sf12.shader_storage_texel_buffer_array_non_uniform_indexing);
+            f12.descriptor_binding_uniform_buffer_update_after_bind =
+                vk::Bool32::from(sf12.descriptor_binding_uniform_buffer_update_after_bind);
+            f12.descriptor_binding_sampled_image_update_after_bind =
+                vk::Bool32::from(sf12.descriptor_binding_sampled_image_update_after_bind);
+            f12.descriptor_binding_storage_image_update_after_bind =
+                vk::Bool32::from(sf12.descriptor_binding_storage_image_update_after_bind);
+            f12.descriptor_binding_storage_buffer_update_after_bind =
+                vk::Bool32::from(sf12.descriptor_binding_storage_buffer_update_after_bind);
+            f12.descriptor_binding_uniform_texel_buffer_update_after_bind =
+                vk::Bool32::from(sf12.descriptor_binding_uniform_texel_buffer_update_after_bind);
+            f12.descriptor_binding_storage_texel_buffer_update_after_bind =
+                vk::Bool32::from(sf12.descriptor_binding_storage_texel_buffer_update_after_bind);
             f12.descriptor_binding_partially_bound =
                 vk::Bool32::from(sf12.descriptor_binding_partially_bound);
             f12.descriptor_binding_update_unused_while_pending =
@@ -714,12 +749,6 @@ impl VmVkDevice {
             f12.descriptor_binding_variable_descriptor_count =
                 vk::Bool32::from(sf12.descriptor_binding_variable_descriptor_count);
             f12.runtime_descriptor_array = vk::Bool32::from(sf12.runtime_descriptor_array);
-            f12.shader_sampled_image_array_non_uniform_indexing =
-                vk::Bool32::from(sf12.shader_sampled_image_array_non_uniform_indexing);
-            f12.shader_storage_buffer_array_non_uniform_indexing =
-                vk::Bool32::from(sf12.shader_storage_buffer_array_non_uniform_indexing);
-            f12.shader_storage_image_array_non_uniform_indexing =
-                vk::Bool32::from(sf12.shader_storage_image_array_non_uniform_indexing);
             f12.scalar_block_layout = vk::Bool32::from(sf12.scalar_block_layout);
             f12.uniform_buffer_standard_layout =
                 vk::Bool32::from(sf12.uniform_buffer_standard_layout);
@@ -732,6 +761,8 @@ impl VmVkDevice {
             f12.shader_float16 = vk::Bool32::from(sf12.shader_float16);
             f12.shader_int8 = vk::Bool32::from(sf12.shader_int8);
             f12.storage_buffer8_bit_access = vk::Bool32::from(sf12.storage_buffer_8bit_access);
+            f12.uniform_and_storage_buffer8_bit_access =
+                vk::Bool32::from(sf12.uniform_and_storage_buffer_8bit_access);
             f12.storage_push_constant8 = vk::Bool32::from(sf12.storage_push_constant_8);
             f12.vulkan_memory_model = vk::Bool32::from(sf12.vulkan_memory_model);
             f12.vulkan_memory_model_device_scope =
@@ -741,6 +772,10 @@ impl VmVkDevice {
             f12.shader_output_viewport_index = vk::Bool32::from(sf12.shader_output_viewport_index);
             f12.shader_output_layer = vk::Bool32::from(sf12.shader_output_layer);
             f12.sampler_filter_minmax = vk::Bool32::from(sf12.sampler_filter_minmax);
+            f12.shader_subgroup_extended_types =
+                vk::Bool32::from(sf12.shader_subgroup_extended_types);
+            f12.subgroup_broadcast_dynamic_id =
+                vk::Bool32::from(sf12.subgroup_broadcast_dynamic_id);
         }
         let sf13 = caps.supported_features13;
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -749,6 +784,9 @@ impl VmVkDevice {
             f13.dynamic_rendering = vk::Bool32::from(sf13.dynamic_rendering);
             f13.maintenance4 = vk::Bool32::from(sf13.maintenance4);
             f13.inline_uniform_block = vk::Bool32::from(sf13.inline_uniform_block);
+            f13.descriptor_binding_inline_uniform_block_update_after_bind = vk::Bool32::from(
+                sf13.descriptor_binding_inline_uniform_block_update_after_bind,
+            );
             f13.pipeline_creation_cache_control =
                 vk::Bool32::from(sf13.pipeline_creation_cache_control);
             f13.subgroup_size_control = vk::Bool32::from(sf13.subgroup_size_control);
@@ -840,6 +878,12 @@ impl VmVkDevice {
         let mut tf_feats = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default()
             .transform_feedback(true)
             .geometry_streams(caps.supports_geometry_streams);
+        let mutable_desc_active = (enabled_ext_set.contains("VK_EXT_mutable_descriptor_type")
+            || enabled_ext_set.contains("VK_VALVE_mutable_descriptor_type"))
+            && caps.supports_mutable_descriptor_type_feature;
+        let mut mutable_desc_feats =
+            vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default()
+                .mutable_descriptor_type(true);
 
         let mut features2 = vk::PhysicalDeviceFeatures2::default().features(f10);
         if supports_1_2 {
@@ -901,6 +945,9 @@ impl VmVkDevice {
         }
         if tf_active {
             features2 = features2.push_next(&mut tf_feats);
+        }
+        if mutable_desc_active {
+            features2 = features2.push_next(&mut mutable_desc_feats);
         }
 
         let dev_ci = vk::DeviceCreateInfo::default()
@@ -1435,6 +1482,7 @@ impl VmVkDevice {
                     flags: vk::DescriptorPoolCreateFlags::empty(),
                     max_sets: 4,
                     pool_sizes: vec![pool_size],
+                    mutable_type_lists: Vec::new(),
                     pools: vec![dp],
                     owned_sets: HashSet::new(),
                 },
@@ -1541,11 +1589,21 @@ impl VmVkDevice {
                 if entry.pools.len() >= 16 {
                     return Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY);
                 }
-                let ci = vk::DescriptorPoolCreateInfo::default()
+                let mutable_lists: Vec<vk::MutableDescriptorTypeListEXT<'_>> = entry
+                    .mutable_type_lists
+                    .iter()
+                    .map(|ts| vk::MutableDescriptorTypeListEXT::default().descriptor_types(ts))
+                    .collect();
+                let mut mutable_ci = vk::MutableDescriptorTypeCreateInfoEXT::default()
+                    .mutable_descriptor_type_lists(&mutable_lists);
+                let mut ci = vk::DescriptorPoolCreateInfo::default()
                     .flags(entry.flags)
                     .max_sets(entry.max_sets.max(16))
                     .pool_sizes(&entry.pool_sizes);
-                // SAFETY: `ci` borrows valid `entry.pool_sizes`.
+                if !mutable_lists.is_empty() && self.caps.supports_mutable_descriptor_type_feature {
+                    ci = ci.push_next(&mut mutable_ci);
+                }
+                // SAFETY: `ci` borrows valid `entry.pool_sizes` and `mutable_lists`.
                 let overflow_pool = unsafe { self.device.create_descriptor_pool(&ci, None)? };
                 match try_alloc_from(overflow_pool) {
                     Ok(set) => {
@@ -6360,6 +6418,7 @@ mod unit_tests {
             flags: vk::DescriptorPoolCreateFlags::empty(),
             max_sets: 4,
             pool_sizes: Vec::new(),
+            mutable_type_lists: Vec::new(),
             pools: Vec::new(),
             owned_sets: [h1, h2].into_iter().collect(),
         };

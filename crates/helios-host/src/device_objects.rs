@@ -441,6 +441,21 @@ impl VmVkDevice {
             vk_bindings.push(vb);
         }
 
+        let mutable_type_vecs: Vec<Vec<vk::DescriptorType>> = req
+            .mutable_descriptor_type_lists
+            .iter()
+            .map(|list| {
+                list.iter()
+                    .map(|&raw| vk::DescriptorType::from_raw(raw))
+                    .collect()
+            })
+            .collect();
+        let mutable_lists: Vec<vk::MutableDescriptorTypeListEXT<'_>> = mutable_type_vecs
+            .iter()
+            .map(|ts| vk::MutableDescriptorTypeListEXT::default().descriptor_types(ts))
+            .collect();
+        let mut mutable_ci = vk::MutableDescriptorTypeCreateInfoEXT::default()
+            .mutable_descriptor_type_lists(&mutable_lists);
         let mut flags_ci =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
         let mut dsl_ci = vk::DescriptorSetLayoutCreateInfo::default()
@@ -448,6 +463,9 @@ impl VmVkDevice {
             .bindings(&vk_bindings);
         if any_binding_flags && self.caps.supported_features12.descriptor_indexing {
             dsl_ci = dsl_ci.push_next(&mut flags_ci);
+        }
+        if !mutable_lists.is_empty() && self.caps.supports_mutable_descriptor_type_feature {
+            dsl_ci = dsl_ci.push_next(&mut mutable_ci);
         }
 
         // SAFETY: `vk_bindings`, `imm_samplers_vecs`, and `binding_flags` remain live across this call.
@@ -510,19 +528,38 @@ impl VmVkDevice {
                 descriptor_count: s.descriptor_count.max(1),
             })
             .collect();
+        let mutable_type_lists: Vec<Vec<vk::DescriptorType>> = req
+            .mutable_descriptor_type_lists
+            .iter()
+            .map(|list| {
+                list.iter()
+                    .map(|&raw| vk::DescriptorType::from_raw(raw))
+                    .collect()
+            })
+            .collect();
+        let mutable_lists: Vec<vk::MutableDescriptorTypeListEXT<'_>> = mutable_type_lists
+            .iter()
+            .map(|ts| vk::MutableDescriptorTypeListEXT::default().descriptor_types(ts))
+            .collect();
+        let mut mutable_ci = vk::MutableDescriptorTypeCreateInfoEXT::default()
+            .mutable_descriptor_type_lists(&mutable_lists);
         let flags = vk::DescriptorPoolCreateFlags::from_raw(req.flags);
         let max_sets = req.max_sets.max(1);
-        let ci = vk::DescriptorPoolCreateInfo::default()
+        let mut ci = vk::DescriptorPoolCreateInfo::default()
             .flags(flags)
             .max_sets(max_sets)
             .pool_sizes(&pool_sizes);
-        // SAFETY: `ci` borrows valid `pool_sizes`.
+        if !mutable_lists.is_empty() && self.caps.supports_mutable_descriptor_type_feature {
+            ci = ci.push_next(&mut mutable_ci);
+        }
+        // SAFETY: `ci` borrows valid `pool_sizes` and `mutable_lists`.
         match unsafe { self.device.create_descriptor_pool(&ci, None) } {
             Ok(vk_pool) => {
                 let entry = HostDescriptorPoolEntry {
                     flags,
                     max_sets,
                     pool_sizes,
+                    mutable_type_lists,
                     pools: vec![vk_pool],
                     owned_sets: HashSet::new(),
                 };

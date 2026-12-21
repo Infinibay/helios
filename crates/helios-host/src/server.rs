@@ -79,7 +79,7 @@ impl Default for HostConfig {
             gpu_index: 0,
             shm_path: None,
             shm_size_bytes: 256 * 1024 * 1024, // Canonical 256 MiB default
-            shm_queues: 8,
+            shm_queues: 12,
             tcp_bind: Some("127.0.0.1:9456".to_owned()),
             vsock_port: Some(9455),
             control_bind: Some("127.0.0.1:9454".to_owned()),

@@ -381,6 +381,7 @@ mod live_gpu_tests {
                 binding_flags: 0,
                 immutable_samplers: vec![],
             }],
+            mutable_descriptor_type_lists: vec![],
         }
         .encode(&mut w)
         .unwrap();
@@ -469,6 +470,7 @@ mod live_gpu_tests {
                 descriptor_type: vk::DescriptorType::STORAGE_BUFFER.as_raw(),
                 descriptor_count: 4,
             }],
+            mutable_descriptor_type_lists: vec![],
         }
         .encode(&mut w)
         .unwrap();

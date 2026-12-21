@@ -169,8 +169,12 @@ impl VmRegistry {
             return Err((400, "shm_path must not be empty".into()));
         }
 
-        // Idempotent re-registration: stop any previous worker for the same vm_id.
+        // Idempotent re-registration: capture any existing `vsock_cid` before stopping the
+        // previous worker so callers that omit `vsock_cid` on re-register don't silently break
+        // `AF_VSOCK` overflow authentication for this VM.
+        let prev_vsock_cid = self.vms.lock().get(&vm_id).and_then(|e| e.vsock_cid);
         self.unregister_vm(&vm_id, services);
+        let effective_vsock_cid = req.vsock_cid.or(prev_vsock_cid);
 
         let shm_path = PathBuf::from(&req.shm_path);
         let shm_size_mib = req
@@ -178,7 +182,7 @@ impl VmRegistry {
             .unwrap_or(services.cfg.shm_size_bytes / (1024 * 1024))
             .clamp(64, 4096);
         let shm_size_bytes = shm_size_mib * 1024 * 1024;
-        let queues = req.queues.unwrap_or(services.cfg.shm_queues).clamp(1, 16);
+        let queues = req.queues.unwrap_or(services.cfg.shm_queues).clamp(1, 32);
         let soft_bytes = req
             .vram_soft_mb
             .map(|mb| mb.saturating_mul(1024 * 1024))
@@ -191,7 +195,7 @@ impl VmRegistry {
         services
             .vram_ledger
             .register_vm(vm_id.clone(), soft_bytes, hard_bytes);
-        if let Some(cid) = req.vsock_cid {
+        if let Some(cid) = effective_vsock_cid {
             services.vsock_cid_map.lock().insert(cid, vm_id.clone());
         }
 
@@ -278,7 +282,7 @@ impl VmRegistry {
             RegisteredVm {
                 shm_path,
                 shm_size_mib,
-                vsock_cid: req.vsock_cid,
+                vsock_cid: effective_vsock_cid,
                 worker,
             },
         );

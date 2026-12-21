@@ -5,8 +5,8 @@
 
 use ash::vk;
 use helios_proto::vulkan::{
-    ExtensionSnapshot, FormatPropertiesEntry, MemoryHeapSnapshot, MemoryTypeSnapshot,
-    PhysicalDeviceSnapshot, QueueFamilySnapshot,
+    DescriptorIndexingLimitsSnapshot, ExtensionSnapshot, FormatPropertiesEntry,
+    MemoryHeapSnapshot, MemoryTypeSnapshot, PhysicalDeviceSnapshot, QueueFamilySnapshot,
 };
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
@@ -110,6 +110,8 @@ pub const GUEST_ALLOWED_DEVICE_EXTENSIONS: &[&str] = &[
     "VK_EXT_pipeline_creation_feedback",
     "VK_EXT_private_data",
     "VK_EXT_descriptor_indexing",
+    "VK_EXT_mutable_descriptor_type",
+    "VK_VALVE_mutable_descriptor_type",
     "VK_KHR_buffer_device_address",
     "VK_EXT_extended_dynamic_state",
     "VK_EXT_extended_dynamic_state2",
@@ -180,13 +182,26 @@ pub struct SupportedVulkan12Features {
     pub timeline_semaphore: bool,
     pub buffer_device_address: bool,
     pub descriptor_indexing: bool,
+    pub shader_input_attachment_array_dynamic_indexing: bool,
+    pub shader_uniform_texel_buffer_array_dynamic_indexing: bool,
+    pub shader_storage_texel_buffer_array_dynamic_indexing: bool,
+    pub shader_uniform_buffer_array_non_uniform_indexing: bool,
+    pub shader_sampled_image_array_non_uniform_indexing: bool,
+    pub shader_storage_buffer_array_non_uniform_indexing: bool,
+    pub shader_storage_image_array_non_uniform_indexing: bool,
+    pub shader_input_attachment_array_non_uniform_indexing: bool,
+    pub shader_uniform_texel_buffer_array_non_uniform_indexing: bool,
+    pub shader_storage_texel_buffer_array_non_uniform_indexing: bool,
+    pub descriptor_binding_uniform_buffer_update_after_bind: bool,
+    pub descriptor_binding_sampled_image_update_after_bind: bool,
+    pub descriptor_binding_storage_image_update_after_bind: bool,
+    pub descriptor_binding_storage_buffer_update_after_bind: bool,
+    pub descriptor_binding_uniform_texel_buffer_update_after_bind: bool,
+    pub descriptor_binding_storage_texel_buffer_update_after_bind: bool,
     pub descriptor_binding_partially_bound: bool,
     pub descriptor_binding_update_unused_while_pending: bool,
     pub descriptor_binding_variable_descriptor_count: bool,
     pub runtime_descriptor_array: bool,
-    pub shader_sampled_image_array_non_uniform_indexing: bool,
-    pub shader_storage_buffer_array_non_uniform_indexing: bool,
-    pub shader_storage_image_array_non_uniform_indexing: bool,
     pub scalar_block_layout: bool,
     pub uniform_buffer_standard_layout: bool,
     pub host_query_reset: bool,
@@ -197,6 +212,7 @@ pub struct SupportedVulkan12Features {
     pub shader_float16: bool,
     pub shader_int8: bool,
     pub storage_buffer_8bit_access: bool,
+    pub uniform_and_storage_buffer_8bit_access: bool,
     pub storage_push_constant_8: bool,
     pub vulkan_memory_model: bool,
     pub vulkan_memory_model_device_scope: bool,
@@ -205,6 +221,8 @@ pub struct SupportedVulkan12Features {
     pub shader_output_viewport_index: bool,
     pub shader_output_layer: bool,
     pub sampler_filter_minmax: bool,
+    pub shader_subgroup_extended_types: bool,
+    pub subgroup_broadcast_dynamic_id: bool,
 }
 
 /// Queried host Vulkan 1.3 feature support flags (plain POD, no lifetime pointers).
@@ -214,6 +232,7 @@ pub struct SupportedVulkan13Features {
     pub synchronization2: bool,
     pub maintenance4: bool,
     pub inline_uniform_block: bool,
+    pub descriptor_binding_inline_uniform_block_update_after_bind: bool,
     pub pipeline_creation_cache_control: bool,
     pub subgroup_size_control: bool,
     pub shader_demote_to_helper_invocation: bool,
@@ -298,7 +317,9 @@ pub struct HostGpuCapabilities {
     pub supports_4444_formats_a4b4g4r4: bool,
     pub supports_transform_feedback: bool,
     pub supports_geometry_streams: bool,
+    pub supports_mutable_descriptor_type_feature: bool,
     pub supports_device_fault_feature: bool,
+    pub descriptor_indexing_limits: DescriptorIndexingLimitsSnapshot,
     pub supported_features10: vk::PhysicalDeviceFeatures,
     pub supported_features11: SupportedVulkan11Features,
     pub supported_features12: SupportedVulkan12Features,
@@ -525,6 +546,7 @@ impl HostGpuCapabilities {
             format_properties,
             supported_extensions,
             raw_limits_bytes: self.raw_limits_bytes.clone(),
+            descriptor_indexing_limits: self.descriptor_indexing_limits,
         }
     }
 }
@@ -674,6 +696,7 @@ fn probe_physical_device(
     let mut id_props = vk::PhysicalDeviceIDProperties::default();
     let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
     let mut driver_props = vk::PhysicalDeviceDriverProperties::default();
+    let mut desc_idx_props = vk::PhysicalDeviceDescriptorIndexingProperties::default();
     let mut ext_mem_host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
     let mut rob2_props = vk::PhysicalDeviceRobustness2PropertiesEXT::default();
 
@@ -681,7 +704,11 @@ fn probe_physical_device(
         .push_next(&mut id_props)
         .push_next(&mut subgroup_props);
     if supports_1_2 {
-        props2 = props2.push_next(&mut driver_props);
+        props2 = props2
+            .push_next(&mut driver_props)
+            .push_next(&mut desc_idx_props);
+    } else if host_extensions.contains("VK_EXT_descriptor_indexing") {
+        props2 = props2.push_next(&mut desc_idx_props);
     }
     if supports_external_memory_host {
         props2 = props2.push_next(&mut ext_mem_host_props);
@@ -730,6 +757,9 @@ fn probe_physical_device(
     let mut ptlr_feats = vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default();
     let has_4444 = host_extensions.contains("VK_EXT_4444_formats");
     let mut f4444_feats = vk::PhysicalDevice4444FormatsFeaturesEXT::default();
+    let has_mutable_desc = host_extensions.contains("VK_EXT_mutable_descriptor_type")
+        || host_extensions.contains("VK_VALVE_mutable_descriptor_type");
+    let mut mutable_desc_feats = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default();
     let mut tf_feats = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default();
     let mut features2 = vk::PhysicalDeviceFeatures2::default();
     if supports_1_2 {
@@ -792,6 +822,9 @@ fn probe_physical_device(
     if supports_transform_feedback {
         features2 = features2.push_next(&mut tf_feats);
     }
+    if has_mutable_desc {
+        features2 = features2.push_next(&mut mutable_desc_feats);
+    }
     // SAFETY: All feature structs live on the stack for the duration of the call.
     unsafe {
         instance.get_physical_device_features2(pdev, &mut features2);
@@ -811,6 +844,38 @@ fn probe_physical_device(
         timeline_semaphore: supports_1_2 && f12.timeline_semaphore != 0,
         buffer_device_address: supports_1_2 && f12.buffer_device_address != 0,
         descriptor_indexing: supports_1_2 && f12.descriptor_indexing != 0,
+        shader_input_attachment_array_dynamic_indexing: supports_1_2
+            && f12.shader_input_attachment_array_dynamic_indexing != 0,
+        shader_uniform_texel_buffer_array_dynamic_indexing: supports_1_2
+            && f12.shader_uniform_texel_buffer_array_dynamic_indexing != 0,
+        shader_storage_texel_buffer_array_dynamic_indexing: supports_1_2
+            && f12.shader_storage_texel_buffer_array_dynamic_indexing != 0,
+        shader_uniform_buffer_array_non_uniform_indexing: supports_1_2
+            && f12.shader_uniform_buffer_array_non_uniform_indexing != 0,
+        shader_sampled_image_array_non_uniform_indexing: supports_1_2
+            && f12.shader_sampled_image_array_non_uniform_indexing != 0,
+        shader_storage_buffer_array_non_uniform_indexing: supports_1_2
+            && f12.shader_storage_buffer_array_non_uniform_indexing != 0,
+        shader_storage_image_array_non_uniform_indexing: supports_1_2
+            && f12.shader_storage_image_array_non_uniform_indexing != 0,
+        shader_input_attachment_array_non_uniform_indexing: supports_1_2
+            && f12.shader_input_attachment_array_non_uniform_indexing != 0,
+        shader_uniform_texel_buffer_array_non_uniform_indexing: supports_1_2
+            && f12.shader_uniform_texel_buffer_array_non_uniform_indexing != 0,
+        shader_storage_texel_buffer_array_non_uniform_indexing: supports_1_2
+            && f12.shader_storage_texel_buffer_array_non_uniform_indexing != 0,
+        descriptor_binding_uniform_buffer_update_after_bind: supports_1_2
+            && f12.descriptor_binding_uniform_buffer_update_after_bind != 0,
+        descriptor_binding_sampled_image_update_after_bind: supports_1_2
+            && f12.descriptor_binding_sampled_image_update_after_bind != 0,
+        descriptor_binding_storage_image_update_after_bind: supports_1_2
+            && f12.descriptor_binding_storage_image_update_after_bind != 0,
+        descriptor_binding_storage_buffer_update_after_bind: supports_1_2
+            && f12.descriptor_binding_storage_buffer_update_after_bind != 0,
+        descriptor_binding_uniform_texel_buffer_update_after_bind: supports_1_2
+            && f12.descriptor_binding_uniform_texel_buffer_update_after_bind != 0,
+        descriptor_binding_storage_texel_buffer_update_after_bind: supports_1_2
+            && f12.descriptor_binding_storage_texel_buffer_update_after_bind != 0,
         descriptor_binding_partially_bound: supports_1_2
             && f12.descriptor_binding_partially_bound != 0,
         descriptor_binding_update_unused_while_pending: supports_1_2
@@ -818,12 +883,6 @@ fn probe_physical_device(
         descriptor_binding_variable_descriptor_count: supports_1_2
             && f12.descriptor_binding_variable_descriptor_count != 0,
         runtime_descriptor_array: supports_1_2 && f12.runtime_descriptor_array != 0,
-        shader_sampled_image_array_non_uniform_indexing: supports_1_2
-            && f12.shader_sampled_image_array_non_uniform_indexing != 0,
-        shader_storage_buffer_array_non_uniform_indexing: supports_1_2
-            && f12.shader_storage_buffer_array_non_uniform_indexing != 0,
-        shader_storage_image_array_non_uniform_indexing: supports_1_2
-            && f12.shader_storage_image_array_non_uniform_indexing != 0,
         scalar_block_layout: supports_1_2 && f12.scalar_block_layout != 0,
         uniform_buffer_standard_layout: supports_1_2 && f12.uniform_buffer_standard_layout != 0,
         host_query_reset: supports_1_2 && f12.host_query_reset != 0,
@@ -834,6 +893,8 @@ fn probe_physical_device(
         shader_float16: supports_1_2 && f12.shader_float16 != 0,
         shader_int8: supports_1_2 && f12.shader_int8 != 0,
         storage_buffer_8bit_access: supports_1_2 && f12.storage_buffer8_bit_access != 0,
+        uniform_and_storage_buffer_8bit_access: supports_1_2
+            && f12.uniform_and_storage_buffer8_bit_access != 0,
         storage_push_constant_8: supports_1_2 && f12.storage_push_constant8 != 0,
         vulkan_memory_model: supports_1_2 && f12.vulkan_memory_model != 0,
         vulkan_memory_model_device_scope: supports_1_2 && f12.vulkan_memory_model_device_scope != 0,
@@ -842,12 +903,16 @@ fn probe_physical_device(
         shader_output_viewport_index: supports_1_2 && f12.shader_output_viewport_index != 0,
         shader_output_layer: supports_1_2 && f12.shader_output_layer != 0,
         sampler_filter_minmax: supports_1_2 && f12.sampler_filter_minmax != 0,
+        shader_subgroup_extended_types: supports_1_2 && f12.shader_subgroup_extended_types != 0,
+        subgroup_broadcast_dynamic_id: supports_1_2 && f12.subgroup_broadcast_dynamic_id != 0,
     };
     let supported_features13 = SupportedVulkan13Features {
         dynamic_rendering: supports_1_3 && f13.dynamic_rendering != 0,
         synchronization2: supports_1_3 && f13.synchronization2 != 0,
         maintenance4: supports_1_3 && f13.maintenance4 != 0,
         inline_uniform_block: supports_1_3 && f13.inline_uniform_block != 0,
+        descriptor_binding_inline_uniform_block_update_after_bind: supports_1_3
+            && f13.descriptor_binding_inline_uniform_block_update_after_bind != 0,
         pipeline_creation_cache_control: supports_1_3 && f13.pipeline_creation_cache_control != 0,
         subgroup_size_control: supports_1_3 && f13.subgroup_size_control != 0,
         shader_demote_to_helper_invocation: supports_1_3
@@ -858,6 +923,41 @@ fn probe_physical_device(
         shader_integer_dot_product: supports_1_3 && f13.shader_integer_dot_product != 0,
         robust_image_access: supports_1_3 && f13.robust_image_access != 0,
         private_data: supports_1_3 && f13.private_data != 0,
+    };
+
+    let descriptor_indexing_limits = DescriptorIndexingLimitsSnapshot {
+        max_update_after_bind_descriptors_in_all_pools: desc_idx_props
+            .max_update_after_bind_descriptors_in_all_pools,
+        max_per_stage_descriptor_update_after_bind_samplers: desc_idx_props
+            .max_per_stage_descriptor_update_after_bind_samplers,
+        max_per_stage_descriptor_update_after_bind_uniform_buffers: desc_idx_props
+            .max_per_stage_descriptor_update_after_bind_uniform_buffers,
+        max_per_stage_descriptor_update_after_bind_storage_buffers: desc_idx_props
+            .max_per_stage_descriptor_update_after_bind_storage_buffers,
+        max_per_stage_descriptor_update_after_bind_sampled_images: desc_idx_props
+            .max_per_stage_descriptor_update_after_bind_sampled_images,
+        max_per_stage_descriptor_update_after_bind_storage_images: desc_idx_props
+            .max_per_stage_descriptor_update_after_bind_storage_images,
+        max_per_stage_descriptor_update_after_bind_input_attachments: desc_idx_props
+            .max_per_stage_descriptor_update_after_bind_input_attachments,
+        max_per_stage_update_after_bind_resources: desc_idx_props
+            .max_per_stage_update_after_bind_resources,
+        max_descriptor_set_update_after_bind_samplers: desc_idx_props
+            .max_descriptor_set_update_after_bind_samplers,
+        max_descriptor_set_update_after_bind_uniform_buffers: desc_idx_props
+            .max_descriptor_set_update_after_bind_uniform_buffers,
+        max_descriptor_set_update_after_bind_uniform_buffers_dynamic: desc_idx_props
+            .max_descriptor_set_update_after_bind_uniform_buffers_dynamic,
+        max_descriptor_set_update_after_bind_storage_buffers: desc_idx_props
+            .max_descriptor_set_update_after_bind_storage_buffers,
+        max_descriptor_set_update_after_bind_storage_buffers_dynamic: desc_idx_props
+            .max_descriptor_set_update_after_bind_storage_buffers_dynamic,
+        max_descriptor_set_update_after_bind_sampled_images: desc_idx_props
+            .max_descriptor_set_update_after_bind_sampled_images,
+        max_descriptor_set_update_after_bind_storage_images: desc_idx_props
+            .max_descriptor_set_update_after_bind_storage_images,
+        max_descriptor_set_update_after_bind_input_attachments: desc_idx_props
+            .max_descriptor_set_update_after_bind_input_attachments,
     };
 
     // Sum DEVICE_LOCAL heaps to get host physical VRAM capacity (fallback to largest heap on UMA/CPU).
@@ -993,7 +1093,10 @@ fn probe_physical_device(
         supports_4444_formats_a4b4g4r4: has_4444 && f4444_feats.format_a4b4g4r4 != 0,
         supports_transform_feedback: supports_transform_feedback && tf_feats.transform_feedback != 0,
         supports_geometry_streams: supports_transform_feedback && tf_feats.geometry_streams != 0,
+        supports_mutable_descriptor_type_feature: has_mutable_desc
+            && mutable_desc_feats.mutable_descriptor_type != 0,
         supports_device_fault_feature: supports_device_fault && fault_feats.device_fault != 0,
+        descriptor_indexing_limits,
         supported_features10,
         supported_features11,
         supported_features12,
