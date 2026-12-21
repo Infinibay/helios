@@ -25,7 +25,7 @@ use helios_proto::cmd_stream::{
 };
 use helios_proto::codec::BinReader;
 use helios_proto::handle::HeliosHandle;
-use helios_proto::vulkan::UpdateDescriptorSetsReq;
+use helios_proto::vulkan::{eds3_bit, UpdateDescriptorSetsReq};
 
 #[inline]
 fn to_vk_clear_value(pod: CmdClearValuePod) -> vk::ClearValue {
@@ -335,6 +335,9 @@ impl VmVkDevice {
                                 let mut image_vecs = Vec::with_capacity(req.writes.len());
                                 let mut buffer_vecs = Vec::with_capacity(req.writes.len());
                                 let mut view_vecs = Vec::with_capacity(req.writes.len());
+                                let mut inline_structs: Vec<
+                                    Option<vk::WriteDescriptorSetInlineUniformBlock<'_>>,
+                                > = Vec::with_capacity(req.writes.len());
                                 for wr in &req.writes {
                                     image_vecs.push(
                                         wr.image_infos
@@ -382,9 +385,22 @@ impl VmVkDevice {
                                             })
                                             .collect::<Vec<_>>(),
                                     );
+                                    if !wr.inline_uniform_block.is_empty() {
+                                        inline_structs.push(Some(
+                                            vk::WriteDescriptorSetInlineUniformBlock::default()
+                                                .data(&wr.inline_uniform_block),
+                                        ));
+                                    } else {
+                                        inline_structs.push(None);
+                                    }
                                 }
                                 let mut vk_writes = Vec::with_capacity(req.writes.len());
-                                for (i, wr) in req.writes.iter().enumerate() {
+                                for ((i, wr), inline_opt) in req
+                                    .writes
+                                    .iter()
+                                    .enumerate()
+                                    .zip(inline_structs.iter_mut())
+                                {
                                     let mut wds = vk::WriteDescriptorSet::default()
                                         .dst_binding(wr.dst_binding)
                                         .dst_array_element(wr.dst_array_element)
@@ -399,6 +415,11 @@ impl VmVkDevice {
                                     }
                                     if !view_vecs[i].is_empty() {
                                         wds = wds.texel_buffer_view(&view_vecs[i]);
+                                    }
+                                    if let Some(iub) = inline_opt.as_mut() {
+                                        wds = wds
+                                            .descriptor_count(wr.inline_uniform_block.len() as u32)
+                                            .push_next(iub);
                                     }
                                     if wds.descriptor_count == 0 {
                                         continue;
@@ -519,8 +540,14 @@ impl VmVkDevice {
                 }
                 cmd_op::BIND_INDEX_BUFFER => {
                     let a: &CmdBindIndexBufferArgs = rec.read_pod().map_err(|e| e.to_string())?;
-                    if let Some(vb) = self.buffers.get(a.buffer).ok().and_then(|b| b.vk_buffer) {
-                        // SAFETY: `vb` belongs to `self.device`.
+                    let vk_buf = if a.buffer.is_null() {
+                        (self.active_maintenance6 && self.caps.ext_features.maintenance6)
+                            .then_some(vk::Buffer::null())
+                    } else {
+                        self.buffers.get(a.buffer).ok().and_then(|b| b.vk_buffer)
+                    };
+                    if let Some(vb) = vk_buf {
+                        // SAFETY: `vb` belongs to `self.device` (or is null under active maintenance6).
                         unsafe {
                             self.device.cmd_bind_index_buffer(
                                 cmd_buf,
@@ -533,9 +560,15 @@ impl VmVkDevice {
                 }
                 cmd_op::BIND_INDEX_BUFFER2 => {
                     let a: &CmdBindIndexBufferArgs = rec.read_pod().map_err(|e| e.to_string())?;
-                    if let Some(vb) = self.buffers.get(a.buffer).ok().and_then(|b| b.vk_buffer) {
+                    let vk_buf = if a.buffer.is_null() {
+                        (self.active_maintenance6 && self.caps.ext_features.maintenance6)
+                            .then_some(vk::Buffer::null())
+                    } else {
+                        self.buffers.get(a.buffer).ok().and_then(|b| b.vk_buffer)
+                    };
+                    if let Some(vb) = vk_buf {
                         if let Some(ref ext) = self.maintenance5_ext {
-                            // SAFETY: `vb` belongs to `self.device` and `VK_KHR_maintenance5` is enabled.
+                            // SAFETY: `vb` belongs to `self.device` (or is null under active maintenance6) and `VK_KHR_maintenance5` is enabled.
                             unsafe {
                                 ext.cmd_bind_index_buffer2(
                                     cmd_buf,
@@ -546,7 +579,7 @@ impl VmVkDevice {
                                 );
                             }
                         } else {
-                            // SAFETY: `vb` belongs to `self.device`.
+                            // SAFETY: `vb` belongs to `self.device` (or is null under active maintenance6).
                             unsafe {
                                 self.device.cmd_bind_index_buffer(
                                     cmd_buf,
@@ -629,8 +662,10 @@ impl VmVkDevice {
                             );
                         }
                     }
+                    let dependency_flags = vk::DependencyFlags::from_raw(rec_hdr.flags as u32);
                     if self.supports_sync2 {
                         let dep = vk::DependencyInfo::default()
+                            .dependency_flags(dependency_flags)
                             .memory_barriers(&self.scratch.mem_barriers)
                             .buffer_memory_barriers(&self.scratch.buf_barriers)
                             .image_memory_barriers(&self.scratch.img_barriers);
@@ -694,7 +729,7 @@ impl VmVkDevice {
                                 cmd_buf,
                                 src_stage,
                                 dst_stage,
-                                vk::DependencyFlags::empty(),
+                                dependency_flags,
                                 &mb1,
                                 &bb1,
                                 &ib1,
@@ -1086,8 +1121,11 @@ impl VmVkDevice {
                             color_pods.iter().map(to_att).collect();
                         let depth_att = depth_pod.as_ref().map(to_att);
                         let stencil_att = stencil_pod.as_ref().map(to_att);
+                        // Strip `CONTENTS_SECONDARY_COMMAND_BUFFERS` since secondary CBs are spliced inline on guest.
+                        let rendering_flags = vk::RenderingFlags::from_raw(h.flags)
+                            & !vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS;
                         let mut ri = vk::RenderingInfo::default()
-                            .flags(vk::RenderingFlags::from_raw(h.flags))
+                            .flags(rendering_flags)
                             .render_area(vk::Rect2D {
                                 offset: vk::Offset2D {
                                     x: h.render_area.x,
@@ -1146,23 +1184,44 @@ impl VmVkDevice {
                                 },
                             })
                             .clear_values(&clears);
-                        let sub_bi = vk::SubpassBeginInfo::default()
-                            .contents(vk::SubpassContents::from_raw(h.contents));
-                        // SAFETY: `rp` and `fb` belong to `self.device`.
-                        unsafe {
-                            self.device
-                                .cmd_begin_render_pass2(cmd_buf, &rp_bi, &sub_bi);
+                        // Always use `INLINE` because secondary command buffers are spliced inline on guest.
+                        if self.caps.api_version >= vk::API_VERSION_1_2 {
+                            let sub_bi = vk::SubpassBeginInfo::default()
+                                .contents(vk::SubpassContents::INLINE);
+                            // SAFETY: `rp` and `fb` belong to `self.device`.
+                            unsafe {
+                                self.device
+                                    .cmd_begin_render_pass2(cmd_buf, &rp_bi, &sub_bi);
+                            }
+                        } else {
+                            // SAFETY: `rp` and `fb` belong to `self.device`.
+                            unsafe {
+                                self.device.cmd_begin_render_pass(
+                                    cmd_buf,
+                                    &rp_bi,
+                                    vk::SubpassContents::INLINE,
+                                );
+                            }
                         }
                     }
                 }
                 cmd_op::NEXT_SUBPASS2 => {
-                    let a: &CmdNextSubpassArgs = rec.read_pod().map_err(|e| e.to_string())?;
-                    let sub_bi = vk::SubpassBeginInfo::default()
-                        .contents(vk::SubpassContents::from_raw(a.contents));
-                    let sub_ei = vk::SubpassEndInfo::default();
-                    // SAFETY: `cmd_buf` is inside a render pass.
-                    unsafe {
-                        self.device.cmd_next_subpass2(cmd_buf, &sub_bi, &sub_ei);
+                    let _a: &CmdNextSubpassArgs = rec.read_pod().map_err(|e| e.to_string())?;
+                    // Always use `INLINE` because secondary command buffers are spliced inline on guest.
+                    if self.caps.api_version >= vk::API_VERSION_1_2 {
+                        let sub_bi =
+                            vk::SubpassBeginInfo::default().contents(vk::SubpassContents::INLINE);
+                        let sub_ei = vk::SubpassEndInfo::default();
+                        // SAFETY: `cmd_buf` is inside a render pass.
+                        unsafe {
+                            self.device.cmd_next_subpass2(cmd_buf, &sub_bi, &sub_ei);
+                        }
+                    } else {
+                        // SAFETY: `cmd_buf` is inside a render pass.
+                        unsafe {
+                            self.device
+                                .cmd_next_subpass(cmd_buf, vk::SubpassContents::INLINE);
+                        }
                     }
                 }
                 cmd_op::END_RENDER_PASS2 => {
@@ -1756,12 +1815,12 @@ impl VmVkDevice {
                             2 if self.supports_1_3 => self
                                 .device
                                 .cmd_set_primitive_restart_enable(cmd_buf, a.value != 0),
-                            3 => {
+                            3 if self.active_eds2_patch_control_points => {
                                 if let Some(ref ext) = self.eds2_ext {
                                     ext.cmd_set_patch_control_points(cmd_buf, a.value.max(1));
                                 }
                             }
-                            4 => {
+                            4 if self.active_eds2_logic_op => {
                                 if let Some(ref ext) = self.eds2_ext {
                                     ext.cmd_set_logic_op(
                                         cmd_buf,
@@ -2074,25 +2133,29 @@ impl VmVkDevice {
                 // -----------------------------------------------------------
                 cmd_op::SET_POLYGON_MODE => {
                     let a: &CmdSetU32Arg = rec.read_pod().map_err(|e| e.to_string())?;
-                    if let Some(ref ext) = self.eds3_ext {
-                        // SAFETY: EDS3 extension is enabled on `self.device`.
-                        unsafe {
-                            ext.cmd_set_polygon_mode(
-                                cmd_buf,
-                                vk::PolygonMode::from_raw(a.value as i32),
-                            );
+                    if (self.active_eds3_mask & eds3_bit::POLYGON_MODE) != 0 {
+                        if let Some(ref ext) = self.eds3_ext {
+                            // SAFETY: EDS3 `polygonMode` feature is enabled on `self.device`.
+                            unsafe {
+                                ext.cmd_set_polygon_mode(
+                                    cmd_buf,
+                                    vk::PolygonMode::from_raw(a.value as i32),
+                                );
+                            }
                         }
                     }
                 }
                 cmd_op::SET_RASTERIZATION_SAMPLES => {
                     let a: &CmdSetU32Arg = rec.read_pod().map_err(|e| e.to_string())?;
-                    if let Some(ref ext) = self.eds3_ext {
-                        // SAFETY: EDS3 extension is enabled on `self.device`.
-                        unsafe {
-                            ext.cmd_set_rasterization_samples(
-                                cmd_buf,
-                                vk::SampleCountFlags::from_raw(a.value.max(1)),
-                            );
+                    if (self.active_eds3_mask & eds3_bit::RASTERIZATION_SAMPLES) != 0 {
+                        if let Some(ref ext) = self.eds3_ext {
+                            // SAFETY: EDS3 `rasterizationSamples` feature is enabled on `self.device`.
+                            unsafe {
+                                ext.cmd_set_rasterization_samples(
+                                    cmd_buf,
+                                    vk::SampleCountFlags::from_raw(a.value.max(1)),
+                                );
+                            }
                         }
                     }
                 }
@@ -2100,45 +2163,53 @@ impl VmVkDevice {
                     let samples = *rec.read_pod::<u32>().map_err(|e| e.to_string())?;
                     let _pad = rec.read_pod::<u32>().map_err(|e| e.to_string())?;
                     let masks: &[u32] = rec.read_pod_slice(8).map_err(|e| e.to_string())?;
-                    if let Some(ref ext) = self.eds3_ext {
-                        let clamped_samples = samples.max(1);
-                        let min_words = clamped_samples.div_ceil(32) as usize;
-                        if masks.len() >= min_words {
-                            // SAFETY: EDS3 extension is enabled and `masks.len() >= ceil(samples/32)`.
-                            unsafe {
-                                ext.cmd_set_sample_mask(
-                                    cmd_buf,
-                                    vk::SampleCountFlags::from_raw(clamped_samples),
-                                    masks,
-                                );
+                    if (self.active_eds3_mask & eds3_bit::SAMPLE_MASK) != 0 {
+                        if let Some(ref ext) = self.eds3_ext {
+                            let clamped_samples = samples.max(1);
+                            let min_words = clamped_samples.div_ceil(32) as usize;
+                            if masks.len() >= min_words {
+                                // SAFETY: EDS3 `sampleMask` feature is enabled and `masks.len() >= ceil(samples/32)`.
+                                unsafe {
+                                    ext.cmd_set_sample_mask(
+                                        cmd_buf,
+                                        vk::SampleCountFlags::from_raw(clamped_samples),
+                                        masks,
+                                    );
+                                }
                             }
                         }
                     }
                 }
                 cmd_op::SET_ALPHA_TO_COVERAGE_ENABLE => {
                     let a: &CmdSetU32Arg = rec.read_pod().map_err(|e| e.to_string())?;
-                    if let Some(ref ext) = self.eds3_ext {
-                        // SAFETY: EDS3 extension is enabled on `self.device`.
-                        unsafe {
-                            ext.cmd_set_alpha_to_coverage_enable(cmd_buf, a.value != 0);
+                    if (self.active_eds3_mask & eds3_bit::ALPHA_TO_COVERAGE_ENABLE) != 0 {
+                        if let Some(ref ext) = self.eds3_ext {
+                            // SAFETY: EDS3 `alphaToCoverageEnable` feature is enabled on `self.device`.
+                            unsafe {
+                                ext.cmd_set_alpha_to_coverage_enable(cmd_buf, a.value != 0);
+                            }
                         }
                     }
                 }
                 cmd_op::SET_ALPHA_TO_ONE_ENABLE => {
                     let a: &CmdSetU32Arg = rec.read_pod().map_err(|e| e.to_string())?;
-                    if let Some(ref ext) = self.eds3_ext {
-                        // SAFETY: EDS3 extension is enabled on `self.device`.
-                        unsafe {
-                            ext.cmd_set_alpha_to_one_enable(cmd_buf, a.value != 0);
+                    if (self.active_eds3_mask & eds3_bit::ALPHA_TO_ONE_ENABLE) != 0 {
+                        if let Some(ref ext) = self.eds3_ext {
+                            // SAFETY: EDS3 `alphaToOneEnable` feature is enabled on `self.device`.
+                            unsafe {
+                                ext.cmd_set_alpha_to_one_enable(cmd_buf, a.value != 0);
+                            }
                         }
                     }
                 }
                 cmd_op::SET_LOGIC_OP_ENABLE => {
                     let a: &CmdSetU32Arg = rec.read_pod().map_err(|e| e.to_string())?;
-                    if let Some(ref ext) = self.eds3_ext {
-                        // SAFETY: EDS3 extension is enabled on `self.device`.
-                        unsafe {
-                            ext.cmd_set_logic_op_enable(cmd_buf, a.value != 0);
+                    if (self.active_eds3_mask & eds3_bit::LOGIC_OP_ENABLE) != 0 {
+                        if let Some(ref ext) = self.eds3_ext {
+                            // SAFETY: EDS3 `logicOpEnable` feature is enabled on `self.device`.
+                            unsafe {
+                                ext.cmd_set_logic_op_enable(cmd_buf, a.value != 0);
+                            }
                         }
                     }
                 }
@@ -2146,13 +2217,15 @@ impl VmVkDevice {
                     let first = *rec.read_pod::<u32>().map_err(|e| e.to_string())?;
                     let _pad = rec.read_pod::<u32>().map_err(|e| e.to_string())?;
                     let vals: &[u32] = rec.read_pod_slice(32).map_err(|e| e.to_string())?;
-                    if let Some(ref ext) = self.eds3_ext {
-                        if !vals.is_empty() {
-                            let bools: Vec<vk::Bool32> =
-                                vals.iter().map(|&v| vk::Bool32::from(v != 0)).collect();
-                            // SAFETY: EDS3 extension is enabled on `self.device`.
-                            unsafe {
-                                ext.cmd_set_color_blend_enable(cmd_buf, first, &bools);
+                    if (self.active_eds3_mask & eds3_bit::COLOR_BLEND_ENABLE) != 0 {
+                        if let Some(ref ext) = self.eds3_ext {
+                            if !vals.is_empty() {
+                                let bools: Vec<vk::Bool32> =
+                                    vals.iter().map(|&v| vk::Bool32::from(v != 0)).collect();
+                                // SAFETY: EDS3 `colorBlendEnable` feature is enabled on `self.device`.
+                                unsafe {
+                                    ext.cmd_set_color_blend_enable(cmd_buf, first, &bools);
+                                }
                             }
                         }
                     }
@@ -2162,30 +2235,32 @@ impl VmVkDevice {
                     let _pad = rec.read_pod::<u32>().map_err(|e| e.to_string())?;
                     let eqs_pod: &[CmdSetColorBlendEquationPod] =
                         rec.read_pod_slice(32).map_err(|e| e.to_string())?;
-                    if let Some(ref ext) = self.eds3_ext {
-                        if !eqs_pod.is_empty() {
-                            let eqs: Vec<vk::ColorBlendEquationEXT> = eqs_pod
-                                .iter()
-                                .map(|e| vk::ColorBlendEquationEXT {
-                                    src_color_blend_factor: vk::BlendFactor::from_raw(
-                                        e.src_color_blend_factor,
-                                    ),
-                                    dst_color_blend_factor: vk::BlendFactor::from_raw(
-                                        e.dst_color_blend_factor,
-                                    ),
-                                    color_blend_op: vk::BlendOp::from_raw(e.color_blend_op),
-                                    src_alpha_blend_factor: vk::BlendFactor::from_raw(
-                                        e.src_alpha_blend_factor,
-                                    ),
-                                    dst_alpha_blend_factor: vk::BlendFactor::from_raw(
-                                        e.dst_alpha_blend_factor,
-                                    ),
-                                    alpha_blend_op: vk::BlendOp::from_raw(e.alpha_blend_op),
-                                })
-                                .collect();
-                            // SAFETY: EDS3 extension is enabled on `self.device`.
-                            unsafe {
-                                ext.cmd_set_color_blend_equation(cmd_buf, first, &eqs);
+                    if (self.active_eds3_mask & eds3_bit::COLOR_BLEND_EQUATION) != 0 {
+                        if let Some(ref ext) = self.eds3_ext {
+                            if !eqs_pod.is_empty() {
+                                let eqs: Vec<vk::ColorBlendEquationEXT> = eqs_pod
+                                    .iter()
+                                    .map(|e| vk::ColorBlendEquationEXT {
+                                        src_color_blend_factor: vk::BlendFactor::from_raw(
+                                            e.src_color_blend_factor,
+                                        ),
+                                        dst_color_blend_factor: vk::BlendFactor::from_raw(
+                                            e.dst_color_blend_factor,
+                                        ),
+                                        color_blend_op: vk::BlendOp::from_raw(e.color_blend_op),
+                                        src_alpha_blend_factor: vk::BlendFactor::from_raw(
+                                            e.src_alpha_blend_factor,
+                                        ),
+                                        dst_alpha_blend_factor: vk::BlendFactor::from_raw(
+                                            e.dst_alpha_blend_factor,
+                                        ),
+                                        alpha_blend_op: vk::BlendOp::from_raw(e.alpha_blend_op),
+                                    })
+                                    .collect();
+                                // SAFETY: EDS3 `colorBlendEquation` feature is enabled on `self.device`.
+                                unsafe {
+                                    ext.cmd_set_color_blend_equation(cmd_buf, first, &eqs);
+                                }
                             }
                         }
                     }
@@ -2194,15 +2269,17 @@ impl VmVkDevice {
                     let first = *rec.read_pod::<u32>().map_err(|e| e.to_string())?;
                     let _pad = rec.read_pod::<u32>().map_err(|e| e.to_string())?;
                     let masks: &[u32] = rec.read_pod_slice(32).map_err(|e| e.to_string())?;
-                    if let Some(ref ext) = self.eds3_ext {
-                        if !masks.is_empty() {
-                            let vk_masks: Vec<vk::ColorComponentFlags> = masks
-                                .iter()
-                                .map(|&m| vk::ColorComponentFlags::from_raw(m))
-                                .collect();
-                            // SAFETY: EDS3 extension is enabled on `self.device`.
-                            unsafe {
-                                ext.cmd_set_color_write_mask(cmd_buf, first, &vk_masks);
+                    if (self.active_eds3_mask & eds3_bit::COLOR_WRITE_MASK) != 0 {
+                        if let Some(ref ext) = self.eds3_ext {
+                            if !masks.is_empty() {
+                                let vk_masks: Vec<vk::ColorComponentFlags> = masks
+                                    .iter()
+                                    .map(|&m| vk::ColorComponentFlags::from_raw(m))
+                                    .collect();
+                                // SAFETY: EDS3 `colorWriteMask` feature is enabled on `self.device`.
+                                unsafe {
+                                    ext.cmd_set_color_write_mask(cmd_buf, first, &vk_masks);
+                                }
                             }
                         }
                     }
@@ -2226,43 +2303,108 @@ impl VmVkDevice {
                 }
                 cmd_op::SET_DEPTH_CLAMP_ENABLE => {
                     let a: &CmdSetU32Arg = rec.read_pod().map_err(|e| e.to_string())?;
-                    if let Some(ref ext) = self.eds3_ext {
-                        // SAFETY: EDS3 extension is enabled on `self.device`.
-                        unsafe {
-                            ext.cmd_set_depth_clamp_enable(cmd_buf, a.value != 0);
+                    if (self.active_eds3_mask & eds3_bit::DEPTH_CLAMP_ENABLE) != 0 {
+                        if let Some(ref ext) = self.eds3_ext {
+                            // SAFETY: EDS3 `depthClampEnable` feature is enabled on `self.device`.
+                            unsafe {
+                                ext.cmd_set_depth_clamp_enable(cmd_buf, a.value != 0);
+                            }
                         }
                     }
                 }
                 cmd_op::SET_DEPTH_CLIP_ENABLE => {
                     let a: &CmdSetU32Arg = rec.read_pod().map_err(|e| e.to_string())?;
-                    if let Some(ref ext) = self.eds3_ext {
-                        // SAFETY: EDS3 extension is enabled on `self.device`.
-                        unsafe {
-                            ext.cmd_set_depth_clip_enable(cmd_buf, a.value != 0);
+                    if (self.active_eds3_mask & eds3_bit::DEPTH_CLIP_ENABLE) != 0 {
+                        if let Some(ref ext) = self.eds3_ext {
+                            // SAFETY: EDS3 `depthClipEnable` feature is enabled on `self.device`.
+                            unsafe {
+                                ext.cmd_set_depth_clip_enable(cmd_buf, a.value != 0);
+                            }
                         }
                     }
                 }
                 cmd_op::SET_PROVOKING_VERTEX_MODE => {
                     let a: &CmdSetU32Arg = rec.read_pod().map_err(|e| e.to_string())?;
-                    if let Some(ref ext) = self.eds3_ext {
-                        // SAFETY: EDS3 extension is enabled on `self.device`.
-                        unsafe {
-                            ext.cmd_set_provoking_vertex_mode(
-                                cmd_buf,
-                                vk::ProvokingVertexModeEXT::from_raw(a.value as i32),
-                            );
+                    if (self.active_eds3_mask & eds3_bit::PROVOKING_VERTEX_MODE) != 0 {
+                        if let Some(ref ext) = self.eds3_ext {
+                            // SAFETY: EDS3 `provokingVertexMode` feature is enabled on `self.device`.
+                            unsafe {
+                                ext.cmd_set_provoking_vertex_mode(
+                                    cmd_buf,
+                                    vk::ProvokingVertexModeEXT::from_raw(a.value as i32),
+                                );
+                            }
                         }
                     }
                 }
                 cmd_op::SET_LINE_RASTERIZATION_MODE => {
                     let a: &CmdSetU32Arg = rec.read_pod().map_err(|e| e.to_string())?;
-                    if let Some(ref ext) = self.eds3_ext {
-                        // SAFETY: EDS3 extension is enabled on `self.device`.
+                    if (self.active_eds3_mask & eds3_bit::LINE_RASTERIZATION_MODE) != 0 {
+                        if let Some(ref ext) = self.eds3_ext {
+                            // SAFETY: EDS3 `lineRasterizationMode` feature is enabled on `self.device`.
+                            unsafe {
+                                ext.cmd_set_line_rasterization_mode(
+                                    cmd_buf,
+                                    vk::LineRasterizationModeEXT::from_raw(a.value as i32),
+                                );
+                            }
+                        }
+                    }
+                }
+                cmd_op::SET_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE => {
+                    let a: &CmdSetU32Arg = rec.read_pod().map_err(|e| e.to_string())?;
+                    if (self.active_eds3_mask & eds3_bit::DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) != 0 {
+                        if let Some(ref ext) = self.eds3_ext {
+                            // SAFETY: EDS3 `depthClipNegativeOneToOne` feature is enabled on `self.device`.
+                            unsafe {
+                                ext.cmd_set_depth_clip_negative_one_to_one(cmd_buf, a.value != 0);
+                            }
+                        }
+                    }
+                }
+                cmd_op::SET_LINE_STIPPLE => {
+                    let &[factor, pattern] =
+                        rec.read_pod::<[u32; 2]>().map_err(|e| e.to_string())?;
+                    if let Some(ref ext) = self.line_rasterization_ext {
+                        // SAFETY: `VK_KHR_line_rasterization` or `VK_EXT_line_rasterization` is enabled on `self.device`.
                         unsafe {
-                            ext.cmd_set_line_rasterization_mode(
-                                cmd_buf,
-                                vk::LineRasterizationModeEXT::from_raw(a.value as i32),
-                            );
+                            ext.cmd_set_line_stipple(cmd_buf, factor.clamp(1, 256), pattern as u16);
+                        }
+                    }
+                }
+                cmd_op::SET_LINE_STIPPLE_ENABLE => {
+                    let a: &CmdSetU32Arg = rec.read_pod().map_err(|e| e.to_string())?;
+                    if (self.active_eds3_mask & eds3_bit::LINE_STIPPLE_ENABLE) != 0 {
+                        if let Some(ref ext) = self.eds3_ext {
+                            // SAFETY: EDS3 `lineStippleEnable` feature is enabled on `self.device`.
+                            unsafe {
+                                ext.cmd_set_line_stipple_enable(cmd_buf, a.value != 0);
+                            }
+                        }
+                    }
+                }
+                cmd_op::SET_TESSELLATION_DOMAIN_ORIGIN => {
+                    let a: &CmdSetU32Arg = rec.read_pod().map_err(|e| e.to_string())?;
+                    if (self.active_eds3_mask & eds3_bit::TESSELLATION_DOMAIN_ORIGIN) != 0 {
+                        if let Some(ref ext) = self.eds3_ext {
+                            // SAFETY: EDS3 `tessellationDomainOrigin` feature is enabled on `self.device`.
+                            unsafe {
+                                ext.cmd_set_tessellation_domain_origin(
+                                    cmd_buf,
+                                    vk::TessellationDomainOrigin::from_raw(a.value as i32),
+                                );
+                            }
+                        }
+                    }
+                }
+                cmd_op::SET_RASTERIZATION_STREAM => {
+                    let a: &CmdSetU32Arg = rec.read_pod().map_err(|e| e.to_string())?;
+                    if (self.active_eds3_mask & eds3_bit::RASTERIZATION_STREAM) != 0 {
+                        if let Some(ref ext) = self.eds3_ext {
+                            // SAFETY: EDS3 `rasterizationStream` feature is enabled on `self.device`.
+                            unsafe {
+                                ext.cmd_set_rasterization_stream(cmd_buf, a.value);
+                            }
                         }
                     }
                 }

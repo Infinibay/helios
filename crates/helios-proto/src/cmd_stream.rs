@@ -134,10 +134,15 @@ pub mod cmd_op {
     pub const BEGIN_CONDITIONAL_RENDERING: u16 = 0x005E;
     pub const END_CONDITIONAL_RENDERING: u16 = 0x005F;
 
-    // 0x0060..=0x006F: Debug Utils Labels
+    // 0x0060..=0x006F: Debug Utils Labels & Additional Dynamic States (EDS3 / Line Stipple)
     pub const BEGIN_DEBUG_UTILS_LABEL: u16 = 0x0060;
     pub const END_DEBUG_UTILS_LABEL: u16 = 0x0061;
     pub const INSERT_DEBUG_UTILS_LABEL: u16 = 0x0062;
+    pub const SET_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE: u16 = 0x0063;
+    pub const SET_LINE_STIPPLE: u16 = 0x0064;
+    pub const SET_LINE_STIPPLE_ENABLE: u16 = 0x0065;
+    pub const SET_TESSELLATION_DOMAIN_ORIGIN: u16 = 0x0066;
+    pub const SET_RASTERIZATION_STREAM: u16 = 0x0067;
 }
 
 // ---------------------------------------------------------------------------

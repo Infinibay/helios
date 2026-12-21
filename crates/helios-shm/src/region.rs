@@ -166,13 +166,20 @@ mod win_ffi {
         pub cache_mode: u8,
     }
 
+    /// Red Hat `kvm-guest-drivers-windows/ivshmem/Public.h` `IVSHMEM_MMAP` layout:
+    /// `peerID` (u16) @ 0, `size` (u64) @ 8, `ptr` (PVOID) @ 16, `vectors` (u16) @ 24 (x64: 32B) / 20 (x86: 24B).
     #[repr(C)]
     pub struct IvshmemMmap {
         pub peer_id: u16,
-        pub vectors: u16,
-        pub ptr: *mut c_void,
         pub size: u64,
+        pub ptr: *mut c_void,
+        pub vectors: u16,
     }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(core::mem::size_of::<IvshmemMmap>() == 32);
+    #[cfg(target_pointer_width = "32")]
+    const _: () = assert!(core::mem::size_of::<IvshmemMmap>() == 24);
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -586,12 +593,12 @@ impl ShmRegion {
             };
             let mut out = win_ffi::IvshmemMmap {
                 peer_id: 0,
-                vectors: 0,
-                ptr: core::ptr::null_mut(),
                 size: 0,
+                ptr: core::ptr::null_mut(),
+                vectors: 0,
             };
             let mut returned = 0u32;
-            let ok = win_ffi::DeviceIoControl(
+            let mut ok = win_ffi::DeviceIoControl(
                 dev_handle,
                 win_ffi::IOCTL_IVSHMEM_REQUEST_MMAP,
                 (&cfg as *const win_ffi::IvshmemMmapConfig).cast(),
@@ -601,6 +608,22 @@ impl ShmRegion {
                 &mut returned,
                 core::ptr::null_mut(),
             );
+            if ok == 0 {
+                // Fallback for older `ivshmem.sys` builds that reject an input buffer.
+                let first_err = std::io::Error::last_os_error();
+                if matches!(first_err.raw_os_error(), Some(87) | Some(1784)) {
+                    ok = win_ffi::DeviceIoControl(
+                        dev_handle,
+                        win_ffi::IOCTL_IVSHMEM_REQUEST_MMAP,
+                        core::ptr::null(),
+                        0,
+                        (&mut out as *mut win_ffi::IvshmemMmap).cast(),
+                        core::mem::size_of::<win_ffi::IvshmemMmap>() as u32,
+                        &mut returned,
+                        core::ptr::null_mut(),
+                    );
+                }
+            }
             if ok == 0 || out.ptr.is_null() || out.size < (PAGE_SIZE * 4) as u64 {
                 let err = std::io::Error::last_os_error();
                 let _ = win_ffi::CloseHandle(dev_handle);

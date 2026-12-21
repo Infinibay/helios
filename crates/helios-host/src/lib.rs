@@ -281,6 +281,7 @@ mod live_gpu_tests {
             usage: (vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)
                 .as_raw(),
             sharing_mode: 0,
+            queue_family_indices: Vec::new(),
         }
         .encode(&mut w);
         dev.dispatch_packet(
@@ -1014,6 +1015,7 @@ mod live_gpu_tests {
             size: frame_bytes,
             usage: vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
             sharing_mode: 0,
+            queue_family_indices: Vec::new(),
         }
         .encode(&mut w);
         assert_eq!(
@@ -1069,6 +1071,7 @@ mod live_gpu_tests {
             level_count: 1,
             base_array_layer: 0,
             layer_count: 1,
+            ..Default::default()
         }
         .encode(&mut w);
         assert_eq!(
@@ -1252,6 +1255,7 @@ mod live_gpu_tests {
                 rendering_color_formats: vec![],
                 rendering_depth_format: 0,
                 rendering_stencil_format: 0,
+                ..Default::default()
             }],
         }
         .encode(&mut w)

@@ -269,6 +269,189 @@ impl DescriptorIndexingLimitsSnapshot {
     }
 }
 
+/// Host-probed extension feature flags mirrored 1:1 from the physical GPU into `PhysicalDeviceSnapshot`
+/// so the guest ICD never advertises a feature that the host `VkDevice` did not probe and enable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostExtensionFeaturesSnapshot {
+    // EDS2 (VK_EXT_extended_dynamic_state2)
+    pub eds2: bool,
+    pub eds2_logic_op: bool,
+    pub eds2_patch_control_points: bool,
+    // EDS3 (VK_EXT_extended_dynamic_state3) — 32-bit bitmask matching enabled EDS3 features
+    pub eds3_mask: u32,
+    // Maintenance5 & Maintenance6
+    pub maintenance5: bool,
+    pub maintenance6: bool,
+    // Vertex attribute divisor (VK_KHR_vertex_attribute_divisor / EXT)
+    pub vertex_attribute_instance_rate_divisor: bool,
+    pub vertex_attribute_instance_rate_zero_divisor: bool,
+    // Line rasterization (VK_KHR_line_rasterization / EXT)
+    pub rectangular_lines: bool,
+    pub bresenham_lines: bool,
+    pub smooth_lines: bool,
+    pub stippled_rectangular_lines: bool,
+    pub stippled_bresenham_lines: bool,
+    pub stippled_smooth_lines: bool,
+    // Depth clip enable / depth clip control / provoking vertex / barycentric / color write / transform feedback
+    pub depth_clip_enable: bool,
+    pub depth_clip_control: bool,
+    pub provoking_vertex_last: bool,
+    pub transform_feedback_preserves_provoking_vertex: bool,
+    pub fragment_shader_barycentric: bool,
+    pub color_write_enable: bool,
+    pub transform_feedback: bool,
+    pub geometry_streams: bool,
+    pub custom_border_color: bool,
+    pub custom_border_color_without_format: bool,
+    pub border_color_swizzle: bool,
+    pub border_color_swizzle_from_image: bool,
+    pub image_2d_view_of_3d: bool,
+    pub sampler_2d_view_of_3d: bool,
+    pub image_view_min_lod: bool,
+    pub attachment_feedback_loop_layout: bool,
+    pub dynamic_rendering_local_read: bool,
+    pub primitive_topology_list_restart: bool,
+    pub format_a4r4g4b4: bool,
+    pub format_a4b4g4r4: bool,
+    pub mutable_descriptor_type: bool,
+    pub compute_full_subgroups: bool,
+    pub multiview_geometry_shader: bool,
+    pub multiview_tessellation_shader: bool,
+    pub uniform_and_storage_buffer_16bit_access: bool,
+    pub storage_push_constant_16: bool,
+}
+
+/// Bit positions for `HostExtensionFeaturesSnapshot::eds3_mask`.
+pub mod eds3_bit {
+    pub const POLYGON_MODE: u32 = 1 << 0;
+    pub const RASTERIZATION_SAMPLES: u32 = 1 << 1;
+    pub const SAMPLE_MASK: u32 = 1 << 2;
+    pub const ALPHA_TO_COVERAGE_ENABLE: u32 = 1 << 3;
+    pub const ALPHA_TO_ONE_ENABLE: u32 = 1 << 4;
+    pub const LOGIC_OP_ENABLE: u32 = 1 << 5;
+    pub const COLOR_BLEND_ENABLE: u32 = 1 << 6;
+    pub const COLOR_BLEND_EQUATION: u32 = 1 << 7;
+    pub const COLOR_WRITE_MASK: u32 = 1 << 8;
+    pub const DEPTH_CLAMP_ENABLE: u32 = 1 << 9;
+    pub const DEPTH_CLIP_ENABLE: u32 = 1 << 10;
+    pub const PROVOKING_VERTEX_MODE: u32 = 1 << 11;
+    pub const LINE_RASTERIZATION_MODE: u32 = 1 << 12;
+    pub const LINE_STIPPLE_ENABLE: u32 = 1 << 13;
+    pub const DEPTH_CLIP_NEGATIVE_ONE_TO_ONE: u32 = 1 << 14;
+    pub const TESSELLATION_DOMAIN_ORIGIN: u32 = 1 << 15;
+    pub const RASTERIZATION_STREAM: u32 = 1 << 16;
+}
+
+impl HostExtensionFeaturesSnapshot {
+    pub fn pack_flags(&self) -> u64 {
+        let mut f = 0u64;
+        let bits = [
+            self.eds2,
+            self.eds2_logic_op,
+            self.eds2_patch_control_points,
+            self.maintenance5,
+            self.maintenance6,
+            self.vertex_attribute_instance_rate_divisor,
+            self.vertex_attribute_instance_rate_zero_divisor,
+            self.rectangular_lines,
+            self.bresenham_lines,
+            self.smooth_lines,
+            self.stippled_rectangular_lines,
+            self.stippled_bresenham_lines,
+            self.stippled_smooth_lines,
+            self.depth_clip_enable,
+            self.depth_clip_control,
+            self.provoking_vertex_last,
+            self.transform_feedback_preserves_provoking_vertex,
+            self.fragment_shader_barycentric,
+            self.color_write_enable,
+            self.transform_feedback,
+            self.geometry_streams,
+            self.custom_border_color,
+            self.custom_border_color_without_format,
+            self.border_color_swizzle,
+            self.border_color_swizzle_from_image,
+            self.image_2d_view_of_3d,
+            self.sampler_2d_view_of_3d,
+            self.image_view_min_lod,
+            self.attachment_feedback_loop_layout,
+            self.dynamic_rendering_local_read,
+            self.primitive_topology_list_restart,
+            self.format_a4r4g4b4,
+            self.format_a4b4g4r4,
+            self.mutable_descriptor_type,
+            self.compute_full_subgroups,
+            self.multiview_geometry_shader,
+            self.multiview_tessellation_shader,
+            self.uniform_and_storage_buffer_16bit_access,
+            self.storage_push_constant_16,
+        ];
+        for (i, &b) in bits.iter().enumerate() {
+            if b {
+                f |= 1u64 << i;
+            }
+        }
+        f
+    }
+
+    pub fn unpack(flags: u64, eds3_mask: u32) -> Self {
+        let b = |i: u32| ((flags >> i) & 1) != 0;
+        Self {
+            eds2: b(0),
+            eds2_logic_op: b(1),
+            eds2_patch_control_points: b(2),
+            eds3_mask,
+            maintenance5: b(3),
+            maintenance6: b(4),
+            vertex_attribute_instance_rate_divisor: b(5),
+            vertex_attribute_instance_rate_zero_divisor: b(6),
+            rectangular_lines: b(7),
+            bresenham_lines: b(8),
+            smooth_lines: b(9),
+            stippled_rectangular_lines: b(10),
+            stippled_bresenham_lines: b(11),
+            stippled_smooth_lines: b(12),
+            depth_clip_enable: b(13),
+            depth_clip_control: b(14),
+            provoking_vertex_last: b(15),
+            transform_feedback_preserves_provoking_vertex: b(16),
+            fragment_shader_barycentric: b(17),
+            color_write_enable: b(18),
+            transform_feedback: b(19),
+            geometry_streams: b(20),
+            custom_border_color: b(21),
+            custom_border_color_without_format: b(22),
+            border_color_swizzle: b(23),
+            border_color_swizzle_from_image: b(24),
+            image_2d_view_of_3d: b(25),
+            sampler_2d_view_of_3d: b(26),
+            image_view_min_lod: b(27),
+            attachment_feedback_loop_layout: b(28),
+            dynamic_rendering_local_read: b(29),
+            primitive_topology_list_restart: b(30),
+            format_a4r4g4b4: b(31),
+            format_a4b4g4r4: b(32),
+            mutable_descriptor_type: b(33),
+            compute_full_subgroups: b(34),
+            multiview_geometry_shader: b(35),
+            multiview_tessellation_shader: b(36),
+            uniform_and_storage_buffer_16bit_access: b(37),
+            storage_push_constant_16: b(38),
+        }
+    }
+
+    pub fn encode(&self, w: &mut BinWriter) {
+        w.write_u64(self.pack_flags());
+        w.write_u32(self.eds3_mask);
+    }
+
+    pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
+        let flags = r.read_u64()?;
+        let eds3_mask = r.read_u32()?;
+        Ok(Self::unpack(flags, eds3_mask))
+    }
+}
+
 /// Complete physical device snapshot sent once at instance/context creation (`Class A` local cache).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PhysicalDeviceSnapshot {
@@ -306,6 +489,8 @@ pub struct PhysicalDeviceSnapshot {
     pub raw_limits_bytes: Vec<u8>,
     /// Host-probed Vulkan 1.2 / `VK_EXT_descriptor_indexing` limits (multi-vendor).
     pub descriptor_indexing_limits: DescriptorIndexingLimitsSnapshot,
+    /// Host-probed extension feature booleans mirrored into `vkGetPhysicalDeviceFeatures2`.
+    pub ext_features: HostExtensionFeaturesSnapshot,
 }
 
 impl PhysicalDeviceSnapshot {
@@ -369,6 +554,7 @@ impl PhysicalDeviceSnapshot {
         })?;
         w.write_bytes(&self.raw_limits_bytes)?;
         self.descriptor_indexing_limits.encode(w);
+        self.ext_features.encode(w);
         Ok(())
     }
 
@@ -438,6 +624,11 @@ impl PhysicalDeviceSnapshot {
                 DescriptorIndexingLimitsSnapshot::decode(r)?
             } else {
                 DescriptorIndexingLimitsSnapshot::default()
+            },
+            ext_features: if r.remaining() > 0 {
+                HostExtensionFeaturesSnapshot::decode(r)?
+            } else {
+                HostExtensionFeaturesSnapshot::default()
             },
         })
     }
@@ -748,13 +939,14 @@ impl ReadMemoryRangeResp {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CreateBufferReq {
     pub buffer_handle: HeliosHandle,
     pub flags: u32,
     pub size: u64,
     pub usage: u32,
     pub sharing_mode: u32,
+    pub queue_family_indices: Vec<u32>,
 }
 
 impl CreateBufferReq {
@@ -764,14 +956,30 @@ impl CreateBufferReq {
         w.write_u64(self.size);
         w.write_u32(self.usage);
         w.write_u32(self.sharing_mode);
+        let qf_len = self.queue_family_indices.len().min(16);
+        w.write_u32(qf_len as u32);
+        for &q in &self.queue_family_indices[..qf_len] {
+            w.write_u32(q);
+        }
     }
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
+        let buffer_handle = r.read_handle()?;
+        let flags = r.read_u32()?;
+        let size = r.read_u64()?;
+        let usage = r.read_u32()?;
+        let sharing_mode = r.read_u32()?;
+        let queue_family_indices = if r.remaining() >= 4 {
+            r.read_vec_capped(16, |r| r.read_u32())?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
-            buffer_handle: r.read_handle()?,
-            flags: r.read_u32()?,
-            size: r.read_u64()?,
-            usage: r.read_u32()?,
-            sharing_mode: r.read_u32()?,
+            buffer_handle,
+            flags,
+            size,
+            usage,
+            sharing_mode,
+            queue_family_indices,
         })
     }
 }
@@ -835,7 +1043,7 @@ impl BindMemoryBatchReq {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CreateImageReq {
     pub image_handle: HeliosHandle,
     pub flags: u32,
@@ -850,6 +1058,10 @@ pub struct CreateImageReq {
     pub tiling: i32,
     pub usage: u32,
     pub initial_layout: i32,
+    pub sharing_mode: u32,
+    pub queue_family_indices: Vec<u32>,
+    pub view_formats: Vec<i32>,
+    pub stencil_usage: u32,
 }
 
 impl CreateImageReq {
@@ -867,23 +1079,62 @@ impl CreateImageReq {
         w.write_i32(self.tiling);
         w.write_u32(self.usage);
         w.write_i32(self.initial_layout);
+        w.write_u32(self.sharing_mode);
+        let qf_len = self.queue_family_indices.len().min(16);
+        w.write_u32(qf_len as u32);
+        for &q in &self.queue_family_indices[..qf_len] {
+            w.write_u32(q);
+        }
+        let vf_len = self.view_formats.len().min(64);
+        w.write_u32(vf_len as u32);
+        for &f in &self.view_formats[..vf_len] {
+            w.write_i32(f);
+        }
+        w.write_u32(self.stencil_usage);
     }
 
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
+        let image_handle = r.read_handle()?;
+        let flags = r.read_u32()?;
+        let image_type = r.read_i32()?;
+        let format = r.read_i32()?;
+        let width = r.read_u32()?;
+        let height = r.read_u32()?;
+        let depth = r.read_u32()?;
+        let mip_levels = r.read_u32()?;
+        let array_layers = r.read_u32()?;
+        let samples = r.read_u32()?;
+        let tiling = r.read_i32()?;
+        let usage = r.read_u32()?;
+        let initial_layout = r.read_i32()?;
+        let (sharing_mode, queue_family_indices, view_formats, stencil_usage) =
+            if r.remaining() >= 4 {
+                let sm = r.read_u32()?;
+                let qfi = r.read_vec_capped(16, |r| r.read_u32())?;
+                let vf = r.read_vec_capped(64, |r| r.read_i32())?;
+                let su = if r.remaining() >= 4 { r.read_u32()? } else { 0 };
+                (sm, qfi, vf, su)
+            } else {
+                (0, Vec::new(), Vec::new(), 0)
+            };
         Ok(Self {
-            image_handle: r.read_handle()?,
-            flags: r.read_u32()?,
-            image_type: r.read_i32()?,
-            format: r.read_i32()?,
-            width: r.read_u32()?,
-            height: r.read_u32()?,
-            depth: r.read_u32()?,
-            mip_levels: r.read_u32()?,
-            array_layers: r.read_u32()?,
-            samples: r.read_u32()?,
-            tiling: r.read_i32()?,
-            usage: r.read_u32()?,
-            initial_layout: r.read_i32()?,
+            image_handle,
+            flags,
+            image_type,
+            format,
+            width,
+            height,
+            depth,
+            mip_levels,
+            array_layers,
+            samples,
+            tiling,
+            usage,
+            initial_layout,
+            sharing_mode,
+            queue_family_indices,
+            view_formats,
+            stencil_usage,
         })
     }
 }
@@ -1095,7 +1346,7 @@ impl CreateShaderModuleByHashReq {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CreateImageViewReq {
     pub view_handle: HeliosHandle,
     pub flags: u32,
@@ -1108,6 +1359,10 @@ pub struct CreateImageViewReq {
     pub level_count: u32,
     pub base_array_layer: u32,
     pub layer_count: u32,
+    /// Optional `VkImageViewUsageCreateInfo::usage` (`0` = inherit image usage).
+    pub usage: u32,
+    /// Optional `VkImageViewMinLodCreateInfoEXT::minLod` (`0.0` = default).
+    pub min_lod: f32,
 }
 
 impl CreateImageViewReq {
@@ -1125,20 +1380,37 @@ impl CreateImageViewReq {
         w.write_u32(self.level_count);
         w.write_u32(self.base_array_layer);
         w.write_u32(self.layer_count);
+        w.write_u32(self.usage);
+        w.write_f32(self.min_lod);
     }
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
+        let view_handle = r.read_handle()?;
+        let flags = r.read_u32()?;
+        let image_handle = r.read_handle()?;
+        let view_type = r.read_i32()?;
+        let format = r.read_i32()?;
+        let components = [r.read_i32()?, r.read_i32()?, r.read_i32()?, r.read_i32()?];
+        let aspect_mask = r.read_u32()?;
+        let base_mip_level = r.read_u32()?;
+        let level_count = r.read_u32()?;
+        let base_array_layer = r.read_u32()?;
+        let layer_count = r.read_u32()?;
+        let usage = if r.remaining() >= 4 { r.read_u32()? } else { 0 };
+        let min_lod = if r.remaining() >= 4 { r.read_f32()? } else { 0.0 };
         Ok(Self {
-            view_handle: r.read_handle()?,
-            flags: r.read_u32()?,
-            image_handle: r.read_handle()?,
-            view_type: r.read_i32()?,
-            format: r.read_i32()?,
-            components: [r.read_i32()?, r.read_i32()?, r.read_i32()?, r.read_i32()?],
-            aspect_mask: r.read_u32()?,
-            base_mip_level: r.read_u32()?,
-            level_count: r.read_u32()?,
-            base_array_layer: r.read_u32()?,
-            layer_count: r.read_u32()?,
+            view_handle,
+            flags,
+            image_handle,
+            view_type,
+            format,
+            components,
+            aspect_mask,
+            base_mip_level,
+            level_count,
+            base_array_layer,
+            layer_count,
+            usage,
+            min_lod,
         })
     }
 }
@@ -1196,6 +1468,12 @@ pub struct CreateSamplerReq {
     pub has_custom_border_color: bool,
     pub custom_border_color: [u32; 4],
     pub custom_border_format: i32,
+    /// `VkSamplerReductionModeCreateInfo::reductionMode` (`0` = WEIGHTED_AVERAGE).
+    pub reduction_mode: i32,
+    /// Optional `VkSamplerBorderColorComponentMappingCreateInfoEXT`.
+    pub has_border_swizzle: bool,
+    pub border_swizzle: [i32; 4],
+    pub border_swizzle_srgb: bool,
 }
 
 impl CreateSamplerReq {
@@ -1223,6 +1501,14 @@ impl CreateSamplerReq {
                 w.write_u32(c);
             }
             w.write_i32(self.custom_border_format);
+        }
+        w.write_i32(self.reduction_mode);
+        w.write_bool(self.has_border_swizzle);
+        if self.has_border_swizzle {
+            for c in self.border_swizzle {
+                w.write_i32(c);
+            }
+            w.write_bool(self.border_swizzle_srgb);
         }
     }
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
@@ -1256,6 +1542,20 @@ impl CreateSamplerReq {
         } else {
             ([0; 4], 0)
         };
+        let reduction_mode = if r.remaining() >= 4 { r.read_i32()? } else { 0 };
+        let has_border_swizzle = if r.remaining() > 0 {
+            r.read_bool()?
+        } else {
+            false
+        };
+        let (border_swizzle, border_swizzle_srgb) = if has_border_swizzle {
+            (
+                [r.read_i32()?, r.read_i32()?, r.read_i32()?, r.read_i32()?],
+                r.read_bool()?,
+            )
+        } else {
+            ([0; 4], false)
+        };
         Ok(Self {
             sampler_handle,
             flags,
@@ -1277,6 +1577,10 @@ impl CreateSamplerReq {
             has_custom_border_color,
             custom_border_color,
             custom_border_format,
+            reduction_mode,
+            has_border_swizzle,
+            border_swizzle,
+            border_swizzle_srgb,
         })
     }
 }
@@ -1918,6 +2222,24 @@ pub struct GraphicsPipelineDesc {
     pub rendering_color_formats: Vec<i32>,
     pub rendering_depth_format: i32,
     pub rendering_stencil_format: i32,
+    // State-level `pNext` structs required by DXVK (UE4 D3D11) and Mesa Zink (Chromium/Steam):
+    pub vertex_binding_divisors: Vec<(u32, u32)>,
+    pub has_depth_clip_enable: bool,
+    pub depth_clip_enable: bool,
+    pub has_tess_domain_origin: bool,
+    pub tess_domain_origin: i32,
+    pub has_rasterization_stream: bool,
+    pub rasterization_stream: u32,
+    pub negative_one_to_one: bool,
+    pub has_provoking_vertex: bool,
+    pub provoking_vertex_mode: i32,
+    pub has_line_state: bool,
+    pub line_rasterization_mode: i32,
+    pub stippled_line_enable: bool,
+    pub line_stipple_factor: u32,
+    pub line_stipple_pattern: u16,
+    pub color_write_enables: Vec<u32>,
+    pub has_tessellation_state: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -2039,6 +2361,30 @@ impl CreateGraphicsPipelinesReq {
             })?;
             w.write_i32(p.rendering_depth_format);
             w.write_i32(p.rendering_stencil_format);
+            w.write_slice_with(&p.vertex_binding_divisors, |w, &(binding, divisor)| {
+                w.write_u32(binding);
+                w.write_u32(divisor);
+                Ok(())
+            })?;
+            w.write_bool(p.has_depth_clip_enable);
+            w.write_bool(p.depth_clip_enable);
+            w.write_bool(p.has_tess_domain_origin);
+            w.write_i32(p.tess_domain_origin);
+            w.write_bool(p.has_rasterization_stream);
+            w.write_u32(p.rasterization_stream);
+            w.write_bool(p.negative_one_to_one);
+            w.write_bool(p.has_provoking_vertex);
+            w.write_i32(p.provoking_vertex_mode);
+            w.write_bool(p.has_line_state);
+            w.write_i32(p.line_rasterization_mode);
+            w.write_bool(p.stippled_line_enable);
+            w.write_u32(p.line_stipple_factor);
+            w.write_u16(p.line_stipple_pattern);
+            w.write_slice_with(&p.color_write_enables, |w, &e| {
+                w.write_u32(e);
+                Ok(())
+            })?;
+            w.write_bool(p.has_tessellation_state);
             Ok(())
         })
     }
@@ -2121,6 +2467,25 @@ impl CreateGraphicsPipelinesReq {
                     rendering_color_formats: r.read_vec_capped(32, |r| r.read_i32())?,
                     rendering_depth_format: r.read_i32()?,
                     rendering_stencil_format: r.read_i32()?,
+                    vertex_binding_divisors: r.read_vec_capped(64, |r| {
+                        Ok((r.read_u32()?, r.read_u32()?))
+                    })?,
+                    has_depth_clip_enable: r.read_bool()?,
+                    depth_clip_enable: r.read_bool()?,
+                    has_tess_domain_origin: r.read_bool()?,
+                    tess_domain_origin: r.read_i32()?,
+                    has_rasterization_stream: r.read_bool()?,
+                    rasterization_stream: r.read_u32()?,
+                    negative_one_to_one: r.read_bool()?,
+                    has_provoking_vertex: r.read_bool()?,
+                    provoking_vertex_mode: r.read_i32()?,
+                    has_line_state: r.read_bool()?,
+                    line_rasterization_mode: r.read_i32()?,
+                    stippled_line_enable: r.read_bool()?,
+                    line_stipple_factor: r.read_u32()?,
+                    line_stipple_pattern: r.read_u16()?,
+                    color_write_enables: r.read_vec_capped(32, |r| r.read_u32())?,
+                    has_tessellation_state: r.read_bool()?,
                 })
             })?,
         })
@@ -2712,7 +3077,7 @@ impl CreateSamplerYcbcrConversionReq {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GetDeviceImageSubresourceLayoutReq {
     pub image: CreateImageReq,
     pub aspect_mask: u32,

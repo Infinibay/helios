@@ -42,7 +42,7 @@ use helios_proto::vulkan::{
     AllocateDescriptorSetsReq, AttachmentDescriptionDesc, AttachmentReferenceDesc,
     ComputePipelineDesc, CopyDescriptorSetDesc, CreateBufferViewReq, CreateComputePipelinesReq,
     CreateDescriptorPoolReq, CreateDescriptorSetLayoutReq, CreateEventReq, CreateFramebufferReq,
-    CreateGraphicsPipelinesReq, CreateImageReq, CreateImageViewReq, CreatePipelineCacheReq,
+    CreateGraphicsPipelinesReq, CreateImageViewReq, CreatePipelineCacheReq,
     CreatePipelineLayoutReq, CreateQueryPoolReq, CreateRenderPassReq, CreateSamplerReq,
     CreateSamplerYcbcrConversionReq, CreateShaderModuleReq, DescriptorBufferInfoDesc,
     DescriptorImageInfoDesc, DescriptorPoolSizeDesc, DescriptorSetLayoutBindingDesc,
@@ -199,14 +199,18 @@ pub(crate) fn get_device_proc_addr(name: &str) -> *mut c_void {
         "vkCmdResetEvent2" | "vkCmdResetEvent2KHR" => vk_cmd_reset_event2 as *mut c_void,
         "vkCmdWaitEvents2" | "vkCmdWaitEvents2KHR" => vk_cmd_wait_events2 as *mut c_void,
         "vkCmdSetLineStipple" | "vkCmdSetLineStippleKHR" | "vkCmdSetLineStippleEXT" => {
-            vk_cmd_set_line_stipple_noop as *mut c_void
+            vk_cmd_set_line_stipple as *mut c_void
         }
-        "vkCmdSetLineStippleEnableEXT"
-        | "vkCmdSetSampleLocationsEnableEXT"
-        | "vkCmdSetDepthClipNegativeOneToOneEXT" => vk_cmd_set_bool_noop as *mut c_void,
-        "vkCmdSetTessellationDomainOriginEXT"
-        | "vkCmdSetRasterizationStreamEXT"
-        | "vkCmdSetConservativeRasterizationModeEXT" => vk_cmd_set_u32_noop as *mut c_void,
+        "vkCmdSetLineStippleEnableEXT" => vk_cmd_set_line_stipple_enable_ext as *mut c_void,
+        "vkCmdSetDepthClipNegativeOneToOneEXT" => {
+            vk_cmd_set_depth_clip_negative_one_to_one_ext as *mut c_void
+        }
+        "vkCmdSetSampleLocationsEnableEXT" => vk_cmd_set_bool_noop as *mut c_void,
+        "vkCmdSetTessellationDomainOriginEXT" => {
+            vk_cmd_set_tessellation_domain_origin_ext as *mut c_void
+        }
+        "vkCmdSetRasterizationStreamEXT" => vk_cmd_set_rasterization_stream_ext as *mut c_void,
+        "vkCmdSetConservativeRasterizationModeEXT" => vk_cmd_set_u32_noop as *mut c_void,
         "vkCmdSetExtraPrimitiveOverestimationSizeEXT" => vk_cmd_set_f32_noop as *mut c_void,
         "vkCmdSetColorBlendAdvancedEXT" => vk_cmd_set_color_blend_advanced_noop as *mut c_void,
         "vkCmdBeginConditionalRenderingEXT" => vk_cmd_begin_conditional_rendering_noop as *mut c_void,
@@ -348,20 +352,34 @@ pub(crate) fn get_device_proc_addr(name: &str) -> *mut c_void {
 pub(crate) fn ensure_deps_on_queue(dev: &crate::IcdDeviceInner, q: u16, deps: &[HeliosHandle]) {
     // Snapshot origins under `dev.handles.lock()` and DROP the lock BEFORE calling
     // `ensure_cross_queue_order`, which may block on SHM ring space or acquire a queue mutex.
-    let stamps: Vec<crate::handles::OriginStamp> = {
-        let h = dev.handles.lock();
-        deps.iter()
-            .filter_map(|&dep| h.origin_of(dep))
-            .collect()
-    };
-    for o in stamps {
-        let _ = dev.transport.ensure_cross_queue_order(
-            q,
-            dev.context_id,
-            o.origin_queue,
-            o.origin_seq,
-        );
-    }
+        let stamps: Vec<(HeliosHandle, Option<crate::handles::OriginStamp>)> = {
+            let h = dev.handles.lock();
+            deps.iter().map(|&dep| (dep, h.origin_of(dep))).collect()
+        };
+        for (dep, maybe_o) in stamps {
+            if let Some(o) = maybe_o {
+                let cseq = dev.transport.consumed_cmd_seq(o.origin_queue);
+                if crate::helios_profile_enabled() && o.origin_queue != q {
+                    eprintln!(
+                        "[HELIOS_TRACE] ensure_dep q={q} dep={:#x} origin=({},{}) consumed={cseq}",
+                        dep.raw(),
+                        o.origin_queue,
+                        o.origin_seq
+                    );
+                }
+                let _ = dev.transport.ensure_cross_queue_order(
+                    q,
+                    dev.context_id,
+                    o.origin_queue,
+                    o.origin_seq,
+                );
+            } else if crate::helios_profile_enabled() && !dep.is_null() {
+                eprintln!(
+                    "[HELIOS_TRACE] ensure_dep MISSING_ORIGIN q={q} dep={:#x}",
+                    dep.raw()
+                );
+            }
+        }
 }
 
 fn destroy_simple_handle(device: vk::Device, ty: HandleType, opcode: u16, raw_handle: u64) {
@@ -374,7 +392,10 @@ fn destroy_simple_handle(device: vk::Device, ty: HandleType, opcode: u16, raw_ha
     };
     let h = HeliosHandle(raw_handle);
     let q = dev.transport.select_thread_queue();
-    ensure_deps_on_queue(&dev, q, &[h]);
+    // Wait for all other SHM queues before destroying `h` so an async `vkCreatePipelineLayout` /
+    // `vkCreate*Pipelines` / `vkQueueSubmit2` referencing `h` on another queue never races with
+    // immediate post-call `vkDestroy*` (legal per Vulkan spec).
+    dev.transport.barrier_all_queues_on(q, dev.context_id);
     let mut w = BinWriter::with_capacity(16);
     DestroyHandleReq { handle: h }.encode(&mut w);
     let (q_used, seq) = dev
@@ -540,21 +561,7 @@ unsafe extern "system" fn vk_get_device_image_subresource_layout(
         if let Some(dev) = unsafe { device_inner_from_vk(device) } {
             let q = dev.transport.select_thread_queue();
             let req = GetDeviceImageSubresourceLayoutReq {
-                image: CreateImageReq {
-                    image_handle: HeliosHandle::NULL,
-                    flags: ci.flags.as_raw(),
-                    image_type: ci.image_type.as_raw(),
-                    format: ci.format.as_raw(),
-                    width: ci.extent.width.max(1),
-                    height: ci.extent.height.max(1),
-                    depth: ci.extent.depth.max(1),
-                    mip_levels: ci.mip_levels.max(1),
-                    array_layers: ci.array_layers.max(1),
-                    samples: ci.samples.as_raw().max(1),
-                    tiling: ci.tiling.as_raw(),
-                    usage: ci.usage.as_raw(),
-                    initial_layout: ci.initial_layout.as_raw(),
-                },
+                image: unsafe { crate::build_create_image_req(HeliosHandle::NULL, ci, true) },
                 aspect_mask: sub.aspect_mask.as_raw(),
                 mip_level: sub.mip_level,
                 array_layer: sub.array_layer,
@@ -624,10 +631,27 @@ unsafe fn encode_write_descriptor_sets(
                 if count > 0 && !wr.p_image_info.is_null() {
                     // SAFETY: Caller supplies `descriptor_count` image infos.
                     for i in unsafe { slice::from_raw_parts(wr.p_image_info, count) } {
+                        let (sampler, image_view, image_layout) = match wr.descriptor_type {
+                            vk::DescriptorType::SAMPLER => {
+                                (HeliosHandle(i.sampler.as_raw()), HeliosHandle::NULL, 0)
+                            }
+                            vk::DescriptorType::SAMPLED_IMAGE
+                            | vk::DescriptorType::STORAGE_IMAGE
+                            | vk::DescriptorType::INPUT_ATTACHMENT => (
+                                HeliosHandle::NULL,
+                                HeliosHandle(i.image_view.as_raw()),
+                                i.image_layout.as_raw(),
+                            ),
+                            _ => (
+                                HeliosHandle(i.sampler.as_raw()),
+                                HeliosHandle(i.image_view.as_raw()),
+                                i.image_layout.as_raw(),
+                            ),
+                        };
                         image_infos.push(DescriptorImageInfoDesc {
-                            sampler: HeliosHandle(i.sampler.as_raw()),
-                            image_view: HeliosHandle(i.image_view.as_raw()),
-                            image_layout: i.image_layout.as_raw(),
+                            sampler,
+                            image_view,
+                            image_layout,
                         });
                     }
                 }
@@ -721,7 +745,24 @@ unsafe extern "system" fn vk_create_image_view(
         let q = dev.transport.select_thread_queue();
         ensure_deps_on_queue(&dev, q, &[img_h]);
 
-        let mut w = BinWriter::with_capacity(80);
+        let usage = unsafe {
+            find_pnext_const::<vk::ImageViewUsageCreateInfo<'_>>(
+                ci.p_next,
+                vk::StructureType::IMAGE_VIEW_USAGE_CREATE_INFO,
+            )
+            .map(|u| u.usage.as_raw())
+            .unwrap_or(0)
+        };
+        let min_lod = unsafe {
+            find_pnext_const::<vk::ImageViewMinLodCreateInfoEXT<'_>>(
+                ci.p_next,
+                vk::StructureType::IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT,
+            )
+            .map(|m| m.min_lod)
+            .unwrap_or(0.0)
+        };
+
+        let mut w = BinWriter::with_capacity(88);
         CreateImageViewReq {
             view_handle: view_h,
             flags: ci.flags.as_raw(),
@@ -739,6 +780,8 @@ unsafe extern "system" fn vk_create_image_view(
             level_count: ci.subresource_range.level_count,
             base_array_layer: ci.subresource_range.base_array_layer,
             layer_count: ci.subresource_range.layer_count,
+            usage,
+            min_lod,
         }
         .encode(&mut w);
 
@@ -821,7 +864,11 @@ unsafe extern "system" fn vk_create_buffer_view(
         ) else {
             return vk::Result::ERROR_DEVICE_LOST;
         };
-        dev.handles.lock().stamp_origin(view_h, q_used, seq);
+        {
+            let mut h = dev.handles.lock();
+            h.buffer_views.insert(view_h.raw(), (buf_h, ci.offset, ci.range));
+            h.stamp_origin(view_h, q_used, seq);
+        }
         // SAFETY: `p_view` checked non-null above.
         unsafe {
             *p_view = vk::BufferView::from_raw(view_h.raw());
@@ -836,6 +883,9 @@ unsafe extern "system" fn vk_destroy_buffer_view(
     _p_allocator: *const vk::AllocationCallbacks<'_>,
 ) {
     ffi_guard((), || {
+        if let Some(dev) = unsafe { device_inner_from_vk(device) } {
+            dev.handles.lock().buffer_views.remove(&buffer_view.as_raw());
+        }
         destroy_simple_handle(
             device,
             HandleType::BufferView,
@@ -878,7 +928,36 @@ unsafe extern "system" fn vk_create_sampler(
                 (false, [0; 4], 0)
             }
         };
-        let mut w = BinWriter::with_capacity(104);
+        let reduction_mode = unsafe {
+            find_pnext_const::<vk::SamplerReductionModeCreateInfo<'_>>(
+                ci.p_next,
+                vk::StructureType::SAMPLER_REDUCTION_MODE_CREATE_INFO,
+            )
+            .map(|rm| rm.reduction_mode.as_raw())
+            .unwrap_or(0)
+        };
+        let (has_border_swizzle, border_swizzle, border_swizzle_srgb) = unsafe {
+            if let Some(bc) =
+                find_pnext_const::<vk::SamplerBorderColorComponentMappingCreateInfoEXT<'_>>(
+                    ci.p_next,
+                    vk::StructureType::SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT,
+                )
+            {
+                (
+                    true,
+                    [
+                        bc.components.r.as_raw(),
+                        bc.components.g.as_raw(),
+                        bc.components.b.as_raw(),
+                        bc.components.a.as_raw(),
+                    ],
+                    bc.srgb != vk::FALSE,
+                )
+            } else {
+                (false, [0; 4], false)
+            }
+        };
+        let mut w = BinWriter::with_capacity(128);
         CreateSamplerReq {
             sampler_handle: samp_h,
             flags: ci.flags.as_raw(),
@@ -900,6 +979,10 @@ unsafe extern "system" fn vk_create_sampler(
             has_custom_border_color,
             custom_border_color,
             custom_border_format,
+            reduction_mode,
+            has_border_swizzle,
+            border_swizzle,
+            border_swizzle_srgb,
         }
         .encode(&mut w);
         let Ok((q, seq)) =
@@ -1197,6 +1280,12 @@ unsafe extern "system" fn vk_create_descriptor_set_layout(
             return vk::Result::ERROR_DEVICE_LOST;
         };
         dev.handles.lock().stamp_origin(layout_h, q_used, seq);
+        if crate::helios_profile_enabled() {
+            eprintln!(
+                "[HELIOS_TRACE] CREATE_DSL h={:#x} q={q_used} seq={seq}",
+                layout_h.raw(),
+            );
+        }
         // SAFETY: `p_set_layout` checked non-null above.
         unsafe {
             *p_set_layout = vk::DescriptorSetLayout::from_raw(layout_h.raw());
@@ -1340,7 +1429,7 @@ unsafe extern "system" fn vk_destroy_descriptor_pool(
         };
         let pool_h = HeliosHandle(descriptor_pool.as_raw());
         let q = dev.transport.select_thread_queue();
-        ensure_deps_on_queue(&dev, q, &[pool_h]);
+        dev.transport.barrier_all_queues_on(q, dev.context_id);
         let mut w = BinWriter::with_capacity(16);
         DestroyHandleReq { handle: pool_h }.encode(&mut w);
         let (q_used, seq) = dev
@@ -1365,7 +1454,7 @@ unsafe extern "system" fn vk_reset_descriptor_pool(
         };
         let pool_h = HeliosHandle(descriptor_pool.as_raw());
         let q = dev.transport.select_thread_queue();
-        ensure_deps_on_queue(&dev, q, &[pool_h]);
+        dev.transport.barrier_all_queues_on(q, dev.context_id);
         let mut w = BinWriter::with_capacity(16);
         ResetDescriptorPoolReq {
             pool_handle: pool_h,
@@ -1619,6 +1708,8 @@ unsafe extern "system" fn vk_update_descriptor_sets(
 
         let q = dev.transport.select_thread_queue();
         let mut deps = Vec::new();
+        let mut storage_buf_bindings: Vec<(HeliosHandle, u64, u64, bool)> = Vec::new();
+        let mut storage_texel_views: Vec<HeliosHandle> = Vec::new();
         for wr in &writes {
             deps.push(wr.dst_set);
             for i in &wr.image_infos {
@@ -1629,12 +1720,66 @@ unsafe extern "system" fn vk_update_descriptor_sets(
                     deps.push(i.image_view);
                 }
             }
+            let is_storage_buf = wr.descriptor_type == vk::DescriptorType::STORAGE_BUFFER.as_raw();
+            let is_storage_dyn =
+                wr.descriptor_type == vk::DescriptorType::STORAGE_BUFFER_DYNAMIC.as_raw();
             for b in &wr.buffer_infos {
                 if !b.buffer.is_null() {
                     deps.push(b.buffer);
+                    if is_storage_buf || is_storage_dyn {
+                        storage_buf_bindings.push((b.buffer, b.offset, b.range, is_storage_dyn));
+                    }
+                }
+            }
+            if wr.descriptor_type == vk::DescriptorType::STORAGE_TEXEL_BUFFER.as_raw() {
+                for &vh in &wr.texel_buffer_views {
+                    if !vh.is_null() {
+                        storage_texel_views.push(vh);
+                    }
                 }
             }
             deps.extend_from_slice(&wr.texel_buffer_views);
+        }
+        if !storage_buf_bindings.is_empty() || !storage_texel_views.is_empty() {
+            let mem_ranges: Vec<(HeliosHandle, u64, u64)> = {
+                let h = dev.handles.lock();
+                let mut out = Vec::new();
+                for (bh, off, rng, is_dyn) in storage_buf_bindings {
+                    if let Some(m) = h.buffers.get(&bh.raw()) {
+                        if !m.bound_memory.is_null() && m.size > 0 {
+                            if is_dyn {
+                                out.push((m.bound_memory, m.bound_offset, m.size));
+                            } else if off < m.size {
+                                let avail = m.size.saturating_sub(off);
+                                let eff = if rng == vk::WHOLE_SIZE { avail } else { rng.min(avail) };
+                                if eff > 0 {
+                                    out.push((m.bound_memory, m.bound_offset.saturating_add(off), eff));
+                                }
+                            }
+                        }
+                    }
+                }
+                for vh in storage_texel_views {
+                    if let Some(&(bh, off, rng)) = h.buffer_views.get(&vh.raw()) {
+                        if let Some(m) = h.buffers.get(&bh.raw()) {
+                            if !m.bound_memory.is_null() && m.size > 0 && off < m.size {
+                                let avail = m.size.saturating_sub(off);
+                                let eff = if rng == vk::WHOLE_SIZE { avail } else { rng.min(avail) };
+                                if eff > 0 {
+                                    out.push((m.bound_memory, m.bound_offset.saturating_add(off), eff));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            };
+            if !mem_ranges.is_empty() {
+                let mut mem = dev.memory.lock();
+                for (mh, off, sz) in mem_ranges {
+                    mem.mark_storage_writable_range(mh, off, sz);
+                }
+            }
         }
         for c in &copies {
             if !c.src_set.is_null() {
@@ -1861,6 +2006,13 @@ unsafe extern "system" fn vk_create_pipeline_layout(
             return vk::Result::ERROR_DEVICE_LOST;
         };
         dev.handles.lock().stamp_origin(layout_h, q_used, seq);
+        if crate::helios_profile_enabled() {
+            eprintln!(
+                "[HELIOS_TRACE] CREATE_PL h={:#x} q={q_used} seq={seq} set_layouts={:?}",
+                layout_h.raw(),
+                req.set_layouts.iter().map(|x| format!("{:#x}", x.raw())).collect::<Vec<_>>()
+            );
+        }
         // SAFETY: `p_pipeline_layout` checked non-null above.
         unsafe {
             *p_pipeline_layout = vk::PipelineLayout::from_raw(layout_h.raw());
@@ -2127,6 +2279,7 @@ unsafe extern "system" fn vk_create_graphics_pipelines(
 
             let mut vertex_bindings = Vec::new();
             let mut vertex_attributes = Vec::new();
+            let mut vertex_binding_divisors = Vec::new();
             if !ci.p_vertex_input_state.is_null() {
                 // SAFETY: Non-null vertex input state.
                 let vi = unsafe { &*ci.p_vertex_input_state };
@@ -2163,6 +2316,25 @@ unsafe extern "system" fn vk_create_graphics_pipelines(
                         });
                     }
                 }
+                if let Some(div) = unsafe {
+                    find_pnext_const::<vk::PipelineVertexInputDivisorStateCreateInfoKHR<'_>>(
+                        vi.p_next,
+                        vk::StructureType::PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_KHR,
+                    )
+                } {
+                    if div.vertex_binding_divisor_count > 0
+                        && !div.p_vertex_binding_divisors.is_null()
+                    {
+                        for d in unsafe {
+                            slice::from_raw_parts(
+                                div.p_vertex_binding_divisors,
+                                div.vertex_binding_divisor_count as usize,
+                            )
+                        } {
+                            vertex_binding_divisors.push((d.binding, d.divisor));
+                        }
+                    }
+                }
             }
 
             let (topology, primitive_restart_enable) = if !ci.p_input_assembly_state.is_null() {
@@ -2172,16 +2344,32 @@ unsafe extern "system" fn vk_create_graphics_pipelines(
                 (vk::PrimitiveTopology::TRIANGLE_LIST.as_raw(), false)
             };
 
-            let patch_control_points = if !ci.p_tessellation_state.is_null() {
-                unsafe { (*ci.p_tessellation_state).patch_control_points }
-            } else {
-                0
-            };
+            let has_tessellation_state = !ci.p_tessellation_state.is_null();
+            let (patch_control_points, has_tess_domain_origin, tess_domain_origin) =
+                if has_tessellation_state {
+                    let ts = unsafe { &*ci.p_tessellation_state };
+                    let (has_dom, dom_origin) = unsafe {
+                        if let Some(tdo) =
+                            find_pnext_const::<vk::PipelineTessellationDomainOriginStateCreateInfo<'_>>(
+                                ts.p_next,
+                                vk::StructureType::PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO,
+                            )
+                        {
+                            (true, tdo.domain_origin.as_raw())
+                        } else {
+                            (false, 0)
+                        }
+                    };
+                    (ts.patch_control_points, has_dom, dom_origin)
+                } else {
+                    (0, false, 0)
+                };
 
             let mut viewports = Vec::new();
             let mut scissors = Vec::new();
             let mut viewport_count = 0u32;
             let mut scissor_count = 0u32;
+            let mut negative_one_to_one = false;
             if !ci.p_viewport_state.is_null() {
                 let vp = unsafe { &*ci.p_viewport_state };
                 viewport_count = vp.viewport_count;
@@ -2208,6 +2396,14 @@ unsafe extern "system" fn vk_create_graphics_pipelines(
                         });
                     }
                 }
+                if let Some(dcc) = unsafe {
+                    find_pnext_const::<vk::PipelineViewportDepthClipControlCreateInfoEXT<'_>>(
+                        vp.p_next,
+                        vk::StructureType::PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT,
+                    )
+                } {
+                    negative_one_to_one = dcc.negative_one_to_one != vk::FALSE;
+                }
             }
 
             // Strip DERIVATIVE_BIT since basePipelineHandle is not forwarded across RPC.
@@ -2230,6 +2426,11 @@ unsafe extern "system" fn vk_create_graphics_pipelines(
                 layout: HeliosHandle(ci.layout.as_raw()),
                 render_pass: HeliosHandle(ci.render_pass.as_raw()),
                 subpass: ci.subpass,
+                vertex_binding_divisors,
+                has_tess_domain_origin,
+                tess_domain_origin,
+                negative_one_to_one,
+                has_tessellation_state,
                 ..Default::default()
             };
             deps.push(desc.layout);
@@ -2249,6 +2450,45 @@ unsafe extern "system" fn vk_create_graphics_pipelines(
                 desc.depth_bias_clamp = rs.depth_bias_clamp;
                 desc.depth_bias_slope_factor = rs.depth_bias_slope_factor;
                 desc.line_width = rs.line_width;
+                if let Some(dc) = unsafe {
+                    find_pnext_const::<vk::PipelineRasterizationDepthClipStateCreateInfoEXT<'_>>(
+                        rs.p_next,
+                        vk::StructureType::PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT,
+                    )
+                } {
+                    desc.has_depth_clip_enable = true;
+                    desc.depth_clip_enable = dc.depth_clip_enable != vk::FALSE;
+                }
+                if let Some(st) = unsafe {
+                    find_pnext_const::<vk::PipelineRasterizationStateStreamCreateInfoEXT<'_>>(
+                        rs.p_next,
+                        vk::StructureType::PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT,
+                    )
+                } {
+                    desc.has_rasterization_stream = true;
+                    desc.rasterization_stream = st.rasterization_stream;
+                }
+                if let Some(pv) = unsafe {
+                    find_pnext_const::<vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT<'_>>(
+                        rs.p_next,
+                        vk::StructureType::PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT,
+                    )
+                } {
+                    desc.has_provoking_vertex = true;
+                    desc.provoking_vertex_mode = pv.provoking_vertex_mode.as_raw();
+                }
+                if let Some(ls) = unsafe {
+                    find_pnext_const::<vk::PipelineRasterizationLineStateCreateInfoKHR<'_>>(
+                        rs.p_next,
+                        vk::StructureType::PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_KHR,
+                    )
+                } {
+                    desc.has_line_state = true;
+                    desc.line_rasterization_mode = ls.line_rasterization_mode.as_raw();
+                    desc.stippled_line_enable = ls.stippled_line_enable != vk::FALSE;
+                    desc.line_stipple_factor = ls.line_stipple_factor;
+                    desc.line_stipple_pattern = ls.line_stipple_pattern;
+                }
             }
 
             if !ci.p_multisample_state.is_null() {
@@ -2307,6 +2547,21 @@ unsafe extern "system" fn vk_create_graphics_pipelines(
                                 alpha_blend_op: a.alpha_blend_op.as_raw(),
                                 color_write_mask: a.color_write_mask.as_raw(),
                             });
+                    }
+                }
+                if let Some(cw) = unsafe {
+                    find_pnext_const::<vk::PipelineColorWriteCreateInfoEXT<'_>>(
+                        cb.p_next,
+                        vk::StructureType::PIPELINE_COLOR_WRITE_CREATE_INFO_EXT,
+                    )
+                } {
+                    if cw.attachment_count > 0 && !cw.p_color_write_enables.is_null() {
+                        desc.color_write_enables.extend_from_slice(unsafe {
+                            slice::from_raw_parts(
+                                cw.p_color_write_enables,
+                                cw.attachment_count as usize,
+                            )
+                        });
                     }
                 }
             }
@@ -4317,13 +4572,32 @@ unsafe extern "system" fn vk_cmd_push_descriptor_set_khr(
                 slice::from_raw_parts(p_descriptor_writes, descriptor_write_count as usize)
             };
             let writes = unsafe { encode_write_descriptor_sets(raw_w) };
+            let mut push_storage_ranges: Vec<(HeliosHandle, u64, u64)> = Vec::new();
+            for wr in &writes {
+                let is_sb = wr.descriptor_type == vk::DescriptorType::STORAGE_BUFFER.as_raw();
+                let is_sbd =
+                    wr.descriptor_type == vk::DescriptorType::STORAGE_BUFFER_DYNAMIC.as_raw();
+                if is_sb || is_sbd {
+                    for b in &wr.buffer_infos {
+                        if !b.buffer.is_null() {
+                            if is_sbd {
+                                push_storage_ranges.push((b.buffer, 0, u64::MAX));
+                            } else {
+                                push_storage_ranges.push((b.buffer, b.offset, b.range));
+                            }
+                        }
+                    }
+                }
+            }
             let req = UpdateDescriptorSetsReq {
                 writes,
                 copies: Vec::new(),
             };
             let mut w = BinWriter::with_capacity(128);
             if req.encode(&mut w).is_ok() {
-                cmd.recorder.lock().cmd_push_descriptor_set(
+                let mut rec = cmd.recorder.lock();
+                rec.gpu_write_ranges.extend_from_slice(&push_storage_ranges);
+                rec.cmd_push_descriptor_set(
                     pipeline_bind_point,
                     layout,
                     set,
@@ -5093,21 +5367,7 @@ unsafe extern "system" fn vk_get_device_image_memory_requirements(
         }
         let ici = unsafe { &*info.p_create_info };
         let q = dev.transport.select_thread_queue();
-        let req = CreateImageReq {
-            image_handle: HeliosHandle::NULL,
-            flags: ici.flags.as_raw(),
-            image_type: ici.image_type.as_raw(),
-            format: ici.format.as_raw(),
-            width: ici.extent.width.max(1),
-            height: ici.extent.height.max(1),
-            depth: ici.extent.depth.max(1),
-            mip_levels: ici.mip_levels.max(1),
-            array_layers: ici.array_layers.max(1),
-            samples: ici.samples.as_raw().max(1),
-            tiling: ici.tiling.as_raw(),
-            usage: ici.usage.as_raw(),
-            initial_layout: ici.initial_layout.as_raw(),
-        };
+        let req = unsafe { crate::build_create_image_req(HeliosHandle::NULL, ici, true) };
         let mut w = BinWriter::with_capacity(64);
         req.encode(&mut w);
         let (reqs, prefers_ded, requires_ded) = if let Ok((_, resp_bytes)) = dev
@@ -5360,8 +5620,10 @@ unsafe fn expand_descriptor_template(
     image_infos_storage: &mut Vec<Vec<vk::DescriptorImageInfo>>,
     buffer_infos_storage: &mut Vec<Vec<vk::DescriptorBufferInfo>>,
     texel_views_storage: &mut Vec<Vec<vk::BufferView>>,
+    inline_blocks_storage: &mut Vec<vk::WriteDescriptorSetInlineUniformBlock<'static>>,
 ) -> Vec<vk::WriteDescriptorSet<'static>> {
     let mut writes = Vec::with_capacity(tmpl.entries.len());
+    let mut inline_fixups: Vec<(usize, usize)> = Vec::new();
     if p_data.is_null() {
         return writes;
     }
@@ -5423,8 +5685,27 @@ unsafe fn expand_descriptor_template(
                 texel_views_storage.push(vec);
                 writes.push(w);
             }
+            vk::DescriptorType::INLINE_UNIFORM_BLOCK => {
+                let iub = vk::WriteDescriptorSetInlineUniformBlock {
+                    data_size: e.descriptor_count,
+                    // SAFETY: Vulkan spec guarantees `p_data + offset` holds `descriptor_count` bytes.
+                    p_data: unsafe { base.add(e.offset).cast::<c_void>() },
+                    ..Default::default()
+                };
+                let iub_idx = inline_blocks_storage.len();
+                inline_blocks_storage.push(iub);
+                inline_fixups.push((writes.len(), iub_idx));
+                writes.push(w);
+            }
             _ => {}
         }
+    }
+    // Bind `p_next` pointers only after `inline_blocks_storage` has finished growing so reallocation
+    // can never invalidate earlier `WriteDescriptorSetInlineUniformBlock` pointers.
+    for (w_idx, iub_idx) in inline_fixups {
+        writes[w_idx].p_next = (&inline_blocks_storage[iub_idx]
+            as *const vk::WriteDescriptorSetInlineUniformBlock<'static>)
+            .cast::<c_void>();
     }
     writes
 }
@@ -5508,6 +5789,7 @@ unsafe extern "system" fn vk_update_descriptor_set_with_template(
         let mut img_storage = Vec::new();
         let mut buf_storage = Vec::new();
         let mut view_storage = Vec::new();
+        let mut inline_storage = Vec::new();
         // SAFETY: `p_data` conforms to `tmpl.entries` per Vulkan spec.
         let writes = unsafe {
             expand_descriptor_template(
@@ -5517,6 +5799,7 @@ unsafe extern "system" fn vk_update_descriptor_set_with_template(
                 &mut img_storage,
                 &mut buf_storage,
                 &mut view_storage,
+                &mut inline_storage,
             )
         };
         if !writes.is_empty() {
@@ -5564,6 +5847,7 @@ unsafe extern "system" fn vk_cmd_push_descriptor_set_with_template(
         let mut img_storage = Vec::new();
         let mut buf_storage = Vec::new();
         let mut view_storage = Vec::new();
+        let mut inline_storage = Vec::new();
         // SAFETY: `p_data` conforms to `tmpl.entries` per Vulkan spec.
         let writes = unsafe {
             expand_descriptor_template(
@@ -5573,6 +5857,7 @@ unsafe extern "system" fn vk_cmd_push_descriptor_set_with_template(
                 &mut img_storage,
                 &mut buf_storage,
                 &mut view_storage,
+                &mut inline_storage,
             )
         };
         if !writes.is_empty() {
@@ -5956,11 +6241,70 @@ unsafe extern "system" fn vk_cmd_wait_events2(
     });
 }
 
-unsafe extern "system" fn vk_cmd_set_line_stipple_noop(
-    _command_buffer: vk::CommandBuffer,
-    _line_stipple_factor: u32,
-    _line_stipple_pattern: u16,
+unsafe extern "system" fn vk_cmd_set_line_stipple(
+    command_buffer: vk::CommandBuffer,
+    line_stipple_factor: u32,
+    line_stipple_pattern: u16,
 ) {
+    ffi_guard((), || {
+        if let Some(cmd) = unsafe { cb_ref(command_buffer) } {
+            cmd.recorder
+                .lock()
+                .cmd_set_line_stipple(line_stipple_factor, line_stipple_pattern);
+        }
+    });
+}
+
+unsafe extern "system" fn vk_cmd_set_line_stipple_enable_ext(
+    command_buffer: vk::CommandBuffer,
+    stippled_line_enable: vk::Bool32,
+) {
+    ffi_guard((), || {
+        if let Some(cmd) = unsafe { cb_ref(command_buffer) } {
+            cmd.recorder
+                .lock()
+                .cmd_set_line_stipple_enable(stippled_line_enable != vk::FALSE);
+        }
+    });
+}
+
+unsafe extern "system" fn vk_cmd_set_depth_clip_negative_one_to_one_ext(
+    command_buffer: vk::CommandBuffer,
+    negative_one_to_one: vk::Bool32,
+) {
+    ffi_guard((), || {
+        if let Some(cmd) = unsafe { cb_ref(command_buffer) } {
+            cmd.recorder
+                .lock()
+                .cmd_set_depth_clip_negative_one_to_one(negative_one_to_one != vk::FALSE);
+        }
+    });
+}
+
+unsafe extern "system" fn vk_cmd_set_tessellation_domain_origin_ext(
+    command_buffer: vk::CommandBuffer,
+    domain_origin: vk::TessellationDomainOrigin,
+) {
+    ffi_guard((), || {
+        if let Some(cmd) = unsafe { cb_ref(command_buffer) } {
+            cmd.recorder
+                .lock()
+                .cmd_set_tessellation_domain_origin(domain_origin.as_raw());
+        }
+    });
+}
+
+unsafe extern "system" fn vk_cmd_set_rasterization_stream_ext(
+    command_buffer: vk::CommandBuffer,
+    rasterization_stream: u32,
+) {
+    ffi_guard((), || {
+        if let Some(cmd) = unsafe { cb_ref(command_buffer) } {
+            cmd.recorder
+                .lock()
+                .cmd_set_rasterization_stream(rasterization_stream);
+        }
+    });
 }
 
 unsafe extern "system" fn vk_cmd_set_bool_noop(
@@ -6152,11 +6496,30 @@ unsafe extern "system" fn vk_cmd_draw_indirect_byte_count(
 }
 
 #[inline]
-fn stage_flags_to_bind_point(stage_flags: vk::ShaderStageFlags) -> vk::PipelineBindPoint {
-    if stage_flags == vk::ShaderStageFlags::COMPUTE {
-        vk::PipelineBindPoint::COMPUTE
+fn stage_flags_to_bind_points(
+    stage_flags: vk::ShaderStageFlags,
+) -> ([vk::PipelineBindPoint; 2], usize) {
+    let has_compute = stage_flags.contains(vk::ShaderStageFlags::COMPUTE);
+    let has_graphics = stage_flags.intersects(
+        vk::ShaderStageFlags::ALL_GRAPHICS
+            | vk::ShaderStageFlags::TASK_EXT
+            | vk::ShaderStageFlags::MESH_EXT,
+    );
+    if has_graphics && has_compute {
+        (
+            [vk::PipelineBindPoint::GRAPHICS, vk::PipelineBindPoint::COMPUTE],
+            2,
+        )
+    } else if has_compute {
+        (
+            [vk::PipelineBindPoint::COMPUTE, vk::PipelineBindPoint::COMPUTE],
+            1,
+        )
     } else {
-        vk::PipelineBindPoint::GRAPHICS
+        (
+            [vk::PipelineBindPoint::GRAPHICS, vk::PipelineBindPoint::GRAPHICS],
+            1,
+        )
     }
 }
 
@@ -6170,19 +6533,21 @@ unsafe extern "system" fn vk_cmd_bind_descriptor_sets2(
         }
         // SAFETY: `p_bind_descriptor_sets_info` checked non-null above.
         let info = unsafe { &*p_bind_descriptor_sets_info };
-        let bp = stage_flags_to_bind_point(info.stage_flags);
-        // SAFETY: Delegates to `vk_cmd_bind_descriptor_sets`.
-        unsafe {
-            crate::vk_cmd_bind_descriptor_sets(
-                command_buffer,
-                bp,
-                info.layout,
-                info.first_set,
-                info.descriptor_set_count,
-                info.p_descriptor_sets,
-                info.dynamic_offset_count,
-                info.p_dynamic_offsets,
-            );
+        let (bps, count) = stage_flags_to_bind_points(info.stage_flags);
+        for &bp in &bps[..count] {
+            // SAFETY: Delegates to `vk_cmd_bind_descriptor_sets`.
+            unsafe {
+                crate::vk_cmd_bind_descriptor_sets(
+                    command_buffer,
+                    bp,
+                    info.layout,
+                    info.first_set,
+                    info.descriptor_set_count,
+                    info.p_descriptor_sets,
+                    info.dynamic_offset_count,
+                    info.p_dynamic_offsets,
+                );
+            }
         }
     });
 }
@@ -6221,17 +6586,19 @@ unsafe extern "system" fn vk_cmd_push_descriptor_set2(
         }
         // SAFETY: `p_push_descriptor_set_info` checked non-null above.
         let info = unsafe { &*p_push_descriptor_set_info };
-        let bp = stage_flags_to_bind_point(info.stage_flags);
-        // SAFETY: Delegates to `vk_cmd_push_descriptor_set_khr`.
-        unsafe {
-            vk_cmd_push_descriptor_set_khr(
-                command_buffer,
-                bp,
-                info.layout,
-                info.set,
-                info.descriptor_write_count,
-                info.p_descriptor_writes,
-            );
+        let (bps, count) = stage_flags_to_bind_points(info.stage_flags);
+        for &bp in &bps[..count] {
+            // SAFETY: Delegates to `vk_cmd_push_descriptor_set_khr`.
+            unsafe {
+                vk_cmd_push_descriptor_set_khr(
+                    command_buffer,
+                    bp,
+                    info.layout,
+                    info.set,
+                    info.descriptor_write_count,
+                    info.p_descriptor_writes,
+                );
+            }
         }
     });
 }
@@ -6269,4 +6636,113 @@ unsafe extern "system" fn vk_cmd_set_rendering_input_attachment_indices(
     _command_buffer: vk::CommandBuffer,
     _p_input_attachment_index_info: *const vk::RenderingInputAttachmentIndexInfoKHR<'_>,
 ) {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_write_descriptor_sets_sanitizes_ignored_image_info_fields() {
+        let garbage_sampler = vk::Sampler::from_raw(0xDEAD_BEEF_1234_5678);
+        let garbage_view = vk::ImageView::from_raw(0xCAFE_BABE_8765_4321);
+        let img_info = vk::DescriptorImageInfo {
+            sampler: garbage_sampler,
+            image_view: garbage_view,
+            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        };
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(std::slice::from_ref(&img_info)),
+            vk::WriteDescriptorSet::default()
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&img_info)),
+            vk::WriteDescriptorSet::default()
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(std::slice::from_ref(&img_info)),
+        ];
+        let encoded = unsafe { encode_write_descriptor_sets(&writes) };
+        assert_eq!(encoded.len(), 3);
+        assert_eq!(encoded[0].image_infos[0].sampler.raw(), garbage_sampler.as_raw());
+        assert!(encoded[0].image_infos[0].image_view.is_null());
+        assert_eq!(encoded[0].image_infos[0].image_layout, 0);
+
+        assert!(encoded[1].image_infos[0].sampler.is_null());
+        assert_eq!(encoded[1].image_infos[0].image_view.raw(), garbage_view.as_raw());
+        assert_eq!(
+            encoded[1].image_infos[0].image_layout,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw()
+        );
+
+        assert_eq!(encoded[2].image_infos[0].sampler.raw(), garbage_sampler.as_raw());
+        assert_eq!(encoded[2].image_infos[0].image_view.raw(), garbage_view.as_raw());
+    }
+
+    #[test]
+    fn expand_descriptor_template_handles_multiple_inline_uniform_blocks() {
+        let data: [u8; 24] = [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        ];
+        let tmpl = IcdDescriptorUpdateTemplate {
+            entries: vec![
+                vk::DescriptorUpdateTemplateEntry {
+                    dst_binding: 0,
+                    dst_array_element: 0,
+                    descriptor_count: 8,
+                    descriptor_type: vk::DescriptorType::INLINE_UNIFORM_BLOCK,
+                    offset: 0,
+                    stride: 0,
+                },
+                vk::DescriptorUpdateTemplateEntry {
+                    dst_binding: 1,
+                    dst_array_element: 4,
+                    descriptor_count: 12,
+                    descriptor_type: vk::DescriptorType::INLINE_UNIFORM_BLOCK,
+                    offset: 12,
+                    stride: 0,
+                },
+            ],
+            pipeline_bind_point: vk::PipelineBindPoint::GRAPHICS,
+            pipeline_layout: vk::PipelineLayout::null(),
+            set: 0,
+        };
+        let mut imgs = Vec::new();
+        let mut bufs = Vec::new();
+        let mut views = Vec::new();
+        let mut inlines = Vec::new();
+        let writes = unsafe {
+            expand_descriptor_template(
+                &tmpl,
+                vk::DescriptorSet::from_raw(42),
+                data.as_ptr().cast::<c_void>(),
+                &mut imgs,
+                &mut bufs,
+                &mut views,
+                &mut inlines,
+            )
+        };
+        let encoded = unsafe { encode_write_descriptor_sets(&writes) };
+        assert_eq!(encoded.len(), 2);
+        assert_eq!(encoded[0].inline_uniform_block, &data[0..8]);
+        assert_eq!(encoded[1].inline_uniform_block, &data[12..24]);
+        assert_eq!(encoded[1].dst_array_element, 4);
+    }
+
+    #[test]
+    fn stage_flags_to_bind_points_emits_both_for_all_and_mixed() {
+        let (bps, n) = stage_flags_to_bind_points(vk::ShaderStageFlags::ALL);
+        assert_eq!(n, 2);
+        assert!(bps[..n] == [vk::PipelineBindPoint::GRAPHICS, vk::PipelineBindPoint::COMPUTE]);
+        let (bps, n) =
+            stage_flags_to_bind_points(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::COMPUTE);
+        assert_eq!(n, 2);
+        assert!(bps[..n] == [vk::PipelineBindPoint::GRAPHICS, vk::PipelineBindPoint::COMPUTE]);
+        let (bps, n) = stage_flags_to_bind_points(vk::ShaderStageFlags::COMPUTE);
+        assert_eq!(n, 1);
+        assert!(bps[..n] == [vk::PipelineBindPoint::COMPUTE]);
+        let (bps, n) = stage_flags_to_bind_points(vk::ShaderStageFlags::FRAGMENT);
+        assert_eq!(n, 1);
+        assert!(bps[..n] == [vk::PipelineBindPoint::GRAPHICS]);
+    }
 }

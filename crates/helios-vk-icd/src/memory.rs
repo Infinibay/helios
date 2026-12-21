@@ -10,7 +10,7 @@ use std::sync::Arc;
 pub const SLAB_GRANULARITY: u64 = 4096;
 pub const MIN_SUPER_SLAB_SIZE: u64 = 16 * 1024 * 1024;
 pub const MAX_SUPER_SLAB_SIZE: u64 = 32 * 1024 * 1024;
-const SHADOW_PAGE_SIZE: usize = 4096;
+const SHADOW_PAGE_SIZE: usize = 256;
 
 /// Fast, non-cryptographic 64-bit word-mixing hash for 4 KiB `HostShadow` dirty-page tracking.
 #[inline]
@@ -985,8 +985,31 @@ impl GuestMemoryManager {
     }
 
     /// Writes freshly invalidated host bytes into a shadow allocation (`vkInvalidateMappedMemoryRanges`)
-    /// and refreshes page hashes so GPU-produced bytes are never falsely re-uploaded on submit.
+    /// and refreshes block hashes so GPU-produced bytes are never falsely re-uploaded on submit.
     pub fn write_shadow_range(&mut self, handle: HeliosHandle, offset: u64, data: &[u8]) {
+        self.write_shadow_range_inner(handle, offset, data, false);
+    }
+
+    /// Writes host GPU-readback bytes into a shadow allocation during automatic fence/wait sync
+    /// (`sync_mapped_shadows_from_host`), **skipping** any 256-byte block that has newer unflushed
+    /// CPU writes (`hash != page_hashes[b]`) so concurrent ring-buffer CPU writes (e.g. DXVK CS
+    /// thread writing Frame N+1 UBOs while Frame N's fence completes) are never clobbered.
+    pub fn write_shadow_range_preserving_cpu_dirty(
+        &mut self,
+        handle: HeliosHandle,
+        offset: u64,
+        data: &[u8],
+    ) {
+        self.write_shadow_range_inner(handle, offset, data, true);
+    }
+
+    fn write_shadow_range_inner(
+        &mut self,
+        handle: HeliosHandle,
+        offset: u64,
+        data: &[u8],
+        preserve_cpu_dirty: bool,
+    ) {
         if let Some(GuestMemoryBacking::HostShadow {
             shadow: Some(buf),
             page_hashes,
@@ -994,19 +1017,41 @@ impl GuestMemoryManager {
             ..
         }) = self.allocations.get_mut(&handle.raw())
         {
+            if data.is_empty() {
+                return;
+            }
             if let Some((start, end)) = usize::try_from(offset)
                 .ok()
                 .and_then(|s| s.checked_add(data.len()).map(|e| (s, e)))
             {
-                if let Some(dst) = buf.get_mut(start..end) {
-                    dst.copy_from_slice(data);
-                    if page_hashes.is_empty() && !buf.is_empty() {
-                        *page_hashes = compute_page_hashes(buf);
-                    } else {
-                        update_page_hashes_range(buf, page_hashes, start, end);
-                    }
-                    *initial_flush_pending = false;
+                if end > buf.len() {
+                    return;
                 }
+                if page_hashes.is_empty() && !buf.is_empty() {
+                    *page_hashes = compute_page_hashes(buf);
+                }
+                if !preserve_cpu_dirty {
+                    buf[start..end].copy_from_slice(data);
+                    update_page_hashes_range(buf, page_hashes, start, end);
+                    *initial_flush_pending = false;
+                    return;
+                }
+                let first_block = start / SHADOW_PAGE_SIZE;
+                let last_block = (end - 1) / SHADOW_PAGE_SIZE;
+                for b in first_block..=last_block.min(page_hashes.len().saturating_sub(1)) {
+                    let bs = b * SHADOW_PAGE_SIZE;
+                    let be = (bs + SHADOW_PAGE_SIZE).min(buf.len());
+                    // If the CPU modified this 256-byte block since the last sync, do NOT
+                    // overwrite it with older host GPU bytes — leave it dirty for next submit!
+                    if hash_shadow_page(&buf[bs..be]) != page_hashes[b] {
+                        continue;
+                    }
+                    let cs = start.max(bs);
+                    let ce = end.min(be);
+                    buf[cs..ce].copy_from_slice(&data[cs - start..ce - start]);
+                    page_hashes[b] = hash_shadow_page(&buf[bs..be]);
+                }
+                *initial_flush_pending = false;
             }
         }
     }
@@ -1605,5 +1650,34 @@ mod tests {
         assert_eq!(flushes[0].0, h_chunk);
         assert_eq!(flushes[0].1, 65536);
         assert_eq!(flushes[0].2, vec![0xABu8; 4096]);
+    }
+
+    #[test]
+    fn gpu_readback_preserves_concurrent_cpu_dirty_blocks_in_same_buffer() {
+        let mut mgr = GuestMemoryManager::new(None, false, 0, 0, 0, 256, 64);
+        let h_chunk = HeliosHandle::pack(HandleType::DeviceMemory, 1, 1, 0);
+        mgr.register_host_alloc(h_chunk, 16 * 1024, 0, true);
+        let (ptr, is_shm) = mgr.map_memory(h_chunk, 0, 16 * 1024).unwrap();
+        assert!(!is_shm);
+
+        // CPU writes a fresh UBO into [512..768) while an overlapping GPU readback arrives for [0..1024).
+        unsafe {
+            core::ptr::write_bytes(ptr.add(512), 0x77, 256);
+        }
+        let stale_host = vec![0xCDu8; 1024];
+        mgr.write_shadow_range_preserving_cpu_dirty(h_chunk, 0, &stale_host);
+
+        // Untouched blocks [0..512) and [768..1024) must receive the GPU readback bytes,
+        // while CPU-dirty block [512..768) MUST retain 0x77 and still flush on the next submit!
+        let snap = unsafe { core::slice::from_raw_parts(ptr, 1024) };
+        assert!(snap[0..512].iter().all(|&b| b == 0xCD));
+        assert!(snap[512..768].iter().all(|&b| b == 0x77));
+        assert!(snap[768..1024].iter().all(|&b| b == 0xCD));
+
+        let flushes = mgr.flush_all_mapped_shadows();
+        assert_eq!(flushes.len(), 1);
+        assert_eq!(flushes[0].0, h_chunk);
+        assert_eq!(flushes[0].1, 512);
+        assert_eq!(flushes[0].2, vec![0x77u8; 256]);
     }
 }

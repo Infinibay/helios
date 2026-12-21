@@ -63,7 +63,10 @@ impl VmVkDevice {
                 status_block,
             );
         };
-        let ivci = vk::ImageViewCreateInfo::default()
+        let mut usage_ci = vk::ImageViewUsageCreateInfo::default()
+            .usage(vk::ImageUsageFlags::from_raw(req.usage));
+        let mut min_lod_ci = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(req.min_lod);
+        let mut ivci = vk::ImageViewCreateInfo::default()
             .flags(vk::ImageViewCreateFlags::from_raw(req.flags))
             .image(img.vk_image)
             .view_type(vk::ImageViewType::from_raw(req.view_type))
@@ -81,6 +84,12 @@ impl VmVkDevice {
                 base_array_layer: req.base_array_layer,
                 layer_count: req.layer_count,
             });
+        if req.usage != 0 {
+            ivci = ivci.push_next(&mut usage_ci);
+        }
+        if req.min_lod > 0.0 && self.active_image_view_min_lod {
+            ivci = ivci.push_next(&mut min_lod_ci);
+        }
         // SAFETY: `img.vk_image` belongs to `self.device` and `ivci` is a valid stack struct.
         match unsafe { self.device.create_image_view(&ivci, None) } {
             Ok(vk_view) => {
@@ -221,6 +230,16 @@ impl VmVkDevice {
                 uint32: req.custom_border_color,
             })
             .format(vk::Format::from_raw(req.custom_border_format));
+        let mut reduction_info = vk::SamplerReductionModeCreateInfo::default()
+            .reduction_mode(vk::SamplerReductionMode::from_raw(req.reduction_mode));
+        let mut border_swizzle_info = vk::SamplerBorderColorComponentMappingCreateInfoEXT::default()
+            .components(vk::ComponentMapping {
+                r: vk::ComponentSwizzle::from_raw(req.border_swizzle[0]),
+                g: vk::ComponentSwizzle::from_raw(req.border_swizzle[1]),
+                b: vk::ComponentSwizzle::from_raw(req.border_swizzle[2]),
+                a: vk::ComponentSwizzle::from_raw(req.border_swizzle[3]),
+            })
+            .srgb(req.border_swizzle_srgb);
         let mut sci = vk::SamplerCreateInfo::default()
             .flags(vk::SamplerCreateFlags::from_raw(req.flags))
             .mag_filter(vk::Filter::from_raw(req.mag_filter))
@@ -240,6 +259,12 @@ impl VmVkDevice {
             .unnormalized_coordinates(req.unnormalized_coordinates);
         if cbc_ok {
             sci = sci.push_next(&mut cbc_info);
+        }
+        if req.reduction_mode != 0 && self.caps.supported_features12.sampler_filter_minmax {
+            sci = sci.push_next(&mut reduction_info);
+        }
+        if req.has_border_swizzle && self.active_border_color_swizzle {
+            sci = sci.push_next(&mut border_swizzle_info);
         }
         // SAFETY: `sci` is a valid stack struct.
         match unsafe { self.device.create_sampler(&sci, None) } {
@@ -1400,8 +1425,7 @@ impl VmVkDevice {
                 .copied()
                 .unwrap_or(self.shared_pipeline_cache)
         };
-        let depth_clamp_supported = self.caps.supported_features10.depth_clamp != 0;
-        let supports_dynamic_rendering = self.supports_dynamic_rendering;
+        let pipe_caps = self.graphics_pipeline_caps();
 
         for desc in req.pipelines {
             let Ok(&layout) = self.pipeline_layouts.get(desc.layout) else {
@@ -1501,8 +1525,7 @@ impl VmVkDevice {
                 layout,
                 render_pass,
                 &stage_modules,
-                depth_clamp_supported,
-                supports_dynamic_rendering,
+                pipe_caps,
                 &desc,
             ) {
                 Ok(vk_pipe) => {
@@ -1556,7 +1579,7 @@ impl VmVkDevice {
         queue_id: u16,
         status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
-        let (vk_dev, cache, depth_clamp_supported, supports_dynamic_rendering, resolved) = {
+        let (vk_dev, cache, pipe_caps, resolved) = {
             let mut dev = dev_mutex.lock();
             if dev.is_device_lost() {
                 return dev.device_lost_outcome(wants_reply);
@@ -1569,8 +1592,7 @@ impl VmVkDevice {
                     .copied()
                     .unwrap_or(dev.shared_pipeline_cache)
             };
-            let depth_clamp_supported = dev.caps.supported_features10.depth_clamp != 0;
-            let supports_dynamic_rendering = dev.supports_dynamic_rendering;
+            let pipe_caps = dev.graphics_pipeline_caps();
             let mut resolved = Vec::with_capacity(req.pipelines.len());
             for desc in req.pipelines {
                 let Ok(&layout) = dev.pipeline_layouts.get(desc.layout) else {
@@ -1667,8 +1689,7 @@ impl VmVkDevice {
             (
                 std::sync::Arc::clone(&dev.device),
                 cache,
-                depth_clamp_supported,
-                supports_dynamic_rendering,
+                pipe_caps,
                 resolved,
             )
         };
@@ -1682,8 +1703,7 @@ impl VmVkDevice {
                 *layout,
                 *render_pass,
                 stage_modules,
-                depth_clamp_supported,
-                supports_dynamic_rendering,
+                pipe_caps,
                 desc,
             ) {
                 Ok(vk_pipe) => compiled.push((desc.pipeline_handle, vk_pipe)),
@@ -1983,10 +2003,10 @@ impl VmVkDevice {
     ) -> DispatchOutcome {
         let query_count = req.query_count.max(1);
         let query_type = vk::QueryType::from_raw(req.query_type);
-        let values_per_query = if query_type == vk::QueryType::PIPELINE_STATISTICS {
-            req.pipeline_statistics.count_ones().max(1)
-        } else {
-            1
+        let values_per_query = match query_type {
+            vk::QueryType::PIPELINE_STATISTICS => req.pipeline_statistics.count_ones().max(1),
+            vk::QueryType::TRANSFORM_FEEDBACK_STREAM_EXT => 2,
+            _ => 1,
         };
         let qci = vk::QueryPoolCreateInfo::default()
             .flags(vk::QueryPoolCreateFlags::from_raw(req.flags))
@@ -2507,6 +2527,35 @@ fn compile_compute_pipeline_raw(
     }
 }
 
+#[derive(Clone, Copy)]
+struct GraphicsPipelineCaps {
+    depth_clamp_supported: bool,
+    supports_dynamic_rendering: bool,
+    vertex_divisor_active: bool,
+    depth_clip_control_active: bool,
+    depth_clip_enable_active: bool,
+    geometry_streams_active: bool,
+    provoking_vertex_active: bool,
+    line_rasterization_active: bool,
+    color_write_enable_active: bool,
+}
+
+impl VmVkDevice {
+    fn graphics_pipeline_caps(&self) -> GraphicsPipelineCaps {
+        GraphicsPipelineCaps {
+            depth_clamp_supported: self.caps.supported_features10.depth_clamp != 0,
+            supports_dynamic_rendering: self.supports_dynamic_rendering,
+            vertex_divisor_active: self.active_vertex_divisor,
+            depth_clip_control_active: self.active_depth_clip_control,
+            depth_clip_enable_active: self.active_depth_clip_enable,
+            geometry_streams_active: self.active_geometry_streams,
+            provoking_vertex_active: self.active_provoking_vertex,
+            line_rasterization_active: self.line_rasterization_ext.is_some(),
+            color_write_enable_active: self.color_write_enable_ext.is_some(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_graphics_pipeline_raw(
     device: &ash::Device,
@@ -2514,8 +2563,7 @@ fn compile_graphics_pipeline_raw(
     layout: vk::PipelineLayout,
     render_pass: vk::RenderPass,
     stage_modules: &[vk::ShaderModule],
-    depth_clamp_supported: bool,
-    supports_dynamic_rendering: bool,
+    pipe_caps: GraphicsPipelineCaps,
     desc: &helios_proto::vulkan::GraphicsPipelineDesc,
 ) -> Result<vk::Pipeline, vk::Result> {
     let stage_names: Vec<CString> = desc
@@ -2596,16 +2644,47 @@ fn compile_graphics_pipeline_raw(
             offset: a.offset,
         })
         .collect();
-    let vertex_input_ci = vk::PipelineVertexInputStateCreateInfo::default()
+    let vertex_divisors: Vec<vk::VertexInputBindingDivisorDescriptionKHR> = desc
+        .vertex_binding_divisors
+        .iter()
+        .map(|&(binding, divisor)| vk::VertexInputBindingDivisorDescriptionKHR { binding, divisor })
+        .collect();
+    let mut vertex_divisor_ci = vk::PipelineVertexInputDivisorStateCreateInfoKHR::default()
+        .vertex_binding_divisors(&vertex_divisors);
+    let mut vertex_input_ci = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&vertex_bindings)
         .vertex_attribute_descriptions(&vertex_attrs);
+    if !vertex_divisors.is_empty() && pipe_caps.vertex_divisor_active {
+        vertex_input_ci = vertex_input_ci.push_next(&mut vertex_divisor_ci);
+    }
 
     let input_assembly_ci = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(vk::PrimitiveTopology::from_raw(desc.topology))
         .primitive_restart_enable(desc.primitive_restart_enable);
 
-    let tess_ci = vk::PipelineTessellationStateCreateInfo::default()
-        .patch_control_points(desc.patch_control_points.max(1));
+    let dynamic_states: Vec<vk::DynamicState> = desc
+        .dynamic_states
+        .iter()
+        .map(|&d| vk::DynamicState::from_raw(d))
+        .collect();
+    let has_dyn_vp_count = dynamic_states.contains(&vk::DynamicState::VIEWPORT_WITH_COUNT);
+    let has_dyn_sc_count = dynamic_states.contains(&vk::DynamicState::SCISSOR_WITH_COUNT);
+    let has_dyn_patch_cp = dynamic_states.contains(&vk::DynamicState::PATCH_CONTROL_POINTS_EXT);
+
+    let patch_control_points = if has_dyn_patch_cp {
+        desc.patch_control_points
+    } else {
+        desc.patch_control_points.max(1)
+    };
+    let mut tess_domain_origin_ci = vk::PipelineTessellationDomainOriginStateCreateInfo::default()
+        .domain_origin(vk::TessellationDomainOrigin::from_raw(
+            desc.tess_domain_origin,
+        ));
+    let mut tess_ci = vk::PipelineTessellationStateCreateInfo::default()
+        .patch_control_points(patch_control_points);
+    if desc.has_tess_domain_origin {
+        tess_ci = tess_ci.push_next(&mut tess_domain_origin_ci);
+    }
 
     let viewports: Vec<vk::Viewport> = desc
         .viewports
@@ -2630,28 +2709,50 @@ fn compile_graphics_pipeline_raw(
             },
         })
         .collect();
-    let dynamic_states: Vec<vk::DynamicState> = desc
-        .dynamic_states
-        .iter()
-        .map(|&d| vk::DynamicState::from_raw(d))
-        .collect();
-    let has_dyn_vp_count = dynamic_states.contains(&vk::DynamicState::VIEWPORT_WITH_COUNT);
-    let has_dyn_sc_count = dynamic_states.contains(&vk::DynamicState::SCISSOR_WITH_COUNT);
 
+    let mut depth_clip_ctrl_ci =
+        vk::PipelineViewportDepthClipControlCreateInfoEXT::default().negative_one_to_one(true);
     let mut viewport_ci = vk::PipelineViewportStateCreateInfo::default();
-    if !viewports.is_empty() {
-        viewport_ci = viewport_ci.viewports(&viewports);
-    } else if !has_dyn_vp_count {
-        viewport_ci = viewport_ci.viewport_count(desc.viewport_count.max(1));
+    if !has_dyn_vp_count {
+        if !viewports.is_empty() {
+            viewport_ci = viewport_ci.viewports(&viewports);
+        } else {
+            viewport_ci = viewport_ci.viewport_count(desc.viewport_count.max(1));
+        }
     }
-    if !scissors.is_empty() {
-        viewport_ci = viewport_ci.scissors(&scissors);
-    } else if !has_dyn_sc_count {
-        viewport_ci = viewport_ci.scissor_count(desc.scissor_count.max(1));
+    if !has_dyn_sc_count {
+        if !scissors.is_empty() {
+            viewport_ci = viewport_ci.scissors(&scissors);
+        } else {
+            viewport_ci = viewport_ci.scissor_count(desc.scissor_count.max(1));
+        }
+    }
+    if desc.negative_one_to_one && pipe_caps.depth_clip_control_active {
+        viewport_ci = viewport_ci.push_next(&mut depth_clip_ctrl_ci);
     }
 
-    let raster_ci = vk::PipelineRasterizationStateCreateInfo::default()
-        .depth_clamp_enable(desc.depth_clamp_enable && depth_clamp_supported)
+    let mut depth_clip_ci = vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default()
+        .depth_clip_enable(desc.depth_clip_enable);
+    let mut rast_stream_ci = vk::PipelineRasterizationStateStreamCreateInfoEXT::default()
+        .rasterization_stream(desc.rasterization_stream);
+    let mut provoking_ci = vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT::default()
+        .provoking_vertex_mode(vk::ProvokingVertexModeEXT::from_raw(
+            desc.provoking_vertex_mode,
+        ));
+    let mut line_state_ci = vk::PipelineRasterizationLineStateCreateInfoKHR::default()
+        .line_rasterization_mode(vk::LineRasterizationModeKHR::from_raw(
+            desc.line_rasterization_mode,
+        ))
+        .stippled_line_enable(desc.stippled_line_enable)
+        .line_stipple_factor(if desc.stippled_line_enable {
+            desc.line_stipple_factor.clamp(1, 256)
+        } else {
+            desc.line_stipple_factor
+        })
+        .line_stipple_pattern(desc.line_stipple_pattern);
+
+    let mut raster_ci = vk::PipelineRasterizationStateCreateInfo::default()
+        .depth_clamp_enable(desc.depth_clamp_enable && pipe_caps.depth_clamp_supported)
         .rasterizer_discard_enable(desc.rasterizer_discard_enable)
         .polygon_mode(vk::PolygonMode::from_raw(desc.polygon_mode))
         .cull_mode(vk::CullModeFlags::from_raw(desc.cull_mode))
@@ -2665,6 +2766,18 @@ fn compile_graphics_pipeline_raw(
         } else {
             1.0
         });
+    if desc.has_depth_clip_enable && pipe_caps.depth_clip_enable_active {
+        raster_ci = raster_ci.push_next(&mut depth_clip_ci);
+    }
+    if desc.has_rasterization_stream && pipe_caps.geometry_streams_active {
+        raster_ci = raster_ci.push_next(&mut rast_stream_ci);
+    }
+    if desc.has_provoking_vertex && pipe_caps.provoking_vertex_active {
+        raster_ci = raster_ci.push_next(&mut provoking_ci);
+    }
+    if desc.has_line_state && pipe_caps.line_rasterization_active {
+        raster_ci = raster_ci.push_next(&mut line_state_ci);
+    }
 
     let raster_samples = desc.rasterization_samples.max(1);
     let mut ms_ci = vk::PipelineMultisampleStateCreateInfo::default()
@@ -2711,11 +2824,21 @@ fn compile_graphics_pipeline_raw(
             color_write_mask: vk::ColorComponentFlags::from_raw(a.color_write_mask),
         })
         .collect();
-    let blend_ci = vk::PipelineColorBlendStateCreateInfo::default()
+    let color_write_enables: Vec<vk::Bool32> = desc
+        .color_write_enables
+        .iter()
+        .map(|&e| vk::Bool32::from(e != 0))
+        .collect();
+    let mut color_write_ci =
+        vk::PipelineColorWriteCreateInfoEXT::default().color_write_enables(&color_write_enables);
+    let mut blend_ci = vk::PipelineColorBlendStateCreateInfo::default()
         .logic_op_enable(desc.logic_op_enable)
         .logic_op(vk::LogicOp::from_raw(desc.logic_op))
         .attachments(&blend_attachments)
         .blend_constants(desc.blend_constants);
+    if !color_write_enables.is_empty() && pipe_caps.color_write_enable_active {
+        blend_ci = blend_ci.push_next(&mut color_write_ci);
+    }
 
     let dyn_ci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
@@ -2747,10 +2870,10 @@ fn compile_graphics_pipeline_raw(
         .layout(layout)
         .render_pass(render_pass)
         .subpass(desc.subpass);
-    if desc.patch_control_points > 0 {
+    if desc.has_tessellation_state || desc.patch_control_points > 0 {
         gp_ci = gp_ci.tessellation_state(&tess_ci);
     }
-    if render_pass == vk::RenderPass::null() && supports_dynamic_rendering {
+    if render_pass == vk::RenderPass::null() && pipe_caps.supports_dynamic_rendering {
         gp_ci = gp_ci.push_next(&mut rendering_ci);
     }
 

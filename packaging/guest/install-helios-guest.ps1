@@ -12,7 +12,7 @@
 [CmdletBinding()]
 param(
     [string]$InstallDir = "C:\Program Files\Infinibay\Helios",
-    [string]$SourceDir = $PSScriptRoot,
+    [string]$SourceDir = "",
     [ValidateSet("auto", "shm", "vsock", "tcp")]
     [string]$Transport = "auto",
     [ValidateSet("hybrid", "direct", "readback", "tcp")]
@@ -23,6 +23,10 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($SourceDir)) {
+    $SourceDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+}
 
 $Reg64 = "HKLM:\SOFTWARE\Khronos\Vulkan\Drivers"
 $Reg32 = "HKLM:\SOFTWARE\WOW6432Node\Khronos\Vulkan\Drivers"
@@ -82,15 +86,61 @@ if (-not $SkipDrivers) {
         if (Test-Path $srcInf) {
             $srcDirDrv = Split-Path $srcInf -Parent
             $dstDir = Split-Path (Join-Path $InstallDir "drivers\$drv") -Parent
-            $items = Get-ChildItem -Path $srcDirDrv -Force -ErrorAction SilentlyContinue
-            if ($items -and $items.Count -gt 0) {
+            $items = @(Get-ChildItem -Path $srcDirDrv -Force -ErrorAction SilentlyContinue)
+            if ($items.Count -gt 0) {
                 Copy-Item -Path (Join-Path $srcDirDrv "*") -Destination $dstDir -Recurse -Force
             }
             Write-Host "[helios] Installing WHQL-signed driver: $drv"
-            & pnputil.exe /add-driver (Join-Path $dstDir (Split-Path $srcInf -Leaf)) /install | Out-Host
+            $dstInf = Join-Path $dstDir (Split-Path $srcInf -Leaf)
+            # Trust Authenticode catalog publisher cert in LocalMachine\TrustedPublisher for unattended install
+            $dstCat = [System.IO.Path]::ChangeExtension($dstInf, ".cat")
+            if (Test-Path $dstCat) {
+                try {
+                    $sig = Get-AuthenticodeSignature -FilePath $dstCat -ErrorAction SilentlyContinue
+                    if ($sig -and $sig.SignerCertificate) {
+                        $store = New-Object System.Security.Cryptography.X509Certificates.X509Store("TrustedPublisher", "LocalMachine")
+                        $store.Open("ReadWrite")
+                        $store.Add($sig.SignerCertificate)
+                        $store.Close()
+                    }
+                } catch {
+                    Write-Warning "[helios] Could not import catalog publisher cert for ${drv}: $($_.Exception.Message)"
+                }
+            }
+            & pnputil.exe /add-driver $dstInf /install | Out-Host
             # pnputil returns 0 (success), 259 (no matching device yet), or 3010 (reboot required)
             if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 259 -and $LASTEXITCODE -ne 3010) {
-                throw "[helios] pnputil failed for $drv with exit code $LASTEXITCODE"
+                Write-Warning "[helios] pnputil returned exit code $LASTEXITCODE for $drv"
+            }
+            # Windows binds QEMU ivshmem (PCI\VEN_1AF4&DEV_1110) to the inbox dummy "PCI standard RAM controller",
+            # so pnputil /install alone will not replace it; force-bind via UpdateDriverForPlugAndPlayDevicesW.
+            if ($drv -like "ivshmem\*") {
+                try {
+                    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class HeliosDriverBind {
+    [DllImport("newdev.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool UpdateDriverForPlugAndPlayDevicesW(
+        IntPtr hwndParent,
+        string hardwareId,
+        string fullInfPath,
+        uint installFlags,
+        out bool rebootRequired);
+}
+"@ -ErrorAction SilentlyContinue
+                    $reboot = $false
+                    # INSTALLFLAG_FORCE = 0x1
+                    $ok = [HeliosDriverBind]::UpdateDriverForPlugAndPlayDevicesW([IntPtr]::Zero, "PCI\VEN_1AF4&DEV_1110", $dstInf, 1, [ref]$reboot)
+                    if ($ok) {
+                        Write-Host "[helios] Bound ivshmem.sys to PCI\VEN_1AF4&DEV_1110 (rebootRequired=$reboot)"
+                    } else {
+                        $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+                        Write-Warning "[helios] UpdateDriverForPlugAndPlayDevicesW for ivshmem returned error $err"
+                    }
+                } catch {
+                    Write-Warning "[helios] ivshmem force-bind helper failed: $($_.Exception.Message)"
+                }
             }
         } else {
             Write-Warning "[helios] Optional driver not found in bundle: $srcInf (ensure virtio-win ivshmem/viosock installed)"
@@ -163,11 +213,16 @@ if (Test-Path $Dll32Src) {
 foreach ($layer in @("dxvk", "vkd3d", "zink")) {
     $srcLayer = Join-Path $SourceDir $layer
     if (Test-Path $srcLayer) {
-        $items = Get-ChildItem -Path $srcLayer -Force -ErrorAction SilentlyContinue
-        if ($items -and $items.Count -gt 0) {
+        $items = @(Get-ChildItem -Path $srcLayer -Force -ErrorAction SilentlyContinue)
+        if ($items.Count -gt 0) {
             Copy-Item -Path (Join-Path $srcLayer "*") -Destination (Join-Path $InstallDir $layer) -Recurse -Force
         }
     }
+}
+
+$BenchBin = Join-Path $SourceDir "bin\helios-bench.exe"
+if (Test-Path $BenchBin) {
+    Copy-Item -Path $BenchBin -Destination (Join-Path $InstallDir "bin\helios-bench.exe") -Force
 }
 
 $DxvkConfPath = Join-Path $InstallDir "dxvk\dxvk.conf"

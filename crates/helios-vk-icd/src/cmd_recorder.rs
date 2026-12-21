@@ -74,10 +74,12 @@ pub struct CmdRecorder {
     pub state: CmdBufLifecycle,
     pub writer: CmdStreamWriter,
     pub finalized_bytes: Vec<u8>,
-    /// Buffers explicitly targeted by GPU-write transfer ops (`COPY_IMAGE_TO_BUFFER`,
-    /// `COPY_BUFFER`, `FILL_BUFFER`) so `HostShadow` readback only pulls GPU-written
-    /// memory and never clobbers CPU-only uniform/vertex upload buffers.
-    pub gpu_write_buffers: Vec<HeliosHandle>,
+    /// Exact `(buffer_handle, dst_offset, size)` byte ranges targeted by GPU-write transfer ops
+    /// (`COPY_IMAGE_TO_BUFFER`, `COPY_BUFFER`, `FILL_BUFFER`, `UPDATE_BUFFER`,
+    /// `COPY_QUERY_POOL_RESULTS`, transform feedback) so `HostShadow` readback only pulls exact
+    /// GPU-written sub-ranges (`u64::MAX` = remainder of buffer) and never clobbers sibling
+    /// slices inside 16 MiB DXVK ring buffers.
+    pub gpu_write_ranges: Vec<(HeliosHandle, u64, u64)>,
     /// Set when any compute dispatch is recorded into this command buffer.
     pub has_compute_dispatch: bool,
 }
@@ -94,7 +96,7 @@ impl CmdRecorder {
             state: CmdBufLifecycle::Initial,
             writer: CmdStreamWriter::new(flags),
             finalized_bytes: Vec::new(),
-            gpu_write_buffers: Vec::new(),
+            gpu_write_ranges: Vec::new(),
             has_compute_dispatch: false,
         }
     }
@@ -107,7 +109,7 @@ impl CmdRecorder {
         };
         self.writer.reset(flags);
         self.finalized_bytes.clear();
-        self.gpu_write_buffers.clear();
+        self.gpu_write_ranges.clear();
         self.has_compute_dispatch = false;
         self.state = CmdBufLifecycle::Recording;
     }
@@ -131,7 +133,7 @@ impl CmdRecorder {
         };
         self.writer.reset(flags);
         self.finalized_bytes.clear();
-        self.gpu_write_buffers.clear();
+        self.gpu_write_ranges.clear();
         self.has_compute_dispatch = false;
         self.state = CmdBufLifecycle::Initial;
     }
@@ -437,7 +439,11 @@ impl CmdRecorder {
         regions: &[CmdBufferCopyRegion],
     ) {
         let dst_h = HeliosHandle(dst_buffer.as_raw());
-        self.gpu_write_buffers.push(dst_h);
+        for r in regions {
+            if r.size > 0 {
+                self.gpu_write_ranges.push((dst_h, r.dst_offset, r.size));
+            }
+        }
         let hdr = CmdCopyBufferHeader {
             src_buffer: HeliosHandle(src_buffer.as_raw()),
             dst_buffer: dst_h,
@@ -498,7 +504,9 @@ impl CmdRecorder {
         regions: &[CmdBufferImageCopyRegion],
     ) {
         let dst_h = HeliosHandle(buffer.as_raw());
-        self.gpu_write_buffers.push(dst_h);
+        if let Some(min_off) = regions.iter().map(|r| r.buffer_offset).min() {
+            self.gpu_write_ranges.push((dst_h, min_off, u64::MAX));
+        }
         let hdr = CmdCopyBufferImageHeader {
             buffer: dst_h,
             image: HeliosHandle(image.as_raw()),
@@ -565,7 +573,7 @@ impl CmdRecorder {
         data: u32,
     ) {
         let dst_h = HeliosHandle(dst_buffer.as_raw());
-        self.gpu_write_buffers.push(dst_h);
+        self.gpu_write_ranges.push((dst_h, dst_offset, size));
         let args = CmdFillBufferArgs {
             dst_buffer: dst_h,
             dst_offset,
@@ -583,7 +591,7 @@ impl CmdRecorder {
         data: &[u8],
     ) {
         let dst_h = HeliosHandle(dst_buffer.as_raw());
-        self.gpu_write_buffers.push(dst_h);
+        self.gpu_write_ranges.push((dst_h, dst_offset, data.len() as u64));
         let hdr = CmdUpdateBufferHeader {
             dst_buffer: dst_h,
             dst_offset,
@@ -660,12 +668,13 @@ impl CmdRecorder {
 
     pub fn cmd_pipeline_barrier2(
         &mut self,
+        dependency_flags: u16,
         mem_barriers: &[CmdMemoryBarrier2Pod],
         buf_barriers: &[CmdBufferBarrier2Pod],
         img_barriers: &[CmdImageBarrier2Pod],
     ) {
         self.writer
-            .push_record_with(cmd_op::PIPELINE_BARRIER2, 0, |rb| {
+            .push_record_with(cmd_op::PIPELINE_BARRIER2, dependency_flags, |rb| {
                 rb.write_pod_slice(mem_barriers);
                 rb.write_pod_slice(buf_barriers);
                 rb.write_pod_slice(img_barriers);
@@ -969,6 +978,47 @@ impl CmdRecorder {
             });
     }
 
+    pub fn cmd_set_depth_clip_negative_one_to_one(&mut self, enable: bool) {
+        let args = CmdSetU32Arg {
+            value: u32::from(enable),
+            _pad: 0,
+        };
+        self.writer
+            .push_pod(cmd_op::SET_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE, 0, &args);
+    }
+
+    pub fn cmd_set_line_stipple(&mut self, factor: u32, pattern: u16) {
+        let args = [factor, pattern as u32];
+        self.writer.push_pod(cmd_op::SET_LINE_STIPPLE, 0, &args);
+    }
+
+    pub fn cmd_set_line_stipple_enable(&mut self, enable: bool) {
+        let args = CmdSetU32Arg {
+            value: u32::from(enable),
+            _pad: 0,
+        };
+        self.writer
+            .push_pod(cmd_op::SET_LINE_STIPPLE_ENABLE, 0, &args);
+    }
+
+    pub fn cmd_set_tessellation_domain_origin(&mut self, origin: i32) {
+        let args = CmdSetU32Arg {
+            value: origin as u32,
+            _pad: 0,
+        };
+        self.writer
+            .push_pod(cmd_op::SET_TESSELLATION_DOMAIN_ORIGIN, 0, &args);
+    }
+
+    pub fn cmd_set_rasterization_stream(&mut self, stream: u32) {
+        let args = CmdSetU32Arg {
+            value: stream,
+            _pad: 0,
+        };
+        self.writer
+            .push_pod(cmd_op::SET_RASTERIZATION_STREAM, 0, &args);
+    }
+
     // -----------------------------------------------------------------------
     // Queries & Secondary Command Buffer Splicing
     // -----------------------------------------------------------------------
@@ -998,9 +1048,11 @@ impl CmdRecorder {
         offsets: &[u64],
         sizes: &[u64],
     ) {
-        for &h in buffers {
+        for (i, &h) in buffers.iter().enumerate() {
             if !h.is_null() {
-                self.gpu_write_buffers.push(h);
+                let off = offsets.get(i).copied().unwrap_or(0);
+                let sz = sizes.get(i).copied().unwrap_or(u64::MAX);
+                self.gpu_write_ranges.push((h, off, sz));
             }
         }
         let hdr = helios_proto::cmd_stream::CmdBindTransformFeedbackHeader {
@@ -1040,9 +1092,10 @@ impl CmdRecorder {
         buffers: &[HeliosHandle],
         offsets: &[u64],
     ) {
-        for &h in buffers {
+        for (i, &h) in buffers.iter().enumerate() {
             if !h.is_null() {
-                self.gpu_write_buffers.push(h);
+                let off = offsets.get(i).copied().unwrap_or(0);
+                self.gpu_write_ranges.push((h, off, 4));
             }
         }
         let hdr = helios_proto::cmd_stream::CmdBeginEndTransformFeedbackHeader {
@@ -1141,7 +1194,8 @@ impl CmdRecorder {
         flags: u32,
     ) {
         let dst_h = HeliosHandle(dst_buffer.as_raw());
-        self.gpu_write_buffers.push(dst_h);
+        let span = (query_count as u64).saturating_mul(stride.max(8));
+        self.gpu_write_ranges.push((dst_h, dst_offset, span.max(8)));
         let args = CmdCopyQueryPoolResultsArgs {
             query_pool: HeliosHandle(query_pool.as_raw()),
             dst_buffer: dst_h,
@@ -1303,6 +1357,66 @@ mod tests {
         assert_eq!(clears.len(), 1);
         let (h5, _) = reader.next_record().unwrap().unwrap();
         assert_eq!(h5.opcode, cmd_op::END_RENDER_PASS2);
+        assert!(reader.next_record().unwrap().is_none());
+    }
+
+    #[test]
+    fn record_barrier_dependency_flags_and_new_dynamic_states() {
+        let mut rec = CmdRecorder::new(vk::CommandBufferLevel::PRIMARY);
+        rec.begin();
+        let dep_flags = vk::DependencyFlags::BY_REGION.as_raw() as u16;
+        let mem = CmdMemoryBarrier2Pod {
+            src_stage_mask: vk::PipelineStageFlags2::ALL_COMMANDS.as_raw(),
+            src_access_mask: 0,
+            dst_stage_mask: vk::PipelineStageFlags2::ALL_COMMANDS.as_raw(),
+            dst_access_mask: 0,
+        };
+        rec.cmd_pipeline_barrier2(dep_flags, &[mem], &[], &[]);
+        rec.cmd_set_depth_clip_negative_one_to_one(true);
+        rec.cmd_set_line_stipple(3, 0xA5A5);
+        rec.cmd_set_line_stipple_enable(true);
+        rec.cmd_set_tessellation_domain_origin(
+            vk::TessellationDomainOrigin::LOWER_LEFT.as_raw(),
+        );
+        rec.cmd_set_rasterization_stream(2);
+        assert_eq!(rec.end(), vk::Result::SUCCESS);
+
+        let mut aligned = AlignedBuf::new();
+        aligned.copy_from_slice(&rec.finalized_bytes);
+        let mut reader = CmdStreamReader::new(aligned.as_bytes()).unwrap();
+        assert_eq!(reader.header().cmd_count, 6);
+
+        let (hb, mut rb) = reader.next_record().unwrap().unwrap();
+        assert_eq!(hb.opcode, cmd_op::PIPELINE_BARRIER2);
+        assert_eq!(hb.flags, dep_flags);
+        let mems: &[CmdMemoryBarrier2Pod] = rb.read_pod_slice(16).unwrap();
+        assert_eq!(mems.len(), 1);
+        assert_eq!(mems[0].src_stage_mask, mem.src_stage_mask);
+
+        let (h1, mut r1) = reader.next_record().unwrap().unwrap();
+        assert_eq!(h1.opcode, cmd_op::SET_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE);
+        assert_eq!(r1.read_pod::<CmdSetU32Arg>().unwrap().value, 1);
+
+        let (h2, mut r2) = reader.next_record().unwrap().unwrap();
+        assert_eq!(h2.opcode, cmd_op::SET_LINE_STIPPLE);
+        let stipple: &[u32; 2] = r2.read_pod().unwrap();
+        assert_eq!(*stipple, [3, 0xA5A5]);
+
+        let (h3, mut r3) = reader.next_record().unwrap().unwrap();
+        assert_eq!(h3.opcode, cmd_op::SET_LINE_STIPPLE_ENABLE);
+        assert_eq!(r3.read_pod::<CmdSetU32Arg>().unwrap().value, 1);
+
+        let (h4, mut r4) = reader.next_record().unwrap().unwrap();
+        assert_eq!(h4.opcode, cmd_op::SET_TESSELLATION_DOMAIN_ORIGIN);
+        assert_eq!(
+            r4.read_pod::<CmdSetU32Arg>().unwrap().value,
+            vk::TessellationDomainOrigin::LOWER_LEFT.as_raw() as u32
+        );
+
+        let (h5, mut r5) = reader.next_record().unwrap().unwrap();
+        assert_eq!(h5.opcode, cmd_op::SET_RASTERIZATION_STREAM);
+        assert_eq!(r5.read_pod::<CmdSetU32Arg>().unwrap().value, 2);
+
         assert!(reader.next_record().unwrap().is_none());
     }
 }

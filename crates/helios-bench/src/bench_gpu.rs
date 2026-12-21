@@ -447,6 +447,7 @@ fn bench_live_shm_session(
             size: 4096,
             usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             sharing_mode: 0,
+            queue_family_indices: Vec::new(),
         }
         .encode(&mut cw);
         let s1 = ch.cmd_tx.alloc_seq();
@@ -508,6 +509,7 @@ fn bench_live_shm_session(
             size: 4096,
             usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             sharing_mode: 0,
+            queue_family_indices: Vec::new(),
         }
         .encode(&mut cw);
         let s1 = ch.cmd_tx.alloc_seq();
@@ -1076,6 +1078,7 @@ fn bench_live_compute_and_graphics(
         size: buf_bytes,
         usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         sharing_mode: 0,
+        queue_family_indices: Vec::new(),
     }
     .encode(&mut w);
     seq += 1;
@@ -1158,6 +1161,7 @@ fn bench_live_compute_and_graphics(
         size: buf_bytes,
         usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         sharing_mode: 0,
+        queue_family_indices: Vec::new(),
     }
     .encode(&mut w);
     seq += 1;
@@ -1536,6 +1540,7 @@ fn bench_live_compute_and_graphics(
         size: frame_bytes,
         usage: VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         sharing_mode: 0,
+        queue_family_indices: Vec::new(),
     }
     .encode(&mut w);
     seq += 1;
@@ -1621,6 +1626,7 @@ fn bench_live_compute_and_graphics(
         level_count: 1,
         base_array_layer: 0,
         layer_count: 1,
+        ..Default::default()
     }
     .encode(&mut w);
     seq += 1;
@@ -1871,6 +1877,7 @@ fn bench_live_compute_and_graphics(
             rendering_color_formats: vec![],
             rendering_depth_format: 0,
             rendering_stencil_format: 0,
+            ..Default::default()
         }],
     }
     .encode(&mut w)

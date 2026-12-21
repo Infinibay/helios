@@ -5,8 +5,9 @@
 
 use ash::vk;
 use helios_proto::vulkan::{
-    DescriptorIndexingLimitsSnapshot, ExtensionSnapshot, FormatPropertiesEntry,
-    MemoryHeapSnapshot, MemoryTypeSnapshot, PhysicalDeviceSnapshot, QueueFamilySnapshot,
+    eds3_bit, DescriptorIndexingLimitsSnapshot, ExtensionSnapshot, FormatPropertiesEntry,
+    HostExtensionFeaturesSnapshot, MemoryHeapSnapshot, MemoryTypeSnapshot, PhysicalDeviceSnapshot,
+    QueueFamilySnapshot,
 };
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
@@ -170,7 +171,11 @@ pub const GUEST_ALLOWED_DEVICE_EXTENSIONS: &[&str] = &[
 pub struct SupportedVulkan11Features {
     pub shader_draw_parameters: bool,
     pub multiview: bool,
+    pub multiview_geometry_shader: bool,
+    pub multiview_tessellation_shader: bool,
     pub storage_buffer16_bit_access: bool,
+    pub uniform_and_storage_buffer16_bit_access: bool,
+    pub storage_push_constant16: bool,
     pub variable_pointers: bool,
     pub variable_pointers_storage_buffer: bool,
     pub sampler_ycbcr_conversion: bool,
@@ -235,6 +240,7 @@ pub struct SupportedVulkan13Features {
     pub descriptor_binding_inline_uniform_block_update_after_bind: bool,
     pub pipeline_creation_cache_control: bool,
     pub subgroup_size_control: bool,
+    pub compute_full_subgroups: bool,
     pub shader_demote_to_helper_invocation: bool,
     pub shader_terminate_invocation: bool,
     pub shader_zero_initialize_workgroup_memory: bool,
@@ -319,6 +325,7 @@ pub struct HostGpuCapabilities {
     pub supports_geometry_streams: bool,
     pub supports_mutable_descriptor_type_feature: bool,
     pub supports_device_fault_feature: bool,
+    pub ext_features: HostExtensionFeaturesSnapshot,
     pub descriptor_indexing_limits: DescriptorIndexingLimitsSnapshot,
     pub supported_features10: vk::PhysicalDeviceFeatures,
     pub supported_features11: SupportedVulkan11Features,
@@ -380,6 +387,29 @@ impl HostGpuCapabilities {
                     optimal_tiling_features: fp.optimal_tiling_features.as_raw(),
                     buffer_features: fp.buffer_features.as_raw(),
                 });
+            }
+        }
+        // Also probe VK_EXT_4444_formats (`A4R4G4B4` = 1000340000, `A4B4G4R4` = 1000340001) when supported.
+        if self.ext_features.format_a4r4g4b4 || self.ext_features.format_a4b4g4r4 {
+            for fmt in [1_000_340_000i32, 1_000_340_001i32] {
+                // SAFETY: `self.physical_device` belongs to `instance`.
+                let fp = unsafe {
+                    instance.get_physical_device_format_properties(
+                        self.physical_device,
+                        vk::Format::from_raw(fmt),
+                    )
+                };
+                if fp.linear_tiling_features != vk::FormatFeatureFlags::empty()
+                    || fp.optimal_tiling_features != vk::FormatFeatureFlags::empty()
+                    || fp.buffer_features != vk::FormatFeatureFlags::empty()
+                {
+                    format_properties.push(FormatPropertiesEntry {
+                        format: fmt,
+                        linear_tiling_features: fp.linear_tiling_features.as_raw(),
+                        optimal_tiling_features: fp.optimal_tiling_features.as_raw(),
+                        buffer_features: fp.buffer_features.as_raw(),
+                    });
+                }
             }
         }
 
@@ -547,6 +577,7 @@ impl HostGpuCapabilities {
             supported_extensions,
             raw_limits_bytes: self.raw_limits_bytes.clone(),
             descriptor_indexing_limits: self.descriptor_indexing_limits,
+            ext_features: self.ext_features,
         }
     }
 }
@@ -761,6 +792,21 @@ fn probe_physical_device(
         || host_extensions.contains("VK_VALVE_mutable_descriptor_type");
     let mut mutable_desc_feats = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default();
     let mut tf_feats = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default();
+    let mut eds2_feats = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default();
+    let mut eds3_feats = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
+    let mut m5_feats = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
+    let has_vad = host_extensions.contains("VK_KHR_vertex_attribute_divisor")
+        || host_extensions.contains("VK_EXT_vertex_attribute_divisor");
+    let mut vad_feats = vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR::default();
+    let has_line_rast = host_extensions.contains("VK_KHR_line_rasterization")
+        || host_extensions.contains("VK_EXT_line_rasterization");
+    let mut line_rast_feats = vk::PhysicalDeviceLineRasterizationFeaturesKHR::default();
+    let has_dce = host_extensions.contains("VK_EXT_depth_clip_enable");
+    let mut dce_feats = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
+    let has_pv = host_extensions.contains("VK_EXT_provoking_vertex");
+    let mut pv_feats = vk::PhysicalDeviceProvokingVertexFeaturesEXT::default();
+    let has_fsb = host_extensions.contains("VK_KHR_fragment_shader_barycentric");
+    let mut fsb_feats = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
     let mut features2 = vk::PhysicalDeviceFeatures2::default();
     if supports_1_2 {
         features2 = features2.push_next(&mut f11).push_next(&mut f12);
@@ -825,6 +871,30 @@ fn probe_physical_device(
     if has_mutable_desc {
         features2 = features2.push_next(&mut mutable_desc_feats);
     }
+    if supports_extended_dynamic_state2 {
+        features2 = features2.push_next(&mut eds2_feats);
+    }
+    if supports_extended_dynamic_state3 {
+        features2 = features2.push_next(&mut eds3_feats);
+    }
+    if supports_maintenance5 {
+        features2 = features2.push_next(&mut m5_feats);
+    }
+    if has_vad {
+        features2 = features2.push_next(&mut vad_feats);
+    }
+    if has_line_rast {
+        features2 = features2.push_next(&mut line_rast_feats);
+    }
+    if has_dce {
+        features2 = features2.push_next(&mut dce_feats);
+    }
+    if has_pv {
+        features2 = features2.push_next(&mut pv_feats);
+    }
+    if has_fsb {
+        features2 = features2.push_next(&mut fsb_feats);
+    }
     // SAFETY: All feature structs live on the stack for the duration of the call.
     unsafe {
         instance.get_physical_device_features2(pdev, &mut features2);
@@ -834,7 +904,12 @@ fn probe_physical_device(
     let supported_features11 = SupportedVulkan11Features {
         shader_draw_parameters: supports_1_2 && f11.shader_draw_parameters != 0,
         multiview: supports_1_2 && f11.multiview != 0,
+        multiview_geometry_shader: supports_1_2 && f11.multiview_geometry_shader != 0,
+        multiview_tessellation_shader: supports_1_2 && f11.multiview_tessellation_shader != 0,
         storage_buffer16_bit_access: supports_1_2 && f11.storage_buffer16_bit_access != 0,
+        uniform_and_storage_buffer16_bit_access: supports_1_2
+            && f11.uniform_and_storage_buffer16_bit_access != 0,
+        storage_push_constant16: supports_1_2 && f11.storage_push_constant16 != 0,
         variable_pointers: supports_1_2 && f11.variable_pointers != 0,
         variable_pointers_storage_buffer: supports_1_2
             && f11.variable_pointers_storage_buffer != 0,
@@ -915,6 +990,7 @@ fn probe_physical_device(
             && f13.descriptor_binding_inline_uniform_block_update_after_bind != 0,
         pipeline_creation_cache_control: supports_1_3 && f13.pipeline_creation_cache_control != 0,
         subgroup_size_control: supports_1_3 && f13.subgroup_size_control != 0,
+        compute_full_subgroups: supports_1_3 && f13.compute_full_subgroups != 0,
         shader_demote_to_helper_invocation: supports_1_3
             && f13.shader_demote_to_helper_invocation != 0,
         shader_terminate_invocation: supports_1_3 && f13.shader_terminate_invocation != 0,
@@ -982,6 +1058,113 @@ fn probe_physical_device(
             limits_size,
         )
         .to_vec()
+    };
+
+    let mut eds3_mask = 0u32;
+    if supports_extended_dynamic_state3 {
+        if eds3_feats.extended_dynamic_state3_polygon_mode != 0 {
+            eds3_mask |= eds3_bit::POLYGON_MODE;
+        }
+        if eds3_feats.extended_dynamic_state3_rasterization_samples != 0 {
+            eds3_mask |= eds3_bit::RASTERIZATION_SAMPLES;
+        }
+        if eds3_feats.extended_dynamic_state3_sample_mask != 0 {
+            eds3_mask |= eds3_bit::SAMPLE_MASK;
+        }
+        if eds3_feats.extended_dynamic_state3_alpha_to_coverage_enable != 0 {
+            eds3_mask |= eds3_bit::ALPHA_TO_COVERAGE_ENABLE;
+        }
+        if eds3_feats.extended_dynamic_state3_alpha_to_one_enable != 0 {
+            eds3_mask |= eds3_bit::ALPHA_TO_ONE_ENABLE;
+        }
+        if eds3_feats.extended_dynamic_state3_logic_op_enable != 0 {
+            eds3_mask |= eds3_bit::LOGIC_OP_ENABLE;
+        }
+        if eds3_feats.extended_dynamic_state3_color_blend_enable != 0 {
+            eds3_mask |= eds3_bit::COLOR_BLEND_ENABLE;
+        }
+        if eds3_feats.extended_dynamic_state3_color_blend_equation != 0 {
+            eds3_mask |= eds3_bit::COLOR_BLEND_EQUATION;
+        }
+        if eds3_feats.extended_dynamic_state3_color_write_mask != 0 {
+            eds3_mask |= eds3_bit::COLOR_WRITE_MASK;
+        }
+        if eds3_feats.extended_dynamic_state3_depth_clamp_enable != 0 {
+            eds3_mask |= eds3_bit::DEPTH_CLAMP_ENABLE;
+        }
+        if eds3_feats.extended_dynamic_state3_depth_clip_enable != 0 {
+            eds3_mask |= eds3_bit::DEPTH_CLIP_ENABLE;
+        }
+        if eds3_feats.extended_dynamic_state3_provoking_vertex_mode != 0 {
+            eds3_mask |= eds3_bit::PROVOKING_VERTEX_MODE;
+        }
+        if eds3_feats.extended_dynamic_state3_line_rasterization_mode != 0 {
+            eds3_mask |= eds3_bit::LINE_RASTERIZATION_MODE;
+        }
+        if eds3_feats.extended_dynamic_state3_line_stipple_enable != 0 {
+            eds3_mask |= eds3_bit::LINE_STIPPLE_ENABLE;
+        }
+        if eds3_feats.extended_dynamic_state3_depth_clip_negative_one_to_one != 0 {
+            eds3_mask |= eds3_bit::DEPTH_CLIP_NEGATIVE_ONE_TO_ONE;
+        }
+        if eds3_feats.extended_dynamic_state3_tessellation_domain_origin != 0 {
+            eds3_mask |= eds3_bit::TESSELLATION_DOMAIN_ORIGIN;
+        }
+        if eds3_feats.extended_dynamic_state3_rasterization_stream != 0 {
+            eds3_mask |= eds3_bit::RASTERIZATION_STREAM;
+        }
+    }
+
+    let ext_features = HostExtensionFeaturesSnapshot {
+        eds2: supports_extended_dynamic_state2 && eds2_feats.extended_dynamic_state2 != 0,
+        eds2_logic_op: supports_extended_dynamic_state2
+            && eds2_feats.extended_dynamic_state2_logic_op != 0,
+        eds2_patch_control_points: supports_extended_dynamic_state2
+            && eds2_feats.extended_dynamic_state2_patch_control_points != 0,
+        eds3_mask,
+        maintenance5: supports_maintenance5 && m5_feats.maintenance5 != 0,
+        maintenance6: has_m6 && m6_feats.maintenance6 != 0,
+        vertex_attribute_instance_rate_divisor: has_vad
+            && vad_feats.vertex_attribute_instance_rate_divisor != 0,
+        vertex_attribute_instance_rate_zero_divisor: has_vad
+            && vad_feats.vertex_attribute_instance_rate_zero_divisor != 0,
+        rectangular_lines: has_line_rast && line_rast_feats.rectangular_lines != 0,
+        bresenham_lines: has_line_rast && line_rast_feats.bresenham_lines != 0,
+        smooth_lines: has_line_rast && line_rast_feats.smooth_lines != 0,
+        stippled_rectangular_lines: has_line_rast
+            && line_rast_feats.stippled_rectangular_lines != 0,
+        stippled_bresenham_lines: has_line_rast && line_rast_feats.stippled_bresenham_lines != 0,
+        stippled_smooth_lines: has_line_rast && line_rast_feats.stippled_smooth_lines != 0,
+        depth_clip_enable: has_dce && dce_feats.depth_clip_enable != 0,
+        depth_clip_control: has_dcc && dcc_feats.depth_clip_control != 0,
+        provoking_vertex_last: has_pv && pv_feats.provoking_vertex_last != 0,
+        transform_feedback_preserves_provoking_vertex: has_pv
+            && pv_feats.transform_feedback_preserves_provoking_vertex != 0,
+        fragment_shader_barycentric: has_fsb && fsb_feats.fragment_shader_barycentric != 0,
+        color_write_enable: supports_color_write_enable && cwe_feats.color_write_enable != 0,
+        transform_feedback: supports_transform_feedback && tf_feats.transform_feedback != 0,
+        geometry_streams: supports_transform_feedback && tf_feats.geometry_streams != 0,
+        custom_border_color: supports_custom_border_color && cbc_feats.custom_border_colors != 0,
+        custom_border_color_without_format: supports_custom_border_color
+            && cbc_feats.custom_border_color_without_format != 0,
+        border_color_swizzle: has_bcs && bcs_feats.border_color_swizzle != 0,
+        border_color_swizzle_from_image: has_bcs && bcs_feats.border_color_swizzle_from_image != 0,
+        image_2d_view_of_3d: has_i2d3d && i2d3d_feats.image2_d_view_of3_d != 0,
+        sampler_2d_view_of_3d: has_i2d3d && i2d3d_feats.sampler2_d_view_of3_d != 0,
+        image_view_min_lod: has_min_lod && min_lod_feats.min_lod != 0,
+        attachment_feedback_loop_layout: has_afll && afll_feats.attachment_feedback_loop_layout != 0,
+        dynamic_rendering_local_read: has_drlr && drlr_feats.dynamic_rendering_local_read != 0,
+        primitive_topology_list_restart: has_ptlr
+            && ptlr_feats.primitive_topology_list_restart != 0,
+        format_a4r4g4b4: has_4444 && f4444_feats.format_a4r4g4b4 != 0,
+        format_a4b4g4r4: has_4444 && f4444_feats.format_a4b4g4r4 != 0,
+        mutable_descriptor_type: has_mutable_desc && mutable_desc_feats.mutable_descriptor_type != 0,
+        compute_full_subgroups: supported_features13.compute_full_subgroups,
+        multiview_geometry_shader: supported_features11.multiview_geometry_shader,
+        multiview_tessellation_shader: supported_features11.multiview_tessellation_shader,
+        uniform_and_storage_buffer_16bit_access: supported_features11
+            .uniform_and_storage_buffer16_bit_access,
+        storage_push_constant_16: supported_features11.storage_push_constant16,
     };
 
     let vendor = GpuVendor::from_vendor_id(base_props.vendor_id, base_props.device_type);
@@ -1096,6 +1279,7 @@ fn probe_physical_device(
         supports_mutable_descriptor_type_feature: has_mutable_desc
             && mutable_desc_feats.mutable_descriptor_type != 0,
         supports_device_fault_feature: supports_device_fault && fault_feats.device_fault != 0,
+        ext_features,
         descriptor_indexing_limits,
         supported_features10,
         supported_features11,

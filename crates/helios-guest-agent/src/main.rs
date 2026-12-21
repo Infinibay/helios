@@ -76,7 +76,7 @@ fn main() {
     {
         let _ = shm_arg;
         let pipe = socket_arg.unwrap_or_else(|| r"\\.\pipe\helios-shm-broker".to_owned());
-        if let Err(e) = broker::windows_server::run(&pipe) {
+        if let Err(e) = broker::windows_server::run_service_or_console(&pipe) {
             log::error!("helios-guest-agent exited: {e}");
             std::process::exit(1);
         }

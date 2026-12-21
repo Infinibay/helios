@@ -40,20 +40,21 @@ use helios_proto::present::{
     PRESENT_ACK_STATUS_FALLBACK_STAGING,
 };
 use helios_proto::vulkan::{
-    AllocateDescriptorSetsReq, AllocateMemoryReq, BindMemoryBatchReq, BufferMemoryReqEntry,
-    BufferMemoryReqTable, CreateBufferReq, CreateBufferViewReq, CreateComputePipelinesReq,
-    CreateDescriptorPoolReq, CreateDescriptorSetLayoutReq, CreateDeviceResp, CreateEventReq,
-    CreateFenceReq, CreateFramebufferReq, CreateGraphicsPipelinesReq, CreateImageReq,
-    CreateImageViewReq, CreatePipelineCacheReq, CreatePipelineLayoutReq, CreateQueryPoolReq,
-    CreateRenderPassReq, CreateSamplerReq, CreateSamplerYcbcrConversionReq, CreateSemaphoreReq,
-    CreateShaderModuleByHashReq, CreateShaderModuleReq, DestroyHandleReq, FreeDescriptorSetsReq,
-    GetBufferDeviceAddressReq, GetBufferDeviceAddressResp, GetDeviceImageSubresourceLayoutReq,
-    GetEventStatusReq, GetImageSubresourceLayoutReq, GetPipelineCacheDataReq,
-    GetQueryPoolResultsReq, GetSemaphoreCounterReq, ImageSubresourceLayoutResp,
-    MemoryRequirementsResp, MergePipelineCachesReq, QueueSubmit2Req, ReadMemoryRangeReq,
-    ReadMemoryRangeResp, RegisterShmMemoryReq, ResetDescriptorPoolReq, ResetEventReq,
-    ResetFencesReq, ResetQueryPoolReq, SetEventReq, SignalSemaphoreReq, UpdateDescriptorSetsReq,
-    VkResultResp, WaitForFencesReq, WaitSemaphoresReq, WriteMemoryRangeReq,
+    eds3_bit, AllocateDescriptorSetsReq, AllocateMemoryReq, BindMemoryBatchReq,
+    BufferMemoryReqEntry, BufferMemoryReqTable, CreateBufferReq, CreateBufferViewReq,
+    CreateComputePipelinesReq, CreateDescriptorPoolReq, CreateDescriptorSetLayoutReq,
+    CreateDeviceResp, CreateEventReq, CreateFenceReq, CreateFramebufferReq,
+    CreateGraphicsPipelinesReq, CreateImageReq, CreateImageViewReq, CreatePipelineCacheReq,
+    CreatePipelineLayoutReq, CreateQueryPoolReq, CreateRenderPassReq, CreateSamplerReq,
+    CreateSamplerYcbcrConversionReq, CreateSemaphoreReq, CreateShaderModuleByHashReq,
+    CreateShaderModuleReq, DestroyHandleReq, FreeDescriptorSetsReq, GetBufferDeviceAddressReq,
+    GetBufferDeviceAddressResp, GetDeviceImageSubresourceLayoutReq, GetEventStatusReq,
+    GetImageSubresourceLayoutReq, GetPipelineCacheDataReq, GetQueryPoolResultsReq,
+    GetSemaphoreCounterReq, ImageSubresourceLayoutResp, MemoryRequirementsResp,
+    MergePipelineCachesReq, QueueSubmit2Req, ReadMemoryRangeReq, ReadMemoryRangeResp,
+    RegisterShmMemoryReq, ResetDescriptorPoolReq, ResetEventReq, ResetFencesReq,
+    ResetQueryPoolReq, SetEventReq, SignalSemaphoreReq, UpdateDescriptorSetsReq, VkResultResp,
+    WaitForFencesReq, WaitSemaphoresReq, WriteMemoryRangeReq,
 };
 use helios_shm::{ShmRegion, StatusBlockRef, FLAG_ERROR, FLAG_SYNC_REPLY, SYNC_SLOT_COUNT};
 use parking_lot::{Condvar, Mutex};
@@ -176,8 +177,9 @@ pub(crate) struct BufferEntry {
     size: u64,
     usage: u32,
     sharing_mode: u32,
+    queue_family_indices: Vec<u32>,
     pub(crate) vk_buffer: Option<vk::Buffer>,
-    bound_to_shm: bool,
+    pub(crate) bound_to_shm: bool,
 }
 
 pub(crate) struct ImageEntry {
@@ -188,7 +190,8 @@ pub(crate) struct ImageEntry {
 
 pub(crate) struct ShaderEntry {
     pub(crate) vk_module: vk::ShaderModule,
-    _blake3_hash: [u8; 32],
+    #[allow(dead_code)]
+    pub(crate) blake3_hash: [u8; 32],
 }
 
 /// Host descriptor pool with transparent overflow pool chaining (Spec 03 §1.2 Class B).
@@ -448,6 +451,38 @@ pub(crate) struct ReplayScratch {
     pub(crate) signal_sem_infos: Vec<vk::SemaphoreSubmitInfo<'static>>,
 }
 
+/// Unified wrapper supporting either `VK_KHR_line_rasterization` or legacy `VK_EXT_line_rasterization`.
+pub(crate) enum LineRasterizationDevice {
+    Khr(ash::khr::line_rasterization::Device),
+    Ext(ash::ext::line_rasterization::Device),
+}
+
+impl LineRasterizationDevice {
+    #[inline]
+    pub(crate) unsafe fn cmd_set_line_stipple(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        line_stipple_factor: u32,
+        line_stipple_pattern: u16,
+    ) {
+        // SAFETY: Caller guarantees `command_buffer` is recording and line rasterization is enabled.
+        unsafe {
+            match self {
+                Self::Khr(d) => d.cmd_set_line_stipple(
+                    command_buffer,
+                    line_stipple_factor,
+                    line_stipple_pattern,
+                ),
+                Self::Ext(d) => (d.fp().cmd_set_line_stipple_ext)(
+                    command_buffer,
+                    line_stipple_factor,
+                    line_stipple_pattern,
+                ),
+            }
+        }
+    }
+}
+
 /// Per-VM isolated Vulkan 1.3 device state.
 pub struct VmVkDevice {
     pub(crate) vm_id: String,
@@ -461,7 +496,19 @@ pub struct VmVkDevice {
     pub(crate) color_write_enable_ext: Option<ash::ext::color_write_enable::Device>,
     pub(crate) maintenance5_ext: Option<ash::khr::maintenance5::Device>,
     pub(crate) transform_feedback_ext: Option<ash::ext::transform_feedback::Device>,
+    pub(crate) line_rasterization_ext: Option<LineRasterizationDevice>,
     device_fault_ext: Option<ash::ext::device_fault::Device>,
+    pub(crate) active_eds2_logic_op: bool,
+    pub(crate) active_eds2_patch_control_points: bool,
+    pub(crate) active_eds3_mask: u32,
+    pub(crate) active_maintenance6: bool,
+    pub(crate) active_vertex_divisor: bool,
+    pub(crate) active_depth_clip_control: bool,
+    pub(crate) active_depth_clip_enable: bool,
+    pub(crate) active_geometry_streams: bool,
+    pub(crate) active_provoking_vertex: bool,
+    pub(crate) active_image_view_min_lod: bool,
+    pub(crate) active_border_color_swizzle: bool,
     bda_active: bool,
     robustness2_active: bool,
     pub(crate) supports_1_3: bool,
@@ -602,7 +649,6 @@ impl VmVkDevice {
         let guest_allow: HashSet<&str> = GUEST_ALLOWED_DEVICE_EXTENSIONS.iter().copied().collect();
         let mut enabled_ext_set: HashSet<String> = HashSet::new();
         for ext in [
-            "VK_KHR_swapchain",
             "VK_EXT_external_memory_host",
             "VK_EXT_robustness2",
             "VK_EXT_device_fault",
@@ -621,19 +667,38 @@ impl VmVkDevice {
             "VK_KHR_index_type_uint8",
             "VK_KHR_line_rasterization",
             "VK_KHR_vertex_attribute_divisor",
-            "VK_KHR_swapchain_mutable_format",
             "VK_KHR_maintenance5",
             "VK_KHR_maintenance6",
             "VK_KHR_map_memory2",
             "VK_KHR_dynamic_rendering_local_read",
             "VK_EXT_transform_feedback",
             "VK_EXT_mutable_descriptor_type",
+            "VK_EXT_depth_clip_enable",
+            "VK_EXT_depth_clip_control",
+            "VK_EXT_provoking_vertex",
+            "VK_KHR_fragment_shader_barycentric",
         ] {
             if caps.host_extensions.contains(ext) {
                 enabled_ext_set.insert(ext.to_owned());
             }
         }
+        // Multi-vendor fallback for drivers exposing EXT rather than promoted KHR variants.
+        if !enabled_ext_set.contains("VK_KHR_line_rasterization")
+            && caps.host_extensions.contains("VK_EXT_line_rasterization")
+        {
+            enabled_ext_set.insert("VK_EXT_line_rasterization".to_owned());
+        }
+        if !enabled_ext_set.contains("VK_KHR_vertex_attribute_divisor")
+            && caps.host_extensions.contains("VK_EXT_vertex_attribute_divisor")
+        {
+            enabled_ext_set.insert("VK_EXT_vertex_attribute_divisor".to_owned());
+        }
         for req_ext in requested_extensions {
+            // WSI swapchain extensions are emulated guest-side via ReadbackShm/DMA-BUF and
+            // require `VK_KHR_surface` on the host VkInstance, which headless host omits.
+            if req_ext == "VK_KHR_swapchain" || req_ext == "VK_KHR_swapchain_mutable_format" {
+                continue;
+            }
             if req_ext == "VK_KHR_buffer_device_address" && !bda_active {
                 continue;
             }
@@ -700,7 +765,13 @@ impl VmVkDevice {
         if supports_1_2 {
             f11.shader_draw_parameters = vk::Bool32::from(sf11.shader_draw_parameters);
             f11.multiview = vk::Bool32::from(sf11.multiview);
+            f11.multiview_geometry_shader = vk::Bool32::from(sf11.multiview_geometry_shader);
+            f11.multiview_tessellation_shader =
+                vk::Bool32::from(sf11.multiview_tessellation_shader);
             f11.storage_buffer16_bit_access = vk::Bool32::from(sf11.storage_buffer16_bit_access);
+            f11.uniform_and_storage_buffer16_bit_access =
+                vk::Bool32::from(sf11.uniform_and_storage_buffer16_bit_access);
+            f11.storage_push_constant16 = vk::Bool32::from(sf11.storage_push_constant16);
             f11.variable_pointers = vk::Bool32::from(sf11.variable_pointers);
             f11.variable_pointers_storage_buffer =
                 vk::Bool32::from(sf11.variable_pointers_storage_buffer);
@@ -758,7 +829,9 @@ impl VmVkDevice {
             f12.draw_indirect_count = vk::Bool32::from(sf12.draw_indirect_count);
             f12.separate_depth_stencil_layouts =
                 vk::Bool32::from(sf12.separate_depth_stencil_layouts);
-            f12.imageless_framebuffer = vk::Bool32::from(sf12.imageless_framebuffer);
+            // Explicitly disable imagelessFramebuffer on host so Zink/DXVK use normal framebuffers
+            // or dynamic rendering instead of unforwarded VkFramebufferAttachmentsCreateInfo.
+            f12.imageless_framebuffer = vk::FALSE;
             f12.sampler_mirror_clamp_to_edge = vk::Bool32::from(sf12.sampler_mirror_clamp_to_edge);
             f12.shader_float16 = vk::Bool32::from(sf12.shader_float16);
             f12.shader_int8 = vk::Bool32::from(sf12.shader_int8);
@@ -792,6 +865,7 @@ impl VmVkDevice {
             f13.pipeline_creation_cache_control =
                 vk::Bool32::from(sf13.pipeline_creation_cache_control);
             f13.subgroup_size_control = vk::Bool32::from(sf13.subgroup_size_control);
+            f13.compute_full_subgroups = vk::Bool32::from(sf13.compute_full_subgroups);
             f13.shader_demote_to_helper_invocation =
                 vk::Bool32::from(sf13.shader_demote_to_helper_invocation);
             f13.shader_terminate_invocation = vk::Bool32::from(sf13.shader_terminate_invocation);
@@ -846,10 +920,12 @@ impl VmVkDevice {
         let mut afll_feats =
             vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::default()
                 .attachment_feedback_loop_layout(true);
+        let ef = caps.ext_features;
         let i2d3d_active = enabled_ext_set.contains("VK_EXT_image_2d_view_of_3d")
-            && caps.supports_image_2d_view_of_3d_feature;
-        let mut i2d3d_feats =
-            vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT::default().image2_d_view_of3_d(true);
+            && (ef.image_2d_view_of_3d || ef.sampler_2d_view_of_3d);
+        let mut i2d3d_feats = vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT::default()
+            .image2_d_view_of3_d(ef.image_2d_view_of_3d)
+            .sampler2_d_view_of3_d(ef.sampler_2d_view_of_3d);
         let min_lod_active = enabled_ext_set.contains("VK_EXT_image_view_min_lod")
             && caps.supports_image_view_min_lod_feature;
         let mut min_lod_feats =
@@ -886,6 +962,111 @@ impl VmVkDevice {
         let mut mutable_desc_feats =
             vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default()
                 .mutable_descriptor_type(true);
+
+        let eds2_active = enabled_ext_set.contains("VK_EXT_extended_dynamic_state2")
+            && (ef.eds2 || ef.eds2_logic_op || ef.eds2_patch_control_points);
+        let mut eds2_feats = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default()
+            .extended_dynamic_state2(ef.eds2)
+            .extended_dynamic_state2_logic_op(ef.eds2_logic_op)
+            .extended_dynamic_state2_patch_control_points(ef.eds2_patch_control_points);
+
+        let eds3_active =
+            enabled_ext_set.contains("VK_EXT_extended_dynamic_state3") && ef.eds3_mask != 0;
+        let active_eds3_mask = if eds3_active { ef.eds3_mask } else { 0 };
+        let mut eds3_feats = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
+            .extended_dynamic_state3_polygon_mode((active_eds3_mask & eds3_bit::POLYGON_MODE) != 0)
+            .extended_dynamic_state3_rasterization_samples(
+                (active_eds3_mask & eds3_bit::RASTERIZATION_SAMPLES) != 0,
+            )
+            .extended_dynamic_state3_sample_mask((active_eds3_mask & eds3_bit::SAMPLE_MASK) != 0)
+            .extended_dynamic_state3_alpha_to_coverage_enable(
+                (active_eds3_mask & eds3_bit::ALPHA_TO_COVERAGE_ENABLE) != 0,
+            )
+            .extended_dynamic_state3_alpha_to_one_enable(
+                (active_eds3_mask & eds3_bit::ALPHA_TO_ONE_ENABLE) != 0,
+            )
+            .extended_dynamic_state3_logic_op_enable(
+                (active_eds3_mask & eds3_bit::LOGIC_OP_ENABLE) != 0,
+            )
+            .extended_dynamic_state3_color_blend_enable(
+                (active_eds3_mask & eds3_bit::COLOR_BLEND_ENABLE) != 0,
+            )
+            .extended_dynamic_state3_color_blend_equation(
+                (active_eds3_mask & eds3_bit::COLOR_BLEND_EQUATION) != 0,
+            )
+            .extended_dynamic_state3_color_write_mask(
+                (active_eds3_mask & eds3_bit::COLOR_WRITE_MASK) != 0,
+            )
+            .extended_dynamic_state3_depth_clamp_enable(
+                (active_eds3_mask & eds3_bit::DEPTH_CLAMP_ENABLE) != 0,
+            )
+            .extended_dynamic_state3_depth_clip_enable(
+                (active_eds3_mask & eds3_bit::DEPTH_CLIP_ENABLE) != 0,
+            )
+            .extended_dynamic_state3_provoking_vertex_mode(
+                (active_eds3_mask & eds3_bit::PROVOKING_VERTEX_MODE) != 0,
+            )
+            .extended_dynamic_state3_line_rasterization_mode(
+                (active_eds3_mask & eds3_bit::LINE_RASTERIZATION_MODE) != 0,
+            )
+            .extended_dynamic_state3_line_stipple_enable(
+                (active_eds3_mask & eds3_bit::LINE_STIPPLE_ENABLE) != 0,
+            )
+            .extended_dynamic_state3_depth_clip_negative_one_to_one(
+                (active_eds3_mask & eds3_bit::DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) != 0,
+            )
+            .extended_dynamic_state3_tessellation_domain_origin(
+                (active_eds3_mask & eds3_bit::TESSELLATION_DOMAIN_ORIGIN) != 0,
+            )
+            .extended_dynamic_state3_rasterization_stream(
+                (active_eds3_mask & eds3_bit::RASTERIZATION_STREAM) != 0,
+            );
+
+        let m5_active = enabled_ext_set.contains("VK_KHR_maintenance5") && ef.maintenance5;
+        let mut m5_feats = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
+
+        let vad_active = (enabled_ext_set.contains("VK_KHR_vertex_attribute_divisor")
+            || enabled_ext_set.contains("VK_EXT_vertex_attribute_divisor"))
+            && (ef.vertex_attribute_instance_rate_divisor
+                || ef.vertex_attribute_instance_rate_zero_divisor);
+        let mut vad_feats = vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR::default()
+            .vertex_attribute_instance_rate_divisor(ef.vertex_attribute_instance_rate_divisor)
+            .vertex_attribute_instance_rate_zero_divisor(
+                ef.vertex_attribute_instance_rate_zero_divisor,
+            );
+
+        let line_rast_active = (enabled_ext_set.contains("VK_KHR_line_rasterization")
+            || enabled_ext_set.contains("VK_EXT_line_rasterization"))
+            && (ef.rectangular_lines
+                || ef.bresenham_lines
+                || ef.smooth_lines
+                || ef.stippled_rectangular_lines
+                || ef.stippled_bresenham_lines
+                || ef.stippled_smooth_lines);
+        let mut line_rast_feats = vk::PhysicalDeviceLineRasterizationFeaturesKHR::default()
+            .rectangular_lines(ef.rectangular_lines)
+            .bresenham_lines(ef.bresenham_lines)
+            .smooth_lines(ef.smooth_lines)
+            .stippled_rectangular_lines(ef.stippled_rectangular_lines)
+            .stippled_bresenham_lines(ef.stippled_bresenham_lines)
+            .stippled_smooth_lines(ef.stippled_smooth_lines);
+
+        let dce_active = enabled_ext_set.contains("VK_EXT_depth_clip_enable") && ef.depth_clip_enable;
+        let mut dce_feats =
+            vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(true);
+
+        let pv_active = enabled_ext_set.contains("VK_EXT_provoking_vertex")
+            && (ef.provoking_vertex_last || ef.transform_feedback_preserves_provoking_vertex);
+        let mut pv_feats = vk::PhysicalDeviceProvokingVertexFeaturesEXT::default()
+            .provoking_vertex_last(ef.provoking_vertex_last)
+            .transform_feedback_preserves_provoking_vertex(
+                ef.transform_feedback_preserves_provoking_vertex,
+            );
+
+        let fsb_active = enabled_ext_set.contains("VK_KHR_fragment_shader_barycentric")
+            && ef.fragment_shader_barycentric;
+        let mut fsb_feats = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default()
+            .fragment_shader_barycentric(true);
 
         let mut features2 = vk::PhysicalDeviceFeatures2::default().features(f10);
         if supports_1_2 {
@@ -951,6 +1132,30 @@ impl VmVkDevice {
         if mutable_desc_active {
             features2 = features2.push_next(&mut mutable_desc_feats);
         }
+        if eds2_active {
+            features2 = features2.push_next(&mut eds2_feats);
+        }
+        if eds3_active {
+            features2 = features2.push_next(&mut eds3_feats);
+        }
+        if m5_active {
+            features2 = features2.push_next(&mut m5_feats);
+        }
+        if vad_active {
+            features2 = features2.push_next(&mut vad_feats);
+        }
+        if line_rast_active {
+            features2 = features2.push_next(&mut line_rast_feats);
+        }
+        if dce_active {
+            features2 = features2.push_next(&mut dce_feats);
+        }
+        if pv_active {
+            features2 = features2.push_next(&mut pv_feats);
+        }
+        if fsb_active {
+            features2 = features2.push_next(&mut fsb_feats);
+        }
 
         let dev_ci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&q_infos)
@@ -963,19 +1168,31 @@ impl VmVkDevice {
         let push_descriptor_ext = enabled_ext_set
             .contains("VK_KHR_push_descriptor")
             .then(|| ash::khr::push_descriptor::Device::new(instance, &device));
-        let eds2_ext = enabled_ext_set
-            .contains("VK_EXT_extended_dynamic_state2")
+        let eds2_ext = eds2_active
             .then(|| ash::ext::extended_dynamic_state2::Device::new(instance, &device));
-        let eds3_ext = enabled_ext_set
-            .contains("VK_EXT_extended_dynamic_state3")
+        let eds3_ext = eds3_active
             .then(|| ash::ext::extended_dynamic_state3::Device::new(instance, &device));
         let color_write_enable_ext = color_write_enable_active
             .then(|| ash::ext::color_write_enable::Device::new(instance, &device));
-        let maintenance5_ext = enabled_ext_set
-            .contains("VK_KHR_maintenance5")
+        let maintenance5_ext = m5_active
             .then(|| ash::khr::maintenance5::Device::new(instance, &device));
         let transform_feedback_ext = tf_active
             .then(|| ash::ext::transform_feedback::Device::new(instance, &device));
+        let line_rasterization_ext = if line_rast_active {
+            if enabled_ext_set.contains("VK_KHR_line_rasterization") {
+                Some(LineRasterizationDevice::Khr(
+                    ash::khr::line_rasterization::Device::new(instance, &device),
+                ))
+            } else if enabled_ext_set.contains("VK_EXT_line_rasterization") {
+                Some(LineRasterizationDevice::Ext(
+                    ash::ext::line_rasterization::Device::new(instance, &device),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let device_fault_ext = device_fault_active
             .then(|| ash::ext::device_fault::Device::new(instance, &device));
 
@@ -984,10 +1201,14 @@ impl VmVkDevice {
         let mut queues: HashMap<(u32, u32), QueueState> = HashMap::new();
         let mut queue_init_err: Option<vk::Result> = None;
         'outer_q: for &(qfi, cnt) in &created_families {
-            let ts_supported = caps
-                .queue_families
-                .get(qfi as usize)
-                .is_some_and(|qf| qf.timestamp_valid_bits > 0);
+            // Require GRAPHICS or COMPUTE so we NEVER inject illegal `vkCmdResetQueryPool` into
+            // transfer-only DMA / Copy Engine queues (VUID-vkCmdResetQueryPool-commandBuffer-cmdpool).
+            let ts_supported = caps.queue_families.get(qfi as usize).is_some_and(|qf| {
+                qf.timestamp_valid_bits > 0
+                    && qf
+                        .queue_flags
+                        .intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+            });
             for qi in 0..cnt {
                 // SAFETY: `(qfi, qi)` was requested in `q_infos`.
                 let queue = unsafe { device.get_device_queue(qfi, qi) };
@@ -1179,7 +1400,19 @@ impl VmVkDevice {
             color_write_enable_ext,
             maintenance5_ext,
             transform_feedback_ext,
+            line_rasterization_ext,
             device_fault_ext,
+            active_eds2_logic_op: eds2_active && ef.eds2_logic_op,
+            active_eds2_patch_control_points: eds2_active && ef.eds2_patch_control_points,
+            active_eds3_mask,
+            active_maintenance6: m6_active,
+            active_vertex_divisor: vad_active,
+            active_depth_clip_control: dcc_active,
+            active_depth_clip_enable: dce_active,
+            active_geometry_streams: tf_active && ef.geometry_streams,
+            active_provoking_vertex: pv_active,
+            active_image_view_min_lod: min_lod_active,
+            active_border_color_swizzle: bcs_active,
             bda_active,
             robustness2_active,
             supports_1_3,
@@ -1375,16 +1608,33 @@ impl VmVkDevice {
         if let Some(ref fault_ext) = self.device_fault_ext {
             let mut counts = vk::DeviceFaultCountsEXT::default();
             // SAFETY: `counts` is a valid stack struct and `VK_EXT_device_fault` is enabled.
-            if unsafe {
+            let r1 = unsafe {
                 (fault_ext.fp().get_device_fault_info_ext)(
                     self.device.handle(),
                     &mut counts,
                     core::ptr::null_mut(),
                 )
-            } == vk::Result::SUCCESS
-            {
+            };
+            if r1 == vk::Result::SUCCESS || r1 == vk::Result::INCOMPLETE {
+                let mut addr_infos =
+                    vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
+                let mut vendor_infos =
+                    vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
+                let mut vendor_bin = vec![0u8; (counts.vendor_binary_size as usize).min(64 * 1024)];
+                if vendor_bin.len() < counts.vendor_binary_size as usize {
+                    counts.vendor_binary_size = 0;
+                }
                 let mut info = vk::DeviceFaultInfoEXT::default();
-                // SAFETY: `counts` and `info` are valid stack structs (zeroing pointer fields retrieves description).
+                if !addr_infos.is_empty() {
+                    info.p_address_infos = addr_infos.as_mut_ptr();
+                }
+                if !vendor_infos.is_empty() {
+                    info.p_vendor_infos = vendor_infos.as_mut_ptr();
+                }
+                if counts.vendor_binary_size > 0 && !vendor_bin.is_empty() {
+                    info.p_vendor_binary_data = vendor_bin.as_mut_ptr().cast();
+                }
+                // SAFETY: All non-null pointers in `info` point to properly sized Vec buffers matching `counts`.
                 let _ = unsafe {
                     (fault_ext.fp().get_device_fault_info_ext)(
                         self.device.handle(),
@@ -1401,6 +1651,24 @@ impl VmVkDevice {
                     counts.address_info_count,
                     counts.vendor_info_count
                 );
+                for (ai, a) in addr_infos.iter().take(8).enumerate() {
+                    log::error!(
+                        "  fault_addr[{ai}]: type={:?} addr=0x{:x} precision={}",
+                        a.address_type,
+                        a.reported_address,
+                        a.address_precision
+                    );
+                }
+                for (vi, v) in vendor_infos.iter().take(8).enumerate() {
+                    // SAFETY: `v.description` is a fixed NUL-terminated Vulkan string.
+                    let vdesc = unsafe { CStr::from_ptr(v.description.as_ptr()) }.to_string_lossy();
+                    log::error!(
+                        "  fault_vendor[{vi}]: code=0x{:x} data=0x{:x} desc='{}'",
+                        v.vendor_fault_code,
+                        v.vendor_fault_data,
+                        vdesc
+                    );
+                }
             }
         }
         let is_first = self.async_error_count == 0;
@@ -2331,7 +2599,7 @@ impl VmVkDevice {
                 let Ok(req) = WsiPresentReq::decode(&mut r) else {
                     return self.malformed(wants_reply);
                 };
-                self.handle_wsi_present(req, wants_reply, status_block)
+                self.handle_wsi_present(req, wants_reply, seq_id, queue_id, status_block)
             }
             op::OP_WSI_WAIT_FOR_PRESENT => {
                 let Ok(req) = WsiWaitForPresentReq::decode(&mut r) else {
@@ -2833,7 +3101,7 @@ impl VmVkDevice {
             return DispatchOutcome::err_reply(
                 vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw(),
                 HeliosErrorCode::InvalidHandle,
-                "unknown memory handle",
+                format!("unknown memory handle 0x{:x}", req.memory_handle.raw()),
             );
         };
         let MemoryBacking::HostAllocated {
@@ -2918,6 +3186,35 @@ impl VmVkDevice {
         DispatchOutcome::ok_reply(w.into_vec())
     }
 
+    /// Sanitizes guest `sharing_mode` + `queue_family_indices`: only uses `SHARING_MODE_CONCURRENT`
+    /// when at least 2 distinct valid host queue family indices are provided; otherwise forces
+    /// `SHARING_MODE_EXCLUSIVE` (`VUID-VkBufferCreateInfo-sharingMode-00914`,
+    /// `VUID-VkImageCreateInfo-sharingMode-00942`).
+    fn sanitize_sharing_mode(
+        &self,
+        sharing_mode: u32,
+        raw_qfis: &[u32],
+    ) -> (vk::SharingMode, Vec<u32>) {
+        if sharing_mode == vk::SharingMode::CONCURRENT.as_raw() as u32 {
+            let mut unique: Vec<u32> = Vec::with_capacity(raw_qfis.len().min(16));
+            for &q in raw_qfis {
+                if self
+                    .caps
+                    .queue_families
+                    .get(q as usize)
+                    .is_some_and(|qf| qf.queue_count > 0)
+                    && !unique.contains(&q)
+                {
+                    unique.push(q);
+                }
+            }
+            if unique.len() >= 2 {
+                return (vk::SharingMode::CONCURRENT, unique);
+            }
+        }
+        (vk::SharingMode::EXCLUSIVE, Vec::new())
+    }
+
     fn handle_create_buffer(
         &mut self,
         req: CreateBufferReq,
@@ -2927,11 +3224,15 @@ impl VmVkDevice {
         status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
         // Lazy VkBuffer materialization at BindBufferMemory2 (Spec 03 §2.1.3).
+        // Mask out `VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT` since `VK_EXT_conditional_rendering`
+        // is not enabled on the host device (prevents `VUID-VkBufferCreateInfo-None-09499`).
+        let sanitized_usage = req.usage & !vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT.as_raw();
         let entry = BufferEntry {
             flags: req.flags,
             size: req.size,
-            usage: req.usage,
+            usage: sanitized_usage,
             sharing_mode: req.sharing_mode,
+            queue_family_indices: req.queue_family_indices,
             vk_buffer: None,
             bound_to_shm: false,
         };
@@ -2989,11 +3290,16 @@ impl VmVkDevice {
                 "unknown buffer handle",
             );
         };
-        let bci = vk::BufferCreateInfo::default()
+        let (sharing_mode, qfis) =
+            self.sanitize_sharing_mode(entry.sharing_mode, &entry.queue_family_indices);
+        let mut bci = vk::BufferCreateInfo::default()
             .flags(vk::BufferCreateFlags::from_raw(entry.flags))
             .size(entry.size.max(1))
             .usage(vk::BufferUsageFlags::from_raw(entry.usage))
-            .sharing_mode(vk::SharingMode::from_raw(entry.sharing_mode as i32));
+            .sharing_mode(sharing_mode);
+        if sharing_mode == vk::SharingMode::CONCURRENT {
+            bci = bci.queue_family_indices(&qfis);
+        }
         let mr = if self.supports_1_3 {
             let info = vk::DeviceBufferMemoryRequirements::default().create_info(&bci);
             let mut reqs2 = vk::MemoryRequirements2::default();
@@ -3150,24 +3456,32 @@ impl VmVkDevice {
             };
 
             let (vk_mem, real_offset, is_shm) = mem_info;
-            let buf_entry = match self.buffers.get_mut(bind.resource_handle) {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
+            let (buf_flags, buf_size_eff, buf_usage, sharing_mode, qfis) =
+                match self.buffers.get(bind.resource_handle) {
+                    Ok(b) => {
+                        let (sm, qfis) =
+                            self.sanitize_sharing_mode(b.sharing_mode, &b.queue_family_indices);
+                        (b.flags, b.size.max(1), b.usage, sm, qfis)
+                    }
+                    Err(_) => continue,
+                };
 
             // Materialize host VkBuffer WITH VkExternalMemoryBufferCreateInfo iff bound to COHERENT_SHM!
             let mut ext_buf_ci = vk::ExternalMemoryBufferCreateInfo::default()
                 .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
             let mut bci = vk::BufferCreateInfo::default()
-                .flags(vk::BufferCreateFlags::from_raw(buf_entry.flags))
-                .size(buf_entry.size.max(1))
-                .usage(vk::BufferUsageFlags::from_raw(buf_entry.usage))
-                .sharing_mode(vk::SharingMode::from_raw(buf_entry.sharing_mode as i32));
+                .flags(vk::BufferCreateFlags::from_raw(buf_flags))
+                .size(buf_size_eff)
+                .usage(vk::BufferUsageFlags::from_raw(buf_usage))
+                .sharing_mode(sharing_mode);
+            if sharing_mode == vk::SharingMode::CONCURRENT {
+                bci = bci.queue_family_indices(&qfis);
+            }
             if is_shm {
                 bci = bci.push_next(&mut ext_buf_ci);
             }
 
-            // SAFETY: `bci` (and optional `ext_buf_ci`) live on the stack for `create_buffer`.
+            // SAFETY: `bci` (and optional `ext_buf_ci`/`qfis`) live on the stack for `create_buffer`.
             let vk_buf = match unsafe { self.device.create_buffer(&bci, None) } {
                 Ok(b) => b,
                 Err(e) => {
@@ -3220,8 +3534,10 @@ impl VmVkDevice {
                 };
             }
 
-            buf_entry.vk_buffer = Some(vk_buf);
-            buf_entry.bound_to_shm = is_shm;
+            if let Ok(buf_entry) = self.buffers.get_mut(bind.resource_handle) {
+                buf_entry.vk_buffer = Some(vk_buf);
+                buf_entry.bound_to_shm = is_shm;
+            }
         }
         self.ok_if_sync(wants_reply)
     }
@@ -3330,7 +3646,18 @@ impl VmVkDevice {
     }
 
     fn handle_get_device_image_mem_reqs(&self, req: CreateImageReq) -> DispatchOutcome {
-        let ici = vk::ImageCreateInfo::default()
+        let (sharing_mode, qfis) =
+            self.sanitize_sharing_mode(req.sharing_mode, &req.queue_family_indices);
+        let view_formats: Vec<vk::Format> = req
+            .view_formats
+            .iter()
+            .map(|&f| vk::Format::from_raw(f))
+            .collect();
+        let mut fmt_list_ci =
+            vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
+        let mut stencil_usage_ci = vk::ImageStencilUsageCreateInfo::default()
+            .stencil_usage(vk::ImageUsageFlags::from_raw(req.stencil_usage));
+        let mut ici = vk::ImageCreateInfo::default()
             .flags(vk::ImageCreateFlags::from_raw(req.flags))
             .image_type(vk::ImageType::from_raw(req.image_type))
             .format(vk::Format::from_raw(req.format))
@@ -3344,7 +3671,17 @@ impl VmVkDevice {
             .samples(vk::SampleCountFlags::from_raw(req.samples.max(1)))
             .tiling(vk::ImageTiling::from_raw(req.tiling))
             .usage(vk::ImageUsageFlags::from_raw(req.usage))
+            .sharing_mode(sharing_mode)
             .initial_layout(vk::ImageLayout::from_raw(req.initial_layout));
+        if sharing_mode == vk::SharingMode::CONCURRENT {
+            ici = ici.queue_family_indices(&qfis);
+        }
+        if !view_formats.is_empty() {
+            ici = ici.push_next(&mut fmt_list_ci);
+        }
+        if req.stencil_usage != 0 {
+            ici = ici.push_next(&mut stencil_usage_ci);
+        }
         let mr = if self.supports_1_3 {
             let info = vk::DeviceImageMemoryRequirements::default().create_info(&ici);
             let mut reqs2 = vk::MemoryRequirements2::default();
@@ -3389,7 +3726,19 @@ impl VmVkDevice {
         &self,
         req: GetDeviceImageSubresourceLayoutReq,
     ) -> DispatchOutcome {
-        let ici = vk::ImageCreateInfo::default()
+        let (sharing_mode, qfis) =
+            self.sanitize_sharing_mode(req.image.sharing_mode, &req.image.queue_family_indices);
+        let view_formats: Vec<vk::Format> = req
+            .image
+            .view_formats
+            .iter()
+            .map(|&f| vk::Format::from_raw(f))
+            .collect();
+        let mut fmt_list_ci =
+            vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
+        let mut stencil_usage_ci = vk::ImageStencilUsageCreateInfo::default()
+            .stencil_usage(vk::ImageUsageFlags::from_raw(req.image.stencil_usage));
+        let mut ici = vk::ImageCreateInfo::default()
             .flags(vk::ImageCreateFlags::from_raw(req.image.flags))
             .image_type(vk::ImageType::from_raw(req.image.image_type))
             .format(vk::Format::from_raw(req.image.format))
@@ -3403,7 +3752,17 @@ impl VmVkDevice {
             .samples(vk::SampleCountFlags::from_raw(req.image.samples.max(1)))
             .tiling(vk::ImageTiling::from_raw(req.image.tiling))
             .usage(vk::ImageUsageFlags::from_raw(req.image.usage))
+            .sharing_mode(sharing_mode)
             .initial_layout(vk::ImageLayout::from_raw(req.image.initial_layout));
+        if sharing_mode == vk::SharingMode::CONCURRENT {
+            ici = ici.queue_family_indices(&qfis);
+        }
+        if !view_formats.is_empty() {
+            ici = ici.push_next(&mut fmt_list_ci);
+        }
+        if req.image.stencil_usage != 0 {
+            ici = ici.push_next(&mut stencil_usage_ci);
+        }
         let subres = vk::ImageSubresource {
             aspect_mask: vk::ImageAspectFlags::from_raw(req.aspect_mask),
             mip_level: req.mip_level,
@@ -3447,7 +3806,18 @@ impl VmVkDevice {
         queue_id: u16,
         status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
-        let ici = vk::ImageCreateInfo::default()
+        let (sharing_mode, qfis) =
+            self.sanitize_sharing_mode(req.sharing_mode, &req.queue_family_indices);
+        let view_formats: Vec<vk::Format> = req
+            .view_formats
+            .iter()
+            .map(|&f| vk::Format::from_raw(f))
+            .collect();
+        let mut fmt_list_ci =
+            vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
+        let mut stencil_usage_ci = vk::ImageStencilUsageCreateInfo::default()
+            .stencil_usage(vk::ImageUsageFlags::from_raw(req.stencil_usage));
+        let mut ici = vk::ImageCreateInfo::default()
             .flags(vk::ImageCreateFlags::from_raw(req.flags))
             .image_type(vk::ImageType::from_raw(req.image_type))
             .format(vk::Format::from_raw(req.format))
@@ -3461,7 +3831,17 @@ impl VmVkDevice {
             .samples(vk::SampleCountFlags::from_raw(req.samples.max(1)))
             .tiling(vk::ImageTiling::from_raw(req.tiling))
             .usage(vk::ImageUsageFlags::from_raw(req.usage))
+            .sharing_mode(sharing_mode)
             .initial_layout(vk::ImageLayout::from_raw(req.initial_layout));
+        if sharing_mode == vk::SharingMode::CONCURRENT {
+            ici = ici.queue_family_indices(&qfis);
+        }
+        if !view_formats.is_empty() {
+            ici = ici.push_next(&mut fmt_list_ci);
+        }
+        if req.stencil_usage != 0 {
+            ici = ici.push_next(&mut stencil_usage_ci);
+        }
         // SAFETY: `ici` is valid.
         match unsafe { self.device.create_image(&ici, None) } {
             Ok(vk_image) => {
@@ -3554,13 +3934,74 @@ impl VmVkDevice {
         status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
         for bind in req.binds {
-            let Ok(MemoryBacking::HostAllocated {
-                vk_memory, size, ..
-            }) = self.memories.get(bind.memory_handle)
-            else {
-                continue;
+            let (vk_mem, mem_size) = match self.memories.get(bind.memory_handle) {
+                Ok(MemoryBacking::HostAllocated {
+                    vk_memory, size, ..
+                }) => (*vk_memory, *size),
+                Ok(MemoryBacking::CoherentShm { .. }) => {
+                    log::warn!(
+                        "helios-host BindImageMemory2 rejected COHERENT_SHM memory handle=0x{:x} for image=0x{:x} (images cannot bind to external host-pointer SHM slabs)",
+                        bind.memory_handle.raw(),
+                        bind.resource_handle.raw()
+                    );
+                    let err = vk::Result::ERROR_INITIALIZATION_FAILED.as_raw();
+                    if let Ok(Some(img)) = self.images.remove(bind.resource_handle) {
+                        if !img.owned_by_swapchain {
+                            // SAFETY: Destroy unbound non-swapchain image before poisoning slot.
+                            unsafe {
+                                self.device.destroy_image(img.vk_image, None);
+                            }
+                        }
+                    }
+                    let _ = self.images.insert_poisoned(bind.resource_handle, err);
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_BIND_IMAGE_MEMORY2,
+                        bind.resource_handle,
+                        err,
+                        HeliosErrorCode::InvalidHandle,
+                        "VkImage cannot be bound to COHERENT_SHM memory",
+                        status_block,
+                    );
+                }
+                Err(SlabError::Poisoned(err)) => {
+                    if let Ok(Some(img)) = self.images.remove(bind.resource_handle) {
+                        if !img.owned_by_swapchain {
+                            // SAFETY: Destroy unbound non-swapchain image before propagating poison.
+                            unsafe {
+                                self.device.destroy_image(img.vk_image, None);
+                            }
+                        }
+                    }
+                    let _ = self.images.insert_poisoned(bind.resource_handle, err);
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_BIND_IMAGE_MEMORY2,
+                        bind.resource_handle,
+                        err,
+                        HeliosErrorCode::InvalidHandle,
+                        "BindImageMemory2 referenced poisoned memory handle",
+                        status_block,
+                    );
+                }
+                Err(e) => {
+                    return self.fail_or_poison(
+                        wants_reply,
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_BIND_IMAGE_MEMORY2,
+                        bind.resource_handle,
+                        e.vk_result(),
+                        HeliosErrorCode::InvalidHandle,
+                        format!("BindImageMemory2 unknown memory handle: {e:?}"),
+                        status_block,
+                    );
+                }
             };
-            let (vk_mem, mem_size) = (*vk_memory, *size);
             if bind.memory_offset >= mem_size {
                 let err = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.as_raw();
                 return self.fail_or_poison(
@@ -3678,7 +4119,7 @@ impl VmVkDevice {
                     req.shader_handle,
                     ShaderEntry {
                         vk_module,
-                        _blake3_hash: validated.blake3_hash,
+                        blake3_hash: validated.blake3_hash,
                     },
                 ) {
                     // SAFETY: Clean up shader module on handle table rejection.
@@ -3981,48 +4422,132 @@ impl VmVkDevice {
             }
         };
 
+        struct ReclaimedSlot {
+            slot_idx: usize,
+            cmd_buf: vk::CommandBuffer,
+            retire_val: u64,
+            queue_handle: vk::Queue,
+            recycle_sem: vk::Semaphore,
+            ts_pool: vk::QueryPool,
+            ts_slot_busy: Arc<[AtomicBool; CMD_RING_SLOTS]>,
+        }
         let qkey = self.resolve_queue_key(req.queue_family_index, req.queue_index);
-        let (slot_idx, cmd_buf, retire_val, queue_handle, recycle_sem, ts_pool, ts_slot_busy) = {
+        let reclaim_res: Result<ReclaimedSlot, vk::Result> = {
             let qs = self.queues.get_mut(&qkey).expect("primary queue exists");
             // Reclaim command buffer ring slot using internal timeline semaphore.
             let slot_idx = qs.next_slot % qs.cmd_ring.len();
             let (cb, prev_retire) = qs.cmd_ring[slot_idx];
+            let mut wait_err: Option<vk::Result> = None;
             if prev_retire > 0 && self.supports_timeline_sem {
                 // SAFETY: `qs.recycle_sem` belongs to `self.device`.
-                let completed = unsafe { self.device.get_semaphore_counter_value(qs.recycle_sem) }
-                    .unwrap_or(prev_retire);
-                if completed < prev_retire {
-                    let wi = vk::SemaphoreWaitInfo::default()
-                        .semaphores(std::slice::from_ref(&qs.recycle_sem))
-                        .values(std::slice::from_ref(&prev_retire));
-                    // SAFETY: `qs.recycle_sem` is a valid timeline semaphore.
-                    let _ = unsafe { self.device.wait_semaphores(&wi, 5_000_000_000) };
+                match unsafe { self.device.get_semaphore_counter_value(qs.recycle_sem) } {
+                    Ok(completed) if completed >= prev_retire => {}
+                    Ok(_) => {
+                        let wi = vk::SemaphoreWaitInfo::default()
+                            .semaphores(std::slice::from_ref(&qs.recycle_sem))
+                            .values(std::slice::from_ref(&prev_retire));
+                        // SAFETY: `qs.recycle_sem` is a valid timeline semaphore.
+                        match unsafe { self.device.wait_semaphores(&wi, 5_000_000_000) } {
+                            Ok(()) => {}
+                            Err(vk::Result::TIMEOUT) => {
+                                // Retry once before aborting; NEVER reset an in-flight CB!
+                                // SAFETY: `qs.recycle_sem` is a valid timeline semaphore.
+                                if let Err(e2) =
+                                    unsafe { self.device.wait_semaphores(&wi, 5_000_000_000) }
+                                {
+                                    wait_err = Some(e2);
+                                }
+                            }
+                            Err(e) => {
+                                wait_err = Some(e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        wait_err = Some(e);
+                    }
                 }
             }
-            // SAFETY: `cb` is retired and pool has `RESET_COMMAND_BUFFER`.
-            let _ = unsafe {
-                self.device
-                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
-            };
-            let rv = qs.next_retire_val;
-            qs.next_retire_val = qs.next_retire_val.wrapping_add(1).max(1);
-            qs.cmd_ring[slot_idx] = (cb, rv);
-            qs.next_slot = qs.next_slot.wrapping_add(1);
-            (
-                slot_idx,
-                cb,
-                rv,
-                qs.queue,
-                qs.recycle_sem,
-                qs.ts_query_pool,
-                Arc::clone(&qs.ts_slot_busy),
-            )
+            if let Some(e) = wait_err {
+                Err(e)
+            } else {
+                // SAFETY: `cb` is retired and pool has `RESET_COMMAND_BUFFER`.
+                if let Err(e) = unsafe {
+                    self.device
+                        .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
+                } {
+                    Err(e)
+                } else {
+                    let rv = qs.next_retire_val;
+                    qs.next_retire_val = qs.next_retire_val.wrapping_add(1).max(1);
+                    qs.cmd_ring[slot_idx] = (cb, rv);
+                    qs.next_slot = qs.next_slot.wrapping_add(1);
+                    Ok(ReclaimedSlot {
+                        slot_idx,
+                        cmd_buf: cb,
+                        retire_val: rv,
+                        queue_handle: qs.queue,
+                        recycle_sem: qs.recycle_sem,
+                        ts_pool: qs.ts_query_pool,
+                        ts_slot_busy: Arc::clone(&qs.ts_slot_busy),
+                    })
+                }
+            }
         };
+
+        let ReclaimedSlot {
+            slot_idx,
+            cmd_buf,
+            retire_val,
+            queue_handle,
+            recycle_sem,
+            ts_pool,
+            ts_slot_busy,
+        } = match reclaim_res {
+                Ok(v) => v,
+                Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    let evt = self.mark_device_lost(
+                        seq_id,
+                        queue_id,
+                        op::OP_VK_QUEUE_SUBMIT2,
+                        status_block,
+                    );
+                    let mut out = if wants_reply {
+                        DispatchOutcome::err_reply(
+                            vk::Result::ERROR_DEVICE_LOST.as_raw(),
+                            HeliosErrorCode::DeviceLost,
+                            "cmd_ring reclaim DEVICE_LOST",
+                        )
+                    } else {
+                        DispatchOutcome::none()
+                    };
+                    out.async_event = Some(evt);
+                    return out;
+                }
+                Err(e) => {
+                    log::warn!(
+                        "helios-host cmd_ring reclaim failed vm={} seq={}: {e:?}",
+                        self.vm_id,
+                        seq_id
+                    );
+                    if wants_reply {
+                        return DispatchOutcome::err_reply(
+                            e.as_raw(),
+                            HeliosErrorCode::InternalError,
+                            format!("cmd_ring reclaim failed: {e:?}"),
+                        );
+                    }
+                    return DispatchOutcome::none();
+                }
+            };
 
         let begin_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: `cmd_buf` was just reset.
         if let Err(e) = unsafe { self.device.begin_command_buffer(cmd_buf, &begin_info) } {
+            if let Some(qs) = self.queues.get_mut(&qkey) {
+                qs.cmd_ring[slot_idx].1 = 0;
+            }
             return self.sync_vk_result(
                 Err(e),
                 seq_id,
@@ -4072,6 +4597,9 @@ impl VmVkDevice {
         }
         if let Some(msg) = replay_err {
             log::warn!("helios-host HCMD replay failed vm={} seq={}: {msg}", self.vm_id, seq_id);
+            if let Some(qs) = self.queues.get_mut(&qkey) {
+                qs.cmd_ring[slot_idx].1 = 0;
+            }
             if record_ts {
                 ts_slot_busy[slot_idx].store(false, Ordering::Release);
             }
@@ -4103,6 +4631,9 @@ impl VmVkDevice {
 
         // SAFETY: `cmd_buf` is recording.
         if let Err(e) = unsafe { self.device.end_command_buffer(cmd_buf) } {
+            if let Some(qs) = self.queues.get_mut(&qkey) {
+                qs.cmd_ring[slot_idx].1 = 0;
+            }
             if record_ts {
                 ts_slot_busy[slot_idx].store(false, Ordering::Release);
             }
@@ -4237,6 +4768,9 @@ impl VmVkDevice {
 
         if let Err(e) = submit_res {
             log::warn!("helios-host queue_submit2 failed vm={} seq={}: {e:?}", self.vm_id, seq_id);
+            if let Some(qs) = self.queues.get_mut(&qkey) {
+                qs.cmd_ring[slot_idx].1 = 0;
+            }
             if record_ts {
                 ts_slot_busy[slot_idx].store(false, Ordering::Release);
             }
@@ -4855,6 +5389,8 @@ impl VmVkDevice {
         &mut self,
         req: WsiPresentReq,
         wants_reply: bool,
+        seq_id: u64,
+        queue_id: u16,
         status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
         let (
@@ -5040,11 +5576,24 @@ impl VmVkDevice {
                     &wait_sems,
                     &wait_stages,
                 ) {
-                    return DispatchOutcome::err_reply(
+                    let mut out = DispatchOutcome::err_reply(
                         e.as_raw(),
-                        HeliosErrorCode::InternalError,
+                        if e == vk::Result::ERROR_DEVICE_LOST {
+                            HeliosErrorCode::DeviceLost
+                        } else {
+                            HeliosErrorCode::InternalError
+                        },
                         format!("ReadbackShm copy failed: {e:?}"),
                     );
+                    if e == vk::Result::ERROR_DEVICE_LOST {
+                        out.async_event = Some(self.mark_device_lost(
+                            seq_id,
+                            queue_id,
+                            op::OP_WSI_PRESENT,
+                            status_block,
+                        ));
+                    }
+                    return out;
                 }
             }
             PresentMode::ReadbackStream => {
@@ -5061,11 +5610,24 @@ impl VmVkDevice {
                 ) {
                     Ok(px) => stream_pixels = px,
                     Err(e) => {
-                        return DispatchOutcome::err_reply(
+                        let mut out = DispatchOutcome::err_reply(
                             e.as_raw(),
-                            HeliosErrorCode::InternalError,
+                            if e == vk::Result::ERROR_DEVICE_LOST {
+                                HeliosErrorCode::DeviceLost
+                            } else {
+                                HeliosErrorCode::InternalError
+                            },
                             format!("ReadbackStream copy failed: {e:?}"),
                         );
+                        if e == vk::Result::ERROR_DEVICE_LOST {
+                            out.async_event = Some(self.mark_device_lost(
+                                seq_id,
+                                queue_id,
+                                op::OP_WSI_PRESENT,
+                                status_block,
+                            ));
+                        }
+                        return out;
                     }
                 }
             }
@@ -5127,14 +5689,20 @@ impl VmVkDevice {
             let (cb, prev_retire) = qs.cmd_ring[slot_idx];
             if prev_retire > 0 && self.supports_timeline_sem {
                 // SAFETY: `qs.recycle_sem` belongs to `self.device`.
-                let completed = unsafe { self.device.get_semaphore_counter_value(qs.recycle_sem) }
-                    .unwrap_or(prev_retire);
+                let completed = unsafe { self.device.get_semaphore_counter_value(qs.recycle_sem) }?;
                 if completed < prev_retire {
                     let wi = vk::SemaphoreWaitInfo::default()
                         .semaphores(std::slice::from_ref(&qs.recycle_sem))
                         .values(std::slice::from_ref(&prev_retire));
                     // SAFETY: `qs.recycle_sem` is a valid timeline semaphore.
-                    let _ = unsafe { self.device.wait_semaphores(&wi, 5_000_000_000) };
+                    match unsafe { self.device.wait_semaphores(&wi, 5_000_000_000) } {
+                        Ok(()) => {}
+                        Err(vk::Result::TIMEOUT) => {
+                            // Retry once before aborting so we never reset an in-flight CB.
+                            unsafe { self.device.wait_semaphores(&wi, 5_000_000_000) }?;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             qs.cmd_ring[slot_idx] = (cb, 0);
@@ -5652,7 +6220,13 @@ impl VmVkDevice {
                             eff == PresentMode::DirectZeroCopy
                         });
                     if !is_direct_ipc {
-                        return dev.handle_wsi_present(req, wants_reply, status_block);
+                        return dev.handle_wsi_present(
+                            req,
+                            wants_reply,
+                            seq_id,
+                            queue_id,
+                            status_block,
+                        );
                     }
                     dev.prepare_direct_wsi_present(&req)
                 };
@@ -6300,8 +6874,14 @@ pub(crate) fn map_host_bits_to_guest_bits(
         guest_bits |= (1 << 1) | (1 << 2);
     }
     if guest_bits == 0 {
-        // Never advertise 0 (violates Vulkan spec); fall back to DEVICE_LOCAL + fallback staging.
-        guest_bits = (1 << 0) | (1 << 2);
+        // Never advertise 0 (violates Vulkan spec); fall back to DEVICE_LOCAL + non-SHM staging
+        // so VkImage allocations are never steered onto COHERENT_SHM type 2 when SHM is cached!
+        let fallback_staging_type = if coherent_shm_mem_type.is_some() && coherent_shm_cached {
+            3
+        } else {
+            2
+        };
+        guest_bits = (1 << 0) | (1 << fallback_staging_type);
     }
     guest_bits
 }
@@ -6510,6 +7090,13 @@ mod unit_tests {
 
         let no_shm_bits = map_host_bits_to_guest_bits(host_bits, 0, 2, None, false, false);
         assert_eq!(no_shm_bits, (1 << 0) | (1 << 1) | (1 << 2));
+
+        // Fallback when `host_bits` matches neither dl nor hc must NEVER steer onto cached SHM type 2!
+        let fallback_cached = map_host_bits_to_guest_bits(0, 0, 2, Some(4), true, false);
+        assert_eq!(fallback_cached, (1 << 0) | (1 << 3));
+
+        let fallback_uncached = map_host_bits_to_guest_bits(0, 0, 2, Some(4), false, false);
+        assert_eq!(fallback_uncached, (1 << 0) | (1 << 2));
     }
 
     #[test]

@@ -1565,11 +1565,16 @@ fn try_alloc_readback_shm_buffer(
         }
         let mut handles = dev.handles.lock();
         let mem_h = handles.alloc(HandleType::DeviceMemory, |q| dev.transport.consumed_cmd_seq(q))?;
-        let (slab_id, slab_off) =
-            mem.try_alloc_shm(mem_h, byte_len as u64, |q| dev.transport.consumed_cmd_seq(q))?;
+        let Some((slab_id, slab_off)) =
+            mem.try_alloc_shm(mem_h, byte_len as u64, |q| dev.transport.consumed_cmd_seq(q))
+        else {
+            handles.free_quarantined(HandleType::DeviceMemory, mem_h, 0, 0);
+            return None;
+        };
         let Some(buf_h) = handles.alloc(HandleType::Buffer, |q| dev.transport.consumed_cmd_seq(q))
         else {
             mem.free_memory(mem_h, 0, 0);
+            handles.free_quarantined(HandleType::DeviceMemory, mem_h, 0, 0);
             return None;
         };
         (buf_h, mem_h, slab_id, slab_off)
@@ -1599,6 +1604,7 @@ fn try_alloc_readback_shm_buffer(
         size: byte_len as u64,
         usage: vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
         sharing_mode: vk::SharingMode::EXCLUSIVE.as_raw() as u32,
+        queue_family_indices: Vec::new(),
     }
     .encode(&mut w2);
     let _ = dev
@@ -1648,6 +1654,46 @@ fn choose_initial_present_mode(
     }
 }
 
+fn cleanup_swapchain_allocations(
+    dev: &Arc<IcdDeviceInner>,
+    sc_handle: HeliosHandle,
+    image_handles: &[HeliosHandle],
+    readback_shm: Option<&ReadbackShmBuffer>,
+) {
+    if let Some(rb) = readback_shm {
+        let mut wb = BinWriter::with_capacity(16);
+        DestroyHandleReq {
+            handle: rb.buffer_handle,
+        }
+        .encode(&mut wb);
+        let _ = dev.transport.send_async_on_queue(
+            0,
+            OP_VK_DESTROY_BUFFER,
+            0,
+            dev.context_id,
+            wb.as_slice(),
+        );
+        let mut wm = BinWriter::with_capacity(16);
+        DestroyHandleReq {
+            handle: rb.memory_handle,
+        }
+        .encode(&mut wm);
+        let (mq, mseq) = dev
+            .transport
+            .send_async_on_queue(0, OP_VK_FREE_MEMORY, 0, dev.context_id, wm.as_slice())
+            .unwrap_or((0, 0));
+        dev.memory.lock().free_memory(rb.memory_handle, mq, mseq);
+        let mut h = dev.handles.lock();
+        h.free_quarantined(HandleType::Buffer, rb.buffer_handle, mq, mseq);
+        h.free_quarantined(HandleType::DeviceMemory, rb.memory_handle, mq, mseq);
+    }
+    let mut h = dev.handles.lock();
+    for &img in image_handles {
+        h.free_quarantined(HandleType::Image, img, 0, 0);
+    }
+    h.free_quarantined(HandleType::Swapchain, sc_handle, 0, 0);
+}
+
 unsafe extern "system" fn vk_create_swapchain_khr(
     device: vk::Device,
     p_create_info: *const vk::SwapchainCreateInfoKHR<'_>,
@@ -1685,6 +1731,10 @@ unsafe extern "system" fn vk_create_swapchain_khr(
             for _ in 0..image_count {
                 let Some(img_h) = h.alloc(HandleType::Image, |q| dev.transport.consumed_cmd_seq(q))
                 else {
+                    for prev in imgs {
+                        h.free_quarantined(HandleType::Image, prev, 0, 0);
+                    }
+                    h.free_quarantined(HandleType::Swapchain, sc_h, 0, 0);
                     return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
                 };
                 imgs.push(img_h);
@@ -1715,6 +1765,7 @@ unsafe extern "system" fn vk_create_swapchain_khr(
         };
         let mut w = BinWriter::with_capacity(128);
         if req.encode(&mut w).is_err() {
+            cleanup_swapchain_allocations(&dev, sc_handle, &image_handles, readback_shm.as_ref());
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
         let Ok((_, resp_bytes)) = dev.transport.call_sync_on_queue(
@@ -1724,14 +1775,17 @@ unsafe extern "system" fn vk_create_swapchain_khr(
             dev.context_id,
             w.as_slice(),
         ) else {
+            cleanup_swapchain_allocations(&dev, sc_handle, &image_handles, readback_shm.as_ref());
             return vk::Result::ERROR_DEVICE_LOST;
         };
         let mut r = BinReader::new(&resp_bytes);
         let Ok(resp) = WsiCreateSwapchainResp::decode(&mut r) else {
+            cleanup_swapchain_allocations(&dev, sc_handle, &image_handles, readback_shm.as_ref());
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         };
         let vk_res = vk::Result::from_raw(resp.vk_result);
         if vk_res != vk::Result::SUCCESS {
+            cleanup_swapchain_allocations(&dev, sc_handle, &image_handles, readback_shm.as_ref());
             return vk_res;
         }
 

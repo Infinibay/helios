@@ -241,6 +241,9 @@ pub struct DeviceHandleTable {
     pub fences: HashMap<u64, FenceState>,
     pub semaphores: HashMap<u64, SemaphoreState>,
     pub buffers: HashMap<u64, BufferMeta>,
+    /// Tracks `(buffer_handle, offset, range)` for live `VkBufferView`s so `STORAGE_TEXEL_BUFFER`
+    /// descriptor updates register exact sub-ranges instead of whole 16 MiB buffer pools.
+    pub buffer_views: HashMap<u64, (HeliosHandle, u64, u64)>,
     pub images: HashMap<u64, ImageMeta>,
     pub handle_origins: HashMap<u64, OriginStamp>,
     /// Tracks raw `*mut IcdCommandBuffer` addresses owned by each `VkCommandPool` so
@@ -307,6 +310,7 @@ impl DeviceHandleTable {
             fences: HashMap::new(),
             semaphores: HashMap::new(),
             buffers: HashMap::new(),
+            buffer_views: HashMap::new(),
             images: HashMap::new(),
             handle_origins: HashMap::new(),
             pool_command_buffers: HashMap::new(),
