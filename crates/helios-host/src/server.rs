@@ -992,6 +992,7 @@ pub fn run_shm_session(
         thread::sleep(Duration::from_micros(200));
     }
     if stop.load(Ordering::Acquire) {
+        shm_host.mark_shutdown();
         session.teardown(Some(region.status_block()));
         return Ok(());
     }
@@ -1028,6 +1029,7 @@ pub fn run_shm_session(
         thread::sleep(Duration::from_millis(50));
     }
 
+    shm_host.mark_shutdown();
     for h in handles {
         let _ = h.join();
     }
@@ -1763,7 +1765,8 @@ pub fn create_shm_host_session(
             .map_err(|e| format!("create SHM file '{}' failed: {e}", path.display()))?;
         let cfg = ShmLayoutConfig {
             total_shm_size: size_bytes,
-            queue_count: queue_count.clamp(1, 16),
+            queue_count: queue_count.clamp(1, helios_shm::layout::MAX_QUEUES),
+            session_epoch: helios_shm::region::generate_unique_session_epoch(),
             ..ShmLayoutConfig::default()
         };
         ShmHostSession::init(region, cfg).map_err(|e| format!("ShmHostSession::init failed: {e}"))

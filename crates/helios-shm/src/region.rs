@@ -17,11 +17,29 @@ use crate::layout::{
 use crate::ring::{RingConsumer, RingDirection, RingProducer};
 use crate::ShmError;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static EPOCH_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Generates a non-zero `session_epoch` unique across `helios-host` restarts and re-registrations.
+pub fn generate_unique_session_epoch() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = (std::process::id() as u64).rotate_left(32);
+    let seq = EPOCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mixed = nanos ^ pid ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    if mixed == 0 {
+        seq.max(1)
+    } else {
+        mixed
+    }
+}
 
 // ---------------------------------------------------------------------------
 // OS Shared-Memory Mapping Backing (`ShmBacking` + `ShmRegion`)
@@ -686,6 +704,7 @@ pub struct ShmHostSession {
     region: ShmRegion,
     geometry: ComputedShmGeometry,
     host_features: u64,
+    session_epoch: u64,
     doorbell_cfg: DoorbellConfig,
     queues_taken: Vec<bool>,
 }
@@ -770,6 +789,12 @@ impl ShmHostSession {
                 0
             });
 
+        let session_epoch = if cfg.session_epoch == 0 {
+            generate_unique_session_epoch()
+        } else {
+            cfg.session_epoch
+        };
+
         // Write immutable ShmSuperblock geometry via raw volatile writes (C5 fix) before READY.
         // SAFETY: `base_ptr` is 4 KiB aligned and valid for `size_of::<ShmSuperblock>()`.
         unsafe {
@@ -795,7 +820,7 @@ impl ShmHostSession {
                 addr_of_mut!((*sb).max_inline_packet_bytes),
                 geom.max_inline_packet_bytes,
             );
-            write_volatile(addr_of_mut!((*sb).session_epoch), cfg.session_epoch);
+            write_volatile(addr_of_mut!((*sb).session_epoch), session_epoch);
         }
         let sb_ref = region.superblock();
         sb_ref
@@ -819,9 +844,24 @@ impl ShmHostSession {
             region,
             geometry: geom,
             host_features: effective_host_features,
+            session_epoch,
             doorbell_cfg,
             queues_taken: vec![false; queue_count],
         })
+    }
+
+    #[inline]
+    pub fn session_epoch(&self) -> u64 {
+        self.session_epoch
+    }
+
+    /// Transitions `host_state -> HOST_STATE_SHUTDOWN` if this session is still the active epoch
+    /// on the superblock, signaling attached guest clients immediately (`VK_ERROR_DEVICE_LOST`).
+    pub fn mark_shutdown(&self) {
+        let sb = self.region.superblock();
+        if sb.session_epoch() == self.session_epoch {
+            sb.host_state().store(HOST_STATE_SHUTDOWN, Ordering::Release);
+        }
     }
 
     #[inline]
@@ -987,6 +1027,7 @@ pub struct ShmGuestSession {
     region: ShmRegion,
     geometry: ComputedShmGeometry,
     active_features: u64,
+    attached_session_epoch: u64,
     doorbell_cfg: DoorbellConfig,
     queues_taken: Vec<bool>,
 }
@@ -1021,6 +1062,7 @@ impl ShmGuestSession {
         };
 
         let geom = Self::parse_and_validate_geometry(&region)?;
+        let attached_session_epoch = sb.session_epoch();
         sb.guest_pid_hash()
             .store(std::process::id() as u64, Ordering::Relaxed);
 
@@ -1074,6 +1116,7 @@ impl ShmGuestSession {
             region,
             geometry: geom,
             active_features,
+            attached_session_epoch,
             doorbell_cfg,
             queues_taken: vec![false; queue_count],
         })
@@ -1088,6 +1131,7 @@ impl ShmGuestSession {
             return Err(ShmError::InvalidState(st));
         }
         let geom = Self::parse_and_validate_geometry(&region)?;
+        let attached_session_epoch = sb.session_epoch();
         let active_features = sb.active_features().load(Ordering::Acquire);
         let doorbell_cfg = DoorbellConfig {
             mode: DoorbellMode::from_raw(sb.host_doorbell_mode().load(Ordering::Acquire)),
@@ -1099,6 +1143,7 @@ impl ShmGuestSession {
             region,
             geometry: geom,
             active_features,
+            attached_session_epoch,
             doorbell_cfg,
             queues_taken: vec![false; queue_count],
         })
@@ -1321,6 +1366,24 @@ impl ShmGuestSession {
     #[inline]
     pub fn active_features(&self) -> u64 {
         self.active_features
+    }
+
+    #[inline]
+    pub fn attached_session_epoch(&self) -> u64 {
+        self.attached_session_epoch
+    }
+
+    /// Returns `true` if `helios-host` restarted (publishing a new `session_epoch`) or left
+    /// `HOST_STATE_READY`/`HOST_STATE_ACTIVE` (e.g. `HOST_STATE_SHUTDOWN`, `HOST_STATE_FAULTED`,
+    /// or `HOST_STATE_UNINITIALIZED` during re-initialization).
+    #[inline]
+    pub fn is_host_session_stale(&self) -> bool {
+        let sb = self.region.superblock();
+        let state = sb.host_state().load(Ordering::Acquire);
+        if state != HOST_STATE_ACTIVE && state != HOST_STATE_READY {
+            return true;
+        }
+        sb.session_epoch() != self.attached_session_epoch
     }
 
     #[inline]

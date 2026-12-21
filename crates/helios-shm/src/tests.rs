@@ -590,3 +590,61 @@ fn ring_alignment_resync_and_queue_table_size_validation() {
         Err(ShmError::InvalidSuperblock(_))
     ));
 }
+
+#[test]
+fn session_epoch_detects_host_shutdown_and_restart_immediately() {
+    let region = test_region(4 * 1024 * 1024);
+    let mut cfg1 = ShmLayoutConfig::compact_for_testing(2);
+    cfg1.session_epoch = 0; // auto-generate unique non-zero epoch
+    let host1 = ShmHostSession::init(region.clone(), cfg1).expect("host1 init");
+    let epoch1 = host1.session_epoch();
+    assert_ne!(epoch1, 0);
+
+    let host_reg = region.clone();
+    let t = std::thread::spawn(move || {
+        let _ = host1.wait_guest_handshake(Duration::from_secs(2));
+        host1
+    });
+    let guest = ShmGuestSession::attach(
+        host_reg,
+        FEAT_BULK_ARENA | FEAT_MULTI_QUEUE,
+        2,
+        Duration::from_secs(2),
+    )
+    .expect("guest attach");
+    let host1 = t.join().unwrap();
+
+    assert_eq!(guest.attached_session_epoch(), epoch1);
+    assert!(!guest.is_host_session_stale());
+
+    // 1. Host marks graceful shutdown -> guest sees stale immediately!
+    host1.mark_shutdown();
+    assert!(guest.is_host_session_stale());
+
+    // 2. New host restarts on the same SHM region with a fresh epoch -> old guest STILL sees stale!
+    let mut cfg2 = ShmLayoutConfig::compact_for_testing(4);
+    cfg2.session_epoch = 0;
+    let host2 = ShmHostSession::init(region.clone(), cfg2).expect("host2 init");
+    let epoch2 = host2.session_epoch();
+    assert_ne!(epoch2, 0);
+    assert_ne!(epoch2, epoch1);
+    assert!(guest.is_host_session_stale());
+
+    // 3. New guest attaches cleanly to epoch2 and sees fresh geometry (4 queues) and non-stale state.
+    let t2 = std::thread::spawn(move || {
+        let _ = host2.wait_guest_handshake(Duration::from_secs(2));
+        host2
+    });
+    let guest2 = ShmGuestSession::attach(
+        region.clone(),
+        FEAT_BULK_ARENA | FEAT_MULTI_QUEUE,
+        4,
+        Duration::from_secs(2),
+    )
+    .expect("guest2 attach");
+    let _host2 = t2.join().unwrap();
+    assert_eq!(guest2.attached_session_epoch(), epoch2);
+    assert_eq!(guest2.geometry().queue_count, 4);
+    assert!(!guest2.is_host_session_stale());
+    assert!(guest.is_host_session_stale());
+}

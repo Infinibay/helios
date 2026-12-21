@@ -80,6 +80,8 @@ pub enum TransportError {
     Unavailable,
     #[error("timed out waiting for host completion")]
     Timeout,
+    #[error("host SHM session restarted or shut down (device lost)")]
+    DeviceLost,
 }
 
 /// Snapshot of live VRAM budget read directly from `HostStatusBlock` CL1 (`0x0040..0x0068`).
@@ -868,11 +870,16 @@ impl TransportClient {
 
     #[inline]
     pub fn is_device_lost(&self) -> bool {
-        self.local_device_lost.load(Ordering::Acquire)
-            || self
-                .status_block()
-                .map(StatusBlockRef::is_device_lost)
-                .unwrap_or(false)
+        if self.local_device_lost.load(Ordering::Acquire) {
+            return true;
+        }
+        if let TransportBackend::Shm(ref s) = self.backend {
+            if s.session.is_host_session_stale() || s.session.status_block().is_device_lost() {
+                self.local_device_lost.store(true, Ordering::Release);
+                return true;
+            }
+        }
+        false
     }
 
     #[inline]
@@ -1115,10 +1122,13 @@ impl TransportClient {
     ) -> Result<(u16, u64), TransportError> {
         match &self.backend {
             TransportBackend::Shm(shm) => {
+                if self.is_device_lost() {
+                    return Err(TransportError::DeviceLost);
+                }
                 let idx = (queue_id as usize) % shm.queues.len();
                 let mut ch = shm.queues[idx].lock();
                 let seq = ch.cmd_tx.alloc_seq();
-                push_shm_packet(&mut ch, opcode, flags, seq, context_id, payload)?;
+                push_shm_packet(&shm.session, &mut ch, opcode, flags, seq, context_id, payload)?;
                 shm.last_sent_seq[idx].fetch_max(seq, Ordering::Release);
                 Ok((idx as u16, seq))
             }
@@ -1188,10 +1198,13 @@ impl TransportClient {
         let flags = extra_flags | FLAG_SYNC_REPLY;
         match &self.backend {
             TransportBackend::Shm(shm) => {
+                if self.is_device_lost() {
+                    return Err(TransportError::DeviceLost);
+                }
                 let idx = (queue_id as usize) % shm.queues.len();
                 let mut ch = shm.queues[idx].lock();
                 let seq = ch.cmd_tx.alloc_seq();
-                push_shm_packet(&mut ch, opcode, flags, seq, context_id, payload)?;
+                push_shm_packet(&shm.session, &mut ch, opcode, flags, seq, context_id, payload)?;
                 shm.last_sent_seq[idx].fetch_max(seq, Ordering::Release);
 
                 let deadline = timeout.and_then(|t| std::time::Instant::now().checked_add(t));
@@ -1204,15 +1217,18 @@ impl TransportClient {
                 let mut raw = Vec::new();
                 let mut assembled: Vec<u8> = Vec::new();
                 loop {
+                    if self.is_device_lost() {
+                        return Err(TransportError::DeviceLost);
+                    }
                     let poll_slice = match deadline {
                         Some(dl) => {
                             let rem = dl.saturating_duration_since(std::time::Instant::now());
                             if rem.is_zero() {
                                 return Err(TransportError::Timeout);
                             }
-                            rem.min(Duration::from_secs(1))
+                            rem.min(Duration::from_millis(25))
                         }
-                        None => Duration::from_secs(1),
+                        None => Duration::from_millis(25),
                     };
                     let maybe_hdr = ch
                         .comp_rx
@@ -1220,7 +1236,7 @@ impl TransportClient {
                         .map_err(TransportError::ShmFault)?;
                     let Some(hdr) = maybe_hdr else {
                         if self.is_device_lost() {
-                            return Err(TransportError::Timeout);
+                            return Err(TransportError::DeviceLost);
                         }
                         if let Some(dl) = deadline {
                             if std::time::Instant::now() >= dl {
@@ -1251,6 +1267,7 @@ impl TransportClient {
                         if let Some(ack) = self.handle_async_event(hdr.opcode, &body) {
                             let ack_seq = ch.cmd_tx.alloc_seq();
                             let _ = push_shm_packet(
+                                &shm.session,
                                 &mut ch,
                                 OP_EVT_VRAM_PRESSURE_ACK,
                                 0,
@@ -1361,7 +1378,63 @@ impl TransportClient {
     }
 }
 
+fn push_ring_checked(
+    session: &ShmGuestSession,
+    cmd_tx: &mut helios_shm::ring::RingProducer,
+    opcode: u16,
+    flags: u16,
+    seq: u64,
+    context_id: u64,
+    payload: &[u8],
+) -> Result<(), TransportError> {
+    let deadline = std::time::Instant::now() + DEFAULT_SYNC_TIMEOUT;
+    loop {
+        if session.is_host_session_stale() {
+            return Err(TransportError::DeviceLost);
+        }
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return Err(TransportError::Timeout);
+        }
+        match cmd_tx.push_blocking(
+            opcode,
+            flags,
+            seq,
+            context_id,
+            payload,
+            Some(rem.min(Duration::from_millis(25))),
+        ) {
+            Ok(()) => return Ok(()),
+            Err(ShmError::Timeout) => continue,
+            Err(e) => return Err(TransportError::Shm(e)),
+        }
+    }
+}
+
+fn write_bulk_checked(
+    session: &ShmGuestSession,
+    bulk_tx: &mut helios_shm::arena::BulkArenaProducer,
+    payload: &[u8],
+) -> Result<helios_shm::layout::BulkArenaRef, TransportError> {
+    let deadline = std::time::Instant::now() + DEFAULT_SYNC_TIMEOUT;
+    loop {
+        if session.is_host_session_stale() {
+            return Err(TransportError::DeviceLost);
+        }
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return Err(TransportError::Timeout);
+        }
+        match bulk_tx.write_blocking(payload, Some(rem.min(Duration::from_millis(25)))) {
+            Ok(r) => return Ok(r),
+            Err(ShmError::Timeout) => continue,
+            Err(e) => return Err(TransportError::Shm(e)),
+        }
+    }
+}
+
 fn push_shm_packet(
+    session: &ShmGuestSession,
     ch: &mut GuestQueueChannel,
     opcode: u16,
     flags: u16,
@@ -1369,18 +1442,13 @@ fn push_shm_packet(
     context_id: u64,
     payload: &[u8],
 ) -> Result<(), TransportError> {
+    if session.is_host_session_stale() {
+        return Err(TransportError::DeviceLost);
+    }
     let max_inline = ch.cmd_tx.max_inline_packet_bytes() as usize;
     let aligned_total = helios_shm::align_up_8(HeliosPacketHeader::SIZE + payload.len());
     if aligned_total <= max_inline {
-        ch.cmd_tx.push_blocking(
-            opcode,
-            flags,
-            seq,
-            context_id,
-            payload,
-            Some(DEFAULT_SYNC_TIMEOUT),
-        )?;
-        return Ok(());
+        return push_ring_checked(session, &mut ch.cmd_tx, opcode, flags, seq, context_id, payload);
     }
     // Canonical C2 Bulk Arena spillover: ring payload is strictly the 16-byte `BulkArenaRef`.
     // When a single G2H packet exceeds `bulk_tx.max_slice_len()` (e.g. >1 MiB Vulkan command
@@ -1394,37 +1462,38 @@ fn push_shm_packet(
     };
     let max_slice = (bulk_tx.max_slice_len() as usize).max(4096);
     if payload.len() <= max_slice {
-        let bulk_ref = bulk_tx.write_blocking(payload, Some(DEFAULT_SYNC_TIMEOUT))?;
+        let bulk_ref = write_bulk_checked(session, bulk_tx, payload)?;
         let ref_bytes = encode_bulk_ref(&bulk_ref);
-        ch.cmd_tx.push_blocking(
+        return push_ring_checked(
+            session,
+            &mut ch.cmd_tx,
             opcode,
             flags | FLAG_BULK_REF,
             seq,
             context_id,
             &ref_bytes,
-            Some(DEFAULT_SYNC_TIMEOUT),
-        )?;
-        return Ok(());
+        );
     }
     let chunk_size = (max_slice / 2).clamp(4096, 512 * 1024);
     let mut off = 0usize;
     while off < payload.len() {
         let end = (off + chunk_size).min(payload.len());
         let is_last = end == payload.len();
-        let bulk_ref = bulk_tx.write_blocking(&payload[off..end], Some(DEFAULT_SYNC_TIMEOUT))?;
+        let bulk_ref = write_bulk_checked(session, bulk_tx, &payload[off..end])?;
         let ref_bytes = encode_bulk_ref(&bulk_ref);
         let chunk_flags = if is_last {
             flags | FLAG_BULK_REF
         } else {
             (flags & !FLAG_SYNC_REPLY) | FLAG_BULK_REF | helios_shm::layout::FLAG_MORE_FRAGMENTS
         };
-        ch.cmd_tx.push_blocking(
+        push_ring_checked(
+            session,
+            &mut ch.cmd_tx,
             opcode,
             chunk_flags,
             seq,
             context_id,
             &ref_bytes,
-            Some(DEFAULT_SYNC_TIMEOUT),
         )?;
         off = end;
     }
@@ -2206,5 +2275,70 @@ mod tests {
         let received = host_thread.join().unwrap();
         assert_eq!(received.len(), expected.len());
         assert_eq!(received, expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shm_transport_aborts_immediately_with_device_lost_on_host_restart() {
+        use helios_shm::layout::{ShmLayoutConfig, FEAT_BULK_ARENA};
+        use helios_shm::region::{ShmGuestSession, ShmHostSession, ShmRegion};
+
+        let host_region = ShmRegion::create_memfd("helios-epoch-lost-test", 4 * 1024 * 1024).unwrap();
+        let guest_region = host_region.clone();
+        let restart_region = host_region.clone();
+        let mut cfg = ShmLayoutConfig::compact_for_testing(1);
+        cfg.session_epoch = 0;
+        let host = ShmHostSession::init(host_region, cfg).unwrap();
+
+        let ht = std::thread::spawn(move || {
+            host.wait_guest_handshake(Duration::from_secs(3)).unwrap();
+            host
+        });
+        let guest = ShmGuestSession::attach(
+            guest_region,
+            FEAT_BULK_ARENA,
+            1,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let _host = ht.join().unwrap();
+        let client = TransportClient::from_shm_session(guest).unwrap();
+        assert!(!client.is_device_lost());
+
+        // Simulate a `helios-host` restart while a synchronous RPC is in-flight!
+        let restarter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            let mut cfg2 = ShmLayoutConfig::compact_for_testing(2);
+            cfg2.session_epoch = 0;
+            let _host2 = ShmHostSession::init(restart_region, cfg2).unwrap();
+        });
+
+        let t0 = std::time::Instant::now();
+        let err = client
+            .call_sync_on_queue_with_timeout(
+                0,
+                0x0002,
+                0,
+                1,
+                b"ping",
+                Some(Duration::from_secs(5)),
+            )
+            .unwrap_err();
+        let dt = t0.elapsed();
+        restarter.join().unwrap();
+
+        assert!(
+            matches!(err, TransportError::DeviceLost),
+            "expected DeviceLost on host restart, got {err:?}"
+        );
+        assert!(
+            dt < Duration::from_secs(1),
+            "host restart detection took {dt:?}, expected < 1s (not 5s timeout)"
+        );
+        assert!(client.is_device_lost());
+        assert!(matches!(
+            client.send_async_on_queue(0, 0x0002, 0, 1, b"after"),
+            Err(TransportError::DeviceLost)
+        ));
     }
 }

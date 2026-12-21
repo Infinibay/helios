@@ -10,12 +10,29 @@ use std::time::{Duration, Instant};
 /// Reclaims any orphaned host contexts/devices owned by `queue_start..queue_start + queue_count`,
 /// waits for the host completion ack (up to a bounded timeout), and drains/resyncs `comp_rx`
 /// and `bulk_rx` before the broker returns the queue range to the free pool.
-pub fn reclaim_queues_on_disconnect(region: &ShmRegion, queue_start: u32, queue_count: u32) {
+///
+/// When `expected_epoch` is `Some(epoch)`, skips reclaiming if `helios-host` has already restarted
+/// under a different `session_epoch` or shut down, preventing stale disconnect traffic from
+/// landing in a newly initialized host session's queues.
+pub fn reclaim_queues_for_epoch(
+    region: &ShmRegion,
+    queue_start: u32,
+    queue_count: u32,
+    expected_epoch: Option<u64>,
+) {
     let Ok(mut sess) = ShmGuestSession::attach_existing(region.clone()) else {
         return;
     };
+    if let Some(exp) = expected_epoch {
+        if sess.attached_session_epoch() != exp || sess.is_host_session_stale() {
+            return;
+        }
+    }
     let mut rx_buf = Vec::with_capacity(256);
     for q in queue_start..queue_start.saturating_add(queue_count) {
+        if sess.is_host_session_stale() {
+            return;
+        }
         let Ok(mut ch) = sess.take_queue_channel(q, None) else {
             continue;
         };
@@ -40,17 +57,24 @@ pub fn reclaim_queues_on_disconnect(region: &ShmRegion, queue_start: u32, queue_
         {
             let deadline = Instant::now() + Duration::from_millis(500);
             loop {
+                if sess.is_host_session_stale() {
+                    return;
+                }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break;
                 }
-                match ch.comp_rx.pop_blocking(&mut rx_buf, Some(remaining)) {
+                match ch
+                    .comp_rx
+                    .pop_blocking(&mut rx_buf, Some(remaining.min(Duration::from_millis(25))))
+                {
                     Ok(Some(hdr)) => {
                         if hdr.seq_id == seq {
                             break;
                         }
                     }
-                    Ok(None) | Err(_) => break,
+                    Ok(None) => continue,
+                    Err(_) => break,
                 }
             }
         }
@@ -61,6 +85,11 @@ pub fn reclaim_queues_on_disconnect(region: &ShmRegion, queue_start: u32, queue_
             bulk_rx.resync_drop_pending();
         }
     }
+}
+
+#[allow(dead_code)]
+pub fn reclaim_queues_on_disconnect(region: &ShmRegion, queue_start: u32, queue_count: u32) {
+    reclaim_queues_for_epoch(region, queue_start, queue_count, None);
 }
 
 /// Wire magic matching `helios-vk-icd/src/transport.rs` (`*b"HLBR"`).
@@ -464,6 +493,20 @@ impl LeaseManager {
         }
     }
 
+    /// Resets all queues, slabs, and active leases after a `helios-host` restart while keeping
+    /// `next_lease_id` strictly monotonic so late `Drop` of stale `LeaseGuard`s from the previous
+    /// host epoch cannot accidentally release a new epoch's leases!
+    pub fn reset_geometry(&mut self, total_queues: u32, total_slabs: u32, super_slab_size: u64) {
+        let chunks_per_slab = ((super_slab_size / SUB_SLAB_CHUNK_SIZE).clamp(1, 16)) as u8;
+        let full_mask = (1u32 << chunks_per_slab) - 1;
+        self.has_slabs = total_slabs > 0;
+        self.chunks_per_slab = chunks_per_slab;
+        self.free_queues = (0..total_queues).rev().collect();
+        self.free_slabs = (0..total_slabs).rev().collect();
+        self.slab_chunk_free = vec![full_mask; total_slabs as usize];
+        self.active.clear();
+    }
+
     #[cfg(test)]
     pub fn active_count(&self) -> usize {
         self.active.len()
@@ -517,14 +560,14 @@ impl Drop for LeaseGuard {
 #[cfg(unix)]
 pub mod unix_server {
     use super::{
-        compute_super_slab_geometry, reclaim_queues_on_disconnect, BrokerChunkReq, BrokerChunkResp,
+        compute_super_slab_geometry, reclaim_queues_for_epoch, BrokerChunkReq, BrokerChunkResp,
         BrokerLeaseReply, LeaseGuard, LeaseManager, BROKER_CHUNK_MAGIC, BROKER_CHUNK_OP_ACQUIRE,
         BROKER_CHUNK_OP_RELEASE, BROKER_CHUNK_STATUS_EXHAUSTED, BROKER_CHUNK_STATUS_GRANTED,
         SUB_SLAB_CHUNK_SIZE,
     };
     use helios_shm::layout::{
         FEAT_BULK_ARENA, FEAT_COHERENT_SHM, FEAT_MULTI_QUEUE, FEAT_TIMELINE_SLOTS,
-        FEAT_VRAM_PRESSURE,
+        FEAT_VRAM_PRESSURE, HOST_STATE_ACTIVE, HOST_STATE_READY,
     };
     use helios_shm::region::{ShmGuestSession, ShmOwnerLock, ShmRegion};
     use std::io::{Read, Write};
@@ -532,7 +575,7 @@ pub mod unix_server {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
@@ -650,11 +693,65 @@ pub mod unix_server {
         )
     }
 
+    /// Detects a `helios-host` restart (`HOST_STATE_READY` or a changed `session_epoch` on the SHM
+    /// superblock), automatically completes the new SHM handshake, re-reads superblock geometry,
+    /// and resets `LeaseManager` so new clients attach cleanly without restarting `helios-guest-agent`.
+    fn maybe_reattach_on_host_restart(
+        region: &ShmRegion,
+        mgr: &Arc<Mutex<LeaseManager>>,
+        current_epoch: &mut u64,
+        broker_gen: &Arc<AtomicU64>,
+        total_slabs_out: &mut u32,
+    ) {
+        let sb = region.superblock();
+        let state = sb.host_state().load(Ordering::Acquire);
+        let epoch = sb.session_epoch();
+        let needs_reattach = state == HOST_STATE_READY
+            || (state == HOST_STATE_ACTIVE && epoch != 0 && epoch != *current_epoch);
+        if !needs_reattach {
+            return;
+        }
+        let req_feats = FEAT_COHERENT_SHM
+            | FEAT_BULK_ARENA
+            | FEAT_MULTI_QUEUE
+            | FEAT_TIMELINE_SLOTS
+            | FEAT_VRAM_PRESSURE;
+        let session = if state == HOST_STATE_READY {
+            ShmGuestSession::attach(region.clone(), req_feats, 12, Duration::from_secs(5))
+        } else {
+            ShmGuestSession::attach_existing(region.clone())
+        };
+        match session {
+            Ok(sess) => {
+                let new_epoch = sess.attached_session_epoch();
+                let new_queues = sess.geometry().queue_count;
+                let (new_slab_sz, new_slabs) =
+                    compute_super_slab_geometry(sess.geometry().coherent_heap_size);
+                let eff_slab_sz = new_slab_sz.max(SUB_SLAB_CHUNK_SIZE);
+                let prev_epoch = *current_epoch;
+                *current_epoch = new_epoch;
+                *total_slabs_out = new_slabs;
+                mgr.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .reset_geometry(new_queues, new_slabs, eff_slab_sz);
+                broker_gen.fetch_add(1, Ordering::Release);
+                let total_chunks =
+                    new_slabs * ((eff_slab_sz / SUB_SLAB_CHUNK_SIZE).clamp(1, 16) as u32);
+                log::warn!(
+                    "helios-guest-agent detected helios-host restart (epoch {prev_epoch:#x} -> {new_epoch:#x}); re-attached SHM (queues={new_queues}, super_slabs={new_slabs}, ondemand_8mib_chunks={total_chunks})"
+                );
+            }
+            Err(e) => {
+                log::warn!("helios-guest-agent failed to re-attach after host restart: {e}");
+            }
+        }
+    }
+
     pub fn serve_region_with_slab_size(
         socket_path: &Path,
         region: ShmRegion,
         total_queues: u32,
-        total_slabs: u32,
+        mut total_slabs: u32,
         super_slab_size: u64,
         stop: Arc<AtomicBool>,
     ) -> std::io::Result<()> {
@@ -677,24 +774,46 @@ pub mod unix_server {
             super_slab_size,
             region.len() as u64,
         )));
+        let mut current_epoch = region.superblock().session_epoch();
+        let broker_gen = Arc::new(AtomicU64::new(1));
 
         let total_chunks =
             total_slabs * ((super_slab_size / SUB_SLAB_CHUNK_SIZE).clamp(1, 16) as u32);
         log::info!(
-            "helios-guest-agent listening on {} (queues={}, super_slabs={}, ondemand_8mib_chunks={}, shm_bytes={})",
+            "helios-guest-agent listening on {} (queues={}, super_slabs={}, ondemand_8mib_chunks={}, shm_bytes={}, session_epoch={:#x})",
             socket_path.display(),
             total_queues,
             total_slabs,
             total_chunks,
-            region.len()
+            region.len(),
+            current_epoch
         );
 
         while !stop.load(Ordering::Acquire) {
+            maybe_reattach_on_host_restart(
+                &region,
+                &mgr,
+                &mut current_epoch,
+                &broker_gen,
+                &mut total_slabs,
+            );
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    maybe_reattach_on_host_restart(
+                        &region,
+                        &mgr,
+                        &mut current_epoch,
+                        &broker_gen,
+                        &mut total_slabs,
+                    );
                     let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
                     let mgr_clone = mgr.clone();
                     let region_keepalive = region.clone();
+                    let my_epoch = current_epoch;
+                    let my_gen = broker_gen.load(Ordering::Acquire);
+                    let gen_clone = broker_gen.clone();
+                    let slabs_enabled = total_slabs > 0;
                     thread::spawn(move || {
                         let _region = region_keepalive;
                         let (guard, reply) = LeaseGuard::acquire_ondemand(mgr_clone.clone());
@@ -703,7 +822,7 @@ pub mod unix_server {
                             log::info!(
                                 "helios-guest-agent granted SHM lease: queue={} (on-demand 8 MiB chunks enabled={})",
                                 reply.queue_start,
-                                total_slabs > 0
+                                slabs_enabled
                             );
                         } else {
                             log::info!(
@@ -717,11 +836,20 @@ pub mod unix_server {
                         if let Some(ref g) = guard {
                             let lease_id = g.lease_id();
                             // Serve on-demand 8/16/32 MiB chunk acquire/release RPCs until the
-                            // client closes its socket or exits/crashes (EOF).
+                            // client closes its socket, exits/crashes (EOF), or `helios-host` restarts.
                             let mut buf = [0u8; BrokerChunkReq::SIZE];
+                            let mut host_restarted = false;
                             loop {
+                                if gen_clone.load(Ordering::Acquire) != my_gen {
+                                    host_restarted = true;
+                                    break;
+                                }
                                 match stream.read_exact(&mut buf) {
                                     Ok(()) => {
+                                        if gen_clone.load(Ordering::Acquire) != my_gen {
+                                            host_restarted = true;
+                                            break;
+                                        }
                                         let req = BrokerChunkReq::from_le_bytes(&buf);
                                         if req.magic != BROKER_CHUNK_MAGIC {
                                             continue;
@@ -789,25 +917,32 @@ pub mod unix_server {
                                             break;
                                         }
                                     }
-                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                    Err(e)
+                                        if e.kind() == std::io::ErrorKind::Interrupted
+                                            || e.kind() == std::io::ErrorKind::WouldBlock
+                                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                                    {
                                         continue;
                                     }
                                     Err(_) => break,
                                 }
                             }
-                            // Immediately tell `helios-host` to reclaim any orphaned `VkDevice`s
-                            // and CUDA resources owned by this queue (even if the client crashed
-                            // or was SIGKILL'd!), wait for ack, and drain/resync rings BEFORE
-                            // returning `queue_start` and all chunks to the free pool.
-                            reclaim_queues_on_disconnect(
-                                &_region,
-                                reply.queue_start,
-                                reply.queue_count,
-                            );
-                            log::info!(
-                                "helios-guest-agent reclaimed SHM queue {} and dynamic chunks on client disconnect",
-                                reply.queue_start,
-                            );
+                            if !host_restarted && gen_clone.load(Ordering::Acquire) == my_gen {
+                                // Immediately tell `helios-host` to reclaim any orphaned `VkDevice`s
+                                // and CUDA resources owned by this queue (even if the client crashed
+                                // or was SIGKILL'd!), wait for ack, and drain/resync rings BEFORE
+                                // returning `queue_start` and all chunks to the free pool.
+                                reclaim_queues_for_epoch(
+                                    &_region,
+                                    reply.queue_start,
+                                    reply.queue_count,
+                                    Some(my_epoch),
+                                );
+                                log::info!(
+                                    "helios-guest-agent reclaimed SHM queue {} and dynamic chunks on client disconnect",
+                                    reply.queue_start,
+                                );
+                            }
                         }
                         drop(guard);
                     });
@@ -961,14 +1096,16 @@ pub mod unix_server {
 #[cfg(target_os = "windows")]
 pub mod windows_server {
     use super::{
-        compute_super_slab_count, reclaim_queues_on_disconnect, LeaseGuard, LeaseManager,
+        compute_super_slab_geometry, reclaim_queues_for_epoch, LeaseGuard, LeaseManager,
+        SUB_SLAB_CHUNK_SIZE,
     };
     use helios_shm::layout::{
         FEAT_BULK_ARENA, FEAT_COHERENT_SHM, FEAT_MULTI_QUEUE, FEAT_TIMELINE_SLOTS,
-        FEAT_VRAM_PRESSURE,
+        FEAT_VRAM_PRESSURE, HOST_STATE_ACTIVE, HOST_STATE_READY,
     };
     use helios_shm::region::{ShmGuestSession, ShmOwnerLock, ShmRegion};
     use std::ffi::c_void;
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
@@ -1019,38 +1156,42 @@ pub mod windows_server {
             .map_err(|e| format!("CreateMutexW failed: {e}"))?
             .ok_or_else(|| "another Helios Windows broker already owns SHM".to_owned())?;
 
-        // Probe ivshmem.sys geometry once so we know exact queue_count and super_slab count.
-        let (shm_region, total_queues, total_slabs, shm_len) = match ShmRegion::open_ivshmem() {
-            Ok(region) => {
-                let req_feats = FEAT_COHERENT_SHM
-                    | FEAT_BULK_ARENA
-                    | FEAT_MULTI_QUEUE
-                    | FEAT_TIMELINE_SLOTS
-                    | FEAT_VRAM_PRESSURE;
-                let session = ShmGuestSession::attach_existing(region.clone())
-                    .or_else(|_| {
-                        ShmGuestSession::attach(
-                            region.clone(),
-                            req_feats,
-                            4,
-                            Duration::from_secs(10),
-                        )
-                    })
-                    .map_err(|e| format!("ivshmem attach failed: {e}"))?;
-                let q = session.geometry().queue_count;
-                let s = compute_super_slab_count(session.geometry().coherent_heap_size);
-                let len = region.len() as u64;
-                (Some(region), q, s, len)
-            }
-            Err(e) => {
-                log::warn!("ivshmem.sys not detected ({e}); directing clients to viosock");
-                (None, 0, 0, 0)
-            }
-        };
+        // Probe ivshmem.sys geometry once so we know exact queue_count, super_slab count, and epoch.
+        let (shm_region, total_queues, total_slabs, super_slab_sz, shm_len, mut current_epoch) =
+            match ShmRegion::open_ivshmem() {
+                Ok(region) => {
+                    let req_feats = FEAT_COHERENT_SHM
+                        | FEAT_BULK_ARENA
+                        | FEAT_MULTI_QUEUE
+                        | FEAT_TIMELINE_SLOTS
+                        | FEAT_VRAM_PRESSURE;
+                    let session = ShmGuestSession::attach_existing(region.clone())
+                        .or_else(|_| {
+                            ShmGuestSession::attach(
+                                region.clone(),
+                                req_feats,
+                                12,
+                                Duration::from_secs(10),
+                            )
+                        })
+                        .map_err(|e| format!("ivshmem attach failed: {e}"))?;
+                    let q = session.geometry().queue_count;
+                    let (slab_sz, s) =
+                        compute_super_slab_geometry(session.geometry().coherent_heap_size);
+                    let len = region.len() as u64;
+                    let ep = session.attached_session_epoch();
+                    (Some(region), q, s, slab_sz.max(SUB_SLAB_CHUNK_SIZE), len, ep)
+                }
+                Err(e) => {
+                    log::warn!("ivshmem.sys not detected ({e}); directing clients to viosock");
+                    (None, 0, 0, SUB_SLAB_CHUNK_SIZE, 0, 0)
+                }
+            };
 
-        let mgr = Arc::new(Mutex::new(LeaseManager::new(
+        let mgr = Arc::new(Mutex::new(LeaseManager::new_with_slab_size(
             total_queues,
             total_slabs,
+            super_slab_sz,
             shm_len,
         )));
         let wide_name: Vec<u16> = pipe_name.encode_utf16().chain(core::iter::once(0)).collect();
@@ -1089,8 +1230,40 @@ pub mod windows_server {
                 }
                 continue;
             }
+            if let Some(ref reg) = shm_region {
+                let sb = reg.superblock();
+                let st = sb.host_state().load(Ordering::Acquire);
+                let ep = sb.session_epoch();
+                if st == HOST_STATE_READY || (st == HOST_STATE_ACTIVE && ep != 0 && ep != current_epoch)
+                {
+                    let req_feats = FEAT_COHERENT_SHM
+                        | FEAT_BULK_ARENA
+                        | FEAT_MULTI_QUEUE
+                        | FEAT_TIMELINE_SLOTS
+                        | FEAT_VRAM_PRESSURE;
+                    let reattached = if st == HOST_STATE_READY {
+                        ShmGuestSession::attach(reg.clone(), req_feats, 12, Duration::from_secs(5))
+                    } else {
+                        ShmGuestSession::attach_existing(reg.clone())
+                    };
+                    if let Ok(sess) = reattached {
+                        let new_ep = sess.attached_session_epoch();
+                        let new_q = sess.geometry().queue_count;
+                        let (new_sz, new_s) =
+                            compute_super_slab_geometry(sess.geometry().coherent_heap_size);
+                        current_epoch = new_ep;
+                        mgr.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .reset_geometry(new_q, new_s, new_sz.max(SUB_SLAB_CHUNK_SIZE));
+                        log::warn!(
+                            "helios-guest-agent Windows broker detected host restart (epoch {new_ep:#x}); re-attached SHM (queues={new_q}, slabs={new_s})"
+                        );
+                    }
+                }
+            }
             let mgr_clone = mgr.clone();
             let region_clone = shm_region.clone();
+            let my_epoch = current_epoch;
             thread::spawn(move || {
                 let (guard, reply) = LeaseGuard::acquire(mgr_clone);
                 let bytes = reply.to_le_bytes();
@@ -1123,7 +1296,12 @@ pub mod windows_server {
                 }
                 if guard.is_some() {
                     if let Some(ref reg) = region_clone {
-                        reclaim_queues_on_disconnect(reg, reply.queue_start, reply.queue_count);
+                        reclaim_queues_for_epoch(
+                            reg,
+                            reply.queue_start,
+                            reply.queue_count,
+                            Some(my_epoch),
+                        );
                     }
                 }
                 drop(guard);
@@ -1377,5 +1555,36 @@ mod tests {
             base_offset: 8 * 1024 * 1024,
         };
         assert_eq!(BrokerChunkResp::from_le_bytes(&resp.to_le_bytes()), resp);
+    }
+
+    #[test]
+    fn lease_manager_reset_after_host_restart_ignores_stale_guard_drops() {
+        let mgr = Arc::new(Mutex::new(LeaseManager::new_with_slab_size(
+            2,
+            1,
+            32 * 1024 * 1024,
+            64 * 1024 * 1024,
+        )));
+
+        // Old epoch client holds queue 0.
+        let (stale_guard, r_old) = LeaseGuard::acquire_ondemand(mgr.clone());
+        assert_eq!(r_old.queue_start, 0);
+
+        // Host restarts with 4 queues -> broker resets LeaseManager.
+        mgr.lock().unwrap().reset_geometry(4, 2, 32 * 1024 * 1024);
+        assert_eq!(mgr.lock().unwrap().active_count(), 0);
+
+        // New epoch client receives queue 0 under a strictly newer monotonic lease_id.
+        let (fresh_guard, r_new) = LeaseGuard::acquire_ondemand(mgr.clone());
+        assert_eq!(r_new.queue_start, 0);
+        assert_eq!(mgr.lock().unwrap().active_count(), 1);
+
+        // Late drop of stale_guard from the old epoch MUST NOT release fresh_guard's lease!
+        drop(stale_guard);
+        assert_eq!(mgr.lock().unwrap().active_count(), 1);
+
+        // Dropping fresh_guard releases it cleanly.
+        drop(fresh_guard);
+        assert_eq!(mgr.lock().unwrap().active_count(), 0);
     }
 }

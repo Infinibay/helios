@@ -486,6 +486,8 @@ pub struct VmVkDevice {
     buffer_req_table: BufferMemoryReqTable,
     host_device_local_mem_type: u32,
     host_visible_cached_mem_type: u32,
+    host_visible_cached_is_coherent: bool,
+    non_coherent_atom_size: u64,
     host_device_memory_count: u32,
     max_host_device_memory: u32,
 
@@ -1103,6 +1105,28 @@ impl VmVkDevice {
 
         let (host_device_local_mem_type, host_visible_cached_mem_type) =
             select_host_memory_types(&caps.memory_properties);
+        let host_visible_cached_is_coherent = caps
+            .memory_properties
+            .memory_types
+            .get(host_visible_cached_mem_type as usize)
+            .is_some_and(|mt| {
+                mt.property_flags
+                    .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+            });
+        let non_coherent_atom_size =
+            if caps.raw_limits_bytes.len() == core::mem::size_of::<vk::PhysicalDeviceLimits>() {
+                // SAFETY: Exact byte size of `vk::PhysicalDeviceLimits`; unaligned read avoids alignment assumptions.
+                let lim = unsafe {
+                    core::ptr::read_unaligned(
+                        caps.raw_limits_bytes
+                            .as_ptr()
+                            .cast::<vk::PhysicalDeviceLimits>(),
+                    )
+                };
+                lim.non_coherent_atom_size.max(1)
+            } else {
+                256
+            };
 
         // Probe BufferMemoryReqTable at size = 1 AND size = 4097 (Spec 03 §2.1.3 & F12).
         let buffer_req_table = probe_buffer_memory_req_table(
@@ -1176,6 +1200,8 @@ impl VmVkDevice {
             buffer_req_table,
             host_device_local_mem_type,
             host_visible_cached_mem_type,
+            host_visible_cached_is_coherent,
+            non_coherent_atom_size,
             host_device_memory_count: 0,
             max_host_device_memory,
             primary_queue_family,
@@ -2554,6 +2580,34 @@ impl VmVkDevice {
         // SAFETY: `alloc_info` references valid stack structs.
         match unsafe { self.device.allocate_memory(&alloc_info, None) } {
             Ok(vk_memory) => {
+                // Zero-initialize fallback `HOST_VISIBLE` allocations on the host GPU so they
+                // match the guest `HostShadow` zero-initialized invariant across ALL allocation
+                // sizes (including > 64 KiB DXVK staging/constant chunks). Without this, untouched
+                // or all-zero 4 KiB pages skipped by dirty-page hashing would read uninitialized
+                // host RAM/VRAM garbage (UI glitches and shader hangs / Xid 109).
+                if !is_device_local {
+                    if let Ok(len_usize) = usize::try_from(req.allocation_size) {
+                        // SAFETY: `vk_memory` is `HOST_VISIBLE` and `req.allocation_size > 0`.
+                        unsafe {
+                            if let Ok(ptr) = self.device.map_memory(
+                                vk_memory,
+                                0,
+                                req.allocation_size,
+                                vk::MemoryMapFlags::empty(),
+                            ) {
+                                core::ptr::write_bytes(ptr.cast::<u8>(), 0, len_usize);
+                                if !self.host_visible_cached_is_coherent {
+                                    let range = vk::MappedMemoryRange::default()
+                                        .memory(vk_memory)
+                                        .offset(0)
+                                        .size(vk::WHOLE_SIZE);
+                                    let _ = self.device.flush_mapped_memory_ranges(&[range]);
+                                }
+                                self.device.unmap_memory(vk_memory);
+                            }
+                        }
+                    }
+                }
                 let backing = MemoryBacking::HostAllocated {
                     vk_memory,
                     size: req.allocation_size,
@@ -2725,19 +2779,47 @@ impl VmVkDevice {
                 .is_some_and(|end| end <= size)
                 && !data.is_empty()
             {
-                // SAFETY: `vk_memory` is `HOST_VISIBLE` and `[offset..offset+len]` is in bounds.
+                let (map_off, map_len, rel_off, flush_sz) = if self.host_visible_cached_is_coherent
+                {
+                    (offset, data.len() as u64, 0usize, 0u64)
+                } else {
+                    let atom = self.non_coherent_atom_size.max(1);
+                    let aligned_start = (offset / atom) * atom;
+                    let end = offset + data.len() as u64;
+                    let aligned_end = end.div_ceil(atom).saturating_mul(atom);
+                    let clamped_end = aligned_end.min(size);
+                    let fsz = if clamped_end >= size {
+                        vk::WHOLE_SIZE
+                    } else {
+                        clamped_end - aligned_start
+                    };
+                    (
+                        aligned_start,
+                        clamped_end - aligned_start,
+                        (offset - aligned_start) as usize,
+                        fsz,
+                    )
+                };
+                // SAFETY: `vk_memory` is `HOST_VISIBLE` and `[map_off..map_off+map_len]` is in bounds.
                 unsafe {
                     if let Ok(ptr) = self.device.map_memory(
                         vk_memory,
-                        offset,
-                        data.len() as u64,
+                        map_off,
+                        map_len,
                         vk::MemoryMapFlags::empty(),
                     ) {
                         core::ptr::copy_nonoverlapping(
                             data.as_ptr(),
-                            ptr.cast::<u8>(),
+                            ptr.cast::<u8>().add(rel_off),
                             data.len(),
                         );
+                        if !self.host_visible_cached_is_coherent {
+                            let range = vk::MappedMemoryRange::default()
+                                .memory(vk_memory)
+                                .offset(map_off)
+                                .size(flush_sz);
+                            let _ = self.device.flush_mapped_memory_ranges(&[range]);
+                        }
                         self.device.unmap_memory(vk_memory);
                     }
                 }
@@ -2775,17 +2857,43 @@ impl VmVkDevice {
         }
         let mut data = vec![0u8; req.size as usize];
         if !data.is_empty() {
-            // SAFETY: `[req.offset..end]` is verified in bounds of `vk_memory`.
+            let (map_off, map_len, rel_off, inv_sz) = if self.host_visible_cached_is_coherent {
+                (req.offset, req.size, 0usize, 0u64)
+            } else {
+                let atom = self.non_coherent_atom_size.max(1);
+                let aligned_start = (req.offset / atom) * atom;
+                let aligned_end = end.div_ceil(atom).saturating_mul(atom);
+                let clamped_end = aligned_end.min(size);
+                let isz = if clamped_end >= size {
+                    vk::WHOLE_SIZE
+                } else {
+                    clamped_end - aligned_start
+                };
+                (
+                    aligned_start,
+                    clamped_end - aligned_start,
+                    (req.offset - aligned_start) as usize,
+                    isz,
+                )
+            };
+            // SAFETY: `[map_off..map_off+map_len]` is verified in bounds of `vk_memory`.
             unsafe {
                 match self.device.map_memory(
                     vk_memory,
-                    req.offset,
-                    req.size,
+                    map_off,
+                    map_len,
                     vk::MemoryMapFlags::empty(),
                 ) {
                     Ok(ptr) => {
+                        if !self.host_visible_cached_is_coherent {
+                            let range = vk::MappedMemoryRange::default()
+                                .memory(vk_memory)
+                                .offset(map_off)
+                                .size(inv_sz);
+                            let _ = self.device.invalidate_mapped_memory_ranges(&[range]);
+                        }
                         core::ptr::copy_nonoverlapping(
-                            ptr.cast::<u8>(),
+                            ptr.cast::<u8>().add(rel_off),
                             data.as_mut_ptr(),
                             data.len(),
                         );

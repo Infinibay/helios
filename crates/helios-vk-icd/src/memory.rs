@@ -55,6 +55,57 @@ fn update_page_hashes_range(buf: &[u8], page_hashes: &mut [u64], start: usize, e
     }
 }
 
+/// Inserts `[start, end)` into a sorted, coalesced list of half-open byte intervals.
+fn merge_byte_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    ranges.push((start, end));
+    ranges.sort_unstable_by_key(|&(s, _)| s);
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    *ranges = merged;
+}
+
+/// Extracts all sub-intervals of `ranges` intersecting `[win_start, win_end)` as `(offset, size)`
+/// pairs and removes ONLY the covered portions from `ranges`, preserving unread sibling ranges.
+fn take_overlapping_ranges(
+    ranges: &mut Vec<(u64, u64)>,
+    win_start: u64,
+    win_end: u64,
+) -> Vec<(u64, u64)> {
+    if win_start >= win_end || ranges.is_empty() {
+        return Vec::new();
+    }
+    let mut taken = Vec::new();
+    let mut remaining = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges.drain(..) {
+        let is = s.max(win_start);
+        let ie = e.min(win_end);
+        if is < ie {
+            taken.push((is, ie - is));
+            if s < is {
+                remaining.push((s, is));
+            }
+            if ie < e {
+                remaining.push((ie, e));
+            }
+        } else {
+            remaining.push((s, e));
+        }
+    }
+    *ranges = remaining;
+    taken
+}
+
 /// Scans `buf[start..end]` in 4 KiB pages, updates `page_hashes` for any changed pages, and
 /// returns minimal coalesced `(byte_offset, bytes)` ranges strictly within `[start..end]`.
 fn collect_dirty_shadow_ranges(
@@ -542,8 +593,12 @@ enum GuestMemoryBacking {
     HostShadow {
         size: u64,
         host_visible: bool,
-        storage_writable: bool,
-        pending_gpu_readback: bool,
+        /// Sorted, coalesced `[start, end)` byte ranges bound to storage-writable resources
+        /// (`STORAGE_BUFFER` / `STORAGE_TEXEL_BUFFER` / `VkImage`).
+        storage_writable_ranges: Vec<(u64, u64)>,
+        /// Sorted, coalesced `[start, end)` byte ranges targeted by a submitted GPU transfer,
+        /// query copy, or compute dispatch awaiting host->guest shadow readback.
+        pending_readback_ranges: Vec<(u64, u64)>,
         shadow: Option<Box<[u8]>>,
         /// 4 KiB page hashes for zero-waste dirty-range synchronization.
         page_hashes: Vec<u64>,
@@ -736,8 +791,8 @@ impl GuestMemoryManager {
             GuestMemoryBacking::HostShadow {
                 size,
                 host_visible,
-                storage_writable: false,
-                pending_gpu_readback: false,
+                storage_writable_ranges: Vec::new(),
+                pending_readback_ranges: Vec::new(),
                 shadow: None,
                 page_hashes: Vec::new(),
                 initial_flush_pending: size > 0 && size <= 64 * 1024,
@@ -846,7 +901,7 @@ impl GuestMemoryManager {
                 Vec::new()
             }
             GuestMemoryBacking::HostShadow {
-                pending_gpu_readback,
+                pending_readback_ranges,
                 shadow,
                 page_hashes,
                 initial_flush_pending,
@@ -878,7 +933,7 @@ impl GuestMemoryManager {
                     *initial_flush_pending = false;
                     return dirty;
                 }
-                if *initial_flush_pending && !*pending_gpu_readback {
+                if *initial_flush_pending && pending_readback_ranges.is_empty() {
                     *initial_flush_pending = false;
                     if let Some(slice) = buf.get(start..end) {
                         return vec![(off, slice.to_vec())];
@@ -956,89 +1011,127 @@ impl GuestMemoryManager {
         }
     }
 
-    /// Marks a `HostShadow` allocation as bound to a storage resource (`STORAGE_BUFFER` /
-    /// `STORAGE_TEXEL_BUFFER` / `VkImage`) so compute dispatches can flag it for readback.
-    pub fn mark_storage_writable(&mut self, handle: HeliosHandle) {
+    /// Marks a specific `[offset .. offset + len)` sub-range of a `HostShadow` allocation as bound
+    /// to a storage-writable resource (`STORAGE_BUFFER` / `STORAGE_TEXEL_BUFFER`) so compute
+    /// dispatches read back ONLY storage-writable ranges without clobbering sibling uploads.
+    pub fn mark_storage_writable_range(&mut self, handle: HeliosHandle, offset: u64, len: u64) {
         if let Some(GuestMemoryBacking::HostShadow {
-            storage_writable, ..
-        }) = self.allocations.get_mut(&handle.raw())
-        {
-            *storage_writable = true;
-        }
-    }
-
-    /// Flags a `HostShadow` allocation as having a pending GPU write from a submitted transfer
-    /// (`vkCmdCopyImageToBuffer`, `vkCmdCopyBuffer`, `vkCmdFillBuffer`).
-    pub fn mark_pending_gpu_readback(&mut self, handle: HeliosHandle) {
-        if let Some(GuestMemoryBacking::HostShadow {
-            host_visible: true,
-            pending_gpu_readback,
+            size,
+            storage_writable_ranges,
             ..
         }) = self.allocations.get_mut(&handle.raw())
         {
-            *pending_gpu_readback = true;
+            let end = offset.saturating_add(len).min(*size);
+            merge_byte_range(storage_writable_ranges, offset.min(*size), end);
         }
     }
 
-    /// Flags all storage-writable `HostShadow` allocations as having a pending GPU write
-    /// when a command buffer containing a compute dispatch is submitted.
+    /// Marks the entire `HostShadow` allocation as bound to a storage resource (`VkImage` or
+    /// full-allocation storage buffer) so compute dispatches flag it for readback.
+    pub fn mark_storage_writable(&mut self, handle: HeliosHandle) {
+        if let Some(GuestMemoryBacking::HostShadow {
+            size,
+            storage_writable_ranges,
+            ..
+        }) = self.allocations.get_mut(&handle.raw())
+        {
+            merge_byte_range(storage_writable_ranges, 0, *size);
+        }
+    }
+
+    /// Flags a specific `[offset .. offset + len)` sub-range of a `HostShadow` allocation as
+    /// having a pending GPU write from a submitted transfer or query copy
+    /// (`vkCmdCopyImageToBuffer`, `vkCmdCopyBuffer`, `vkCmdFillBuffer`, `vkCmdUpdateBuffer`,
+    /// `vkCmdCopyQueryPoolResults`).
+    pub fn mark_pending_gpu_readback_range(
+        &mut self,
+        handle: HeliosHandle,
+        offset: u64,
+        len: u64,
+    ) {
+        if let Some(GuestMemoryBacking::HostShadow {
+            size,
+            host_visible: true,
+            pending_readback_ranges,
+            ..
+        }) = self.allocations.get_mut(&handle.raw())
+        {
+            let end = offset.saturating_add(len).min(*size);
+            merge_byte_range(pending_readback_ranges, offset.min(*size), end);
+        }
+    }
+
+    /// Flags the entire `HostShadow` allocation as having a pending GPU write.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn mark_pending_gpu_readback(&mut self, handle: HeliosHandle) {
+        if let Some(GuestMemoryBacking::HostShadow {
+            size,
+            host_visible: true,
+            pending_readback_ranges,
+            ..
+        }) = self.allocations.get_mut(&handle.raw())
+        {
+            merge_byte_range(pending_readback_ranges, 0, *size);
+        }
+    }
+
+    /// Flags all storage-writable ranges inside `HostShadow` allocations as having a pending GPU
+    /// write when a command buffer containing a compute dispatch is submitted.
     pub fn mark_storage_shadows_pending_readback(&mut self) {
         for backing in self.allocations.values_mut() {
             if let GuestMemoryBacking::HostShadow {
                 host_visible: true,
-                storage_writable: true,
-                pending_gpu_readback,
+                storage_writable_ranges,
+                pending_readback_ranges,
                 ..
             } = backing
             {
-                *pending_gpu_readback = true;
+                for &(s, e) in storage_writable_ranges.iter() {
+                    merge_byte_range(pending_readback_ranges, s, e);
+                }
             }
         }
     }
 
-    /// If `handle` is a mapped `HostShadow` with a pending GPU write, returns `(mapped_offset, mapped_size)`
-    /// so `vkMapMemory` pulls fresh host data. Only clears `pending_gpu_readback` when the full
-    /// allocation was mapped (`mapped_offset == 0 && mapped_size >= size`) so subsequent maps of
-    /// sibling sub-ranges never miss their GPU readback!
-    pub fn take_shadow_readback_on_map(&mut self, handle: HeliosHandle) -> Option<(u64, u64)> {
-        match self.allocations.get_mut(&handle.raw())? {
-            GuestMemoryBacking::CoherentShm { .. } => None,
-            GuestMemoryBacking::HostShadow {
-                size,
-                pending_gpu_readback,
+    /// If `handle` is a mapped `HostShadow` with pending GPU writes intersecting its mapped window,
+    /// returns the exact `(offset, size)` sub-ranges to pull from host memory, preserving any
+    /// pending ranges outside the mapped window for subsequent sub-range maps.
+    pub fn take_shadow_readback_on_map(&mut self, handle: HeliosHandle) -> Vec<(u64, u64)> {
+        match self.allocations.get_mut(&handle.raw()) {
+            Some(GuestMemoryBacking::HostShadow {
+                pending_readback_ranges,
                 mapped_offset,
                 mapped_size,
                 ..
-            } if *pending_gpu_readback && *mapped_size > 0 => {
-                if *mapped_offset == 0 && *mapped_size >= *size {
-                    *pending_gpu_readback = false;
-                }
-                Some((*mapped_offset, *mapped_size))
+            }) if !pending_readback_ranges.is_empty() && *mapped_size > 0 => {
+                let win_end = mapped_offset.saturating_add(*mapped_size);
+                take_overlapping_ranges(pending_readback_ranges, *mapped_offset, win_end)
             }
-            GuestMemoryBacking::HostShadow { .. } => None,
+            _ => Vec::new(),
         }
     }
 
-    /// Takes all currently-mapped `HostShadow` ranges with pending GPU writes, clearing each
-    /// pending flag when the full allocation is covered so upload-only uniform/vertex buffers
-    /// are NEVER overwritten with stale host data and partial maps don't lose unread sub-ranges.
+    /// Takes all currently-mapped `HostShadow` sub-ranges with pending GPU writes, pulling ONLY
+    /// the exact GPU-written buffers (e.g. a 64 B query copy or 4 KiB readback) instead of the
+    /// entire 32–64 MiB DXVK memory chunk so sibling upload buffers are never clobbered or stalled.
     pub fn take_pending_gpu_readback_shadows(&mut self) -> Vec<(HeliosHandle, u64, u64)> {
         let mut out = Vec::new();
         for (&raw_handle, backing) in &mut self.allocations {
             if let GuestMemoryBacking::HostShadow {
-                size,
-                pending_gpu_readback,
+                pending_readback_ranges,
                 shadow: Some(_),
                 mapped_offset,
                 mapped_size,
                 ..
             } = backing
             {
-                if *pending_gpu_readback && *mapped_size > 0 {
-                    if *mapped_offset == 0 && *mapped_size >= *size {
-                        *pending_gpu_readback = false;
+                if !pending_readback_ranges.is_empty() && *mapped_size > 0 {
+                    let win_end = mapped_offset.saturating_add(*mapped_size);
+                    for (off, sz) in
+                        take_overlapping_ranges(pending_readback_ranges, *mapped_offset, win_end)
+                    {
+                        out.push((HeliosHandle(raw_handle), off, sz));
                     }
-                    out.push((HeliosHandle(raw_handle), *mapped_offset, *mapped_size));
                 }
             }
         }
@@ -1050,13 +1143,13 @@ impl GuestMemoryManager {
     /// synchronize with minimal wire traffic before `vkQueueSubmit` / `vkQueueSubmit2`.
     ///
     /// Because untouched pages are skipped automatically, GPU-written pages with
-    /// `pending_gpu_readback == true` are never overwritten by stale shadow bytes, while sibling
+    /// pending readback ranges are never overwritten by stale shadow bytes, while sibling
     /// CPU-written sub-allocations inside the same `VkDeviceMemory` chunk are still flushed cleanly!
     pub fn flush_all_mapped_shadows(&mut self) -> Vec<(HeliosHandle, u64, Vec<u8>)> {
         let mut out = Vec::new();
         for (&raw_handle, backing) in &mut self.allocations {
             if let GuestMemoryBacking::HostShadow {
-                pending_gpu_readback,
+                pending_readback_ranges,
                 shadow: Some(buf),
                 page_hashes,
                 initial_flush_pending,
@@ -1085,7 +1178,7 @@ impl GuestMemoryManager {
                     for (off, data) in dirty {
                         out.push((HeliosHandle(raw_handle), off, data));
                     }
-                } else if *initial_flush_pending && !*pending_gpu_readback {
+                } else if *initial_flush_pending && pending_readback_ranges.is_empty() {
                     *initial_flush_pending = false;
                     if let Some(slice) = buf.get(start..end) {
                         out.push((HeliosHandle(raw_handle), *mapped_offset, slice.to_vec()));
@@ -1482,5 +1575,35 @@ mod tests {
         dev.drain_quarantine(|_| 1);
         assert_eq!(released.lock().len(), 1);
         assert!(pool.lock().is_fully_coalesced());
+    }
+
+    #[test]
+    fn range_accurate_gpu_readback_only_pulls_written_sub_buffer_without_clobbering_siblings() {
+        let mut mgr = GuestMemoryManager::new(None, false, 0, 0, 0, 256, 64);
+        let h_chunk = HeliosHandle::pack(HandleType::DeviceMemory, 1, 1, 0);
+        // Simulate a 128 KiB DXVK persistently mapped HostShadow memory chunk containing:
+        // - Buffer A at [4096..4160): 64 B query pool readback destination
+        // - Buffer B at [65536..69632): 4 KiB sibling CPU->GPU upload buffer
+        mgr.register_host_alloc(h_chunk, 128 * 1024, 0, true);
+        let (ptr, is_shm) = mgr.map_memory(h_chunk, 0, 128 * 1024).unwrap();
+        assert!(!is_shm);
+
+        mgr.mark_pending_gpu_readback_range(h_chunk, 4096, 64);
+        // SAFETY: `ptr` covers 128 KiB of valid shadow memory.
+        unsafe {
+            core::ptr::write_bytes(ptr.add(65536), 0xAB, 4096);
+        }
+
+        // Fence completion must ONLY pull [4096..4160) (64 bytes), NOT the whole 128 KiB chunk!
+        let readbacks = mgr.take_pending_gpu_readback_shadows();
+        assert_eq!(readbacks, vec![(h_chunk, 4096, 64)]);
+
+        // Applying host readback bytes to Buffer A must leave Buffer B untouched and dirty for next submit!
+        mgr.write_shadow_range(h_chunk, 4096, &[0x42u8; 64]);
+        let flushes = mgr.flush_all_mapped_shadows();
+        assert_eq!(flushes.len(), 1);
+        assert_eq!(flushes[0].0, h_chunk);
+        assert_eq!(flushes[0].1, 65536);
+        assert_eq!(flushes[0].2, vec![0xABu8; 4096]);
     }
 }

@@ -3280,7 +3280,7 @@ fn mark_submitted_gpu_writes(
     if gpu_write_buffers.is_empty() && !has_compute_dispatch {
         return;
     }
-    let mem_handles: Vec<HeliosHandle> = if gpu_write_buffers.is_empty() {
+    let mem_ranges: Vec<(HeliosHandle, u64, u64)> = if gpu_write_buffers.is_empty() {
         Vec::new()
     } else {
         let h = dev.handles.lock();
@@ -3289,14 +3289,14 @@ fn mark_submitted_gpu_writes(
             .filter_map(|bh| {
                 h.buffers
                     .get(&bh.raw())
-                    .map(|m| m.bound_memory)
-                    .filter(|m| !m.is_null())
+                    .map(|m| (m.bound_memory, m.bound_offset, m.size))
+                    .filter(|(m, _, sz)| !m.is_null() && *sz > 0)
             })
             .collect()
     };
     let mut mem = dev.memory.lock();
-    for mh in mem_handles {
-        mem.mark_pending_gpu_readback(mh);
+    for (mh, off, sz) in mem_ranges {
+        mem.mark_pending_gpu_readback_range(mh, off, sz);
     }
     if has_compute_dispatch {
         mem.mark_storage_shadows_pending_readback();
@@ -3323,18 +3323,20 @@ unsafe extern "system" fn vk_map_memory(
         let res = {
             let mut mem = dev.memory.lock();
             let mapped = mem.map_memory(mem_h, offset, size);
-            let pull_range = if let Ok((_, false)) = mapped {
+            let pull_ranges = if let Ok((_, false)) = mapped {
                 mem.take_shadow_readback_on_map(mem_h)
             } else {
-                None
+                Vec::new()
             };
-            (mapped, pull_range)
+            (mapped, pull_ranges)
         };
         match res.0 {
             Ok((ptr, _is_shm)) => {
-                if let Some((off, sz)) = res.1 {
+                if !res.1.is_empty() {
                     let q = dev.transport.select_thread_queue();
-                    read_memory_range_chunked(&dev, q, mem_h, off, sz);
+                    for (off, sz) in res.1 {
+                        read_memory_range_chunked(&dev, q, mem_h, off, sz);
+                    }
                 }
                 // SAFETY: `pp_data` checked non-null above.
                 unsafe {
@@ -3741,7 +3743,7 @@ unsafe extern "system" fn vk_bind_buffer_memory2(
                         origin_seq: seq,
                     };
                     if (meta.usage & storage_write_mask) != 0 {
-                        storage_writable_mems.push(mh);
+                        storage_writable_mems.push((mh, info.memory_offset, meta.size));
                     }
                 }
                 h.stamp_origin(bh, q_used, seq);
@@ -3749,8 +3751,8 @@ unsafe extern "system" fn vk_bind_buffer_memory2(
         }
         if !storage_writable_mems.is_empty() {
             let mut mem = dev.memory.lock();
-            for mh in storage_writable_mems {
-                mem.mark_storage_writable(mh);
+            for (mh, off, sz) in storage_writable_mems {
+                mem.mark_storage_writable_range(mh, off, sz);
             }
         }
         vk::Result::SUCCESS
