@@ -11,7 +11,7 @@ pub mod ring;
 mod tests;
 
 pub use arena::{BulkArenaConsumer, BulkArenaProducer};
-pub use doorbell::{DoorbellConfig, DoorbellKicker, DoorbellMode};
+pub use doorbell::{sleep_high_res, DoorbellConfig, DoorbellKicker, DoorbellMode};
 pub use layout::*;
 pub use region::{
     GuestQueueChannel, HostQueueChannel, ShmGuestSession, ShmHostSession, ShmOwnerLock, ShmRegion,

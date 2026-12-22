@@ -48,13 +48,15 @@ use helios_proto::vulkan::{
     CreatePipelineLayoutReq, CreateQueryPoolReq, CreateRenderPassReq, CreateSamplerReq,
     CreateSamplerYcbcrConversionReq, CreateSemaphoreReq, CreateShaderModuleByHashReq,
     CreateShaderModuleReq, DestroyHandleReq, FreeDescriptorSetsReq, GetBufferDeviceAddressReq,
-    GetBufferDeviceAddressResp, GetDeviceImageSubresourceLayoutReq, GetEventStatusReq,
-    GetImageSubresourceLayoutReq, GetPipelineCacheDataReq, GetQueryPoolResultsReq,
-    GetSemaphoreCounterReq, ImageSubresourceLayoutResp, MemoryRequirementsResp,
-    MergePipelineCachesReq, QueueSubmit2Req, ReadMemoryRangeReq, ReadMemoryRangeResp,
-    RegisterShmMemoryReq, ResetDescriptorPoolReq, ResetEventReq, ResetFencesReq, ResetQueryPoolReq,
-    SetEventReq, SignalSemaphoreReq, UpdateDescriptorSetsReq, VkResultResp, WaitForFencesReq,
-    WaitSemaphoresReq, WriteMemoryRangeReq,
+    GetBufferDeviceAddressResp, GetCalibratedTimestampsReq, GetCalibratedTimestampsResp,
+    GetDeviceImageSparseMemReqsReq, GetDeviceImageSubresourceLayoutReq, GetEventStatusReq,
+    GetImageSparseMemReqsReq, GetImageSparseMemReqsResp, GetImageSubresourceLayoutReq,
+    GetPipelineCacheDataReq, GetQueryPoolResultsReq, GetSemaphoreCounterReq,
+    ImageSubresourceLayoutResp, MemoryRequirementsResp, MergePipelineCachesReq, QueueBindSparseReq,
+    QueueSubmit2Req, ReadMemoryRangeReq, ReadMemoryRangeResp, RegisterShmMemoryReq,
+    ResetDescriptorPoolReq, ResetEventReq, ResetFencesReq, ResetQueryPoolReq, SetEventReq,
+    SignalSemaphoreReq, SparseImageFormatPropsDesc, SparseImageMemReqDesc, UpdateDescriptorSetsReq,
+    VkResultResp, WaitForFencesReq, WaitSemaphoresReq, WriteMemoryRangeReq,
 };
 use helios_shm::{ShmRegion, StatusBlockRef, FLAG_ERROR, FLAG_SYNC_REPLY, SYNC_SLOT_COUNT};
 use parking_lot::{Condvar, Mutex};
@@ -77,9 +79,11 @@ mod present;
 mod present_submit;
 mod probe;
 mod queries;
+mod ray_tracing;
 mod render_pass;
 mod replay;
 mod resources;
+mod sparse;
 mod submit;
 mod sync;
 mod teardown;
@@ -93,8 +97,9 @@ pub use probe::partition_for_caps;
 use probe::*;
 use types::*;
 pub(crate) use types::{
-    BufferEntry, DescriptorSetEntry, FenceEntry, HostDescriptorPoolEntry, ImageEntry,
-    LineRasterizationDevice, QueryPoolEntry, ReplayScratch, SemaphoreEntry, ShaderEntry,
+    BufferEntry, CalibratedTimestampsDevice, DescriptorSetEntry, FenceEntry,
+    HostDescriptorPoolEntry, ImageEntry, LineRasterizationDevice, QueryPoolEntry, ReplayScratch,
+    SemaphoreEntry, ShaderEntry,
 };
 pub use types::{DispatchOutcome, WsiSyncSlotPool};
 
@@ -112,6 +117,15 @@ pub struct VmVkDevice {
     pub(crate) maintenance5_ext: Option<ash::khr::maintenance5::Device>,
     pub(crate) transform_feedback_ext: Option<ash::ext::transform_feedback::Device>,
     pub(crate) line_rasterization_ext: Option<LineRasterizationDevice>,
+    pub(crate) conditional_rendering_ext: Option<ash::ext::conditional_rendering::Device>,
+    pub(crate) fragment_shading_rate_ext: Option<ash::khr::fragment_shading_rate::Device>,
+    pub(crate) mesh_shader_ext: Option<ash::ext::mesh_shader::Device>,
+    pub(crate) calibrated_timestamps_ext: Option<CalibratedTimestampsDevice>,
+    pub(crate) dynamic_rendering_local_read_ext:
+        Option<ash::khr::dynamic_rendering_local_read::Device>,
+    pub(crate) acceleration_structure_ext: Option<ash::khr::acceleration_structure::Device>,
+    pub(crate) ray_tracing_pipeline_ext: Option<ash::khr::ray_tracing_pipeline::Device>,
+    pub(crate) ray_tracing_maintenance1_ext: Option<ash::khr::ray_tracing_maintenance1::Device>,
     device_fault_ext: Option<ash::ext::device_fault::Device>,
     pub(crate) active_eds2_logic_op: bool,
     pub(crate) active_eds2_patch_control_points: bool,
@@ -124,6 +138,9 @@ pub struct VmVkDevice {
     pub(crate) active_provoking_vertex: bool,
     pub(crate) active_image_view_min_lod: bool,
     pub(crate) active_border_color_swizzle: bool,
+    pub(crate) active_conservative_rast: bool,
+    pub(crate) active_fsr: bool,
+    pub(crate) active_dynamic_rendering_local_read: bool,
     bda_active: bool,
     robustness2_active: bool,
     pub(crate) supports_1_3: bool,
@@ -187,6 +204,7 @@ pub struct VmVkDevice {
     pub(crate) events: GenSlab<vk::Event>,
     pub(crate) query_pools: GenSlab<QueryPoolEntry>,
     pub(crate) swapchains: GenSlab<HostSwapchainEntry>,
+    pub(crate) acceleration_structures: GenSlab<vk::AccelerationStructureKHR>,
 }
 
 impl Drop for VmVkDevice {

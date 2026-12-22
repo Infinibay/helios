@@ -103,6 +103,11 @@ pub(crate) unsafe extern "system" fn vk_create_render_pass(
                     } else {
                         Vec::new()
                     },
+                    depth_resolve_mode: 0,
+                    stencil_resolve_mode: 0,
+                    depth_stencil_resolve_attachment: None,
+                    fsr_attachment: None,
+                    shading_rate_attachment_texel_size: [0, 0],
                 })
                 .collect()
         } else {
@@ -217,40 +222,111 @@ pub(crate) unsafe extern "system" fn vk_create_render_pass2(
         let subpasses = if ci.subpass_count > 0 && !ci.p_subpasses.is_null() {
             unsafe { slice::from_raw_parts(ci.p_subpasses, ci.subpass_count as usize) }
                 .iter()
-                .map(|s| SubpassDescriptionDesc {
-                    flags: s.flags.as_raw(),
-                    pipeline_bind_point: s.pipeline_bind_point.as_raw(),
-                    view_mask: s.view_mask,
-                    input_attachments: cvt_refs2(s.p_input_attachments, s.input_attachment_count),
-                    color_attachments: cvt_refs2(s.p_color_attachments, s.color_attachment_count),
-                    resolve_attachments: if !s.p_resolve_attachments.is_null() {
-                        cvt_refs2(s.p_resolve_attachments, s.color_attachment_count)
-                    } else {
-                        Vec::new()
-                    },
-                    depth_stencil_attachment: if !s.p_depth_stencil_attachment.is_null() {
-                        let d = unsafe { &*s.p_depth_stencil_attachment };
-                        Some(AttachmentReferenceDesc {
-                            attachment: d.attachment,
-                            layout: d.layout.as_raw(),
-                            aspect_mask: d.aspect_mask.as_raw(),
-                        })
-                    } else {
-                        None
-                    },
-                    preserve_attachments: if s.preserve_attachment_count > 0
-                        && !s.p_preserve_attachments.is_null()
-                    {
-                        unsafe {
-                            slice::from_raw_parts(
-                                s.p_preserve_attachments,
-                                s.preserve_attachment_count as usize,
+                .map(|s| {
+                    let (
+                        depth_resolve_mode,
+                        stencil_resolve_mode,
+                        depth_stencil_resolve_attachment,
+                    ) = unsafe {
+                        if let Some(dsr) =
+                            find_pnext_const::<vk::SubpassDescriptionDepthStencilResolve<'_>>(
+                                s.p_next,
+                                vk::StructureType::SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE,
                             )
+                        {
+                            let att = if !dsr.p_depth_stencil_resolve_attachment.is_null() {
+                                let a = &*dsr.p_depth_stencil_resolve_attachment;
+                                Some(AttachmentReferenceDesc {
+                                    attachment: a.attachment,
+                                    layout: a.layout.as_raw(),
+                                    aspect_mask: a.aspect_mask.as_raw(),
+                                })
+                            } else {
+                                None
+                            };
+                            (
+                                dsr.depth_resolve_mode.as_raw(),
+                                dsr.stencil_resolve_mode.as_raw(),
+                                att,
+                            )
+                        } else {
+                            (0, 0, None)
                         }
-                        .to_vec()
-                    } else {
-                        Vec::new()
-                    },
+                    };
+                    let (fsr_attachment, shading_rate_attachment_texel_size) = unsafe {
+                        if let Some(fsr) =
+                            find_pnext_const::<vk::FragmentShadingRateAttachmentInfoKHR<'_>>(
+                                s.p_next,
+                                vk::StructureType::FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR,
+                            )
+                        {
+                            let att = if !fsr.p_fragment_shading_rate_attachment.is_null() {
+                                let a = &*fsr.p_fragment_shading_rate_attachment;
+                                Some(AttachmentReferenceDesc {
+                                    attachment: a.attachment,
+                                    layout: a.layout.as_raw(),
+                                    aspect_mask: a.aspect_mask.as_raw(),
+                                })
+                            } else {
+                                None
+                            };
+                            (
+                                att,
+                                [
+                                    fsr.shading_rate_attachment_texel_size.width,
+                                    fsr.shading_rate_attachment_texel_size.height,
+                                ],
+                            )
+                        } else {
+                            (None, [0, 0])
+                        }
+                    };
+                    SubpassDescriptionDesc {
+                        flags: s.flags.as_raw(),
+                        pipeline_bind_point: s.pipeline_bind_point.as_raw(),
+                        view_mask: s.view_mask,
+                        input_attachments: cvt_refs2(
+                            s.p_input_attachments,
+                            s.input_attachment_count,
+                        ),
+                        color_attachments: cvt_refs2(
+                            s.p_color_attachments,
+                            s.color_attachment_count,
+                        ),
+                        resolve_attachments: if !s.p_resolve_attachments.is_null() {
+                            cvt_refs2(s.p_resolve_attachments, s.color_attachment_count)
+                        } else {
+                            Vec::new()
+                        },
+                        depth_stencil_attachment: if !s.p_depth_stencil_attachment.is_null() {
+                            let d = unsafe { &*s.p_depth_stencil_attachment };
+                            Some(AttachmentReferenceDesc {
+                                attachment: d.attachment,
+                                layout: d.layout.as_raw(),
+                                aspect_mask: d.aspect_mask.as_raw(),
+                            })
+                        } else {
+                            None
+                        },
+                        preserve_attachments: if s.preserve_attachment_count > 0
+                            && !s.p_preserve_attachments.is_null()
+                        {
+                            unsafe {
+                                slice::from_raw_parts(
+                                    s.p_preserve_attachments,
+                                    s.preserve_attachment_count as usize,
+                                )
+                            }
+                            .to_vec()
+                        } else {
+                            Vec::new()
+                        },
+                        depth_resolve_mode,
+                        stencil_resolve_mode,
+                        depth_stencil_resolve_attachment,
+                        fsr_attachment,
+                        shading_rate_attachment_texel_size,
+                    }
                 })
                 .collect()
         } else {

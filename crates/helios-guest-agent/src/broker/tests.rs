@@ -282,3 +282,156 @@ fn lease_manager_reset_after_host_restart_ignores_stale_guard_drops() {
     drop(fresh_guard);
     assert_eq!(mgr.lock().unwrap().active_count(), 0);
 }
+
+#[test]
+fn windows_overflow_policy_defaults_custom_overrides_and_basename_extraction() {
+    use super::policy::{extract_exe_basename, OverflowPolicy};
+
+    assert_eq!(
+        extract_exe_basename(
+            r"C:\Program Files (x86)\Steam\steamapps\common\3DMark\bin\x64\3DMark.exe"
+        )
+        .as_deref(),
+        Some("3dmark.exe")
+    );
+    assert_eq!(
+        extract_exe_basename(r"\Device\HarddiskVolume3\Apps\DXR_info.exe").as_deref(),
+        Some("dxr_info.exe")
+    );
+
+    // Built-in defaults route launcher UIs & hardware probes to AF_VSOCK while letting real
+    // 3D benchmark/game workloads claim the exclusive ivshmem BAR2 SHM lease.
+    let def = OverflowPolicy::default();
+    assert!(def.should_overflow(
+        r"C:\Program Files (x86)\Steam\steamapps\common\3DMark\bin\x64\3DMark.exe"
+    ));
+    assert!(def.should_overflow("DXR_info.exe"));
+    assert!(def.should_overflow("adapter_info.exe"));
+    assert!(def.should_overflow("steamwebhelper.exe"));
+    assert!(def.should_overflow("msedgewebview2.exe"));
+    assert!(!def.should_overflow(
+        r"C:\Program Files (x86)\Steam\steamapps\common\3DMark\dlc\speed-way-test\windows\bin\x64\3DMarkSpeedWay.exe"
+    ));
+    assert!(!def.should_overflow("3DMarkSolarBay.exe"));
+    assert!(!def.should_overflow("3DMarkICFDemo.exe"));
+
+    // Config file comments, additions, and `-` negations work alongside env overrides.
+    let cfg = "\
+        # Route custom launcher UI to AF_VSOCK\n\
+        MyLauncherUI.exe # inline comment\n\
+        -3dmark.exe\n";
+    let custom = OverflowPolicy::from_sources(Some(cfg), Some("extra_probe.exe; +cef_helper.exe"));
+    assert!(custom.should_overflow("mylauncherui.exe"));
+    assert!(custom.should_overflow("extra_probe.exe"));
+    assert!(custom.should_overflow("cef_helper.exe"));
+    assert!(!custom.should_overflow("3dmark.exe"));
+
+    // `!clear-defaults` replaces defaults completely with only operator-specified entries.
+    let minimal = OverflowPolicy::from_sources(Some("!clear-defaults\nonly_this.exe\n"), None);
+    assert_eq!(minimal.len(), 1);
+    assert!(minimal.should_overflow("only_this.exe"));
+    assert!(!minimal.should_overflow("steamwebhelper.exe"));
+}
+
+#[test]
+fn steam_watch_fingerprint_detects_new_games_and_env_toggle() {
+    use super::steam_watch::{compute_steam_fingerprint, is_auto_bind_enabled};
+    use std::fs;
+
+    assert!(is_auto_bind_enabled(None));
+    assert!(is_auto_bind_enabled(Some("1")));
+    assert!(is_auto_bind_enabled(Some("true")));
+    assert!(!is_auto_bind_enabled(Some("0")));
+    assert!(!is_auto_bind_enabled(Some("false")));
+    assert!(!is_auto_bind_enabled(Some("off")));
+
+    let root = std::env::temp_dir().join(format!("helios-steam-watch-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let common = root.join("steamapps").join("common");
+    fs::create_dir_all(common.join("3DMark")).unwrap();
+    fs::write(
+        root.join("steamapps").join("appmanifest_223850.acf"),
+        b"manifest1",
+    )
+    .unwrap();
+
+    let fp1 = compute_steam_fingerprint(std::slice::from_ref(&root)).expect("fingerprint exists");
+    let fp2 = compute_steam_fingerprint(std::slice::from_ref(&root)).expect("fingerprint stable");
+    assert_eq!(fp1, fp2);
+
+    // Downloading a new Steam game changes the fingerprint immediately.
+    fs::create_dir_all(common.join("7 Days To Die")).unwrap();
+    let fp3 = compute_steam_fingerprint(std::slice::from_ref(&root)).expect("fingerprint updated");
+    assert_ne!(fp1, fp3);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shared_chunk_request_dispatcher_handles_acquire_release_and_exhaustion() {
+    let mgr = Arc::new(Mutex::new(LeaseManager::new_with_slab_size(
+        2,
+        1,
+        16 * 1024 * 1024,
+        64 * 1024 * 1024,
+    )));
+    let (guard, reply) = LeaseGuard::acquire_ondemand(mgr.clone());
+    let guard = guard.expect("lease granted");
+    assert_eq!(reply.slab_start, BROKER_ONDEMAND_SLAB_MARKER);
+    assert_eq!(reply.slab_count, 0);
+
+    // Acquire 1 × 8 MiB chunk.
+    let acq = handle_chunk_request(
+        &mgr,
+        guard.lease_id(),
+        BrokerChunkReq {
+            magic: BROKER_CHUNK_MAGIC,
+            op: BROKER_CHUNK_OP_ACQUIRE,
+            arg0: 8 * 1024 * 1024,
+            arg1: 0,
+        },
+    );
+    assert_eq!(acq.status, BROKER_CHUNK_STATUS_GRANTED);
+    assert_eq!(acq.slab_id, 0);
+    assert_eq!(acq.chunk_count, 1);
+    assert_eq!(acq.base_offset, 0);
+
+    // Second 16 MiB request exhausts the 16 MiB slab (only 8 MiB remains).
+    let exh = handle_chunk_request(
+        &mgr,
+        guard.lease_id(),
+        BrokerChunkReq {
+            magic: BROKER_CHUNK_MAGIC,
+            op: BROKER_CHUNK_OP_ACQUIRE,
+            arg0: 16 * 1024 * 1024,
+            arg1: 0,
+        },
+    );
+    assert_eq!(exh.status, BROKER_CHUNK_STATUS_EXHAUSTED);
+
+    // Release first 8 MiB chunk -> full 16 MiB acquire now succeeds!
+    let rel = handle_chunk_request(
+        &mgr,
+        guard.lease_id(),
+        BrokerChunkReq {
+            magic: BROKER_CHUNK_MAGIC,
+            op: BROKER_CHUNK_OP_RELEASE,
+            arg0: (acq.slab_id as u32) | ((acq.chunk_count as u32) << 16),
+            arg1: acq.base_offset,
+        },
+    );
+    assert_eq!(rel.status, BROKER_CHUNK_STATUS_GRANTED);
+
+    let full = handle_chunk_request(
+        &mgr,
+        guard.lease_id(),
+        BrokerChunkReq {
+            magic: BROKER_CHUNK_MAGIC,
+            op: BROKER_CHUNK_OP_ACQUIRE,
+            arg0: 16 * 1024 * 1024,
+            arg1: 0,
+        },
+    );
+    assert_eq!(full.status, BROKER_CHUNK_STATUS_GRANTED);
+    assert_eq!(full.chunk_count, 2);
+}

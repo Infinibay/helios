@@ -1,11 +1,13 @@
 //! Per-device guest memory backing (`CoherentShm` + `HostShadow`) and dirty-block tracking.
 
 use super::buddy::{SharedShmPool, ShmBlockKind};
+use super::write_watch::ShadowBuffer;
 use super::*;
+use std::ffi::c_void;
 
 /// A live guest `VkDeviceMemory` allocation record (either zero-copy `COHERENT_SHM` or host VRAM/shadow).
 #[derive(Debug)]
-enum GuestMemoryBacking {
+pub(super) enum GuestMemoryBacking {
     CoherentShm {
         heap_offset: u64,
         size: u64,
@@ -21,8 +23,8 @@ enum GuestMemoryBacking {
         /// Sorted, coalesced `[start, end)` byte ranges targeted by a submitted GPU transfer,
         /// query copy, or compute dispatch awaiting host->guest shadow readback.
         pending_readback_ranges: Vec<(u64, u64)>,
-        shadow: Option<Box<[u8]>>,
-        /// 4 KiB page hashes for zero-waste dirty-range synchronization.
+        shadow: Option<ShadowBuffer>,
+        /// 256-byte block hashes for zero-waste dirty-range synchronization (anti-false-sharing).
         page_hashes: Vec<u64>,
         /// For small `<= 64 KiB` buffers, flush once on first submit even if written all-zeros.
         initial_flush_pending: bool,
@@ -42,7 +44,28 @@ pub struct GuestMemoryManager {
     coherent_memory_type_index: u32,
     tier2_min_slot: Option<u64>,
     shm_pool: Option<Arc<Mutex<SharedShmPool>>>,
-    allocations: HashMap<u64, GuestMemoryBacking>,
+    pub(super) allocations: HashMap<u64, GuestMemoryBacking>,
+    /// Compact indices of active `HostShadow` handles so hot submit/fence/compute paths are
+    /// O(active shadows) — ~2 ns when all mapped buffers live in zero-copy `COHERENT_SHM`.
+    pub(super) mapped_shadow_handles: Vec<u64>,
+    pub(super) storage_shadow_handles: Vec<u64>,
+    pub(super) pending_readback_handles: Vec<u64>,
+    /// Shared scratch buffer reused across `GetWriteWatch` calls (zero per-flush heap churn).
+    pub(super) ww_scratch: Vec<*mut c_void>,
+}
+
+#[inline]
+pub(super) fn track_handle(list: &mut Vec<u64>, raw: u64) {
+    if !list.contains(&raw) {
+        list.push(raw);
+    }
+}
+
+#[inline]
+pub(super) fn untrack_handle(list: &mut Vec<u64>, raw: u64) {
+    if let Some(pos) = list.iter().position(|&h| h == raw) {
+        list.swap_remove(pos);
+    }
 }
 
 // SAFETY: `GuestMemoryManager` is always accessed behind a `Mutex` on `IcdDeviceInner`;
@@ -141,7 +164,21 @@ impl GuestMemoryManager {
             tier2_min_slot,
             shm_pool,
             allocations: HashMap::new(),
+            mapped_shadow_handles: Vec::new(),
+            storage_shadow_handles: Vec::new(),
+            pending_readback_handles: Vec::new(),
+            ww_scratch: Vec::new(),
         }
+    }
+
+    #[inline]
+    pub fn has_mapped_shadows(&self) -> bool {
+        !self.mapped_shadow_handles.is_empty()
+    }
+
+    #[inline]
+    pub fn has_pending_gpu_readbacks(&self) -> bool {
+        !self.pending_readback_handles.is_empty()
     }
 
     #[inline]
@@ -295,14 +332,19 @@ impl GuestMemoryManager {
                     .map_err(|_| ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw())?;
                 let off_usize = usize::try_from(offset)
                     .map_err(|_| ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw())?;
-                let buf = shadow.get_or_insert_with(|| vec![0u8; alloc_usize].into_boxed_slice());
+                let buf = shadow.get_or_insert_with(|| ShadowBuffer::new(alloc_usize));
                 if page_hashes.is_empty() && !buf.is_empty() {
-                    *page_hashes = compute_page_hashes(buf);
+                    *page_hashes = compute_zero_page_hashes(buf.len());
                 }
                 *mapped_offset = offset;
                 *mapped_size = eff_size;
                 // SAFETY: `off_usize <= alloc_usize == buf.len()` verified above.
                 let ptr = unsafe { buf.as_mut_ptr().add(off_usize) };
+                if eff_size > 0 {
+                    track_handle(&mut self.mapped_shadow_handles, handle.raw());
+                } else {
+                    untrack_handle(&mut self.mapped_shadow_handles, handle.raw());
+                }
                 Ok((ptr, false))
             }
         }
@@ -331,6 +373,7 @@ impl GuestMemoryManager {
                 let sz = *mapped_size;
                 *mapped_offset = 0;
                 *mapped_size = 0;
+                untrack_handle(&mut self.mapped_shadow_handles, handle.raw());
                 if sz == 0 {
                     return Vec::new();
                 }
@@ -340,13 +383,18 @@ impl GuestMemoryManager {
                 ) else {
                     return Vec::new();
                 };
-                let Some(buf) = shadow.as_ref() else {
+                let Some(buf) = shadow.as_mut() else {
                     return Vec::new();
                 };
                 if page_hashes.is_empty() && !buf.is_empty() {
-                    *page_hashes = compute_page_hashes(buf);
+                    *page_hashes = compute_page_hashes(buf.as_slice());
                 }
-                let dirty = collect_dirty_shadow_ranges(buf, page_hashes, start, end);
+                let dirty = if buf.is_write_watch_active() {
+                    buf.drain_dirty_os_pages(&mut self.ww_scratch);
+                    buf.collect_dirty_ranges_write_watch(page_hashes, start, end, 0)
+                } else {
+                    collect_dirty_shadow_ranges(buf.as_slice(), page_hashes, start, end, 0)
+                };
                 if !dirty.is_empty() {
                     *initial_flush_pending = false;
                     return dirty;
@@ -360,291 +408,6 @@ impl GuestMemoryManager {
                 Vec::new()
             }
         }
-    }
-
-    /// Extracts dirty bytes for `vkFlushMappedMemoryRanges` on a shadow allocation and updates
-    /// page hashes so the flushed range is not redundantly re-sent on the next `vkQueueSubmit`.
-    /// Returns `None` for `COHERENT_SHM` (already hardware-coherent -> 0 wire traffic!).
-    pub fn read_shadow_range(
-        &mut self,
-        handle: HeliosHandle,
-        offset: u64,
-        size: u64,
-    ) -> Option<(u64, Vec<u8>)> {
-        match self.allocations.get_mut(&handle.raw())? {
-            GuestMemoryBacking::CoherentShm { .. } => None,
-            GuestMemoryBacking::HostShadow {
-                size: alloc_size,
-                shadow,
-                page_hashes,
-                initial_flush_pending,
-                ..
-            } => {
-                let eff_size = if size == ash::vk::WHOLE_SIZE {
-                    alloc_size.saturating_sub(offset)
-                } else {
-                    size
-                };
-                let start = usize::try_from(offset).ok()?;
-                let end = offset
-                    .checked_add(eff_size)
-                    .and_then(|e| usize::try_from(e).ok())?;
-                let buf = shadow.as_ref()?;
-                let slice = buf.get(start..end)?;
-                if page_hashes.is_empty() && !buf.is_empty() {
-                    *page_hashes = compute_page_hashes(buf);
-                } else {
-                    update_page_hashes_range(buf, page_hashes, start, end);
-                }
-                *initial_flush_pending = false;
-                Some((offset, slice.to_vec()))
-            }
-        }
-    }
-
-    /// Writes freshly invalidated host bytes into a shadow allocation (`vkInvalidateMappedMemoryRanges`)
-    /// and refreshes block hashes so GPU-produced bytes are never falsely re-uploaded on submit.
-    pub fn write_shadow_range(&mut self, handle: HeliosHandle, offset: u64, data: &[u8]) {
-        self.write_shadow_range_inner(handle, offset, data, false);
-    }
-
-    /// Writes host GPU-readback bytes into a shadow allocation during automatic fence/wait sync
-    /// (`sync_mapped_shadows_from_host`), **skipping** any 256-byte block that has newer unflushed
-    /// CPU writes (`hash != page_hashes[b]`) so concurrent ring-buffer CPU writes (e.g. DXVK CS
-    /// thread writing Frame N+1 UBOs while Frame N's fence completes) are never clobbered.
-    pub fn write_shadow_range_preserving_cpu_dirty(
-        &mut self,
-        handle: HeliosHandle,
-        offset: u64,
-        data: &[u8],
-    ) {
-        self.write_shadow_range_inner(handle, offset, data, true);
-    }
-
-    fn write_shadow_range_inner(
-        &mut self,
-        handle: HeliosHandle,
-        offset: u64,
-        data: &[u8],
-        preserve_cpu_dirty: bool,
-    ) {
-        if let Some(GuestMemoryBacking::HostShadow {
-            shadow: Some(buf),
-            page_hashes,
-            initial_flush_pending,
-            ..
-        }) = self.allocations.get_mut(&handle.raw())
-        {
-            if data.is_empty() {
-                return;
-            }
-            if let Some((start, end)) = usize::try_from(offset)
-                .ok()
-                .and_then(|s| s.checked_add(data.len()).map(|e| (s, e)))
-            {
-                if end > buf.len() {
-                    return;
-                }
-                if page_hashes.is_empty() && !buf.is_empty() {
-                    *page_hashes = compute_page_hashes(buf);
-                }
-                if !preserve_cpu_dirty {
-                    buf[start..end].copy_from_slice(data);
-                    update_page_hashes_range(buf, page_hashes, start, end);
-                    *initial_flush_pending = false;
-                    return;
-                }
-                let first_block = start / SHADOW_PAGE_SIZE;
-                let last_block = (end - 1) / SHADOW_PAGE_SIZE;
-                for b in first_block..=last_block.min(page_hashes.len().saturating_sub(1)) {
-                    let bs = b * SHADOW_PAGE_SIZE;
-                    let be = (bs + SHADOW_PAGE_SIZE).min(buf.len());
-                    // If the CPU modified this 256-byte block since the last sync, do NOT
-                    // overwrite it with older host GPU bytes — leave it dirty for next submit!
-                    if hash_shadow_page(&buf[bs..be]) != page_hashes[b] {
-                        continue;
-                    }
-                    let cs = start.max(bs);
-                    let ce = end.min(be);
-                    buf[cs..ce].copy_from_slice(&data[cs - start..ce - start]);
-                    page_hashes[b] = hash_shadow_page(&buf[bs..be]);
-                }
-                *initial_flush_pending = false;
-            }
-        }
-    }
-
-    /// Marks a specific `[offset .. offset + len)` sub-range of a `HostShadow` allocation as bound
-    /// to a storage-writable resource (`STORAGE_BUFFER` / `STORAGE_TEXEL_BUFFER`) so compute
-    /// dispatches read back ONLY storage-writable ranges without clobbering sibling uploads.
-    pub fn mark_storage_writable_range(&mut self, handle: HeliosHandle, offset: u64, len: u64) {
-        if let Some(GuestMemoryBacking::HostShadow {
-            size,
-            storage_writable_ranges,
-            ..
-        }) = self.allocations.get_mut(&handle.raw())
-        {
-            let end = offset.saturating_add(len).min(*size);
-            merge_byte_range(storage_writable_ranges, offset.min(*size), end);
-        }
-    }
-
-    /// Marks the entire `HostShadow` allocation as bound to a storage resource (`VkImage` or
-    /// full-allocation storage buffer) so compute dispatches flag it for readback.
-    pub fn mark_storage_writable(&mut self, handle: HeliosHandle) {
-        if let Some(GuestMemoryBacking::HostShadow {
-            size,
-            storage_writable_ranges,
-            ..
-        }) = self.allocations.get_mut(&handle.raw())
-        {
-            merge_byte_range(storage_writable_ranges, 0, *size);
-        }
-    }
-
-    /// Flags a specific `[offset .. offset + len)` sub-range of a `HostShadow` allocation as
-    /// having a pending GPU write from a submitted transfer or query copy
-    /// (`vkCmdCopyImageToBuffer`, `vkCmdCopyBuffer`, `vkCmdFillBuffer`, `vkCmdUpdateBuffer`,
-    /// `vkCmdCopyQueryPoolResults`).
-    pub fn mark_pending_gpu_readback_range(&mut self, handle: HeliosHandle, offset: u64, len: u64) {
-        if let Some(GuestMemoryBacking::HostShadow {
-            size,
-            host_visible: true,
-            pending_readback_ranges,
-            ..
-        }) = self.allocations.get_mut(&handle.raw())
-        {
-            let end = offset.saturating_add(len).min(*size);
-            merge_byte_range(pending_readback_ranges, offset.min(*size), end);
-        }
-    }
-
-    /// Flags the entire `HostShadow` allocation as having a pending GPU write.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn mark_pending_gpu_readback(&mut self, handle: HeliosHandle) {
-        if let Some(GuestMemoryBacking::HostShadow {
-            size,
-            host_visible: true,
-            pending_readback_ranges,
-            ..
-        }) = self.allocations.get_mut(&handle.raw())
-        {
-            merge_byte_range(pending_readback_ranges, 0, *size);
-        }
-    }
-
-    /// Flags all storage-writable ranges inside `HostShadow` allocations as having a pending GPU
-    /// write when a command buffer containing a compute dispatch is submitted.
-    pub fn mark_storage_shadows_pending_readback(&mut self) {
-        for backing in self.allocations.values_mut() {
-            if let GuestMemoryBacking::HostShadow {
-                host_visible: true,
-                storage_writable_ranges,
-                pending_readback_ranges,
-                ..
-            } = backing
-            {
-                for &(s, e) in storage_writable_ranges.iter() {
-                    merge_byte_range(pending_readback_ranges, s, e);
-                }
-            }
-        }
-    }
-
-    /// If `handle` is a mapped `HostShadow` with pending GPU writes intersecting its mapped window,
-    /// returns the exact `(offset, size)` sub-ranges to pull from host memory, preserving any
-    /// pending ranges outside the mapped window for subsequent sub-range maps.
-    pub fn take_shadow_readback_on_map(&mut self, handle: HeliosHandle) -> Vec<(u64, u64)> {
-        match self.allocations.get_mut(&handle.raw()) {
-            Some(GuestMemoryBacking::HostShadow {
-                pending_readback_ranges,
-                mapped_offset,
-                mapped_size,
-                ..
-            }) if !pending_readback_ranges.is_empty() && *mapped_size > 0 => {
-                let win_end = mapped_offset.saturating_add(*mapped_size);
-                take_overlapping_ranges(pending_readback_ranges, *mapped_offset, win_end)
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    /// Takes all currently-mapped `HostShadow` sub-ranges with pending GPU writes, pulling ONLY
-    /// the exact GPU-written buffers (e.g. a 64 B query copy or 4 KiB readback) instead of the
-    /// entire 32–64 MiB DXVK memory chunk so sibling upload buffers are never clobbered or stalled.
-    pub fn take_pending_gpu_readback_shadows(&mut self) -> Vec<(HeliosHandle, u64, u64)> {
-        let mut out = Vec::new();
-        for (&raw_handle, backing) in &mut self.allocations {
-            if let GuestMemoryBacking::HostShadow {
-                pending_readback_ranges,
-                shadow: Some(_),
-                mapped_offset,
-                mapped_size,
-                ..
-            } = backing
-            {
-                if !pending_readback_ranges.is_empty() && *mapped_size > 0 {
-                    let win_end = mapped_offset.saturating_add(*mapped_size);
-                    for (off, sz) in
-                        take_overlapping_ranges(pending_readback_ranges, *mapped_offset, win_end)
-                    {
-                        out.push((HeliosHandle(raw_handle), off, sz));
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// Collects only the 4 KiB pages that actually changed across all currently mapped `HostShadow`
-    /// allocations so persistent `HOST_COHERENT` mappings (e.g. 16–64 MiB DXVK/Unity staging rings)
-    /// synchronize with minimal wire traffic before `vkQueueSubmit` / `vkQueueSubmit2`.
-    ///
-    /// Because untouched pages are skipped automatically, GPU-written pages with
-    /// pending readback ranges are never overwritten by stale shadow bytes, while sibling
-    /// CPU-written sub-allocations inside the same `VkDeviceMemory` chunk are still flushed cleanly!
-    pub fn flush_all_mapped_shadows(&mut self) -> Vec<(HeliosHandle, u64, Vec<u8>)> {
-        let mut out = Vec::new();
-        for (&raw_handle, backing) in &mut self.allocations {
-            if let GuestMemoryBacking::HostShadow {
-                pending_readback_ranges,
-                shadow: Some(buf),
-                page_hashes,
-                initial_flush_pending,
-                mapped_offset,
-                mapped_size,
-                ..
-            } = backing
-            {
-                if *mapped_size == 0 {
-                    continue;
-                }
-                let (Ok(start), Some(end)) = (
-                    usize::try_from(*mapped_offset),
-                    mapped_offset
-                        .checked_add(*mapped_size)
-                        .and_then(|e| usize::try_from(e).ok()),
-                ) else {
-                    continue;
-                };
-                if page_hashes.is_empty() && !buf.is_empty() {
-                    *page_hashes = compute_page_hashes(buf);
-                }
-                let dirty = collect_dirty_shadow_ranges(buf, page_hashes, start, end);
-                if !dirty.is_empty() {
-                    *initial_flush_pending = false;
-                    for (off, data) in dirty {
-                        out.push((HeliosHandle(raw_handle), off, data));
-                    }
-                } else if *initial_flush_pending && pending_readback_ranges.is_empty() {
-                    *initial_flush_pending = false;
-                    if let Some(slice) = buf.get(start..end) {
-                        out.push((HeliosHandle(raw_handle), *mapped_offset, slice.to_vec()));
-                    }
-                }
-            }
-        }
-        out
     }
 
     /// Returns a validated raw read pointer into a `COHERENT_SHM` allocation for `[offset..offset+len)`
@@ -722,10 +485,18 @@ impl GuestMemoryManager {
         let Some(entry) = self.allocations.remove(&handle.raw()) else {
             return false;
         };
-        if let GuestMemoryBacking::CoherentShm { block, .. } = entry {
-            if let Some(ref pool) = self.shm_pool {
-                pool.lock()
-                    .quarantine_block(block, origin_queue, destroy_seq);
+        match entry {
+            GuestMemoryBacking::CoherentShm { block, .. } => {
+                if let Some(ref pool) = self.shm_pool {
+                    pool.lock()
+                        .quarantine_block(block, origin_queue, destroy_seq);
+                }
+            }
+            GuestMemoryBacking::HostShadow { .. } => {
+                let raw = handle.raw();
+                untrack_handle(&mut self.mapped_shadow_handles, raw);
+                untrack_handle(&mut self.storage_shadow_handles, raw);
+                untrack_handle(&mut self.pending_readback_handles, raw);
             }
         }
         true
@@ -736,6 +507,31 @@ impl GuestMemoryManager {
         self.shm_pool
             .as_ref()
             .is_none_or(|p| p.lock().is_fully_coalesced())
+    }
+
+    #[cfg(test)]
+    pub(super) fn enable_simulated_write_watch(&mut self, handle: HeliosHandle) {
+        if let Some(GuestMemoryBacking::HostShadow {
+            shadow: Some(buf), ..
+        }) = self.allocations.get_mut(&handle.raw())
+        {
+            buf.enable_simulated_write_watch();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_simulated_dirty_range(
+        &mut self,
+        handle: HeliosHandle,
+        start: usize,
+        end: usize,
+    ) {
+        if let Some(GuestMemoryBacking::HostShadow {
+            shadow: Some(buf), ..
+        }) = self.allocations.get_mut(&handle.raw())
+        {
+            buf.mark_simulated_dirty_range(start, end);
+        }
     }
 }
 

@@ -3,13 +3,18 @@
 
 use crate::codec::ProtoError;
 use crate::opcodes::OP_NOP_PAD;
-use helios_shm::{
-    crc32c, HeliosPacketHeader, FLAG_BULK_REF, MAX_STREAM_PACKET_LEN, PRE_AUTH_MAX_PACKET_LEN,
-};
+use helios_shm::{crc32c, HeliosPacketHeader, FLAG_BULK_REF, PRE_AUTH_MAX_PACKET_LEN};
 use std::io::{Read, Write};
 
+/// Post-authentication stream packet cap (64 MiB — accommodates 4K 32bpp `ReadbackStream`
+/// frames and large shader/pipeline uploads over `AF_VSOCK` / `TCP + TLS`).
+pub const MAX_AUTH_STREAM_PACKET_LEN: u32 = 64 * 1024 * 1024;
+
+/// Maximum payload size coalesced with the 32-byte header on the stack into a single `write_all`.
+const STACK_COALESCE_MAX_PAYLOAD: usize = 4096;
+
 /// Writes one framed packet (`32-byte HeliosPacketHeader` + `payload`) to a stream.
-/// Rejects `OP_NOP_PAD`, `FLAG_BULK_REF`, and payloads exceeding `MAX_STREAM_PACKET_LEN` (16 MiB).
+/// Rejects `OP_NOP_PAD`, `FLAG_BULK_REF`, and payloads exceeding `MAX_AUTH_STREAM_PACKET_LEN` (64 MiB).
 pub fn write_stream_packet<W: Write>(
     writer: &mut W,
     opcode: u16,
@@ -32,11 +37,11 @@ pub fn write_stream_packet<W: Write>(
         ));
     }
     let total = 32usize.saturating_add(payload.len());
-    if total > MAX_STREAM_PACKET_LEN as usize {
+    if total > MAX_AUTH_STREAM_PACKET_LEN as usize {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
-                "stream packet {total} exceeds MAX_STREAM_PACKET_LEN ({MAX_STREAM_PACKET_LEN})"
+                "stream packet {total} exceeds MAX_AUTH_STREAM_PACKET_LEN ({MAX_AUTH_STREAM_PACKET_LEN})"
             ),
         ));
     }
@@ -49,8 +54,16 @@ pub fn write_stream_packet<W: Write>(
         payload.len() as u32,
         crc,
     );
-    writer.write_all(&hdr.to_le_bytes())?;
-    if !payload.is_empty() {
+    let hdr_bytes = hdr.to_le_bytes();
+    if payload.is_empty() {
+        writer.write_all(&hdr_bytes)?;
+    } else if payload.len() <= STACK_COALESCE_MAX_PAYLOAD {
+        let mut stack = [0u8; 32 + STACK_COALESCE_MAX_PAYLOAD];
+        stack[..32].copy_from_slice(&hdr_bytes);
+        stack[32..total].copy_from_slice(payload);
+        writer.write_all(&stack[..total])?;
+    } else {
+        writer.write_all(&hdr_bytes)?;
         writer.write_all(payload)?;
     }
     Ok(())
@@ -58,7 +71,7 @@ pub fn write_stream_packet<W: Write>(
 
 /// Reads and validates one framed packet from a stream (`AF_VSOCK` / `TCP + TLS`).
 /// Pass `max_packet_len = PRE_AUTH_MAX_PACKET_LEN` (`16 KiB`) before authentication, and
-/// `MAX_STREAM_PACKET_LEN` (`16 MiB`) after authentication.
+/// `DEFAULT_POST_AUTH_LIMIT` (`64 MiB`) after authentication.
 pub fn read_stream_packet<R: Read>(
     reader: &mut R,
     max_packet_len: u32,
@@ -79,7 +92,7 @@ pub fn read_stream_packet<R: Read>(
             "FLAG_BULK_REF received on stream transport".into(),
         )));
     }
-    let cap = max_packet_len.min(MAX_STREAM_PACKET_LEN);
+    let cap = max_packet_len.min(MAX_AUTH_STREAM_PACKET_LEN);
     let expected_total = 32u64 + hdr.payload_len as u64;
     if expected_total != hdr.total_len as u64 || expected_total > cap as u64 {
         return Err(StreamReadError::Proto(ProtoError::StreamFraming(format!(
@@ -115,4 +128,4 @@ pub enum StreamReadError {
 }
 
 pub const DEFAULT_PRE_AUTH_LIMIT: u32 = PRE_AUTH_MAX_PACKET_LEN;
-pub const DEFAULT_POST_AUTH_LIMIT: u32 = MAX_STREAM_PACKET_LEN;
+pub const DEFAULT_POST_AUTH_LIMIT: u32 = MAX_AUTH_STREAM_PACKET_LEN;

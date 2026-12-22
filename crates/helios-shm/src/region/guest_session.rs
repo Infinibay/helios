@@ -57,7 +57,7 @@ impl ShmGuestSession {
             if start.elapsed() >= timeout {
                 return Err(ShmError::Timeout);
             }
-            std::thread::sleep(Duration::from_micros(100));
+            crate::doorbell::sleep_high_res(Duration::from_micros(100));
         };
 
         let geom = Self::parse_and_validate_geometry(&region)?;
@@ -94,7 +94,7 @@ impl ShmGuestSession {
                 if start.elapsed() >= timeout {
                     return Err(ShmError::Timeout);
                 }
-                std::thread::sleep(Duration::from_micros(100));
+                crate::doorbell::sleep_high_res(Duration::from_micros(100));
             }
         }
 
@@ -104,11 +104,10 @@ impl ShmGuestSession {
             .store(GUEST_STATE_ACTIVE, Ordering::Release);
         crate::wc_store_fence();
 
-        let doorbell_cfg = DoorbellConfig {
-            mode: DoorbellMode::from_raw(sb.host_doorbell_mode().load(Ordering::Acquire)),
-            spin_budget_ns: sb.host_spin_budget_ns().load(Ordering::Acquire),
-            ..DoorbellConfig::default()
-        };
+        let doorbell_cfg = DoorbellConfig::for_guest_session(
+            DoorbellMode::from_raw(sb.host_doorbell_mode().load(Ordering::Acquire)),
+            sb.host_spin_budget_ns().load(Ordering::Acquire),
+        );
 
         let queue_count = geom.queue_count as usize;
         Ok(Self {
@@ -132,11 +131,10 @@ impl ShmGuestSession {
         let geom = Self::parse_and_validate_geometry(&region)?;
         let attached_session_epoch = sb.session_epoch();
         let active_features = sb.active_features().load(Ordering::Acquire);
-        let doorbell_cfg = DoorbellConfig {
-            mode: DoorbellMode::from_raw(sb.host_doorbell_mode().load(Ordering::Acquire)),
-            spin_budget_ns: sb.host_spin_budget_ns().load(Ordering::Acquire),
-            ..DoorbellConfig::default()
-        };
+        let doorbell_cfg = DoorbellConfig::for_guest_session(
+            DoorbellMode::from_raw(sb.host_doorbell_mode().load(Ordering::Acquire)),
+            sb.host_spin_budget_ns().load(Ordering::Acquire),
+        );
         let queue_count = geom.queue_count as usize;
         Ok(Self {
             region,
@@ -401,6 +399,18 @@ impl ShmGuestSession {
     #[inline]
     pub fn superblock(&self) -> SuperblockRef<'_> {
         self.region.superblock()
+    }
+
+    /// Returns `true` when the underlying SHM mapping supports concurrent multi-process access.
+    #[inline]
+    pub fn is_multi_process_capable(&self) -> bool {
+        self.region.is_multi_process_capable()
+    }
+
+    /// Returns `true` when CPU reads from the underlying SHM mapping are Write-Back (`MmCached`).
+    #[inline]
+    pub fn is_cached_wb(&self) -> bool {
+        self.region.is_cached_wb()
     }
 
     /// Returns `(guest_ptr, shm_offset, byte_len)` for the `COHERENT_SHM` heap (if non-empty).

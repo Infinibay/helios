@@ -139,17 +139,20 @@ impl VmVkDevice {
                 // sizes (including > 64 KiB DXVK staging/constant chunks). Without this, untouched
                 // or all-zero 4 KiB pages skipped by dirty-page hashing would read uninitialized
                 // host RAM/VRAM garbage (UI glitches and shader hangs / Xid 109).
+                let mut mapped_ptr: *mut u8 = std::ptr::null_mut();
                 if !is_device_local {
                     if let Ok(len_usize) = usize::try_from(req.allocation_size) {
                         // SAFETY: `vk_memory` is `HOST_VISIBLE` and `req.allocation_size > 0`.
+                        // Keep persistently mapped for zero-ioctl `OP_VK_WRITE/READ_MEMORY_RANGE`.
                         unsafe {
                             if let Ok(ptr) = self.device.map_memory(
                                 vk_memory,
                                 0,
-                                req.allocation_size,
+                                vk::WHOLE_SIZE,
                                 vk::MemoryMapFlags::empty(),
                             ) {
-                                core::ptr::write_bytes(ptr.cast::<u8>(), 0, len_usize);
+                                mapped_ptr = ptr.cast::<u8>();
+                                core::ptr::write_bytes(mapped_ptr, 0, len_usize);
                                 if !self.host_visible_cached_is_coherent {
                                     let range = vk::MappedMemoryRange::default()
                                         .memory(vk_memory)
@@ -157,7 +160,6 @@ impl VmVkDevice {
                                         .size(vk::WHOLE_SIZE);
                                     let _ = self.device.flush_mapped_memory_ranges(&[range]);
                                 }
-                                self.device.unmap_memory(vk_memory);
                             }
                         }
                     }
@@ -167,10 +169,14 @@ impl VmVkDevice {
                     size: req.allocation_size,
                     is_device_local,
                     is_host_visible: !is_device_local,
+                    mapped_ptr,
                 };
                 if let Err(e) = self.memories.insert(req.memory_handle, backing) {
                     // SAFETY: Clean up newly allocated memory on slab insertion failure.
                     unsafe {
+                        if !mapped_ptr.is_null() {
+                            self.device.unmap_memory(vk_memory);
+                        }
                         self.device.free_memory(vk_memory, None);
                     }
                     if is_device_local {
@@ -229,8 +235,8 @@ impl VmVkDevice {
     ) -> DispatchOutcome {
         let valid_bounds = self
             .coherent_shm
-            .as_ref()
-            .and_then(|c| c.get_slab(req.super_slab_id))
+            .as_mut()
+            .and_then(|c| c.ensure_slab(&self.device, req.super_slab_id))
             .is_some_and(|slab| {
                 req.size > 0
                     && req
@@ -291,10 +297,14 @@ impl VmVkDevice {
                     vk_memory,
                     size,
                     is_device_local,
+                    mapped_ptr,
                     ..
                 } => {
-                    // SAFETY: `vk_memory` belongs to `self.device`.
+                    // SAFETY: `vk_memory` belongs to `self.device`; unmap persistent mapping before free.
                     unsafe {
+                        if !mapped_ptr.is_null() {
+                            self.device.unmap_memory(vk_memory);
+                        }
                         self.device.free_memory(vk_memory, None);
                     }
                     self.host_device_memory_count = self.host_device_memory_count.saturating_sub(1);
@@ -325,6 +335,7 @@ impl VmVkDevice {
             vk_memory,
             size,
             is_host_visible: true,
+            mapped_ptr,
             ..
         } = *backing
         {
@@ -354,9 +365,22 @@ impl VmVkDevice {
                         fsz,
                     )
                 };
-                // SAFETY: `vk_memory` is `HOST_VISIBLE` and `[map_off..map_off+map_len]` is in bounds.
+                // SAFETY: `vk_memory` is `HOST_VISIBLE` and `[offset..offset+data.len()]` is in bounds.
                 unsafe {
-                    if let Ok(ptr) = self.device.map_memory(
+                    if !mapped_ptr.is_null() {
+                        core::ptr::copy_nonoverlapping(
+                            data.as_ptr(),
+                            mapped_ptr.add(offset as usize),
+                            data.len(),
+                        );
+                        if !self.host_visible_cached_is_coherent {
+                            let range = vk::MappedMemoryRange::default()
+                                .memory(vk_memory)
+                                .offset(map_off)
+                                .size(flush_sz);
+                            let _ = self.device.flush_mapped_memory_ranges(&[range]);
+                        }
+                    } else if let Ok(ptr) = self.device.map_memory(
                         vk_memory,
                         map_off,
                         map_len,
@@ -394,6 +418,7 @@ impl VmVkDevice {
             vk_memory,
             size,
             is_host_visible: true,
+            mapped_ptr,
             ..
         } = *backing
         else {
@@ -409,8 +434,12 @@ impl VmVkDevice {
         if end > size || req.size > 15 * 1024 * 1024 {
             return self.malformed(true);
         }
-        let mut data = vec![0u8; req.size as usize];
-        if !data.is_empty() {
+        let byte_len = req.size as usize;
+        // Wire layout of `ReadMemoryRangeResp`: `[vk_result: i32 LE, len: u32 LE, data...]`.
+        // Write directly into the reply buffer to avoid zero-filling + copying `data` twice.
+        let mut out = Vec::with_capacity(8 + byte_len);
+        ReadMemoryRangeResp::write_raw_header(&mut out, 0, byte_len as u32);
+        if byte_len > 0 {
             let (map_off, map_len, rel_off, inv_sz) = if self.host_visible_cached_is_coherent {
                 (req.offset, req.size, 0usize, 0u64)
             } else {
@@ -430,43 +459,59 @@ impl VmVkDevice {
                     isz,
                 )
             };
-            // SAFETY: `[map_off..map_off+map_len]` is verified in bounds of `vk_memory`.
+            // SAFETY: `[req.offset..req.offset+req.size]` is verified in bounds of `vk_memory`,
+            // and `out` has capacity for at least `8 + byte_len` bytes.
             unsafe {
-                match self.device.map_memory(
-                    vk_memory,
-                    map_off,
-                    map_len,
-                    vk::MemoryMapFlags::empty(),
-                ) {
-                    Ok(ptr) => {
-                        if !self.host_visible_cached_is_coherent {
-                            let range = vk::MappedMemoryRange::default()
-                                .memory(vk_memory)
-                                .offset(map_off)
-                                .size(inv_sz);
-                            let _ = self.device.invalidate_mapped_memory_ranges(&[range]);
-                        }
-                        core::ptr::copy_nonoverlapping(
-                            ptr.cast::<u8>().add(rel_off),
-                            data.as_mut_ptr(),
-                            data.len(),
-                        );
-                        self.device.unmap_memory(vk_memory);
+                let dst = out.as_mut_ptr().add(8);
+                if !mapped_ptr.is_null() {
+                    if !self.host_visible_cached_is_coherent {
+                        let range = vk::MappedMemoryRange::default()
+                            .memory(vk_memory)
+                            .offset(map_off)
+                            .size(inv_sz);
+                        let _ = self.device.invalidate_mapped_memory_ranges(&[range]);
                     }
-                    Err(e) => {
-                        return DispatchOutcome::err_reply(
-                            e.as_raw(),
-                            HeliosErrorCode::InternalError,
-                            format!("vkMapMemory failed: {e:?}"),
-                        );
+                    core::ptr::copy_nonoverlapping(
+                        mapped_ptr.add(req.offset as usize),
+                        dst,
+                        byte_len,
+                    );
+                    out.set_len(8 + byte_len);
+                } else {
+                    match self.device.map_memory(
+                        vk_memory,
+                        map_off,
+                        map_len,
+                        vk::MemoryMapFlags::empty(),
+                    ) {
+                        Ok(ptr) => {
+                            if !self.host_visible_cached_is_coherent {
+                                let range = vk::MappedMemoryRange::default()
+                                    .memory(vk_memory)
+                                    .offset(map_off)
+                                    .size(inv_sz);
+                                let _ = self.device.invalidate_mapped_memory_ranges(&[range]);
+                            }
+                            core::ptr::copy_nonoverlapping(
+                                ptr.cast::<u8>().add(rel_off),
+                                dst,
+                                byte_len,
+                            );
+                            out.set_len(8 + byte_len);
+                            self.device.unmap_memory(vk_memory);
+                        }
+                        Err(e) => {
+                            return DispatchOutcome::err_reply(
+                                e.as_raw(),
+                                HeliosErrorCode::InternalError,
+                                format!("vkMapMemory failed: {e:?}"),
+                            );
+                        }
                     }
                 }
             }
         }
-        let mut w = BinWriter::new();
-        let resp = ReadMemoryRangeResp { vk_result: 0, data };
-        let _ = resp.encode(&mut w);
-        DispatchOutcome::ok_reply(w.into_vec())
+        DispatchOutcome::ok_reply(out)
     }
 
     /// Sanitizes guest `sharing_mode` + `queue_family_indices`: only uses `SHARING_MODE_CONCURRENT`

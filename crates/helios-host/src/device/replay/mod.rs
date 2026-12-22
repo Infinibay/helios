@@ -4,24 +4,27 @@
 use super::VmVkDevice;
 use ash::vk;
 use helios_proto::cmd_stream::{
-    cmd_op, CmdBeginEndTransformFeedbackHeader, CmdBeginQueryArgs, CmdBeginRenderPassHeader,
-    CmdBeginRenderingHeader, CmdBindDescriptorSetsHeader, CmdBindIndexBufferArgs,
-    CmdBindPipelineArgs, CmdBindTransformFeedbackHeader, CmdBlitImageHeader, CmdBufferBarrier2Pod,
-    CmdBufferCopyRegion, CmdBufferImageCopyRegion, CmdClearAttachmentPod,
-    CmdClearAttachmentsHeader, CmdClearColorImageHeader, CmdClearDepthStencilImageHeader,
-    CmdClearRectPod, CmdClearValuePod, CmdCopyBufferHeader, CmdCopyBufferImageHeader,
-    CmdCopyImageHeader, CmdCopyQueryPoolResultsArgs, CmdDispatchArgs, CmdDispatchIndirectArgs,
-    CmdDrawArgs, CmdDrawIndexedArgs, CmdDrawIndexedIndirectArgs, CmdDrawIndirectArgs,
-    CmdDrawIndirectByteCountArgs, CmdDrawIndirectCountArgs, CmdEndQueryArgs, CmdFillBufferArgs,
-    CmdImageBarrier2Pod, CmdImageBlitRegion, CmdImageCopyRegion, CmdImageResolveRegion,
-    CmdImageSubresourceLayersPod, CmdImageSubresourceRangePod, CmdMemoryBarrier2Pod,
-    CmdNextSubpassArgs, CmdPushConstantsHeader, CmdPushDescriptorSetHeader, CmdQueryIndexedArgs,
-    CmdRect2DPod, CmdRenderingAttachmentPod, CmdResetEvent2Args, CmdResetQueryPoolArgs,
-    CmdResolveImageHeader, CmdSetBlendConstantsArgs, CmdSetColorBlendEquationPod,
-    CmdSetCullFrontTopologyArgs, CmdSetDepthBiasArgs, CmdSetDepthBoundsArgs,
-    CmdSetDepthStencilEnableOpsArgs, CmdSetEds2StateArgs, CmdSetEvent2Header, CmdSetLineWidthArgs,
-    CmdSetStencilRefMaskArgs, CmdSetU32Arg, CmdStreamReader, CmdUpdateBufferHeader, CmdViewportPod,
-    CmdWaitEvents2Header, CmdWriteTimestamp2Args,
+    cmd_op, CmdBeginConditionalRenderingArgs, CmdBeginEndTransformFeedbackHeader,
+    CmdBeginQueryArgs, CmdBeginRenderPassHeader, CmdBeginRenderingHeader,
+    CmdBindDescriptorSetsHeader, CmdBindIndexBufferArgs, CmdBindPipelineArgs,
+    CmdBindTransformFeedbackHeader, CmdBlitImageHeader, CmdBufferBarrier2Pod, CmdBufferCopyRegion,
+    CmdBufferImageCopyRegion, CmdClearAttachmentPod, CmdClearAttachmentsHeader,
+    CmdClearColorImageHeader, CmdClearDepthStencilImageHeader, CmdClearRectPod, CmdClearValuePod,
+    CmdCopyBufferHeader, CmdCopyBufferImageHeader, CmdCopyImageHeader, CmdCopyQueryPoolResultsArgs,
+    CmdDispatchArgs, CmdDispatchIndirectArgs, CmdDrawArgs, CmdDrawIndexedArgs,
+    CmdDrawIndexedIndirectArgs, CmdDrawIndirectArgs, CmdDrawIndirectByteCountArgs,
+    CmdDrawIndirectCountArgs, CmdDrawMeshTasksArgs, CmdDrawMeshTasksIndirectArgs,
+    CmdDrawMeshTasksIndirectCountArgs, CmdEndQueryArgs, CmdFillBufferArgs, CmdImageBarrier2Pod,
+    CmdImageBlitRegion, CmdImageCopyRegion, CmdImageResolveRegion, CmdImageSubresourceLayersPod,
+    CmdImageSubresourceRangePod, CmdMemoryBarrier2Pod, CmdNextSubpassArgs, CmdPushConstantsHeader,
+    CmdPushDescriptorSetHeader, CmdQueryIndexedArgs, CmdRect2DPod, CmdRenderingAttachmentPod,
+    CmdRenderingFsrPod, CmdResetEvent2Args, CmdResetQueryPoolArgs, CmdResolveImageHeader,
+    CmdSetBlendConstantsArgs, CmdSetColorBlendEquationPod, CmdSetCullFrontTopologyArgs,
+    CmdSetDepthBiasArgs, CmdSetDepthBoundsArgs, CmdSetDepthStencilEnableOpsArgs,
+    CmdSetEds2StateArgs, CmdSetEvent2Header, CmdSetF32Arg, CmdSetFragmentShadingRateArgs,
+    CmdSetLineWidthArgs, CmdSetRenderingInputAttachmentIndicesHeader, CmdSetStencilRefMaskArgs,
+    CmdSetU32Arg, CmdStreamReader, CmdUpdateBufferHeader, CmdViewportPod, CmdWaitEvents2Header,
+    CmdWriteTimestamp2Args,
 };
 use helios_proto::codec::BinReader;
 use helios_proto::handle::HeliosHandle;
@@ -76,6 +79,14 @@ pub(super) fn stage2_to_stage1(raw: u64) -> vk::PipelineStageFlags {
     if (raw & vk::PipelineStageFlags2::PRE_RASTERIZATION_SHADERS.as_raw()) != 0 {
         out |= vk::PipelineStageFlags::VERTEX_SHADER;
     }
+    if (raw & vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR.as_raw()) != 0
+        || (raw & vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR.as_raw()) != 0
+    {
+        out |= vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR;
+    }
+    if (raw & vk::PipelineStageFlags2::RAY_TRACING_SHADER_KHR.as_raw()) != 0 {
+        out |= vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR;
+    }
     if out.is_empty() {
         out = vk::PipelineStageFlags::ALL_COMMANDS;
     }
@@ -94,10 +105,17 @@ pub(super) fn access2_to_access1(raw: u64) -> vk::AccessFlags {
     if (raw & vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw()) != 0 {
         out |= vk::AccessFlags::SHADER_WRITE;
     }
+    if (raw & vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR.as_raw()) != 0 {
+        out |= vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR;
+    }
+    if (raw & vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR.as_raw()) != 0 {
+        out |= vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR;
+    }
     out
 }
 
 mod draw;
+mod ray_tracing;
 mod state_queries;
 mod sync_render;
 mod transfer;
@@ -134,6 +152,7 @@ impl VmVkDevice {
                     0x0001..=0x0017 => self.replay_draw_and_bind(cmd_buf, rec_hdr, rec)?,
                     0x0020..=0x0029 => self.replay_sync_and_render(cmd_buf, rec_hdr, rec)?,
                     0x0030..=0x0039 => self.replay_transfer(cmd_buf, rec_hdr, rec)?,
+                    0x0070..=0x007F => self.replay_ray_tracing(cmd_buf, rec_hdr, rec)?,
                     _ => self.replay_state_and_queries(cmd_buf, rec_hdr, rec)?,
                 }
             }

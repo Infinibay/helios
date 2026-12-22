@@ -1,0 +1,8 @@
+{
+  "file_format_version": "1.0.1",
+  "ICD": {
+    "library_path": ".\\helios_vk_icd_x86.dll",
+    "api_version": "1.3.296",
+    "is_portability_driver": false
+  }
+}

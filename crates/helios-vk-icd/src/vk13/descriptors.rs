@@ -564,6 +564,7 @@ pub(crate) unsafe extern "system" fn vk_update_descriptor_sets(
                 }
             }
             deps.extend_from_slice(&wr.texel_buffer_views);
+            deps.extend_from_slice(&wr.acceleration_structures);
         }
         if !storage_buf_bindings.is_empty() || !storage_texel_views.is_empty() {
             let mem_ranges: Vec<(HeliosHandle, u64, u64)> = {
@@ -655,6 +656,7 @@ pub(crate) unsafe extern "system" fn vk_update_descriptor_sets(
                         buffer_infos: Vec::new(),
                         texel_buffer_views: Vec::new(),
                         inline_uniform_block: Vec::new(),
+                        acceleration_structures: Vec::new(),
                     });
                     elem = elem.saturating_add(chunk.len() as u32);
                 }
@@ -671,6 +673,7 @@ pub(crate) unsafe extern "system" fn vk_update_descriptor_sets(
                         buffer_infos: chunk.to_vec(),
                         texel_buffer_views: Vec::new(),
                         inline_uniform_block: Vec::new(),
+                        acceleration_structures: Vec::new(),
                     });
                     elem = elem.saturating_add(chunk.len() as u32);
                 }
@@ -687,6 +690,24 @@ pub(crate) unsafe extern "system" fn vk_update_descriptor_sets(
                         buffer_infos: Vec::new(),
                         texel_buffer_views: chunk.to_vec(),
                         inline_uniform_block: Vec::new(),
+                        acceleration_structures: Vec::new(),
+                    });
+                    elem = elem.saturating_add(chunk.len() as u32);
+                }
+            } else if wr.acceleration_structures.len() > MAX_DESC_INFOS_PER_WRITE {
+                let mut elem = wr.dst_array_element;
+                for chunk in wr.acceleration_structures.chunks(MAX_DESC_INFOS_PER_WRITE) {
+                    normalized_writes.push(WriteDescriptorSetDesc {
+                        dst_set: wr.dst_set,
+                        dst_binding: wr.dst_binding,
+                        dst_array_element: elem,
+                        descriptor_count: chunk.len() as u32,
+                        descriptor_type: wr.descriptor_type,
+                        image_infos: Vec::new(),
+                        buffer_infos: Vec::new(),
+                        texel_buffer_views: Vec::new(),
+                        inline_uniform_block: Vec::new(),
+                        acceleration_structures: chunk.to_vec(),
                     });
                     elem = elem.saturating_add(chunk.len() as u32);
                 }
@@ -738,7 +759,8 @@ pub(crate) unsafe extern "system" fn vk_update_descriptor_sets(
                 + wr.image_infos.len() * 20
                 + wr.buffer_infos.len() * 24
                 + wr.texel_buffer_views.len() * 8
-                + wr.inline_uniform_block.len();
+                + wr.inline_uniform_block.len()
+                + wr.acceleration_structures.len() * 8;
             if !cur_writes.is_empty()
                 && (cur_writes.len() >= MAX_DESC_WRITES_PER_CHUNK
                     || cur_bytes.saturating_add(est) > MAX_DESC_BYTES_PER_CHUNK)

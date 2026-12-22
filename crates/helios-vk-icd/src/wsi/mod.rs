@@ -19,8 +19,10 @@ use helios_proto::opcodes::{
     OP_WSI_DESTROY_SWAPCHAIN, OP_WSI_PRESENT, OP_WSI_WAIT_FOR_PRESENT,
 };
 use helios_proto::present::{
-    PresentMode, WsiAcquireSyncReq, WsiCreateSwapchainReq, WsiCreateSwapchainResp,
-    WsiDestroySwapchainReq, WsiPresentReq, WsiPresentResp, WsiWaitForPresentReq,
+    decompress_pixels_rle4, PresentMode, WsiAcquireSyncReq, WsiCreateSwapchainReq,
+    WsiCreateSwapchainResp, WsiDestroySwapchainReq, WsiPresentReq, WsiPresentResp,
+    WsiWaitForPresentReq, PIXEL_ENCODING_RLE4, WSI_PRESENT_FLAG_ALLOW_RLE4,
+    WSI_PRESENT_FLAG_ALLOW_SHM_DELTA, WSI_PRESENT_FLAG_FULL_FRAME,
 };
 use helios_proto::vulkan::{
     BindMemoryBatchReq, BindMemoryEntry, CreateBufferReq, DestroyHandleReq, RegisterShmMemoryReq,
@@ -48,6 +50,7 @@ pub(crate) const INSTANCE_EXTENSIONS: &[(&str, u32)] = &[
     ("VK_KHR_surface", 25),
     ("VK_EXT_headless_surface", 1),
     ("VK_KHR_get_surface_capabilities2", 1),
+    ("VK_EXT_swapchain_colorspace", 4),
     #[cfg(target_os = "linux")]
     ("VK_KHR_wayland_surface", 6),
     #[cfg(target_os = "linux")]
@@ -60,9 +63,12 @@ pub(crate) const INSTANCE_EXTENSIONS: &[(&str, u32)] = &[
 
 pub(crate) const DEVICE_EXTENSIONS: &[(&str, u32)] = &[
     ("VK_KHR_swapchain", 70),
+    ("VK_KHR_swapchain_mutable_format", 1),
     ("VK_KHR_present_id", 1),
     ("VK_KHR_present_wait", 1),
     ("VK_GOOGLE_display_timing", 1),
+    #[cfg(target_os = "windows")]
+    ("VK_EXT_full_screen_exclusive", 4),
 ];
 
 const SUPPORTED_FORMATS: &[vk::SurfaceFormatKHR] = &[
@@ -80,6 +86,22 @@ const SUPPORTED_FORMATS: &[vk::SurfaceFormatKHR] = &[
     },
     vk::SurfaceFormatKHR {
         format: vk::Format::R8G8B8A8_UNORM,
+        color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+    },
+    vk::SurfaceFormatKHR {
+        format: vk::Format::A2B10G10R10_UNORM_PACK32,
+        color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+    },
+    vk::SurfaceFormatKHR {
+        format: vk::Format::A2B10G10R10_UNORM_PACK32,
+        color_space: vk::ColorSpaceKHR::HDR10_ST2084_EXT,
+    },
+    vk::SurfaceFormatKHR {
+        format: vk::Format::R16G16B16A16_SFLOAT,
+        color_space: vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT,
+    },
+    vk::SurfaceFormatKHR {
+        format: vk::Format::R16G16B16A16_SFLOAT,
         color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
     },
 ];
@@ -141,6 +163,10 @@ pub(crate) fn get_instance_proc_addr(name: &str) -> *mut c_void {
         "vkGetPhysicalDeviceWin32PresentationSupportKHR" => {
             vk_get_physical_device_win32_presentation_support_khr as *mut c_void
         }
+        #[cfg(target_os = "windows")]
+        "vkGetPhysicalDeviceSurfacePresentModes2EXT" => {
+            vk_get_physical_device_surface_present_modes2_ext as *mut c_void
+        }
         _ => ptr::null_mut(),
     }
 }
@@ -157,6 +183,18 @@ pub(crate) fn get_device_proc_addr(name: &str) -> *mut c_void {
         "vkGetRefreshCycleDurationGOOGLE" => vk_get_refresh_cycle_duration_google as *mut c_void,
         "vkGetPastPresentationTimingGOOGLE" => {
             vk_get_past_presentation_timing_google as *mut c_void
+        }
+        #[cfg(target_os = "windows")]
+        "vkAcquireFullScreenExclusiveModeEXT" => {
+            vk_acquire_full_screen_exclusive_mode_ext as *mut c_void
+        }
+        #[cfg(target_os = "windows")]
+        "vkReleaseFullScreenExclusiveModeEXT" => {
+            vk_release_full_screen_exclusive_mode_ext as *mut c_void
+        }
+        #[cfg(target_os = "windows")]
+        "vkGetDeviceGroupSurfacePresentModes2EXT" => {
+            vk_get_device_group_surface_present_modes2_ext as *mut c_void
         }
         _ => ptr::null_mut(),
     }
@@ -346,11 +384,20 @@ fn max_frames_in_flight() -> u64 {
         .clamp(1, 3)
 }
 
+/// Per-present local timing split (`BAR2/decode copy` vs `Win32 BitBlt` + worker threads).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct PresentTiming {
+    pub copy_ms: f64,
+    pub blt_ms: f64,
+    pub threads: usize,
+}
+
 #[cfg(target_os = "linux")]
 mod linux_wayland;
 #[cfg(target_os = "linux")]
 mod linux_xcb;
 mod pacer;
+mod parallel_copy;
 mod pixels;
 mod present;
 mod surface;
@@ -361,6 +408,8 @@ mod tests;
 mod win32;
 
 pub use pacer::{AcquireDecision, FramePacer, HybridPromoteState};
+#[allow(unused_imports)]
+use parallel_copy::*;
 pub(crate) use pixels::stream_copy_from_shm;
 #[allow(unused_imports)]
 use pixels::*;

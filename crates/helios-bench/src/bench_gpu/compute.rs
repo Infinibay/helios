@@ -88,6 +88,7 @@ fn setup_compute_pipeline_via_rpc(
         pipelines: vec![ComputePipelineDesc {
             pipeline_handle: pipe_h,
             flags: 0,
+            flags2: 0,
             stage: PipelineShaderStageDesc {
                 flags: 0,
                 stage: VK_SHADER_STAGE_COMPUTE_BIT,
@@ -95,6 +96,7 @@ fn setup_compute_pipeline_via_rpc(
                 entry_name: "main".to_owned(),
                 spec_map_entries: vec![],
                 spec_data: vec![],
+                required_subgroup_size: 0,
             },
             layout: pl_h,
         }],
@@ -196,6 +198,7 @@ fn setup_compute_pipeline_via_rpc(
             }],
             texel_buffer_views: vec![],
             inline_uniform_block: vec![],
+            acceleration_structures: vec![],
         }],
         copies: vec![],
     }
@@ -362,6 +365,7 @@ pub(super) fn bench_live_compute_and_graphics(
         flags: 0,
         size: buf_bytes,
         usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        usage2: 0,
         sharing_mode: 0,
         queue_family_indices: Vec::new(),
     }
@@ -445,6 +449,7 @@ pub(super) fn bench_live_compute_and_graphics(
         flags: 0,
         size: buf_bytes,
         usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        usage2: 0,
         sharing_mode: 0,
         queue_family_indices: Vec::new(),
     }

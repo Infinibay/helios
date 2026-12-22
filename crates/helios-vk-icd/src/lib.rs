@@ -16,7 +16,7 @@ pub mod wsi;
 
 use ash::vk::{self, Handle};
 use cmd_recorder::CmdRecorder;
-use handles::{BufferMeta, DeviceHandleTable, FenceState, ImageMeta, OriginStamp, SemaphoreState};
+use handles::{BufferMeta, DeviceHandleTable, FenceState, ImageMeta, OriginStamp};
 use helios_proto::codec::{BinReader, BinWriter};
 use helios_proto::handle::{HandleType, HeliosHandle};
 use helios_proto::opcodes::{
@@ -24,19 +24,20 @@ use helios_proto::opcodes::{
     OP_VK_BIND_BUFFER_MEMORY2, OP_VK_BIND_IMAGE_MEMORY2, OP_VK_CREATE_BUFFER, OP_VK_CREATE_DEVICE,
     OP_VK_CREATE_FENCE, OP_VK_CREATE_IMAGE, OP_VK_CREATE_SEMAPHORE, OP_VK_CREATE_SHADER_MODULE,
     OP_VK_DESTROY_BUFFER, OP_VK_DESTROY_DEVICE, OP_VK_DESTROY_FENCE, OP_VK_DESTROY_IMAGE,
-    OP_VK_DESTROY_SEMAPHORE, OP_VK_DESTROY_SHADER_MODULE, OP_VK_DEVICE_WAIT_IDLE,
-    OP_VK_FREE_MEMORY, OP_VK_GET_BUFFER_MEM_REQS, OP_VK_GET_FENCE_STATUS, OP_VK_GET_IMAGE_MEM_REQS,
-    OP_VK_GET_SEMAPHORE_COUNTER, OP_VK_QUEUE_SUBMIT2, OP_VK_QUEUE_WAIT_IDLE,
-    OP_VK_READ_MEMORY_RANGE, OP_VK_REGISTER_SHM_MEMORY, OP_VK_RESET_FENCES, OP_VK_WAIT_FOR_FENCES,
-    OP_VK_WRITE_MEMORY_RANGE,
+    OP_VK_DESTROY_SHADER_MODULE, OP_VK_DEVICE_WAIT_IDLE, OP_VK_FREE_MEMORY,
+    OP_VK_GET_BUFFER_MEM_REQS, OP_VK_GET_CALIBRATEABLE_TIME_DOMAINS, OP_VK_GET_FENCE_STATUS,
+    OP_VK_GET_IMAGE_MEM_REQS, OP_VK_GET_SEMAPHORE_COUNTER, OP_VK_GET_SPARSE_IMAGE_FORMAT_PROPS,
+    OP_VK_QUEUE_SUBMIT2, OP_VK_QUEUE_WAIT_IDLE, OP_VK_READ_MEMORY_RANGE, OP_VK_REGISTER_SHM_MEMORY,
+    OP_VK_RESET_FENCES, OP_VK_WAIT_FOR_FENCES, OP_VK_WRITE_MEMORY_RANGE,
 };
 use helios_proto::vulkan::{
-    eds3_bit, AllocateMemoryReq, BindMemoryBatchReq, BindMemoryEntry, BufferMemoryReqTable,
-    CreateBufferReq, CreateContextReq, CreateContextResp, CreateDeviceReq, CreateDeviceResp,
-    CreateFenceReq, CreateImageReq, CreateSemaphoreReq, CreateShaderModuleReq, DestroyHandleReq,
-    MemoryRequirementsResp, PhysicalDeviceSnapshot, QueueSubmit2Req, ReadMemoryRangeReq,
-    ReadMemoryRangeResp, RegisterShmMemoryReq, ResetFencesReq, SemaphoreSubmitDesc, VkResultResp,
-    WaitForFencesReq, WriteMemoryRangeReq,
+    eds3_bit, f10_bit, f11_bit, f12_bit, f13_bit, AllocateMemoryReq, BindMemoryBatchReq,
+    BindMemoryEntry, BufferMemoryReqTable, CreateBufferReq, CreateContextReq, CreateContextResp,
+    CreateDeviceReq, CreateDeviceResp, CreateFenceReq, CreateImageReq, CreateSemaphoreReq,
+    CreateShaderModuleReq, DestroyHandleReq, GetCalibrateableTimeDomainsResp,
+    GetSparseImageFormatPropsReq, GetSparseImageFormatPropsResp, MemoryRequirementsResp,
+    PhysicalDeviceSnapshot, QueueSubmit2Req, ReadMemoryRangeReq, ReadMemoryRangeResp,
+    RegisterShmMemoryReq, ResetFencesReq, SemaphoreSubmitDesc, VkResultResp, WaitForFencesReq,
 };
 use memory::GuestMemoryManager;
 use parking_lot::Mutex;
@@ -212,6 +213,69 @@ pub struct IcdInstance {
     physical_devices: Mutex<Vec<Box<IcdPhysicalDevice>>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ImageReqCacheKey {
+    pub flags: u32,
+    pub image_type: i32,
+    pub format: i32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub mip_levels: u32,
+    pub array_layers: u32,
+    pub samples: u32,
+    pub tiling: i32,
+    pub usage: u32,
+    pub stencil_usage: u32,
+    pub view_formats: Vec<i32>,
+}
+
+impl ImageReqCacheKey {
+    pub(crate) fn from_create_image_req(req: &CreateImageReq) -> Self {
+        Self {
+            flags: req.flags,
+            image_type: req.image_type,
+            format: req.format,
+            width: req.width,
+            height: req.height,
+            depth: req.depth,
+            mip_levels: req.mip_levels,
+            array_layers: req.array_layers,
+            samples: req.samples,
+            tiling: req.tiling,
+            usage: req.usage,
+            stencil_usage: req.stencil_usage,
+            view_formats: req.view_formats.clone(),
+        }
+    }
+}
+
+pub(crate) type SparseFormatKey = (i32, i32, u32);
+pub(crate) type SparseQueryKey = (i32, i32, u32, u32, i32);
+
+pub(crate) fn build_sparse_format_map(
+    snapshot: &PhysicalDeviceSnapshot,
+) -> HashMap<SparseFormatKey, Vec<vk::SparseImageFormatProperties>> {
+    let mut map = HashMap::with_capacity(snapshot.sparse_image_format_properties.len());
+    for entry in &snapshot.sparse_image_format_properties {
+        let props = entry
+            .properties
+            .iter()
+            .map(|p| vk::SparseImageFormatProperties {
+                aspect_mask: vk::ImageAspectFlags::from_raw(p.aspect_mask),
+                image_granularity: vk::Extent3D {
+                    width: p.image_granularity[0],
+                    height: p.image_granularity[1],
+                    depth: p.image_granularity[2],
+                },
+                flags: vk::SparseImageFormatFlags::from_raw(p.flags),
+            })
+            .collect();
+        map.insert((entry.format, entry.image_type, entry.samples), props);
+    }
+    map
+}
+
 #[repr(C)]
 pub struct IcdPhysicalDevice {
     pub loader_magic: usize,
@@ -219,7 +283,13 @@ pub struct IcdPhysicalDevice {
     context_id: u64,
     physical_device_index: u32,
     snapshot: PhysicalDeviceSnapshot,
-    format_map: HashMap<i32, vk::FormatProperties>,
+    /// Full 64-bit `VkFormatFeatureFlags2` `(linear, optimal, buffer)` per `VkFormat`.
+    format_map: HashMap<i32, (u64, u64, u64)>,
+    /// Pre-probed Class A sparse image format properties keyed by `(format, image_type, samples)`
+    /// for `VK_IMAGE_TILING_OPTIMAL`.
+    sparse_format_map: HashMap<SparseFormatKey, Vec<vk::SparseImageFormatProperties>>,
+    /// Fallback memo cache for exotic sparse format queries outside the pre-probed domain.
+    sparse_query_cache: Mutex<HashMap<SparseQueryKey, Vec<vk::SparseImageFormatProperties>>>,
 }
 
 pub(crate) struct IcdDeviceInner {
@@ -233,6 +303,11 @@ pub(crate) struct IcdDeviceInner {
     pub(crate) memory: Mutex<GuestMemoryManager>,
     pub(crate) shadow_readback_lock: Mutex<()>,
     pub(crate) private_data: Mutex<HashMap<(u64, i32, u64), u64>>,
+    pub(crate) device_image_mem_reqs_cache:
+        Mutex<HashMap<ImageReqCacheKey, vk::MemoryRequirements>>,
+    pub(crate) device_image_sparse_reqs_cache:
+        Mutex<HashMap<ImageReqCacheKey, Vec<vk::SparseImageMemoryRequirements>>>,
+    pub(crate) image_sparse_reqs_cache: Mutex<HashMap<u64, Vec<vk::SparseImageMemoryRequirements>>>,
     pub(crate) started_at: Instant,
 }
 
@@ -262,7 +337,7 @@ pub struct IcdQueue {
 #[repr(C)]
 pub struct IcdCommandBuffer {
     pub loader_magic: usize,
-    dev: Arc<IcdDeviceInner>,
+    pub(crate) dev: Arc<IcdDeviceInner>,
     pool_handle: HeliosHandle,
     pub(crate) recorder: Mutex<CmdRecorder>,
 }
@@ -330,15 +405,15 @@ pub fn create_instance_with_transport(
     for fp in &resp.snapshot.format_properties {
         format_map.insert(
             fp.format,
-            vk::FormatProperties {
-                linear_tiling_features: vk::FormatFeatureFlags::from_raw(fp.linear_tiling_features),
-                optimal_tiling_features: vk::FormatFeatureFlags::from_raw(
-                    fp.optimal_tiling_features,
-                ),
-                buffer_features: vk::FormatFeatureFlags::from_raw(fp.buffer_features),
-            },
+            (
+                fp.linear_tiling_features,
+                fp.optimal_tiling_features,
+                fp.buffer_features,
+            ),
         );
     }
+
+    let sparse_format_map = build_sparse_format_map(&resp.snapshot);
 
     let pdev = Box::new(IcdPhysicalDevice {
         loader_magic: ICD_LOADER_MAGIC,
@@ -347,6 +422,8 @@ pub fn create_instance_with_transport(
         physical_device_index: 0,
         snapshot: resp.snapshot,
         format_map,
+        sparse_format_map,
+        sparse_query_cache: Mutex::new(HashMap::new()),
     });
 
     let inst = Box::new(IcdInstance {
@@ -425,6 +502,45 @@ pub unsafe extern "system" fn vk_icdGetPhysicalDeviceProcAddr(
     })
 }
 
+/// Derives a deterministic, positive WDDM-compatible 8-byte `deviceLUID` from `device_uuid`.
+///
+/// Windows `AllocateLocallyUniqueId` produces `HighPart = 0` and a positive non-zero `LowPart`
+/// (bit 31 clear in both halves so the signed 64-bit `(HighPart << 32) | LowPart` is strictly > 0).
+/// Mixes all 16 UUID bytes via rotated XOR before masking to 31 bits so multi-GPU UUIDs that
+/// differ only in upper words remain collision-free, and maps 0 to 1.
+#[inline]
+pub(crate) fn device_luid_from_uuid(device_uuid: &[u8; 16]) -> [u8; 8] {
+    let w0 = u32::from_le_bytes([
+        device_uuid[0],
+        device_uuid[1],
+        device_uuid[2],
+        device_uuid[3],
+    ]);
+    let w1 = u32::from_le_bytes([
+        device_uuid[4],
+        device_uuid[5],
+        device_uuid[6],
+        device_uuid[7],
+    ]);
+    let w2 = u32::from_le_bytes([
+        device_uuid[8],
+        device_uuid[9],
+        device_uuid[10],
+        device_uuid[11],
+    ]);
+    let w3 = u32::from_le_bytes([
+        device_uuid[12],
+        device_uuid[13],
+        device_uuid[14],
+        device_uuid[15],
+    ]);
+    let mixed = w0 ^ w1.rotate_left(7) ^ w2.rotate_left(13) ^ w3.rotate_left(23);
+    let low = (mixed & 0x7FFF_FFFF).max(1);
+    let mut luid = [0u8; 8];
+    luid[..4].copy_from_slice(&low.to_le_bytes());
+    luid
+}
+
 /// Windows `LUID` ABI layout for `vk_icdEnumerateAdapterPhysicalDevices` (C6 fix).
 #[cfg(target_os = "windows")]
 #[repr(C)]
@@ -456,7 +572,7 @@ pub unsafe extern "system" fn vk_icdEnumerateAdapterPhysicalDevices(
         target_luid[4..8].copy_from_slice(&adapter_luid.high_part.to_le_bytes());
         let handles: Vec<vk::PhysicalDevice> = devs
             .iter()
-            .filter(|pd| wildcard || pd.snapshot.device_uuid[..8] == target_luid)
+            .filter(|pd| wildcard || device_luid_from_uuid(&pd.snapshot.device_uuid) == target_luid)
             .map(|pd| {
                 vk::PhysicalDevice::from_raw((&**pd as *const IcdPhysicalDevice) as usize as u64)
             })
@@ -512,6 +628,13 @@ pub(crate) fn resolve_physical_device_proc_addr(name: &str) -> *mut c_void {
         "vkGetPhysicalDeviceSparseImageFormatProperties2"
         | "vkGetPhysicalDeviceSparseImageFormatProperties2KHR" => {
             vk_get_physical_device_sparse_image_format_properties2 as *mut c_void
+        }
+        "vkGetPhysicalDeviceFragmentShadingRatesKHR" => {
+            vk_get_physical_device_fragment_shading_rates_khr as *mut c_void
+        }
+        "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR"
+        | "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT" => {
+            vk_get_physical_device_calibrateable_time_domains as *mut c_void
         }
         "vkEnumerateDeviceExtensionProperties" => {
             vk_enumerate_device_extension_properties as *mut c_void

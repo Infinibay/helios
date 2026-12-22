@@ -46,12 +46,29 @@ pub(crate) unsafe extern "system" fn vk_create_buffer(
             Vec::new()
         };
 
-        let mut w = BinWriter::with_capacity(48 + queue_family_indices.len() * 4);
+        // `VK_KHR_maintenance5`: optional 64-bit `VkBufferUsageFlags2CreateInfoKHR` in `pNext`.
+        // SAFETY: `ci.p_next` is a valid Vulkan `pNext` chain.
+        let usage2 = unsafe {
+            find_pnext_const::<vk::BufferUsageFlags2CreateInfoKHR<'_>>(
+                ci.p_next,
+                vk::StructureType::BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR,
+            )
+            .map(|u| u.usage.as_raw())
+            .unwrap_or(0)
+        };
+        let eff_usage_u32 = if usage2 != 0 {
+            usage2 as u32
+        } else {
+            ci.usage.as_raw()
+        };
+
+        let mut w = BinWriter::with_capacity(56 + queue_family_indices.len() * 4);
         CreateBufferReq {
             buffer_handle: buf_h,
             flags: ci.flags.as_raw(),
             size: ci.size,
             usage: ci.usage.as_raw(),
+            usage2,
             sharing_mode: ci.sharing_mode.as_raw() as u32,
             queue_family_indices,
         }
@@ -69,7 +86,7 @@ pub(crate) unsafe extern "system" fn vk_create_buffer(
             buf_h.raw(),
             BufferMeta {
                 size: ci.size,
-                usage: ci.usage.as_raw(),
+                usage: eff_usage_u32,
                 flags: ci.flags.as_raw(),
                 bound_memory: HeliosHandle::NULL,
                 bound_offset: 0,
@@ -124,15 +141,19 @@ pub(crate) fn get_buffer_mem_reqs_impl(
     let buf_h = HeliosHandle(buffer.as_raw());
     let meta = dev.handles.lock().buffers.get(&buf_h.raw()).copied();
     if let Some(m) = meta {
+        let is_sparse = (m.flags & vk::BufferCreateFlags::SPARSE_BINDING.as_raw()) != 0;
         // Class A Pure Local O(1) lookup via `BufferMemoryReqTable` (0 round-trips!).
-        if let Some((size, alignment, memory_type_bits)) =
-            dev.buffer_req_table.lookup_local(m.usage, m.size)
-        {
-            return vk::MemoryRequirements {
-                size,
-                alignment,
-                memory_type_bits,
-            };
+        // Sparse buffers bypass the local table so the host reports real sparse tile alignment.
+        if !is_sparse {
+            if let Some((size, alignment, memory_type_bits)) =
+                dev.buffer_req_table.lookup_local(m.usage, m.size)
+            {
+                return vk::MemoryRequirements {
+                    size,
+                    alignment,
+                    memory_type_bits,
+                };
+            }
         }
     }
     // Class C Sync fallback when usage class is marked `sync_fallback` or table empty.
@@ -479,6 +500,7 @@ pub(crate) unsafe extern "system" fn vk_destroy_image(
             .transport
             .send_async_on_queue(q, OP_VK_DESTROY_IMAGE, 0, dev.context_id, w.as_slice())
             .unwrap_or((q, 0));
+        dev.image_sparse_reqs_cache.lock().remove(&img_h.raw());
         let mut h = dev.handles.lock();
         h.images.remove(&img_h.raw());
         h.free_quarantined(HandleType::Image, img_h, q_used, seq);

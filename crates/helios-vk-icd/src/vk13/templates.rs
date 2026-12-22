@@ -13,6 +13,7 @@ pub(crate) struct IcdDescriptorUpdateTemplate {
     pub(super) set: u32,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn expand_descriptor_template(
     tmpl: &IcdDescriptorUpdateTemplate,
     dst_set: vk::DescriptorSet,
@@ -21,9 +22,12 @@ pub(super) unsafe fn expand_descriptor_template(
     buffer_infos_storage: &mut Vec<Vec<vk::DescriptorBufferInfo>>,
     texel_views_storage: &mut Vec<Vec<vk::BufferView>>,
     inline_blocks_storage: &mut Vec<vk::WriteDescriptorSetInlineUniformBlock<'static>>,
+    as_handles_storage: &mut Vec<Vec<vk::AccelerationStructureKHR>>,
+    as_structs_storage: &mut Vec<vk::WriteDescriptorSetAccelerationStructureKHR<'static>>,
 ) -> Vec<vk::WriteDescriptorSet<'static>> {
     let mut writes = Vec::with_capacity(tmpl.entries.len());
     let mut inline_fixups: Vec<(usize, usize)> = Vec::new();
+    let mut as_fixups: Vec<(usize, usize)> = Vec::new();
     if p_data.is_null() {
         return writes;
     }
@@ -101,14 +105,40 @@ pub(super) unsafe fn expand_descriptor_template(
                 inline_fixups.push((writes.len(), iub_idx));
                 writes.push(w);
             }
+            vk::DescriptorType::ACCELERATION_STRUCTURE_KHR => {
+                let mut vec = Vec::with_capacity(count);
+                for i in 0..count {
+                    let off = e.offset + i * e.stride;
+                    // SAFETY: Vulkan spec guarantees `p_data + offset + i * stride` holds a `VkAccelerationStructureKHR`.
+                    let item = unsafe {
+                        ptr::read_unaligned(base.add(off).cast::<vk::AccelerationStructureKHR>())
+                    };
+                    vec.push(item);
+                }
+                let as_w = vk::WriteDescriptorSetAccelerationStructureKHR {
+                    acceleration_structure_count: vec.len() as u32,
+                    p_acceleration_structures: vec.as_ptr(),
+                    ..Default::default()
+                };
+                as_handles_storage.push(vec);
+                let as_idx = as_structs_storage.len();
+                as_structs_storage.push(as_w);
+                as_fixups.push((writes.len(), as_idx));
+                writes.push(w);
+            }
             _ => {}
         }
     }
-    // Bind `p_next` pointers only after `inline_blocks_storage` has finished growing so reallocation
-    // can never invalidate earlier `WriteDescriptorSetInlineUniformBlock` pointers.
+    // Bind `p_next` pointers only after storage Vecs have finished growing so reallocation
+    // can never invalidate earlier chained struct pointers.
     for (w_idx, iub_idx) in inline_fixups {
         writes[w_idx].p_next = (&inline_blocks_storage[iub_idx]
             as *const vk::WriteDescriptorSetInlineUniformBlock<'static>)
+            .cast::<c_void>();
+    }
+    for (w_idx, as_idx) in as_fixups {
+        writes[w_idx].p_next = (&as_structs_storage[as_idx]
+            as *const vk::WriteDescriptorSetAccelerationStructureKHR<'static>)
             .cast::<c_void>();
     }
     writes
@@ -193,6 +223,8 @@ pub(crate) unsafe extern "system" fn vk_update_descriptor_set_with_template(
         let mut buf_storage = Vec::new();
         let mut view_storage = Vec::new();
         let mut inline_storage = Vec::new();
+        let mut as_handles_storage = Vec::new();
+        let mut as_structs_storage = Vec::new();
         // SAFETY: `p_data` conforms to `tmpl.entries` per Vulkan spec.
         let writes = unsafe {
             expand_descriptor_template(
@@ -203,6 +235,8 @@ pub(crate) unsafe extern "system" fn vk_update_descriptor_set_with_template(
                 &mut buf_storage,
                 &mut view_storage,
                 &mut inline_storage,
+                &mut as_handles_storage,
+                &mut as_structs_storage,
             )
         };
         if !writes.is_empty() {
@@ -251,6 +285,8 @@ pub(crate) unsafe extern "system" fn vk_cmd_push_descriptor_set_with_template(
         let mut buf_storage = Vec::new();
         let mut view_storage = Vec::new();
         let mut inline_storage = Vec::new();
+        let mut as_handles_storage = Vec::new();
+        let mut as_structs_storage = Vec::new();
         // SAFETY: `p_data` conforms to `tmpl.entries` per Vulkan spec.
         let writes = unsafe {
             expand_descriptor_template(
@@ -261,6 +297,8 @@ pub(crate) unsafe extern "system" fn vk_cmd_push_descriptor_set_with_template(
                 &mut buf_storage,
                 &mut view_storage,
                 &mut inline_storage,
+                &mut as_handles_storage,
+                &mut as_structs_storage,
             )
         };
         if !writes.is_empty() {

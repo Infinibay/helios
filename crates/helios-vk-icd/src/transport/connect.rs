@@ -41,9 +41,9 @@ impl TransportClient {
     }
 
     /// Returns `true` when the broker manages `COHERENT_SHM` via on-demand 8/16/32 MiB sub-slab
-    /// chunks (`slab_start == u32::MAX, slab_count == 0` over the persistent broker socket).
+    /// chunks (`slab_start == u32::MAX, slab_count == 0` over the persistent broker socket/pipe).
     pub fn supports_ondemand_chunks(&self) -> bool {
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "windows"))]
         {
             matches!(
                 &self.backend,
@@ -52,7 +52,7 @@ impl TransportClient {
                         && s._broker_keepalive.is_some()
             )
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, target_os = "windows")))]
         {
             false
         }
@@ -78,63 +78,14 @@ impl TransportClient {
             return Some(std::sync::Arc::clone(existing));
         }
 
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "windows"))]
         let (acquirer, releaser): (
             Option<crate::memory::ShmChunkAcquirer>,
             Option<crate::memory::ShmChunkReleaser>,
         ) = if ondemand {
             if let TransportBackend::Shm(ref s) = self.backend {
                 if let Some(ref bk) = s._broker_keepalive {
-                    let sock_acq = std::sync::Arc::clone(&bk.0);
-                    let sock_rel = std::sync::Arc::clone(&bk.0);
-                    let acq: crate::memory::ShmChunkAcquirer =
-                        std::sync::Arc::new(move |min_bytes: u64| {
-                            let mut st = sock_acq.lock();
-                            let mut req = [0u8; 16];
-                            req[0..4].copy_from_slice(&BROKER_CHUNK_MAGIC);
-                            req[4..8].copy_from_slice(&BROKER_CHUNK_OP_ACQUIRE.to_le_bytes());
-                            req[8..12].copy_from_slice(
-                                &(min_bytes.min(u32::MAX as u64) as u32).to_le_bytes(),
-                            );
-                            if st.write_all(&req).is_err() {
-                                return None;
-                            }
-                            let mut resp = [0u8; 16];
-                            if st.read_exact(&mut resp).is_err() {
-                                return None;
-                            }
-                            if resp[0..4] != BROKER_CHUNK_MAGIC {
-                                return None;
-                            }
-                            let status = u32::from_le_bytes([resp[4], resp[5], resp[6], resp[7]]);
-                            if status != BROKER_CHUNK_STATUS_GRANTED {
-                                return None;
-                            }
-                            let slab_id = u16::from_le_bytes([resp[8], resp[9]]);
-                            let chunk_count = u16::from_le_bytes([resp[10], resp[11]]);
-                            let base_offset =
-                                u32::from_le_bytes([resp[12], resp[13], resp[14], resp[15]]) as u64;
-                            let size = (chunk_count as u64).saturating_mul(SUB_SLAB_CHUNK_SIZE);
-                            (size > 0).then_some((slab_id, base_offset, size))
-                        });
-                    let rel: crate::memory::ShmChunkReleaser =
-                        std::sync::Arc::new(move |slab_id: u16, base_offset: u64, size: u64| {
-                            let chunk_count = (size / SUB_SLAB_CHUNK_SIZE) as u16;
-                            if chunk_count == 0 {
-                                return;
-                            }
-                            let mut st = sock_rel.lock();
-                            let mut req = [0u8; 16];
-                            req[0..4].copy_from_slice(&BROKER_CHUNK_MAGIC);
-                            req[4..8].copy_from_slice(&BROKER_CHUNK_OP_RELEASE.to_le_bytes());
-                            let arg0 = (slab_id as u32) | ((chunk_count as u32) << 16);
-                            req[8..12].copy_from_slice(&arg0.to_le_bytes());
-                            req[12..16].copy_from_slice(&(base_offset as u32).to_le_bytes());
-                            if st.write_all(&req).is_ok() {
-                                let mut resp = [0u8; 16];
-                                let _ = st.read_exact(&mut resp);
-                            }
-                        });
+                    let (acq, rel) = build_ondemand_chunk_callbacks(std::sync::Arc::clone(&bk.0));
                     (Some(acq), Some(rel))
                 } else {
                     (None, None)
@@ -145,7 +96,7 @@ impl TransportClient {
         } else {
             (None, None)
         };
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, target_os = "windows")))]
         let (acquirer, releaser): (
             Option<crate::memory::ShmChunkAcquirer>,
             Option<crate::memory::ShmChunkReleaser>,
@@ -409,7 +360,7 @@ impl TransportClient {
         {
             let file = connect_linux_vsock(cid, port)?;
             let client = Self::from_backend(TransportBackend::Stream(StreamTransport {
-                stream: Mutex::new(StreamIo::Vsock(file)),
+                stream: Mutex::new(buffered::BufferedStream::new(StreamIo::Vsock(file))),
                 next_seq: AtomicU64::new(1),
                 broken: AtomicBool::new(false),
             }));
@@ -420,7 +371,7 @@ impl TransportClient {
         {
             let sock = win_vsock::WinVsockStream::connect(cid, port)?;
             let client = Self::from_backend(TransportBackend::Stream(StreamTransport {
-                stream: Mutex::new(StreamIo::WinVsock(sock)),
+                stream: Mutex::new(buffered::BufferedStream::new(StreamIo::WinVsock(sock))),
                 next_seq: AtomicU64::new(1),
                 broken: AtomicBool::new(false),
             }));
@@ -440,6 +391,11 @@ impl TransportClient {
         let addr = std::env::var("HELIOS_ADDR").unwrap_or_else(|_| "127.0.0.1:9456".to_owned());
         let sock = TcpStream::connect(&addr)?;
         let _ = sock.set_nodelay(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            tune_linux_socket_buffers(sock.as_raw_fd(), false);
+        }
         let _ = sock.set_read_timeout(Some(DEFAULT_SYNC_TIMEOUT));
         let _ = sock.set_write_timeout(Some(DEFAULT_SYNC_TIMEOUT));
 
@@ -461,7 +417,7 @@ impl TransportClient {
         };
 
         let client = Self::from_backend(TransportBackend::Stream(StreamTransport {
-            stream: Mutex::new(io),
+            stream: Mutex::new(buffered::BufferedStream::new(io)),
             next_seq: AtomicU64::new(1),
             broken: AtomicBool::new(false),
         }));
@@ -718,7 +674,121 @@ fn try_query_windows_broker() -> Option<Result<(BrokerLeaseReply, BrokerKeepaliv
     if lease.magic != BROKER_LEASE_MAGIC {
         return Some(Err(TransportError::ShmBusyOverflow));
     }
-    Some(Ok((lease, BrokerKeepalive(pipe))))
+    Some(Ok((
+        lease,
+        BrokerKeepalive(std::sync::Arc::new(Mutex::new(pipe))),
+    )))
+}
+
+/// Builds the on-demand 8/16/32 MiB `COHERENT_SHM` chunk acquire/release callbacks over any
+/// persistent bidirectional broker stream (Linux `UnixStream` or Windows Named Pipe `File`).
+#[cfg(any(unix, target_os = "windows"))]
+pub(super) fn build_ondemand_chunk_callbacks<S: Read + Write + Send + 'static>(
+    stream: std::sync::Arc<Mutex<S>>,
+) -> (
+    crate::memory::ShmChunkAcquirer,
+    crate::memory::ShmChunkReleaser,
+) {
+    let sock_acq = std::sync::Arc::clone(&stream);
+    let sock_rel = stream;
+    let acq: crate::memory::ShmChunkAcquirer = std::sync::Arc::new(move |min_bytes: u64| {
+        let mut st = sock_acq.lock();
+        let mut req = [0u8; 16];
+        req[0..4].copy_from_slice(&BROKER_CHUNK_MAGIC);
+        req[4..8].copy_from_slice(&BROKER_CHUNK_OP_ACQUIRE.to_le_bytes());
+        req[8..12].copy_from_slice(&(min_bytes.min(u32::MAX as u64) as u32).to_le_bytes());
+        if st.write_all(&req).is_err() || st.flush().is_err() {
+            return None;
+        }
+        let mut resp = [0u8; 16];
+        if st.read_exact(&mut resp).is_err() {
+            return None;
+        }
+        if resp[0..4] != BROKER_CHUNK_MAGIC {
+            return None;
+        }
+        let status = u32::from_le_bytes([resp[4], resp[5], resp[6], resp[7]]);
+        if status != BROKER_CHUNK_STATUS_GRANTED {
+            return None;
+        }
+        let slab_id = u16::from_le_bytes([resp[8], resp[9]]);
+        let chunk_count = u16::from_le_bytes([resp[10], resp[11]]);
+        let base_offset = u32::from_le_bytes([resp[12], resp[13], resp[14], resp[15]]) as u64;
+        let size = (chunk_count as u64).saturating_mul(SUB_SLAB_CHUNK_SIZE);
+        (size > 0).then_some((slab_id, base_offset, size))
+    });
+    let rel: crate::memory::ShmChunkReleaser =
+        std::sync::Arc::new(move |slab_id: u16, base_offset: u64, size: u64| {
+            let chunk_count = (size / SUB_SLAB_CHUNK_SIZE) as u16;
+            if chunk_count == 0 {
+                return;
+            }
+            let mut st = sock_rel.lock();
+            let mut req = [0u8; 16];
+            req[0..4].copy_from_slice(&BROKER_CHUNK_MAGIC);
+            req[4..8].copy_from_slice(&BROKER_CHUNK_OP_RELEASE.to_le_bytes());
+            let arg0 = (slab_id as u32) | ((chunk_count as u32) << 16);
+            req[8..12].copy_from_slice(&arg0.to_le_bytes());
+            req[12..16].copy_from_slice(&(base_offset as u32).to_le_bytes());
+            if st.write_all(&req).is_ok() && st.flush().is_ok() {
+                let mut resp = [0u8; 16];
+                let _ = st.read_exact(&mut resp);
+            }
+        });
+    (acq, rel)
+}
+
+#[cfg(target_os = "linux")]
+fn tune_linux_socket_buffers(fd: libc::c_int, is_vsock: bool) {
+    const SOL_VSOCK: libc::c_int = 287;
+    const SO_VM_SOCKETS_BUFFER_SIZE: libc::c_int = 0;
+    const SO_VM_SOCKETS_BUFFER_MAX_SIZE: libc::c_int = 2;
+
+    // SAFETY: `fd` is a valid open socket file descriptor.
+    unsafe {
+        if is_vsock {
+            for &level in &[SOL_VSOCK, libc::AF_VSOCK] {
+                let mut applied = false;
+                for &sz in &[4 * 1024 * 1024u64, 2 * 1024 * 1024, 1024 * 1024] {
+                    let _ = libc::setsockopt(
+                        fd,
+                        level,
+                        SO_VM_SOCKETS_BUFFER_MAX_SIZE,
+                        (&sz as *const u64).cast(),
+                        core::mem::size_of::<u64>() as libc::socklen_t,
+                    );
+                    if libc::setsockopt(
+                        fd,
+                        level,
+                        SO_VM_SOCKETS_BUFFER_SIZE,
+                        (&sz as *const u64).cast(),
+                        core::mem::size_of::<u64>() as libc::socklen_t,
+                    ) == 0
+                    {
+                        applied = true;
+                        break;
+                    }
+                }
+                if applied {
+                    break;
+                }
+            }
+        }
+        for &opt in &[libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            for &sz in &[4 * 1024 * 1024i32, 2 * 1024 * 1024, 1024 * 1024] {
+                if libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    opt,
+                    (&sz as *const i32).cast(),
+                    core::mem::size_of::<i32>() as libc::socklen_t,
+                ) == 0
+                {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -731,6 +801,7 @@ fn connect_linux_vsock(cid: u32, port: u32) -> Result<std::fs::File, TransportEr
         if fd < 0 {
             return Err(TransportError::Io(std::io::Error::last_os_error()));
         }
+        tune_linux_socket_buffers(fd, true);
         let mut addr: libc::sockaddr_vm = core::mem::zeroed();
         addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
         addr.svm_cid = cid;

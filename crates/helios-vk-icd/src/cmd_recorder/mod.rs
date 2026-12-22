@@ -3,21 +3,24 @@
 
 use ash::vk::{self, Handle};
 use helios_proto::cmd_stream::{
-    cmd_op, CmdBeginQueryArgs, CmdBeginRenderPassHeader, CmdBeginRenderingHeader,
-    CmdBindDescriptorSetsHeader, CmdBindIndexBufferArgs, CmdBindPipelineArgs, CmdBlitImageHeader,
-    CmdBufferBarrier2Pod, CmdBufferCopyRegion, CmdBufferImageCopyRegion, CmdClearAttachmentPod,
-    CmdClearAttachmentsHeader, CmdClearColorImageHeader, CmdClearDepthStencilImageHeader,
-    CmdClearRectPod, CmdClearValuePod, CmdCopyBufferHeader, CmdCopyBufferImageHeader,
-    CmdCopyImageHeader, CmdCopyQueryPoolResultsArgs, CmdDispatchArgs, CmdDispatchIndirectArgs,
-    CmdDrawArgs, CmdDrawIndexedArgs, CmdDrawIndexedIndirectArgs, CmdDrawIndirectArgs,
-    CmdDrawIndirectCountArgs, CmdEndQueryArgs, CmdFillBufferArgs, CmdImageBarrier2Pod,
-    CmdImageBlitRegion, CmdImageCopyRegion, CmdImageResolveRegion, CmdImageSubresourceLayersPod,
+    cmd_op, CmdBeginConditionalRenderingArgs, CmdBeginQueryArgs, CmdBeginRenderPassHeader,
+    CmdBeginRenderingHeader, CmdBindDescriptorSetsHeader, CmdBindIndexBufferArgs,
+    CmdBindPipelineArgs, CmdBlitImageHeader, CmdBufferBarrier2Pod, CmdBufferCopyRegion,
+    CmdBufferImageCopyRegion, CmdClearAttachmentPod, CmdClearAttachmentsHeader,
+    CmdClearColorImageHeader, CmdClearDepthStencilImageHeader, CmdClearRectPod, CmdClearValuePod,
+    CmdCopyBufferHeader, CmdCopyBufferImageHeader, CmdCopyImageHeader, CmdCopyQueryPoolResultsArgs,
+    CmdDispatchArgs, CmdDispatchIndirectArgs, CmdDrawArgs, CmdDrawIndexedArgs,
+    CmdDrawIndexedIndirectArgs, CmdDrawIndirectArgs, CmdDrawIndirectCountArgs,
+    CmdDrawMeshTasksArgs, CmdDrawMeshTasksIndirectArgs, CmdDrawMeshTasksIndirectCountArgs,
+    CmdEndQueryArgs, CmdFillBufferArgs, CmdImageBarrier2Pod, CmdImageBlitRegion,
+    CmdImageCopyRegion, CmdImageResolveRegion, CmdImageSubresourceLayersPod,
     CmdImageSubresourceRangePod, CmdMemoryBarrier2Pod, CmdNextSubpassArgs, CmdPushConstantsHeader,
-    CmdPushDescriptorSetHeader, CmdRect2DPod, CmdRenderingAttachmentPod, CmdResetEvent2Args,
-    CmdResetQueryPoolArgs, CmdResolveImageHeader, CmdSetBlendConstantsArgs,
+    CmdPushDescriptorSetHeader, CmdRect2DPod, CmdRenderingAttachmentPod, CmdRenderingFsrPod,
+    CmdResetEvent2Args, CmdResetQueryPoolArgs, CmdResolveImageHeader, CmdSetBlendConstantsArgs,
     CmdSetColorBlendEquationPod, CmdSetCullFrontTopologyArgs, CmdSetDepthBiasArgs,
     CmdSetDepthBoundsArgs, CmdSetDepthStencilEnableOpsArgs, CmdSetEds2StateArgs,
-    CmdSetEvent2Header, CmdSetLineWidthArgs, CmdSetStencilRefMaskArgs, CmdSetU32Arg,
+    CmdSetEvent2Header, CmdSetF32Arg, CmdSetFragmentShadingRateArgs, CmdSetLineWidthArgs,
+    CmdSetRenderingInputAttachmentIndicesHeader, CmdSetStencilRefMaskArgs, CmdSetU32Arg,
     CmdStreamWriter, CmdUpdateBufferHeader, CmdViewportPod, CmdWaitEvents2Header,
     CmdWriteTimestamp2Args, HCMD_FLAG_DYNAMIC_RENDERING, HCMD_FLAG_SECONDARY,
 };
@@ -140,6 +143,7 @@ impl CmdRecorder {
 }
 
 mod bindings;
+mod ray_tracing;
 mod render_sync;
 mod state_queries;
 #[cfg(test)]

@@ -301,16 +301,14 @@ impl VmVkDevice {
                         return dev.device_lost_outcome(wants_reply);
                     }
                     let is_direct_ipc = dev.present_ipc.is_connected()
-                        && dev.swapchains.get(req.swapchain_handle).is_ok_and(|sc| {
-                            let eff = if sc.mode != PresentMode::DirectZeroCopy
-                                && req.mode == PresentMode::DirectZeroCopy
-                            {
-                                sc.mode
-                            } else {
-                                req.mode
-                            };
-                            eff == PresentMode::DirectZeroCopy
-                        });
+                        && dev
+                            .swapchains
+                            .get(req.swapchain_handle)
+                            .is_ok_and(|sc| {
+                                sc.direct_present_capable
+                                    && sc.effective_present_mode(req.mode)
+                                        == PresentMode::DirectZeroCopy
+                            });
                     if !is_direct_ipc {
                         return dev.handle_wsi_present(
                             req,
@@ -358,6 +356,21 @@ impl VmVkDevice {
                     return dev_mutex.lock().malformed(wants_reply);
                 };
                 Self::handle_create_graphics_pipelines_with_mutex(
+                    dev_mutex,
+                    req,
+                    wants_reply,
+                    seq_id,
+                    queue_id,
+                    status_block,
+                )
+            }
+            op::OP_VK_CREATE_RT_PIPELINES => {
+                let mut r = BinReader::new(payload);
+                let Ok(req) = helios_proto::vulkan::CreateRayTracingPipelinesReq::decode(&mut r)
+                else {
+                    return dev_mutex.lock().malformed(wants_reply);
+                };
+                Self::handle_create_rt_pipelines_with_mutex(
                     dev_mutex,
                     req,
                     wants_reply,

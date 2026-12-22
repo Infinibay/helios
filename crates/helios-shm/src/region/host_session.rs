@@ -282,7 +282,7 @@ impl ShmHostSession {
             if start.elapsed() >= timeout {
                 return Err(ShmError::Timeout);
             }
-            std::thread::sleep(Duration::from_micros(100));
+            crate::doorbell::sleep_high_res(Duration::from_micros(100));
         }
     }
 

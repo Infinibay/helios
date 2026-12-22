@@ -31,28 +31,34 @@ use helios_proto::opcodes::{
     OP_VK_DESTROY_PIPELINE_LAYOUT, OP_VK_DESTROY_QUERY_POOL, OP_VK_DESTROY_RENDER_PASS,
     OP_VK_DESTROY_SAMPLER, OP_VK_DESTROY_SAMPLER_YCBCR, OP_VK_DESTROY_SHADER_MODULE,
     OP_VK_FREE_DESC_SETS, OP_VK_GET_BUFFER_DEVICE_ADDRESS, OP_VK_GET_BUFFER_OPAQUE_CAPTURE_ADDRESS,
-    OP_VK_GET_DEVICE_IMAGE_MEM_REQS, OP_VK_GET_DEVICE_IMAGE_SUBRESOURCE_LAYOUT,
+    OP_VK_GET_CALIBRATED_TIMESTAMPS, OP_VK_GET_DEVICE_IMAGE_MEM_REQS,
+    OP_VK_GET_DEVICE_IMAGE_SPARSE_MEM_REQS, OP_VK_GET_DEVICE_IMAGE_SUBRESOURCE_LAYOUT,
     OP_VK_GET_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS, OP_VK_GET_EVENT_STATUS,
-    OP_VK_GET_IMAGE_SUBRESOURCE_LAYOUT, OP_VK_GET_PIPELINE_CACHE_DATA,
-    OP_VK_GET_QUERY_POOL_RESULTS, OP_VK_MERGE_PIPELINE_CACHES, OP_VK_RESET_DESC_POOL,
-    OP_VK_RESET_EVENT, OP_VK_RESET_QUERY_POOL, OP_VK_SET_EVENT, OP_VK_SIGNAL_SEMAPHORE,
-    OP_VK_UPDATE_DESC_SETS, OP_VK_WAIT_SEMAPHORES,
+    OP_VK_GET_IMAGE_SPARSE_MEM_REQS, OP_VK_GET_IMAGE_SUBRESOURCE_LAYOUT,
+    OP_VK_GET_PIPELINE_CACHE_DATA, OP_VK_GET_QUERY_POOL_RESULTS, OP_VK_MERGE_PIPELINE_CACHES,
+    OP_VK_QUEUE_BIND_SPARSE, OP_VK_RESET_DESC_POOL, OP_VK_RESET_EVENT, OP_VK_RESET_QUERY_POOL,
+    OP_VK_SET_EVENT, OP_VK_SIGNAL_SEMAPHORE, OP_VK_UPDATE_DESC_SETS, OP_VK_WAIT_SEMAPHORES,
 };
 use helios_proto::vulkan::{
     AllocateDescriptorSetsReq, AttachmentDescriptionDesc, AttachmentReferenceDesc,
-    ComputePipelineDesc, CopyDescriptorSetDesc, CreateBufferViewReq, CreateComputePipelinesReq,
-    CreateDescriptorPoolReq, CreateDescriptorSetLayoutReq, CreateEventReq, CreateFramebufferReq,
-    CreateGraphicsPipelinesReq, CreateImageViewReq, CreatePipelineCacheReq,
-    CreatePipelineLayoutReq, CreateQueryPoolReq, CreateRenderPassReq, CreateSamplerReq,
-    CreateSamplerYcbcrConversionReq, CreateShaderModuleReq, DescriptorBufferInfoDesc,
-    DescriptorImageInfoDesc, DescriptorPoolSizeDesc, DescriptorSetLayoutBindingDesc,
-    DestroyHandleReq, FreeDescriptorSetsReq, GetBufferDeviceAddressReq, GetBufferDeviceAddressResp,
-    GetDeviceImageSubresourceLayoutReq, GetEventStatusReq, GetImageSubresourceLayoutReq,
-    GetPipelineCacheDataReq, GetPipelineCacheDataResp, GetQueryPoolResultsReq,
-    GetQueryPoolResultsResp, GraphicsPipelineDesc, ImageSubresourceLayoutResp,
-    MemoryRequirementsResp, MergePipelineCachesReq, PipelineColorBlendAttachmentDesc,
-    PipelineShaderStageDesc, PushConstantRangeDesc, ResetDescriptorPoolReq, ResetEventReq,
-    ResetQueryPoolReq, SetEventReq, SignalSemaphoreReq, SpecializationMapEntryDesc,
+    BindSparseBatchDesc, ComputePipelineDesc, CopyDescriptorSetDesc, CreateBufferViewReq,
+    CreateComputePipelinesReq, CreateDescriptorPoolReq, CreateDescriptorSetLayoutReq,
+    CreateEventReq, CreateFramebufferReq, CreateGraphicsPipelinesReq, CreateImageViewReq,
+    CreatePipelineCacheReq, CreatePipelineLayoutReq, CreateQueryPoolReq, CreateRenderPassReq,
+    CreateSamplerReq, CreateSamplerYcbcrConversionReq, CreateShaderModuleReq,
+    DescriptorBufferInfoDesc, DescriptorImageInfoDesc, DescriptorPoolSizeDesc,
+    DescriptorSetLayoutBindingDesc, DestroyHandleReq, FreeDescriptorSetsReq,
+    GetBufferDeviceAddressReq, GetBufferDeviceAddressResp, GetCalibratedTimestampsReq,
+    GetCalibratedTimestampsResp, GetDeviceImageSparseMemReqsReq,
+    GetDeviceImageSubresourceLayoutReq, GetEventStatusReq, GetImageSparseMemReqsReq,
+    GetImageSparseMemReqsResp, GetImageSubresourceLayoutReq, GetPipelineCacheDataReq,
+    GetPipelineCacheDataResp, GetQueryPoolResultsReq, GetQueryPoolResultsResp,
+    GraphicsPipelineDesc, ImageSubresourceLayoutResp, MemoryRequirementsResp,
+    MergePipelineCachesReq, PipelineColorBlendAttachmentDesc, PipelineShaderStageDesc,
+    PushConstantRangeDesc, QueueBindSparseReq, ResetDescriptorPoolReq, ResetEventReq,
+    ResetQueryPoolReq, SemaphoreSubmitDesc, SetEventReq, SignalSemaphoreReq,
+    SparseBufferMemoryBindInfoDesc, SparseImageMemoryBindDesc, SparseImageMemoryBindInfoDesc,
+    SparseImageOpaqueMemoryBindInfoDesc, SparseMemoryBindDesc, SpecializationMapEntryDesc,
     StencilOpStateDesc, SubpassDependencyDesc, SubpassDescriptionDesc, UpdateDescriptorSetsReq,
     VertexInputAttributeDesc, VertexInputBindingDesc, VkResultResp, WaitSemaphoresReq,
     WriteDescriptorSetDesc,
@@ -124,6 +130,8 @@ pub(crate) fn get_device_proc_addr(name: &str) -> *mut c_void {
         "vkGetEventStatus" => vk_get_event_status as *mut c_void,
         "vkSignalSemaphore" | "vkSignalSemaphoreKHR" => vk_signal_semaphore as *mut c_void,
         "vkWaitSemaphores" | "vkWaitSemaphoresKHR" => vk_wait_semaphores as *mut c_void,
+        "vkGetSemaphoreWin32HandleKHR" => vk_get_semaphore_win32_handle_khr as *mut c_void,
+        "vkImportSemaphoreWin32HandleKHR" => vk_import_semaphore_win32_handle_khr as *mut c_void,
         "vkGetBufferDeviceAddress"
         | "vkGetBufferDeviceAddressKHR"
         | "vkGetBufferDeviceAddressEXT" => vk_get_buffer_device_address as *mut c_void,
@@ -210,13 +218,26 @@ pub(crate) fn get_device_proc_addr(name: &str) -> *mut c_void {
             vk_cmd_set_tessellation_domain_origin_ext as *mut c_void
         }
         "vkCmdSetRasterizationStreamEXT" => vk_cmd_set_rasterization_stream_ext as *mut c_void,
-        "vkCmdSetConservativeRasterizationModeEXT" => vk_cmd_set_u32_noop as *mut c_void,
-        "vkCmdSetExtraPrimitiveOverestimationSizeEXT" => vk_cmd_set_f32_noop as *mut c_void,
+        "vkCmdSetConservativeRasterizationModeEXT" => {
+            vk_cmd_set_conservative_rasterization_mode_ext as *mut c_void
+        }
+        "vkCmdSetExtraPrimitiveOverestimationSizeEXT" => {
+            vk_cmd_set_extra_primitive_overestimation_size_ext as *mut c_void
+        }
         "vkCmdSetColorBlendAdvancedEXT" => vk_cmd_set_color_blend_advanced_noop as *mut c_void,
         "vkCmdBeginConditionalRenderingEXT" => {
-            vk_cmd_begin_conditional_rendering_noop as *mut c_void
+            vk_cmd_begin_conditional_rendering_ext as *mut c_void
         }
-        "vkCmdEndConditionalRenderingEXT" => vk_cmd_end_conditional_rendering_noop as *mut c_void,
+        "vkCmdEndConditionalRenderingEXT" => vk_cmd_end_conditional_rendering_ext as *mut c_void,
+        "vkCmdSetFragmentShadingRateKHR" => vk_cmd_set_fragment_shading_rate_khr as *mut c_void,
+        "vkCmdDrawMeshTasksEXT" => vk_cmd_draw_mesh_tasks_ext as *mut c_void,
+        "vkCmdDrawMeshTasksIndirectEXT" => vk_cmd_draw_mesh_tasks_indirect_ext as *mut c_void,
+        "vkCmdDrawMeshTasksIndirectCountEXT" => {
+            vk_cmd_draw_mesh_tasks_indirect_count_ext as *mut c_void
+        }
+        "vkGetCalibratedTimestampsKHR" | "vkGetCalibratedTimestampsEXT" => {
+            vk_get_calibrated_timestamps as *mut c_void
+        }
         "vkCmdBindTransformFeedbackBuffersEXT" => {
             vk_cmd_bind_transform_feedback_buffers as *mut c_void
         }
@@ -343,7 +364,7 @@ pub(crate) fn get_device_proc_addr(name: &str) -> *mut c_void {
         }
         "vkSetPrivateData" | "vkSetPrivateDataEXT" => vk_set_private_data as *mut c_void,
         "vkGetPrivateData" | "vkGetPrivateDataEXT" => vk_get_private_data as *mut c_void,
-        _ => ptr::null_mut(),
+        _ => ray_tracing::get_rt_device_proc_addr(name),
     }
 }
 
@@ -471,6 +492,14 @@ pub(super) unsafe fn encode_shader_stage(
             });
         }
     }
+    let required_subgroup_size = unsafe {
+        find_pnext_const::<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'_>>(
+            stage.p_next,
+            vk::StructureType::PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+        )
+        .map(|s| s.required_subgroup_size)
+        .unwrap_or(0)
+    };
     Ok(PipelineShaderStageDesc {
         flags: stage.flags.as_raw(),
         stage: stage.stage.as_raw(),
@@ -478,6 +507,7 @@ pub(super) unsafe fn encode_shader_stage(
         entry_name,
         spec_map_entries,
         spec_data,
+        required_subgroup_size,
     })
 }
 
@@ -612,6 +642,7 @@ pub(super) unsafe fn encode_write_descriptor_sets(
         let mut buffer_infos = Vec::new();
         let mut texel_buffer_views = Vec::new();
         let mut inline_uniform_block = Vec::new();
+        let mut acceleration_structures = Vec::new();
 
         let count = wr.descriptor_count as usize;
         match wr.descriptor_type {
@@ -687,6 +718,29 @@ pub(super) unsafe fn encode_write_descriptor_sets(
                     }
                 }
             }
+            vk::DescriptorType::ACCELERATION_STRUCTURE_KHR => {
+                // SAFETY: `wr.p_next` is a valid Vulkan pNext chain.
+                if let Some(as_w) = unsafe {
+                    find_pnext_const::<vk::WriteDescriptorSetAccelerationStructureKHR<'_>>(
+                        wr.p_next,
+                        vk::StructureType::WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+                    )
+                } {
+                    if as_w.acceleration_structure_count > 0
+                        && !as_w.p_acceleration_structures.is_null()
+                    {
+                        // SAFETY: Caller supplies `acceleration_structure_count` AS handles.
+                        for &a in unsafe {
+                            slice::from_raw_parts(
+                                as_w.p_acceleration_structures,
+                                as_w.acceleration_structure_count as usize,
+                            )
+                        } {
+                            acceleration_structures.push(HeliosHandle(a.as_raw()));
+                        }
+                    }
+                }
+            }
             _ => {}
         }
 
@@ -700,6 +754,7 @@ pub(super) unsafe fn encode_write_descriptor_sets(
             buffer_infos,
             texel_buffer_views,
             inline_uniform_block,
+            acceleration_structures,
         });
     }
     out
@@ -709,8 +764,11 @@ mod cmd_record;
 mod descriptors;
 mod dynamic_state;
 mod extensions;
+pub(crate) mod external_win32;
 mod pipelines;
+mod ray_tracing;
 mod render_pass;
+mod sparse;
 mod sync_queries;
 mod templates;
 #[cfg(test)]
@@ -726,9 +784,13 @@ use dynamic_state::*;
 #[allow(unused_imports)]
 use extensions::*;
 #[allow(unused_imports)]
+pub(crate) use external_win32::*;
+#[allow(unused_imports)]
 use pipelines::*;
 #[allow(unused_imports)]
 use render_pass::*;
+#[allow(unused_imports)]
+use sparse::*;
 #[allow(unused_imports)]
 use sync_queries::*;
 #[allow(unused_imports)]

@@ -54,18 +54,24 @@ unsafe impl Send for ImportedSuperSlab {}
 // SAFETY: Shared read-only inspection of slab metadata and `vk::DeviceMemory` handle is thread-safe.
 unsafe impl Sync for ImportedSuperSlab {}
 
-/// Owns the pre-imported `VK_EXT_external_memory_host` super-slabs for one `VmVkDevice`.
+/// Owns on-demand `VK_EXT_external_memory_host` super-slabs for one `VmVkDevice`.
+///
+/// Super-slabs are imported lazily on first `OP_VK_REGISTER_SHM_MEMORY` for each `super_slab_id`
+/// so short-lived probe processes (e.g. `DXR_info.exe`) do not pin/unpin the entire SHM BAR
+/// during `vkCreateDevice`/`vkDestroyDevice`, while active workloads still consume at most 1
+/// host `VkDeviceMemory` allocation per 32 MiB super-slab.
 ///
 /// **Lifetime Invariant (`VUID-vkFreeMemory-memory-00677`):**
 /// `destroy_all(device)` MUST be called at Stage 19 of teardown **before** dropping the
 /// held `ShmRegion` keepalive at Stage 22!
 pub struct CoherentShmImporter {
     _shm_keepalive: ShmRegion,
+    coherent_heap_offset: u64,
     pub super_slab_size: u64,
     pub host_memory_type_index: u32,
     pub is_host_cached: bool,
     pub bda_compatible: bool,
-    slabs: Vec<ImportedSuperSlab>,
+    slabs: Vec<Option<ImportedSuperSlab>>,
     destroyed: bool,
 }
 
@@ -173,55 +179,44 @@ impl CoherentShmImporter {
             host_ptr_props.memory_type_bits,
         )?;
 
-        // Live 1-slab import smoke test + pre-import all super-slabs.
-        let mut slabs = Vec::with_capacity(slab_count as usize);
+        // Lightweight 1-page live import smoke test to verify kernel userptr acceptance and BDA
+        // compatibility without pinning the full multi-GiB SHM BAR upfront. Individual super-slabs
+        // are imported lazily via `ensure_slab()` when actually registered by the guest.
+        let probe_size = caps
+            .min_imported_host_pointer_alignment
+            .max(4096)
+            .min(super_slab_size);
         let mut bda_compatible = allow_bda_flag;
-
-        for idx in 0..slab_count {
-            let rel_off = (idx as u64) * super_slab_size;
-            // SAFETY: `rel_off + super_slab_size <= coherent_heap_size`.
-            let slab_ptr = unsafe { base_ptr.add(rel_off as usize) };
-
-            let mem = try_import_one_slab(device, slab_ptr, super_slab_size, t_shm, bda_compatible)
-                .or_else(|e| {
-                    if idx == 0 && bda_compatible {
-                        // Retry without DEVICE_ADDRESS_BIT in case driver forbids BDA on imported host RAM.
-                        bda_compatible = false;
-                        try_import_one_slab(device, slab_ptr, super_slab_size, t_shm, false)
-                    } else {
-                        Err(e)
-                    }
-                });
-
-            match mem {
-                Ok(vk_memory) => {
-                    slabs.push(ImportedSuperSlab {
-                        super_slab_id: idx as u16,
-                        host_ptr: slab_ptr,
-                        shm_offset: coherent_heap_offset + rel_off,
-                        size: super_slab_size,
-                        vk_memory,
-                    });
+        let probe_mem = try_import_one_slab(device, base_ptr, probe_size, t_shm, bda_compatible)
+            .or_else(|e| {
+                if bda_compatible {
+                    // Retry without DEVICE_ADDRESS_BIT in case driver forbids BDA on imported host RAM.
+                    bda_compatible = false;
+                    try_import_one_slab(device, base_ptr, probe_size, t_shm, false)
+                } else {
+                    Err(e)
                 }
-                Err(e) => {
-                    log::info!(
-                        "VK_EXT_external_memory_host import declined on slab {idx} ({e:?}); freeing {} partial slabs and activating fallback",
-                        slabs.len()
-                    );
-                    for s in slabs.drain(..) {
-                        // SAFETY: `s.vk_memory` was just allocated on `device` and is unused.
-                        unsafe {
-                            device.free_memory(s.vk_memory, None);
-                        }
-                    }
-                    return None;
+            });
+        match probe_mem {
+            Ok(vk_memory) => {
+                // SAFETY: `vk_memory` was just allocated on `device` for the smoke probe and is unused.
+                unsafe {
+                    device.free_memory(vk_memory, None);
                 }
+            }
+            Err(e) => {
+                log::info!(
+                    "VK_EXT_external_memory_host smoke probe ({probe_size} B) declined ({e:?}); activating fallback"
+                );
+                return None;
             }
         }
 
+        let slabs: Vec<Option<ImportedSuperSlab>> = (0..slab_count).map(|_| None).collect();
+
         log::info!(
-            "COHERENT_SHM active: {} × {} MiB super-slabs (host mem_type={}, cached={}, bda={})",
-            slabs.len(),
+            "COHERENT_SHM active (on-demand): {} × {} MiB super-slabs capacity (host mem_type={}, cached={}, bda={})",
+            slab_count,
             super_slab_size / (1024 * 1024),
             t_shm,
             is_host_cached,
@@ -230,6 +225,7 @@ impl CoherentShmImporter {
 
         Some(Self {
             _shm_keepalive: shm_region,
+            coherent_heap_offset,
             super_slab_size,
             host_memory_type_index: t_shm,
             is_host_cached,
@@ -246,21 +242,72 @@ impl CoherentShmImporter {
 
     #[inline]
     pub fn get_slab(&self, super_slab_id: u16) -> Option<&ImportedSuperSlab> {
-        self.slabs.get(super_slab_id as usize)
+        self.slabs.get(super_slab_id as usize)?.as_ref()
     }
 
-    /// Stage 19 of 22-stage teardown: frees all pre-imported `VkDeviceMemory` handles
+    /// Lazily imports `super_slab_id` on first guest registration (`OP_VK_REGISTER_SHM_MEMORY`).
+    pub fn ensure_slab(
+        &mut self,
+        device: &ash::Device,
+        super_slab_id: u16,
+    ) -> Option<&ImportedSuperSlab> {
+        if self.destroyed {
+            return None;
+        }
+        let idx = super_slab_id as usize;
+        if idx >= self.slabs.len() {
+            return None;
+        }
+        if self.slabs[idx].is_none() {
+            let rel_off = (idx as u64).checked_mul(self.super_slab_size)?;
+            let shm_offset = self.coherent_heap_offset.checked_add(rel_off)?;
+            let end = shm_offset.checked_add(self.super_slab_size)?;
+            if end as usize > self._shm_keepalive.len() {
+                return None;
+            }
+            // SAFETY: Bounds verified above against `_shm_keepalive.len()`.
+            let slab_ptr = unsafe { self._shm_keepalive.base_ptr().add(shm_offset as usize) };
+            let vk_memory = match try_import_one_slab(
+                device,
+                slab_ptr,
+                self.super_slab_size,
+                self.host_memory_type_index,
+                self.bda_compatible,
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    log::warn!(
+                        "COHERENT_SHM lazy import failed for slab {super_slab_id} ({} MiB): {e:?}",
+                        self.super_slab_size / (1024 * 1024)
+                    );
+                    return None;
+                }
+            };
+            self.slabs[idx] = Some(ImportedSuperSlab {
+                super_slab_id,
+                host_ptr: slab_ptr,
+                shm_offset,
+                size: self.super_slab_size,
+                vk_memory,
+            });
+        }
+        self.slabs[idx].as_ref()
+    }
+
+    /// Stage 19 of 22-stage teardown: frees all imported `VkDeviceMemory` handles
     /// **before** `_shm_keepalive` is dropped/unmapped at Stage 22 (`VUID-vkFreeMemory-memory-00677`).
     pub fn destroy_all(&mut self, device: &ash::Device) {
         if self.destroyed {
             return;
         }
         self.destroyed = true;
-        for slab in self.slabs.drain(..) {
-            // SAFETY: Caller has completed Stage 1 (device idle / GPU done) and Stages 3..18
-            // (all buffers unbound/destroyed), while `_shm_keepalive` is still mapped.
-            unsafe {
-                device.free_memory(slab.vk_memory, None);
+        for slot in &mut self.slabs {
+            if let Some(slab) = slot.take() {
+                // SAFETY: Caller has completed Stage 1 (device idle / GPU done) and Stages 3..18
+                // (all buffers unbound/destroyed), while `_shm_keepalive` is still mapped.
+                unsafe {
+                    device.free_memory(slab.vk_memory, None);
+                }
             }
         }
     }

@@ -1,0 +1,64 @@
+;
+; helios_shm.inf — Infinibay Helios Write-Back Multi-Process SHM Driver (Windows x64)
+; Binds QEMU ivshmem-plain (PCI\VEN_1AF4&DEV_1110) and replaces Red Hat ivshmem.sys.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+DriverVer   = 12/22/2026,1.0.0.0
+CatalogFile = helios_shm.cat
+PnpLockDown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12 ; %SystemRoot%\System32\drivers
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+helios_shm.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = HeliosShmModels,NTamd64
+
+[HeliosShmModels.NTamd64]
+%HeliosShm.DeviceDesc% = HeliosShm_Device, PCI\VEN_1AF4&DEV_1110&REV_01
+%HeliosShm.DeviceDesc% = HeliosShm_Device, PCI\VEN_1AF4&DEV_1110
+
+[HeliosShm_Device.NTamd64]
+CopyFiles = HeliosShm_CopyFiles
+AddReg    = HeliosShm_DriverParams
+
+[HeliosShm_CopyFiles]
+helios_shm.sys
+
+[HeliosShm_DriverParams]
+; CacheMode: 1 = MmCached (Write-Back, ~15-25 GB/s on KVM), 2 = MmWriteCombined
+HKR,,CacheMode,0x00010001,1
+
+[HeliosShm_Device.NTamd64.HW]
+AddReg = HeliosShm_DeviceSecurity
+
+[HeliosShm_DeviceSecurity]
+; Grant SYSTEM & Administrators Full Control, Authenticated Users Read+Write so
+; non-elevated desktop apps (Steam, 3DMark, games) can open \\.\HeliosShm directly.
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)"
+
+[HeliosShm_Device.NTamd64.Services]
+AddService = helios_shm, 0x00000002, HeliosShm_Service_Inst
+
+[HeliosShm_Service_Inst]
+DisplayName    = %HeliosShm.ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\helios_shm.sys
+
+[Strings]
+ManufacturerName      = "Infinibay"
+DiskName              = "Infinibay Helios Shared Memory Driver Disk"
+HeliosShm.DeviceDesc  = "Infinibay Helios Shared Memory Device"
+HeliosShm.ServiceDesc = "Infinibay Helios Write-Back SHM Driver"

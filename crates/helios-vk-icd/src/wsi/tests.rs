@@ -175,3 +175,261 @@ fn headless_surface_lifecycle_and_proc_addrs() {
         assert!(!get_device_proc_addr(name).is_null(), "missing {name}");
     }
 }
+
+#[test]
+fn hdr_and_10bit_format_conversion_to_bgra8() {
+    // 1. A2B10G10R10_UNORM_PACK32: R=1023, G=512, B=0, A=3 -> BGRA8 = [0, 128, 255, 255]
+    let px10: u32 = 0x3FF | (512 << 10) | (3 << 30);
+    let src10 = px10.to_le_bytes();
+    let mut dst10 = [0u8; 4];
+    assert!(copy_rows_format_to_bgra(
+        &src10,
+        4,
+        &mut dst10,
+        4,
+        1,
+        1,
+        vk::Format::A2B10G10R10_UNORM_PACK32.as_raw(),
+    ));
+    assert_eq!(dst10, [0, 128, 255, 255]);
+
+    // 2. R16G16B16A16_SFLOAT: R=1.0 (0x3C00), G=0.0 (0x0000), B=1.0 (0x3C00), A=1.0 (0x3C00)
+    // -> BGRA8 = [255, 0, 255, 255]
+    let mut src16 = Vec::with_capacity(8);
+    for h in [0x3C00u16, 0x0000u16, 0x3C00u16, 0x3C00u16] {
+        src16.extend_from_slice(&h.to_le_bytes());
+    }
+    let mut dst16 = [0u8; 4];
+    assert!(copy_rows_format_to_bgra(
+        &src16,
+        8,
+        &mut dst16,
+        4,
+        1,
+        1,
+        vk::Format::R16G16B16A16_SFLOAT.as_raw(),
+    ));
+    assert_eq!(dst16, [255, 0, 255, 255]);
+    assert_eq!(
+        format_bytes_per_pixel(vk::Format::R16G16B16A16_SFLOAT.as_raw()),
+        8
+    );
+}
+
+#[test]
+fn decode_rle4_format_to_bgra_and_simd_swizzle_match_reference() {
+    let w = 131usize; // Odd non-SIMD-multiple width
+    let h = 17usize;
+    let mut raw = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let o = (y * w + x) * 4;
+            if y % 3 == 0 {
+                raw[o..o + 4].copy_from_slice(&[0x10, 0x20, 0x30, 0xFF]);
+            } else {
+                raw[o] = (x & 0xFF) as u8;
+                raw[o + 1] = (y & 0xFF) as u8;
+                raw[o + 2] = ((x + y) & 0xFF) as u8;
+                raw[o + 3] = 0xFE;
+            }
+        }
+    }
+
+    // Verify SIMD cached-RAM swizzle matches exact byte-by-byte reference on odd width.
+    let mut simd_swiz = vec![0u8; raw.len()];
+    assert!(copy_rows_to_bgra(
+        &raw,
+        w * 4,
+        &mut simd_swiz,
+        w * 4,
+        w,
+        h,
+        true
+    ));
+    for (d, s) in simd_swiz
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(raw.as_chunks::<4>().0.iter())
+    {
+        assert_eq!(*d, [s[2], s[1], s[0], s[3]]);
+    }
+
+    // Verify RLE4 direct decode into BGRA destination (both RGBA swizzle and BGRA passthrough).
+    let encoded = helios_proto::present::compress_pixels_rle4(&raw).expect("frame compresses");
+    let mut out_rgba = vec![0u8; raw.len()];
+    assert!(decode_rle4_format_to_bgra(
+        &encoded,
+        &mut out_rgba,
+        w,
+        h,
+        vk::Format::R8G8B8A8_UNORM.as_raw(),
+    ));
+    assert_eq!(out_rgba, simd_swiz);
+
+    let mut out_bgra = vec![0u8; raw.len()];
+    assert!(decode_rle4_format_to_bgra(
+        &encoded,
+        &mut out_bgra,
+        w,
+        h,
+        vk::Format::B8G8R8A8_SRGB.as_raw(),
+    ));
+    assert_eq!(out_bgra, raw);
+}
+
+#[test]
+fn hybrid_never_promotes_fullscreen_window_without_direct_present_capable() {
+    let mut hybrid = HybridPromoteState {
+        currently_direct: false,
+        consecutive_matches: 0,
+    };
+    // Fullscreen Win32 game (`wants_direct = true`) on a VM without HPRS (`direct_present_capable = false`)
+    // MUST stay in ReadbackShm across any number of frames (Bug #B regression).
+    for _ in 0..10 {
+        assert!(!present::evaluate_hybrid_promote(
+            PresentPolicy::Hybrid,
+            false,
+            false,
+            true,
+            &mut hybrid,
+        ));
+    }
+    assert!(!hybrid.currently_direct);
+
+    // When host DOES export images to HPRS (`direct_present_capable = true`), debounce promotes on frame 3.
+    assert!(!present::evaluate_hybrid_promote(
+        PresentPolicy::Hybrid,
+        false,
+        true,
+        true,
+        &mut hybrid,
+    ));
+    assert!(!present::evaluate_hybrid_promote(
+        PresentPolicy::Hybrid,
+        false,
+        true,
+        true,
+        &mut hybrid,
+    ));
+    assert!(present::evaluate_hybrid_promote(
+        PresentPolicy::Hybrid,
+        false,
+        true,
+        true,
+        &mut hybrid,
+    ));
+    assert!(hybrid.currently_direct);
+
+    // Explicit `Direct` always promotes; `Readback` never promotes.
+    assert!(present::evaluate_hybrid_promote(
+        PresentPolicy::Direct,
+        false,
+        false,
+        false,
+        &mut hybrid,
+    ));
+    assert!(!present::evaluate_hybrid_promote(
+        PresentPolicy::Readback,
+        true,
+        true,
+        true,
+        &mut hybrid,
+    ));
+}
+
+#[test]
+fn parallel_striped_shm_copy_matches_reference_at_1080p_and_odd_heights() {
+    // 1. Full 1920x1080 RGBA8 frame (> 512 KiB threshold -> exercises multi-threaded striping).
+    let w = 1920usize;
+    let h = 1080usize;
+    let stride = w * 4;
+    let mut src = vec![0u8; stride * h];
+    for (i, px) in src.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        px[0] = (i & 0xFF) as u8;
+        px[1] = ((i >> 8) & 0xFF) as u8;
+        px[2] = ((i.wrapping_mul(37)) & 0xFF) as u8;
+        px[3] = 0xFF;
+    }
+    let mut ref_bgra = vec![0u8; stride * h];
+    assert!(copy_rows_to_bgra(
+        &src,
+        stride,
+        &mut ref_bgra,
+        stride,
+        w,
+        h,
+        true
+    ));
+    let mut par_bgra = vec![0u8; stride * h];
+    let (ok, thr) = unsafe {
+        parallel_copy::parallel_copy_rows_format_from_shm(
+            src.as_ptr(),
+            src.len(),
+            stride,
+            &mut par_bgra,
+            stride,
+            w,
+            h,
+            vk::Format::R8G8B8A8_UNORM.as_raw(),
+            false,
+        )
+    };
+    assert!(ok);
+    assert!(thr >= 1);
+    assert_eq!(par_bgra, ref_bgra);
+
+    // 1b. Cached WB single-thread fast path matches exact reference with threads_used == 1.
+    let mut wb_bgra = vec![0u8; stride * h];
+    let (ok_wb, thr_wb) = unsafe {
+        parallel_copy::parallel_copy_rows_format_from_shm(
+            src.as_ptr(),
+            src.len(),
+            stride,
+            &mut wb_bgra,
+            stride,
+            w,
+            h,
+            vk::Format::R8G8B8A8_UNORM.as_raw(),
+            true,
+        )
+    };
+    assert!(ok_wb);
+    assert_eq!(thr_wb, 1);
+    assert_eq!(wb_bgra, ref_bgra);
+
+    // 2. Partial dirty band [100..421) (odd band height = 321 rows) copied directly into band offset.
+    let y0 = 100usize;
+    let y1 = 421usize;
+    let band_h = y1 - y0;
+    let mut band_dst = vec![0u8; stride * band_h];
+    let (ok_band, _) = unsafe {
+        parallel_copy::parallel_copy_rows_format_from_shm(
+            src.as_ptr().add(y0 * stride),
+            src.len() - y0 * stride,
+            stride,
+            &mut band_dst,
+            stride,
+            w,
+            band_h,
+            vk::Format::R8G8B8A8_UNORM.as_raw(),
+            false,
+        )
+    };
+    assert!(ok_band);
+    assert_eq!(band_dst, ref_bgra[y0 * stride..y1 * stride]);
+
+    // 3. Parallel flat byte copy (> 512 KiB, unaligned tail) and cached WB single-thread path.
+    let flat_len = 1_048_576 + 13;
+    let flat_src: Vec<u8> = (0..flat_len).map(|i| ((i * 19 + 7) & 0xFF) as u8).collect();
+    let mut flat_dst = vec![0u8; flat_len];
+    let flat_thr =
+        unsafe { parallel_copy::parallel_copy_bytes_from_shm(flat_src.as_ptr(), &mut flat_dst, false) };
+    assert!(flat_thr >= 1);
+    assert_eq!(flat_dst, flat_src);
+    let mut flat_wb = vec![0u8; flat_len];
+    let flat_wb_thr =
+        unsafe { parallel_copy::parallel_copy_bytes_from_shm(flat_src.as_ptr(), &mut flat_wb, true) };
+    assert_eq!(flat_wb_thr, 1);
+    assert_eq!(flat_wb, flat_src);
+}

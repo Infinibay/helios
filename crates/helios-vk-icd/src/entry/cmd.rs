@@ -693,6 +693,19 @@ pub(crate) unsafe extern "system" fn vk_cmd_begin_rendering(
             } else {
                 None
             };
+            let fsr_att = unsafe {
+                find_pnext_const::<vk::RenderingFragmentShadingRateAttachmentInfoKHR<'_>>(
+                    ri.p_next,
+                    vk::StructureType::RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR,
+                )
+                .map(|fsr| helios_proto::cmd_stream::CmdRenderingFsrPod {
+                    image_view: HeliosHandle(fsr.image_view.as_raw()),
+                    image_layout: fsr.image_layout.as_raw(),
+                    texel_width: fsr.shading_rate_attachment_texel_size.width,
+                    texel_height: fsr.shading_rate_attachment_texel_size.height,
+                    _pad: 0,
+                })
+            };
             cmd.recorder.lock().cmd_begin_rendering(
                 ri.flags.as_raw(),
                 ri.render_area,
@@ -701,6 +714,7 @@ pub(crate) unsafe extern "system" fn vk_cmd_begin_rendering(
                 &color_atts,
                 depth_att,
                 stencil_att,
+                fsr_att,
             );
         }
     });

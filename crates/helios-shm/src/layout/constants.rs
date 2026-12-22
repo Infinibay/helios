@@ -38,6 +38,11 @@ pub const BULK_ARENA_HEADER_SIZE: usize = 0x5000; // 20 KiB (4 KiB aligned)
 pub const QUEUE_PAIR_CONTROL_STRIDE: u32 = 512;
 
 pub const DEFAULT_SPIN_BUDGET_NS: u64 = 50_000;
+/// Active spin budget floor on Windows guests in `SpinPoll` mode (2 ms).
+/// Keeps sub-2 ms Vulkan SHM RPC bursts in the ~5-50 us latency regime instead of
+/// falling into OS waitable timer wakeups (~0.5 ms granularity), while idle queues
+/// still transition cleanly into high-resolution sleep.
+pub const WINDOWS_DEFAULT_SPIN_BUDGET_NS: u64 = 2_000_000;
 
 // ---------------------------------------------------------------------------
 // Feature Negotiation Bitmask (u64)

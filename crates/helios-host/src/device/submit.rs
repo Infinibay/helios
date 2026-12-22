@@ -34,16 +34,18 @@ impl VmVkDevice {
         pre_admitted_drr_ns: Option<u64>,
     ) -> DispatchOutcome {
         // H5: If caller already performed lock-free DRR admission/sleep outside `VmSession` mutex,
-        // reuse `pre_admitted_drr_ns`; otherwise run admission directly (single-device tests).
+        // reuse `pre_admitted_drr_ns`; when solo on the host GPU, skip scheduler mutex & timestamps.
+        let multi_vm_drr = self.scheduler.has_multiple_vms();
         let provisional_ns = match pre_admitted_drr_ns {
             Some(ns) => ns,
-            None => {
+            None if multi_vm_drr => {
                 let (decision, prov) = self.scheduler.admit_submission(&self.vm_id);
                 if let AdmitDecision::Throttle(delay) = decision {
                     std::thread::sleep(delay);
                 }
                 prov
             }
+            None => 0,
         };
 
         struct ReclaimedSlot {
@@ -178,9 +180,12 @@ impl VmVkDevice {
         }
 
         // H2: Per-slot timestamp query pair `[ts_base, ts_base + 1]` guarded by `ts_slot_busy` so
-        // `cmd_reset_query_pool` NEVER races with `RetirePoller` reading results for the same slot!
+        // `cmd_reset_query_pool` NEVER races with `RetirePoller` reading results for the same slot.
+        // Only record GPU timestamps when multiple VMs share the GPU (`multi_vm_drr`), avoiding
+        // unnecessary `TOP_OF_PIPE`/`BOTTOM_OF_PIPE` pipeline bubbles on solo-VM gaming workloads.
         let ts_base = (slot_idx as u32) * 2;
-        let record_ts = ts_pool != vk::QueryPool::null()
+        let record_ts = multi_vm_drr
+            && ts_pool != vk::QueryPool::null()
             && self.supports_sync2
             && ts_slot_busy[slot_idx]
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -427,17 +432,28 @@ impl VmVkDevice {
             return DispatchOutcome::none();
         }
 
-        // H2: Fast 50 µs inline poll for sub-50µs jobs; hand off longer GPU jobs to async `RetirePoller`
-        // so `HostStatusBlock::sync_slots` and `DrrScheduler` ALWAYS complete without blocking dispatch!
+        // H2: Check non-blocking `get_semaphore_counter_value` (~100 ns) first for already-completed
+        // jobs; otherwise hand off immediately to async `RetirePoller` with ZERO blocking wait inside
+        // `dev_mutex` so sibling queues (pipeline compile, descriptors, WSI present) never stall!
         let mut ts_handed_off = false;
         if (fence_slot.is_some() || !timeline_updates.is_empty() || record_ts)
             && self.supports_timeline_sem
         {
-            let wi = vk::SemaphoreWaitInfo::default()
-                .semaphores(std::slice::from_ref(&recycle_sem))
-                .values(std::slice::from_ref(&retire_val));
             // SAFETY: `recycle_sem` is a valid timeline semaphore on `self.device`.
-            if unsafe { self.device.wait_semaphores(&wi, 50_000) }.is_ok() {
+            let completed_now = unsafe { self.device.get_semaphore_counter_value(recycle_sem) }
+                .is_ok_and(|cur| cur >= retire_val);
+            let done_inline = if completed_now {
+                true
+            } else if self.retire_poller.is_some() {
+                false
+            } else {
+                let wi = vk::SemaphoreWaitInfo::default()
+                    .semaphores(std::slice::from_ref(&recycle_sem))
+                    .values(std::slice::from_ref(&retire_val));
+                // SAFETY: `recycle_sem` is a valid timeline semaphore on `self.device`.
+                unsafe { self.device.wait_semaphores(&wi, 50_000) }.is_ok()
+            };
+            if done_inline {
                 if let Some(sb) = status_block {
                     if let Some(slot) = fence_slot {
                         sb.write_sync_slot(slot, fence_epoch);

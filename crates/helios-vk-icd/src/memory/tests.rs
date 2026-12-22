@@ -355,3 +355,195 @@ fn gpu_readback_preserves_concurrent_cpu_dirty_blocks_in_same_buffer() {
     assert_eq!(flushes[0].1, 512);
     assert_eq!(flushes[0].2, vec![0x77u8; 256]);
 }
+
+#[test]
+fn write_watch_dirty_bitset_scans_only_dirty_os_pages_and_coalesces_across_pages() {
+    let mut mgr = GuestMemoryManager::new(None, false, 0, 0, 0, 256, 64);
+    let h_big = HeliosHandle::pack(HandleType::DeviceMemory, 1, 1, 0);
+    // 512 KiB allocation (128 OS 4 KiB pages -> spans 2 u64 words in `dirty_os_page_bits`).
+    let alloc_len = 512 * 1024usize;
+    mgr.register_host_alloc(h_big, alloc_len as u64, 0, true);
+    let (ptr, is_shm) = mgr.map_memory(h_big, 0, alloc_len as u64).unwrap();
+    assert!(!is_shm);
+    mgr.enable_simulated_write_watch(h_big);
+
+    // 1. Zero dirty OS pages -> zero flushes.
+    assert!(mgr.flush_all_mapped_shadows().is_empty());
+
+    // 2. Write across the OS page boundary [4096 - 256 .. 4096 + 256) (pages 0 & 1)
+    //    AND write a single 256 B block in word #1 (page 70 = 286,720).
+    let p70_off = 70 * 4096 + 512;
+    unsafe {
+        core::ptr::write_bytes(ptr.add(4096 - 256), 0x33, 512);
+        core::ptr::write_bytes(ptr.add(p70_off), 0x99, 256);
+    }
+    mgr.mark_simulated_dirty_range(h_big, 4096 - 256, 4096 + 256);
+    mgr.mark_simulated_dirty_range(h_big, p70_off, p70_off + 256);
+
+    let flushes = mgr.flush_all_mapped_shadows();
+    // Consecutive 256 B blocks across OS pages 0 and 1 must coalesce into one 512 B upload!
+    assert_eq!(flushes.len(), 2);
+    assert_eq!(flushes[0].1, (4096 - 256) as u64);
+    assert_eq!(flushes[0].2, vec![0x33u8; 512]);
+    assert_eq!(flushes[1].1, p70_off as u64);
+    assert_eq!(flushes[1].2, vec![0x99u8; 256]);
+
+    // 3. After flush, all dirty bits are cleared -> next flush emits nothing.
+    assert!(mgr.flush_all_mapped_shadows().is_empty());
+}
+
+#[test]
+fn write_watch_preserves_256b_cpu_dirty_blocks_during_gpu_readback_and_subpage_flushes() {
+    let mut mgr = GuestMemoryManager::new(None, false, 0, 0, 0, 256, 64);
+    let h_chunk = HeliosHandle::pack(HandleType::DeviceMemory, 1, 1, 0);
+    mgr.register_host_alloc(h_chunk, 32 * 1024, 0, true);
+    let (ptr, is_shm) = mgr.map_memory(h_chunk, 0, 32 * 1024).unwrap();
+    assert!(!is_shm);
+    mgr.enable_simulated_write_watch(h_chunk);
+
+    // CPU writes 256 B block [512..768) inside OS page 0; OS page 1 [4096..8192) is untouched.
+    unsafe {
+        core::ptr::write_bytes(ptr.add(512), 0x77, 256);
+    }
+    mgr.mark_simulated_dirty_range(h_chunk, 512, 768);
+
+    // GPU readback arrives spanning BOTH dirty OS page 0 and clean OS page 1 ([0..8192)).
+    let gpu_data = vec![0xCDu8; 8192];
+    mgr.write_shadow_range_preserving_cpu_dirty(h_chunk, 0, &gpu_data);
+
+    // Simulate OS marking pages 0 & 1 dirty from our own `copy_from_slice` writeback.
+    mgr.mark_simulated_dirty_range(h_chunk, 0, 8192);
+
+    // Untouched blocks on both OS page 0 and clean OS page 1 received GPU bytes,
+    // while CPU-dirty 256 B block [512..768) was NOT clobbered!
+    let snap = unsafe { core::slice::from_raw_parts(ptr, 8192) };
+    assert!(snap[0..512].iter().all(|&b| b == 0xCD));
+    assert!(snap[512..768].iter().all(|&b| b == 0x77));
+    assert!(snap[768..8192].iter().all(|&b| b == 0xCD));
+
+    // Next flush uploads ONLY the 256 B CPU-dirty block [512..768) — ZERO re-upload of GPU bytes!
+    let flushes = mgr.flush_all_mapped_shadows();
+    assert_eq!(flushes.len(), 1);
+    assert_eq!(flushes[0].1, 512);
+    assert_eq!(flushes[0].2, vec![0x77u8; 256]);
+
+    // Sub-page `vkFlushMappedMemoryRanges` on [0..2048) must NOT clear OS page 0's dirty bit
+    // while a sibling write sits at [2048..2304) on the same 4 KiB OS page!
+    unsafe {
+        core::ptr::write_bytes(ptr.add(0), 0x11, 256);
+        core::ptr::write_bytes(ptr.add(2048), 0x22, 256);
+    }
+    mgr.mark_simulated_dirty_range(h_chunk, 0, 2304);
+    let explicit = mgr.read_shadow_range(h_chunk, 0, 2048).unwrap();
+    assert_eq!(explicit.0, 0);
+    assert_eq!(explicit.1.len(), 2048);
+
+    // Subsequent submit must STILL flush the sibling [2048..2304) block!
+    let rem_flushes = mgr.flush_all_mapped_shadows();
+    assert_eq!(rem_flushes.len(), 1);
+    assert_eq!(rem_flushes[0].1, 2048);
+    assert_eq!(rem_flushes[0].2, vec![0x22u8; 256]);
+}
+
+#[test]
+fn active_shadow_tracking_stays_exact_across_map_unmap_readback_and_free() {
+    let mut mgr = GuestMemoryManager::new(None, false, 0, 0, 0, 256, 64);
+    assert!(!mgr.has_mapped_shadows());
+    assert!(!mgr.has_pending_gpu_readbacks());
+
+    let h = HeliosHandle::pack(HandleType::DeviceMemory, 1, 1, 77);
+    mgr.register_host_alloc(h, 4096, 1, true);
+    assert!(!mgr.has_mapped_shadows());
+    assert!(!mgr.has_pending_gpu_readbacks());
+
+    let (_ptr, is_shm) = mgr.map_memory(h, 0, 4096).unwrap();
+    assert!(!is_shm);
+    assert!(mgr.has_mapped_shadows());
+
+    mgr.mark_storage_writable_range(h, 0, 1024);
+    mgr.mark_storage_shadows_pending_readback();
+    assert!(mgr.has_pending_gpu_readbacks());
+
+    let pending = mgr.take_pending_gpu_readback_shadows();
+    assert_eq!(pending, vec![(h, 0, 1024)]);
+    assert!(!mgr.has_pending_gpu_readbacks());
+
+    // Unmapping removes from mapped_shadow_handles.
+    let _ = mgr.unmap_memory(h);
+    assert!(!mgr.has_mapped_shadows());
+
+    // Re-mark pending while unmapped, then free: all tracking lists clear cleanly.
+    mgr.mark_pending_gpu_readback_range(h, 512, 256);
+    assert!(mgr.has_pending_gpu_readbacks());
+    assert!(mgr.free_memory(h, 0, 1));
+    assert!(!mgr.has_mapped_shadows());
+    assert!(!mgr.has_pending_gpu_readbacks());
+    assert!(mgr.flush_all_mapped_shadows().is_empty());
+    assert!(mgr.take_pending_gpu_readback_shadows().is_empty());
+}
+
+#[test]
+fn flush_shadow_range_uploads_only_dirty_blocks_and_bounds_check_is_o1() {
+    let mut mgr = GuestMemoryManager::new(None, false, 1, 0, 0, 256, 64);
+    let h = HeliosHandle(0x1357);
+    let size = 128 * 1024u64; // > 64 KiB so initial_flush_pending == false
+    mgr.register_host_alloc(h, size, 1, true);
+    let (ptr, is_shm) = mgr.map_memory(h, 0, ash::vk::WHOLE_SIZE).unwrap();
+    assert!(!is_shm);
+    assert_eq!(
+        mgr.shadow_range_bounds(h, 0, ash::vk::WHOLE_SIZE),
+        Some((0, size))
+    );
+    assert_eq!(mgr.shadow_range_bounds(h, 4096, 8192), Some((4096, 8192)));
+    assert_eq!(mgr.shadow_range_bounds(h, size, 1), None);
+
+    // Touch only 16 bytes inside a 128 KiB buffer and flush WHOLE_SIZE: must upload only 256 B!
+    unsafe {
+        core::ptr::write_bytes(ptr.add(40_960), 0x7A, 16);
+    }
+    let dirty = mgr.flush_shadow_range(h, 0, ash::vk::WHOLE_SIZE);
+    assert_eq!(dirty.len(), 1);
+    assert_eq!(dirty[0].0, 40_960);
+    assert_eq!(dirty[0].1.len(), 256);
+    assert!(mgr.flush_shadow_range(h, 0, ash::vk::WHOLE_SIZE).is_empty());
+}
+
+#[test]
+fn coalesced_shadow_flush_bridges_small_gaps_only_without_pending_readback() {
+    let mut mgr = GuestMemoryManager::new(None, false, 1, 0, 0, 256, 64);
+    let h = HeliosHandle::pack(HandleType::DeviceMemory, 1, 1, 9);
+    mgr.register_host_alloc(h, 128 * 1024, 1, true);
+    let (ptr, is_shm) = mgr.map_memory(h, 0, 128 * 1024).unwrap();
+    assert!(!is_shm);
+    mgr.enable_simulated_write_watch(h);
+
+    // 1. Without pending GPU readbacks: two dirty 256 B blocks separated by a 2 KiB gap
+    //    collapse into ONE contiguous [0..2560) range when `max_merge_gap == 4096`.
+    unsafe {
+        core::ptr::write_bytes(ptr.add(0), 0x11, 256);
+        core::ptr::write_bytes(ptr.add(2304), 0x22, 256);
+    }
+    mgr.mark_simulated_dirty_range(h, 0, 256);
+    mgr.mark_simulated_dirty_range(h, 2304, 2560);
+    let merged = mgr.flush_all_mapped_shadows_coalesced(4096);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].1, 0);
+    assert_eq!(merged[0].2.len(), 2560);
+    assert!(merged[0].2[256..2304].iter().all(|&b| b == 0));
+
+    // 2. With a pending GPU readback in the gap [512..768): MUST enforce `gap = 0` so the
+    //    untouched GPU-written gap is NEVER overwritten by CPU shadow bytes!
+    mgr.mark_pending_gpu_readback_range(h, 512, 256);
+    unsafe {
+        core::ptr::write_bytes(ptr.add(0), 0x33, 256);
+        core::ptr::write_bytes(ptr.add(2304), 0x44, 256);
+    }
+    mgr.mark_simulated_dirty_range(h, 0, 256);
+    mgr.mark_simulated_dirty_range(h, 2304, 2560);
+    let exact = mgr.flush_all_mapped_shadows_coalesced(4096);
+    assert_eq!(exact.len(), 2);
+    assert_eq!(exact[0].1, 0);
+    assert_eq!(exact[0].2, vec![0x33u8; 256]);
+    assert_eq!(exact[1].1, 2304);
+    assert_eq!(exact[1].2, vec![0x44u8; 256]);
+}

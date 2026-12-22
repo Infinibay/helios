@@ -124,24 +124,24 @@ struct StreamTelemetryMirror {
     has_vram: AtomicBool,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "windows"))]
 const BROKER_ONDEMAND_SLAB_MARKER: u32 = u32::MAX;
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "windows"))]
 const BROKER_CHUNK_MAGIC: [u8; 4] = *b"HLBC";
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "windows"))]
 const BROKER_CHUNK_OP_ACQUIRE: u32 = 1;
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "windows"))]
 const BROKER_CHUNK_OP_RELEASE: u32 = 2;
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "windows"))]
 const BROKER_CHUNK_STATUS_GRANTED: u32 = 0;
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "windows"))]
 const SUB_SLAB_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 
 #[cfg(unix)]
 struct BrokerKeepalive(std::sync::Arc<Mutex<std::os::unix::net::UnixStream>>);
 
 #[cfg(target_os = "windows")]
-struct BrokerKeepalive(#[allow(dead_code)] std::fs::File);
+struct BrokerKeepalive(std::sync::Arc<Mutex<std::fs::File>>);
 
 #[cfg(not(any(unix, target_os = "windows")))]
 struct BrokerKeepalive;
@@ -157,7 +157,7 @@ struct ShmTransport {
 }
 
 struct StreamTransport {
-    stream: Mutex<StreamIo>,
+    stream: Mutex<buffered::BufferedStream<StreamIo>>,
     next_seq: AtomicU64,
     broken: AtomicBool,
 }
@@ -254,6 +254,15 @@ enum TransportBackend {
     Stream(StreamTransport),
 }
 
+/// Single synchronous RPC reply `(header, body)`.
+pub type SyncReply = (HeliosPacketHeader, Vec<u8>);
+
+/// Pipelined synchronous RPC batch output + mutex wait telemetry.
+pub struct SyncBatchResult {
+    pub replies: Vec<SyncReply>,
+    pub lock_wait_ns: u64,
+}
+
 /// Thread-safe guest transport client shared across all Vulkan instances/devices in a process.
 pub struct TransportClient {
     backend: TransportBackend,
@@ -284,8 +293,10 @@ fn build_sync_slot_pool(
     )))
 }
 
+mod buffered;
 mod connect;
 mod rpc;
+mod stream_rpc;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 #[cfg(target_os = "windows")]
@@ -295,6 +306,17 @@ impl TransportClient {
     #[inline]
     pub fn is_shm(&self) -> bool {
         matches!(self.backend, TransportBackend::Shm(_))
+    }
+
+    /// Returns `true` when backed by Write-Back (`MmCached`) shared memory (e.g. Linux
+    /// `/dev/helios-shm0` or Windows `helios_shm.sys` WB mode), where single-core cached AVX2
+    /// reads achieve 20–30 GB/s without waking multi-threaded BAR2 striping workers.
+    #[inline]
+    pub fn is_shm_cached_wb(&self) -> bool {
+        match &self.backend {
+            TransportBackend::Shm(s) => s.session.is_cached_wb(),
+            TransportBackend::Stream(_) => false,
+        }
     }
 
     #[inline]

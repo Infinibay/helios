@@ -124,12 +124,52 @@ impl FenceState {
     }
 }
 
-/// Guest-side semaphore tracking state.
+/// Refcounted host semaphore payload shared across exported/imported `VK_KHR_external_semaphore_win32`
+/// aliases so destroying an alias never prematurely destroys a still-referenced host semaphore.
 #[derive(Clone, Copy, Debug)]
-pub struct SemaphoreState {
+pub struct HostSemaphoreRef {
+    pub ref_count: usize,
     pub is_timeline: bool,
     pub sync_slot: u16,
     pub origin: OriginStamp,
+}
+
+/// Optional `VK_KHR_external_semaphore_win32` export state attached to an exportable `VkSemaphore`.
+#[derive(Debug)]
+pub struct Win32ExportInfo {
+    pub handle_types: u32,
+    pub master_handle: isize,
+    pub dw_access: u32,
+    pub inherit_handle: bool,
+    pub name_utf16: Option<Vec<u16>>,
+}
+
+impl Drop for Win32ExportInfo {
+    fn drop(&mut self) {
+        if self.master_handle != 0 {
+            crate::vk13::close_win32_handle_raw(self.master_handle);
+            self.master_handle = 0;
+        }
+    }
+}
+
+/// Guest-side semaphore tracking state (supporting permanent & temporary external payload aliasing).
+#[derive(Debug)]
+pub struct SemaphoreState {
+    pub permanent_host_handle: HeliosHandle,
+    pub temporary_host_handle: Option<HeliosHandle>,
+    pub is_timeline: bool,
+    pub sync_slot: u16,
+    pub origin: OriginStamp,
+    pub win32_export: Option<Box<Win32ExportInfo>>,
+}
+
+impl SemaphoreState {
+    #[inline]
+    pub fn active_host_handle(&self) -> HeliosHandle {
+        self.temporary_host_handle
+            .unwrap_or(self.permanent_host_handle)
+    }
 }
 
 /// Guest-side buffer metadata cached locally for Class A `vkGetBufferMemoryRequirements`
@@ -143,6 +183,16 @@ pub struct BufferMeta {
     pub bound_offset: u64,
     pub cached_device_address: Option<u64>,
     pub origin: OriginStamp,
+}
+
+/// Guest-side acceleration structure metadata cached locally for zero-RPC
+/// `vkGetAccelerationStructureDeviceAddressKHR` and exact `HostShadow` GPU-write tracking.
+#[derive(Clone, Copy, Debug)]
+pub struct AccelerationStructureMeta {
+    pub buffer: HeliosHandle,
+    pub offset: u64,
+    pub size: u64,
+    pub device_address: u64,
 }
 
 /// Guest-side image metadata cached locally.
@@ -240,11 +290,13 @@ pub struct DeviceHandleTable {
     sync_slots: Arc<Mutex<SharedSyncSlotPool>>,
     pub fences: HashMap<u64, FenceState>,
     pub semaphores: HashMap<u64, SemaphoreState>,
+    pub host_semaphore_refs: HashMap<u64, HostSemaphoreRef>,
     pub buffers: HashMap<u64, BufferMeta>,
     /// Tracks `(buffer_handle, offset, range)` for live `VkBufferView`s so `STORAGE_TEXEL_BUFFER`
     /// descriptor updates register exact sub-ranges instead of whole 16 MiB buffer pools.
     pub buffer_views: HashMap<u64, (HeliosHandle, u64, u64)>,
     pub images: HashMap<u64, ImageMeta>,
+    pub acceleration_structures: HashMap<u64, AccelerationStructureMeta>,
     pub handle_origins: HashMap<u64, OriginStamp>,
     /// Tracks raw `*mut IcdCommandBuffer` addresses owned by each `VkCommandPool` so
     /// `vkResetCommandPool` and `vkDestroyCommandPool` reset/free them without leaking (M2 fix).
@@ -311,6 +363,14 @@ impl DeviceHandleTable {
             (HandleType::CommandBuffer, handle_caps::MAX_COMMAND_BUFFERS),
             (HandleType::DescriptorUpdateTmpl, 4_096),
             (HandleType::PrivateDataSlot, 4_096),
+            (
+                HandleType::AccelerationStructure,
+                handle_caps::MAX_ACCELERATION_STRUCTURES,
+            ),
+            (
+                HandleType::DeferredOperation,
+                handle_caps::MAX_DEFERRED_OPERATIONS,
+            ),
         ];
         for &(ty, cap) in specs {
             allocators.insert(ty as u8, TypeAllocator::new(ty, device_slot, cap));
@@ -321,9 +381,11 @@ impl DeviceHandleTable {
             sync_slots,
             fences: HashMap::new(),
             semaphores: HashMap::new(),
+            host_semaphore_refs: HashMap::new(),
             buffers: HashMap::new(),
             buffer_views: HashMap::new(),
             images: HashMap::new(),
+            acceleration_structures: HashMap::new(),
             handle_origins: HashMap::new(),
             pool_command_buffers: HashMap::new(),
             pool_descriptor_sets: HashMap::new(),
@@ -405,10 +467,158 @@ impl DeviceHandleTable {
             if let Some(f) = self.fences.get_mut(&handle.raw()) {
                 f.origin = stamp;
             }
+            if let Some(hr) = self.host_semaphore_refs.get_mut(&handle.raw()) {
+                hr.origin = stamp;
+            }
             if let Some(s) = self.semaphores.get_mut(&handle.raw()) {
                 s.origin = stamp;
             }
         }
+    }
+
+    /// Registers a freshly created guest semaphore backed by its own host semaphore (`ref_count = 1`).
+    pub fn register_semaphore(
+        &mut self,
+        sem_h: HeliosHandle,
+        is_timeline: bool,
+        sync_slot: u16,
+        origin: OriginStamp,
+        win32_export: Option<Box<Win32ExportInfo>>,
+    ) {
+        self.host_semaphore_refs.insert(
+            sem_h.raw(),
+            HostSemaphoreRef {
+                ref_count: 1,
+                is_timeline,
+                sync_slot,
+                origin,
+            },
+        );
+        self.semaphores.insert(
+            sem_h.raw(),
+            SemaphoreState {
+                permanent_host_handle: sem_h,
+                temporary_host_handle: None,
+                is_timeline,
+                sync_slot,
+                origin,
+                win32_export,
+            },
+        );
+    }
+
+    /// Resolves a guest `VkSemaphore` handle to its active host `HeliosHandle` (following any
+    /// permanent or temporary `VK_KHR_external_semaphore_win32` payload alias).
+    #[inline]
+    pub fn resolve_semaphore_host_handle(&self, guest_sem: HeliosHandle) -> HeliosHandle {
+        self.semaphores
+            .get(&guest_sem.raw())
+            .map_or(guest_sem, SemaphoreState::active_host_handle)
+    }
+
+    /// Returns `(active_host_handle, is_timeline, sync_slot, origin)` for a guest semaphore.
+    pub fn semaphore_payload_info(
+        &self,
+        guest_sem: HeliosHandle,
+    ) -> Option<(HeliosHandle, bool, u16, OriginStamp)> {
+        let st = self.semaphores.get(&guest_sem.raw())?;
+        let host_h = st.active_host_handle();
+        if let Some(hr) = self.host_semaphore_refs.get(&host_h.raw()) {
+            Some((host_h, hr.is_timeline, hr.sync_slot, hr.origin))
+        } else {
+            Some((host_h, st.is_timeline, st.sync_slot, st.origin))
+        }
+    }
+
+    fn dec_host_semaphore_ref(&mut self, host_h: HeliosHandle) -> Option<(HeliosHandle, u16)> {
+        let mut drop_entry = false;
+        let mut released_slot = u16::MAX;
+        if let Some(hr) = self.host_semaphore_refs.get_mut(&host_h.raw()) {
+            hr.ref_count = hr.ref_count.saturating_sub(1);
+            if hr.ref_count == 0 {
+                drop_entry = true;
+                released_slot = hr.sync_slot;
+            }
+        }
+        if drop_entry {
+            self.host_semaphore_refs.remove(&host_h.raw());
+            Some((host_h, released_slot))
+        } else {
+            None
+        }
+    }
+
+    /// Aliases `target_guest` to `src_host_handle` (permanent or `TEMPORARY`), returning any
+    /// previous host `(handle, sync_slot)` whose refcount dropped to 0 and must be destroyed on host.
+    pub fn alias_semaphore_payload(
+        &mut self,
+        target_guest: HeliosHandle,
+        src_host_handle: HeliosHandle,
+        temporary: bool,
+    ) -> Option<Vec<(HeliosHandle, u16)>> {
+        let src_ref = *self.host_semaphore_refs.get(&src_host_handle.raw())?;
+        let mut released = Vec::new();
+        let (old_perm, old_temp) = {
+            let st = self.semaphores.get_mut(&target_guest.raw())?;
+            if temporary {
+                let prev_temp = st.temporary_host_handle.replace(src_host_handle);
+                st.is_timeline = src_ref.is_timeline;
+                st.sync_slot = src_ref.sync_slot;
+                st.origin = src_ref.origin;
+                (None, prev_temp)
+            } else {
+                let prev_perm = st.permanent_host_handle;
+                let prev_temp = st.temporary_host_handle.take();
+                st.permanent_host_handle = src_host_handle;
+                st.is_timeline = src_ref.is_timeline;
+                st.sync_slot = src_ref.sync_slot;
+                st.origin = src_ref.origin;
+                (Some(prev_perm), prev_temp)
+            }
+        };
+        if let Some(hr) = self.host_semaphore_refs.get_mut(&src_host_handle.raw()) {
+            hr.ref_count += 1;
+        }
+        if let Some(prev) = old_temp {
+            if let Some(r) = self.dec_host_semaphore_ref(prev) {
+                released.push(r);
+            }
+        }
+        if let Some(prev) = old_perm {
+            if let Some(r) = self.dec_host_semaphore_ref(prev) {
+                released.push(r);
+            }
+        }
+        Some(released)
+    }
+
+    /// Releases a guest semaphore on `vkDestroySemaphore`, returning:
+    /// - `released_host`: host `(HeliosHandle, sync_slot)` entries whose refcount dropped to 0
+    /// - `free_guest_slot`: `true` if `guest_sem` is not in `released_host` and no longer in
+    ///   `host_semaphore_refs`, so its guest slab slot can be returned immediately without sending
+    ///   a duplicate `OP_VK_DESTROY_SEMAPHORE`.
+    pub fn release_semaphore(
+        &mut self,
+        guest_sem: HeliosHandle,
+    ) -> (Vec<(HeliosHandle, u16)>, bool) {
+        let Some(st) = self.semaphores.remove(&guest_sem.raw()) else {
+            return (
+                Vec::new(),
+                !self.host_semaphore_refs.contains_key(&guest_sem.raw()),
+            );
+        };
+        let mut released = Vec::new();
+        if let Some(temp_h) = st.temporary_host_handle {
+            if let Some(r) = self.dec_host_semaphore_ref(temp_h) {
+                released.push(r);
+            }
+        }
+        if let Some(r) = self.dec_host_semaphore_ref(st.permanent_host_handle) {
+            released.push(r);
+        }
+        let guest_in_released = released.iter().any(|(h, _)| *h == guest_sem);
+        let guest_still_host_live = self.host_semaphore_refs.contains_key(&guest_sem.raw());
+        (released, !guest_in_released && !guest_still_host_live)
     }
 
     pub fn origin_of(&self, handle: HeliosHandle) -> Option<OriginStamp> {
@@ -424,8 +634,8 @@ impl Drop for DeviceHandleTable {
         for f in self.fences.values() {
             pool.free_immediate(f.sync_slot);
         }
-        for s in self.semaphores.values() {
-            pool.free_immediate(s.sync_slot);
+        for hr in self.host_semaphore_refs.values() {
+            pool.free_immediate(hr.sync_slot);
         }
     }
 }

@@ -174,4 +174,46 @@ impl VmVkDevice {
         .encode(&mut w);
         DispatchOutcome::ok_reply(w.into_vec())
     }
+
+    pub(crate) fn handle_get_calibrated_timestamps(
+        &self,
+        req: GetCalibratedTimestampsReq,
+    ) -> DispatchOutcome {
+        let Some(ref ext) = self.calibrated_timestamps_ext else {
+            let mut w = BinWriter::new();
+            let _ = GetCalibratedTimestampsResp {
+                vk_result: vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw(),
+                timestamps: vec![0; req.time_domains.len()],
+                max_deviation: 0,
+            }
+            .encode(&mut w);
+            return DispatchOutcome::ok_reply(w.into_vec());
+        };
+        if req.time_domains.is_empty() {
+            let mut w = BinWriter::new();
+            let _ = GetCalibratedTimestampsResp {
+                vk_result: 0,
+                timestamps: Vec::new(),
+                max_deviation: 0,
+            }
+            .encode(&mut w);
+            return DispatchOutcome::ok_reply(w.into_vec());
+        }
+        // SAFETY: `calibrated_timestamps_ext` is enabled on `self.device`.
+        let resp = match unsafe { ext.get_calibrated_timestamps(&req.time_domains) } {
+            Ok((timestamps, max_deviation)) => GetCalibratedTimestampsResp {
+                vk_result: 0,
+                timestamps,
+                max_deviation,
+            },
+            Err(e) => GetCalibratedTimestampsResp {
+                vk_result: e.as_raw(),
+                timestamps: vec![0; req.time_domains.len()],
+                max_deviation: 0,
+            },
+        };
+        let mut w = BinWriter::new();
+        let _ = resp.encode(&mut w);
+        DispatchOutcome::ok_reply(w.into_vec())
+    }
 }

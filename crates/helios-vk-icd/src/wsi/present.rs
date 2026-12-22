@@ -95,7 +95,7 @@ pub(super) fn acquire_next_image_impl(
                             .saturating_sub(Duration::from_micros(150))
                             .max(Duration::from_micros(250))
                             .min(Duration::from_millis(16));
-                        std::thread::sleep(nap);
+                        crate::vk13::sleep_high_res(nap);
                     }
                 }
             }
@@ -123,8 +123,14 @@ pub(super) fn acquire_next_image_impl(
         idx as u32
     };
 
-    // Retrieve monotonic `fence_epoch` for `fence` (prevents async `vkResetFences` ABA).
-    let sem_h = HeliosHandle(semaphore.as_raw());
+    // Retrieve monotonic `fence_epoch` for `fence` (prevents async `vkResetFences` ABA)
+    // and resolve any `VK_KHR_external_semaphore_win32` alias on `semaphore`.
+    let raw_sem_h = HeliosHandle(semaphore.as_raw());
+    let sem_h = if !raw_sem_h.is_null() {
+        dev.handles.lock().resolve_semaphore_host_handle(raw_sem_h)
+    } else {
+        raw_sem_h
+    };
     let fence_h = HeliosHandle(fence.as_raw());
     let fence_epoch = if !fence_h.is_null() {
         dev.handles
@@ -137,20 +143,23 @@ pub(super) fn acquire_next_image_impl(
         0
     };
 
-    let req = WsiAcquireSyncReq {
-        swapchain_handle: sc.swapchain_handle,
-        image_index,
-        semaphore_handle: sem_h,
-        fence_handle: fence_h,
-        fence_epoch,
-    };
-    let mut w = BinWriter::with_capacity(64);
-    req.encode(&mut w);
+    if !sem_h.is_null() || !fence_h.is_null() {
+        let req = WsiAcquireSyncReq {
+            swapchain_handle: sc.swapchain_handle,
+            image_index,
+            semaphore_handle: sem_h,
+            fence_handle: fence_h,
+            fence_epoch,
+        };
+        let mut w = BinWriter::with_capacity(64);
+        req.encode(&mut w);
 
-    let q = dev.transport.select_thread_queue();
-    crate::vk13::ensure_deps_on_queue(dev, q, &[sc.swapchain_handle, sem_h, fence_h]);
+        let q = dev.transport.select_thread_queue();
+        crate::vk13::ensure_deps_on_queue(dev, q, &[sc.swapchain_handle, sem_h, fence_h]);
 
-    if dev.transport.is_shm() {
+        // Send fire-and-forget on BOTH SHM and FIFO stream transports: preserves strict causal
+        // ordering before any subsequent `OP_VK_QUEUE_SUBMIT2` / `OP_VK_WAIT_FOR_FENCES` while
+        // eliminating a full sync `AF_VSOCK` round-trip on every `vkAcquireNextImageKHR`!
         let Ok((q_acq, seq_acq)) = dev.transport.send_async_on_queue(
             q,
             OP_WSI_ACQUIRE_SYNC,
@@ -167,27 +176,6 @@ pub(super) fn acquire_next_image_impl(
         let mut h = dev.handles.lock();
         h.stamp_origin(sem_h, q_acq, seq_acq);
         h.stamp_origin(fence_h, q_acq, seq_acq);
-    } else {
-        let Ok((_, resp_bytes)) = dev.transport.call_sync_on_queue(
-            q,
-            OP_WSI_ACQUIRE_SYNC,
-            0,
-            dev.context_id,
-            w.as_slice(),
-        ) else {
-            sc.pacer.lock().slot_acquired[(image_index as usize) % sc.image_handles.len().max(1)] =
-                false;
-            return vk::Result::ERROR_DEVICE_LOST;
-        };
-        let mut r = BinReader::new(&resp_bytes);
-        if let Ok(vr) = VkResultResp::decode(&mut r) {
-            let res = vk::Result::from_raw(vr.vk_result);
-            if res != vk::Result::SUCCESS {
-                sc.pacer.lock().slot_acquired
-                    [(image_index as usize) % sc.image_handles.len().max(1)] = false;
-                return res;
-            }
-        }
     }
 
     // SAFETY: `p_image_index` checked non-null above.
@@ -240,21 +228,52 @@ pub(crate) unsafe extern "system" fn vk_acquire_next_image2_khr(
     })
 }
 
-fn should_promote_to_direct(sc: &IcdSwapchain) -> bool {
-    match sc.policy {
+pub(super) fn evaluate_hybrid_promote(
+    policy: PresentPolicy,
+    is_headless: bool,
+    direct_present_capable: bool,
+    wants_direct: bool,
+    hybrid: &mut HybridPromoteState,
+) -> bool {
+    match policy {
         PresentPolicy::Direct => true,
         PresentPolicy::Readback | PresentPolicy::Tcp => false,
         PresentPolicy::Hybrid => {
-            let wants_direct = match sc.target {
-                SurfaceTarget::Headless => true,
-                #[cfg(target_os = "windows")]
-                SurfaceTarget::Win32 { hwnd } => win32::is_window_fullscreen(hwnd),
-                #[cfg(target_os = "linux")]
-                SurfaceTarget::Xcb { .. } | SurfaceTarget::Wayland { .. } => false,
-            };
-            sc.hybrid.lock().update(wants_direct)
+            if is_headless {
+                return hybrid.update(true);
+            }
+            // Never promote a real OS window (Win32 / Wayland / XCB) to DirectZeroCopy unless
+            // the host swapchain exported its images to a live HPRS compositor/encoder; otherwise
+            // guest stops GDI/Wayland presentation and fullscreen games go black (Bug #B).
+            if !direct_present_capable {
+                return false;
+            }
+            hybrid.update(wants_direct)
         }
     }
+}
+
+fn should_promote_to_direct(sc: &IcdSwapchain) -> bool {
+    let is_headless = matches!(sc.target, SurfaceTarget::Headless);
+    let wants_direct = if !is_headless && sc.policy == PresentPolicy::Hybrid && sc.direct_present_capable {
+        match sc.target {
+            SurfaceTarget::Headless => true,
+            #[cfg(target_os = "windows")]
+            SurfaceTarget::Win32 { hwnd } => win32::is_window_fullscreen(hwnd),
+            #[cfg(target_os = "linux")]
+            SurfaceTarget::Xcb { .. } | SurfaceTarget::Wayland { .. } => false,
+        }
+    } else {
+        is_headless
+    };
+    let mut hybrid = sc.hybrid.lock();
+    evaluate_hybrid_promote(
+        sc.policy,
+        is_headless,
+        sc.direct_present_capable,
+        wants_direct,
+        &mut hybrid,
+    )
 }
 
 pub(crate) unsafe extern "system" fn vk_queue_present_khr(
@@ -289,12 +308,14 @@ pub(crate) unsafe extern "system" fn vk_queue_present_khr(
             && !info.p_wait_semaphores.is_null()
         {
             // SAFETY: Caller guarantees `wait_semaphore_count` elements.
-            unsafe {
+            let raw_sems = unsafe {
                 slice::from_raw_parts(info.p_wait_semaphores, info.wait_semaphore_count as usize)
-            }
-            .iter()
-            .map(|s| HeliosHandle(s.as_raw()))
-            .collect()
+            };
+            let h = dev.handles.lock();
+            raw_sems
+                .iter()
+                .map(|s| h.resolve_semaphore_host_handle(HeliosHandle(s.as_raw())))
+                .collect()
         } else {
             Vec::new()
         };
@@ -332,23 +353,50 @@ pub(crate) unsafe extern "system" fn vk_queue_present_khr(
                 None => vk::Result::ERROR_INITIALIZATION_FAILED,
                 Some(sc) => {
                     let resize_status = check_surface_resize(&sc.target, sc.width, sc.height);
-                    crate::vk13::ensure_deps_on_queue(&dev, q, &[sc.swapchain_handle]);
-                    let promote_direct = should_promote_to_direct(&sc);
-                    let (mode, readback_buf) = if promote_direct {
-                        (PresentMode::DirectZeroCopy, HeliosHandle::NULL)
-                    } else if let Some(ref rb) = sc.readback_shm {
-                        (PresentMode::ReadbackShm, rb.buffer_handle)
+                    if let Some(ref rb) = sc.readback_shm {
+                        crate::vk13::ensure_deps_on_queue(
+                            &dev,
+                            q,
+                            &[sc.swapchain_handle, rb.buffer_handle, rb.memory_handle],
+                        );
                     } else {
-                        (PresentMode::ReadbackStream, HeliosHandle::NULL)
+                        crate::vk13::ensure_deps_on_queue(&dev, q, &[sc.swapchain_handle]);
+                    }
+                    let promote_direct = should_promote_to_direct(&sc);
+                    let readback_buf = sc
+                        .readback_shm
+                        .as_ref()
+                        .map_or(HeliosHandle::NULL, |rb| rb.buffer_handle);
+                    let mode = if promote_direct {
+                        PresentMode::DirectZeroCopy
+                    } else if sc.readback_shm.is_some() {
+                        PresentMode::ReadbackShm
+                    } else {
+                        PresentMode::ReadbackStream
                     };
 
+                    let needs_full = mode == PresentMode::ReadbackShm
+                        && sc.presenter.lock().needs_full_frame();
+                    let req_flags = match mode {
+                        PresentMode::ReadbackShm => {
+                            WSI_PRESENT_FLAG_ALLOW_SHM_DELTA
+                                | WSI_PRESENT_FLAG_ALLOW_RLE4
+                                | if needs_full {
+                                    WSI_PRESENT_FLAG_FULL_FRAME
+                                } else {
+                                    0
+                                }
+                        }
+                        PresentMode::ReadbackStream => WSI_PRESENT_FLAG_ALLOW_RLE4,
+                        PresentMode::DirectZeroCopy => 0,
+                    };
                     let req = WsiPresentReq {
                         swapchain_handle: sc.swapchain_handle,
                         queue_family_index: qf,
                         queue_index: qi,
                         image_index: image_indices[i],
                         mode,
-                        flags: 0,
+                        flags: req_flags,
                         present_id,
                         guest_submit_ns: now_ns,
                         readback_buffer_handle: readback_buf,
@@ -398,7 +446,7 @@ pub(crate) unsafe extern "system" fn vk_queue_present_khr(
                                     None
                                 };
                                 let mut r = BinReader::new(&resp_bytes);
-                                match WsiPresentResp::decode(&mut r) {
+                                match WsiPresentResp::decode_borrowed(&mut r) {
                                     Ok(resp) => {
                                         let rcode = vk::Result::from_raw(resp.vk_result);
                                         if rcode != vk::Result::SUCCESS {
@@ -412,96 +460,50 @@ pub(crate) unsafe extern "system" fn vk_queue_present_khr(
                                             let stride = if resp.stride > 0 {
                                                 resp.stride
                                             } else {
-                                                sc.width.saturating_mul(4)
+                                                sc.width.saturating_mul(format_bytes_per_pixel(
+                                                    sc.vk_format,
+                                                )
+                                                    as u32)
                                             };
-                                            let local_res = match mode {
-                                                PresentMode::DirectZeroCopy => vk::Result::SUCCESS,
-                                                PresentMode::ReadbackShm => {
-                                                    if let Some(ref rb) = sc.readback_shm {
-                                                        // Validate & obtain raw SHM pointer under `dev.memory.lock()`,
-                                                        // then DROP `dev.memory.lock()` BEFORE calling into Wayland/Win32 IPC!
-                                                        let raw_ptr_opt = {
-                                                            let mem = dev.memory.lock();
-                                                            // SAFETY: Sync `OP_WSI_PRESENT` reply guarantees host
-                                                            // `vkCmdCopyImageToBuffer` finished writing `rb`.
-                                                            unsafe {
-                                                                mem.coherent_shm_read_ptr(
-                                                                    rb.memory_handle,
-                                                                    0,
-                                                                    rb.byte_len,
-                                                                )
-                                                            }
-                                                        };
-                                                        let direct_res =
-                                                            raw_ptr_opt.and_then(|src_ptr| {
-                                                                // SAFETY: `sc` owns `rb.memory_handle` for this call and SHM BAR2 stays mapped.
-                                                                unsafe {
-                                                                    sc.presenter
-                                                                        .lock()
-                                                                        .present_from_raw_ptr(
-                                                                            sc.width,
-                                                                            sc.height,
-                                                                            stride,
-                                                                            sc.vk_format,
-                                                                            src_ptr,
-                                                                            rb.byte_len,
-                                                                        )
-                                                                }
-                                                            });
-                                                        if let Some(res) = direct_res {
-                                                            res
-                                                        } else {
-                                                            let mut staging =
-                                                                sc.readback_staging.lock();
-                                                            if staging.len() != rb.byte_len {
-                                                                staging.resize(rb.byte_len, 0);
-                                                            }
-                                                            let copied = {
-                                                                let mem = dev.memory.lock();
-                                                                // SAFETY: Sync `OP_WSI_PRESENT` reply guarantees host
-                                                                // `vkCmdCopyImageToBuffer` finished writing `rb`.
-                                                                unsafe {
-                                                                    mem.copy_from_coherent_shm(
-                                                                        rb.memory_handle,
-                                                                        0,
-                                                                        &mut staging,
-                                                                    )
-                                                                }
-                                                            };
-                                                            if copied {
-                                                                sc.presenter.lock().present(
-                                                                    sc.width,
-                                                                    sc.height,
-                                                                    stride,
-                                                                    sc.vk_format,
-                                                                    &staging,
-                                                                )
-                                                            } else {
-                                                                vk::Result::ERROR_SURFACE_LOST_KHR
-                                                            }
-                                                        }
-                                                    } else {
-                                                        vk::Result::SUCCESS
-                                                    }
+                                            let y0 = resp.dirty_y_start.min(sc.height);
+                                            let y1 = resp.dirty_y_end.min(sc.height);
+                                            let (local_res, timing, wire_bytes) = match mode {
+                                                PresentMode::DirectZeroCopy => {
+                                                    (vk::Result::SUCCESS, PresentTiming::default(), 0usize)
                                                 }
-                                                PresentMode::ReadbackStream => {
-                                                    sc.presenter.lock().present(
+                                                PresentMode::ReadbackShm => sc.present_readback_shm(
+                                                    &dev,
+                                                    &resp,
+                                                    stride,
+                                                    needs_full,
+                                                    t_local.is_some(),
+                                                ),
+                                                PresentMode::ReadbackStream => sc
+                                                    .present_readback_stream(
                                                         resp.width,
                                                         resp.height,
                                                         stride,
-                                                        sc.vk_format,
-                                                        &resp.stream_pixels,
-                                                    )
-                                                }
+                                                        resp.pixel_encoding,
+                                                        resp.stream_pixels,
+                                                    ),
                                             };
                                             if let (Some(rm), Some(tl)) = (rpc_ms, t_local) {
-                                                eprintln!(
-                                                    "[HELIOS_PROFILE] present_split fmt={} rgba={} rpc={:.1}ms local={:.1}ms",
+                                                crate::helios_profile_log(format_args!(
+                                                    "[HELIOS_PROFILE] present_split mode={:?} enc={} dirty={}..{}/{} wire={} KiB thr={} fmt={} rgba={} rpc={:.1}ms copy={:.1}ms blt={:.1}ms local={:.1}ms",
+                                                    mode,
+                                                    resp.pixel_encoding,
+                                                    y0,
+                                                    y1,
+                                                    sc.height,
+                                                    wire_bytes / 1024,
+                                                    timing.threads,
                                                     sc.vk_format,
                                                     is_rgba_format(sc.vk_format),
                                                     rm,
+                                                    timing.copy_ms,
+                                                    timing.blt_ms,
                                                     tl.elapsed().as_secs_f64() * 1000.0
-                                                );
+                                                ));
                                             }
                                             local_res
                                         }
@@ -513,14 +515,14 @@ pub(crate) unsafe extern "system" fn vk_queue_present_khr(
                         }
                     };
                     if let Some(start) = t_pres {
-                        eprintln!(
+                        crate::helios_profile_log(format_args!(
                             "[HELIOS_PROFILE] present mode={:?} {}x{} res={:?} dt={:.1}ms",
                             mode,
                             sc.width,
                             sc.height,
                             present_res,
                             start.elapsed().as_secs_f64() * 1000.0
-                        );
+                        ));
                     }
                     if present_res == vk::Result::SUCCESS {
                         resize_status.unwrap_or(vk::Result::SUCCESS)
@@ -563,10 +565,12 @@ pub(crate) unsafe extern "system" fn vk_wait_for_present_khr(
         };
         if dev.transport.is_shm() && sc.present_id_sync_slot != u16::MAX {
             // Zero-RTT local wait on per-swapchain `present_id_sync_slot` (zero aliasing!).
+            let start = Instant::now();
+            let spin_deadline = start.checked_add(Duration::from_micros(250));
             let deadline = if timeout == u64::MAX {
                 None
             } else {
-                Instant::now().checked_add(Duration::from_nanos(timeout))
+                start.checked_add(Duration::from_nanos(timeout))
             };
             loop {
                 if dev.transport.is_device_lost() {
@@ -579,12 +583,17 @@ pub(crate) unsafe extern "system" fn vk_wait_for_present_khr(
                 if done >= present_id {
                     return vk::Result::SUCCESS;
                 }
+                let now = Instant::now();
                 if let Some(dl) = deadline {
-                    if Instant::now() >= dl {
+                    if now >= dl {
                         return vk::Result::TIMEOUT;
                     }
                 }
-                std::thread::sleep(Duration::from_micros(250));
+                if spin_deadline.is_some_and(|sd| now < sd) {
+                    std::hint::spin_loop();
+                } else {
+                    crate::vk13::sleep_high_res(Duration::from_micros(250));
+                }
             }
         } else {
             let mut w = BinWriter::with_capacity(32);

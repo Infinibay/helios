@@ -1,6 +1,10 @@
 //! WSI frame presentation, synchronous `ReadbackShm` copy/readback, and direct HPRS present submit.
 
 use super::*;
+use helios_proto::present::{
+    PIXEL_ENCODING_RAW, WSI_PRESENT_FLAG_ALLOW_RLE4, WSI_PRESENT_FLAG_ALLOW_SHM_DELTA,
+    WSI_PRESENT_FLAG_FULL_FRAME,
+};
 
 impl VmVkDevice {
     pub(super) fn handle_wsi_present(
@@ -39,22 +43,17 @@ impl VmVkDevice {
                 );
             };
             img.initialized = true;
+            let vk_image = img.vk_image;
             sc.timeline_counter += 1;
             let k = sc.timeline_counter;
-            // Honor downgrade if host HPRS previously requested fallback staging (H1).
-            let effective_mode = if sc.mode != PresentMode::DirectZeroCopy
-                && req.mode == PresentMode::DirectZeroCopy
-            {
-                sc.mode
-            } else {
-                req.mode
-            };
+            // Honor downgrade ONLY if host HPRS previously requested fallback staging (H1).
+            let effective_mode = sc.effective_present_mode(req.mode);
             (
                 sc.surface_id,
                 sc.width,
                 sc.height,
                 sc.vk_format,
-                img.vk_image,
+                vk_image,
                 sc.timeline_sync_slot,
                 sc.present_id_sync_slot,
                 2 * k - 1,
@@ -93,6 +92,10 @@ impl VmVkDevice {
         }
 
         let mut stream_pixels = Vec::new();
+        let mut pixel_encoding = PIXEL_ENCODING_RAW;
+        let mut dirty_y_start = 0u32;
+        let mut dirty_y_end = height;
+        let mut shm_payload_len = 0u32;
         let mut ack_pacing = (monotonic_ns(), 0u32, 60_000u32, 500u32, 0u32);
 
         match active_mode {
@@ -154,6 +157,7 @@ impl VmVkDevice {
                         );
                         if ack.status == PRESENT_ACK_STATUS_FALLBACK_STAGING {
                             if let Ok(sc) = self.swapchains.get_mut(req.swapchain_handle) {
+                                sc.hprs_downgraded = true;
                                 sc.mode = if !req.readback_buffer_handle.is_null() {
                                     PresentMode::ReadbackShm
                                 } else {
@@ -167,16 +171,31 @@ impl VmVkDevice {
             PresentMode::ReadbackShm => {
                 // Zero host memcpy: vkCmdCopyImageToBuffer(bufferRowLength=0) directly into guest's
                 // COHERENT_SHM VkBuffer handle (Spec 04 §2.6 & H1 buffer size validation)!
-                let Some((dst_buf, buf_size)) = self
+                let Some((dst_buf, buf_size, shm_binding)) = self
                     .buffers
                     .get(req.readback_buffer_handle)
                     .ok()
-                    .and_then(|b| b.vk_buffer.map(|vb| (vb, b.size)))
+                    .and_then(|b| b.vk_buffer.map(|vb| (vb, b.size, b.shm_binding)))
                 else {
+                    let diag = match self.buffers.get(req.readback_buffer_handle) {
+                        Ok(b) => format!(
+                            "exists=true has_vk_buf={} bound_to_shm={} size={}",
+                            b.vk_buffer.is_some(),
+                            b.bound_to_shm,
+                            b.size
+                        ),
+                        Err(e) => format!("exists=false err={e:?}"),
+                    };
                     return DispatchOutcome::err_reply(
                         vk::Result::ERROR_INITIALIZATION_FAILED.as_raw(),
                         HeliosErrorCode::InvalidHandle,
-                        "ReadbackShm requires bound COHERENT_SHM readback_buffer_handle",
+                        format!(
+                            "ReadbackShm requires bound COHERENT_SHM readback_buffer_handle \
+                             (handle={:#x}, {diag}, req_mode={:?}, active_mode={:?})",
+                            req.readback_buffer_handle.raw(),
+                            req.mode,
+                            active_mode
+                        ),
                     );
                 };
                 if buf_size < frame_bytes {
@@ -188,6 +207,17 @@ impl VmVkDevice {
                         ),
                     );
                 }
+                let readback_fence =
+                    match self.ensure_swapchain_readback_fence(req.swapchain_handle) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            return DispatchOutcome::err_reply(
+                                e.as_raw(),
+                                HeliosErrorCode::InternalError,
+                                format!("ReadbackShm fence create failed: {e:?}"),
+                            );
+                        }
+                    };
                 if let Err(e) = self.copy_image_to_buffer_sync(
                     qkey,
                     vk_image,
@@ -196,6 +226,7 @@ impl VmVkDevice {
                     height,
                     &wait_sems,
                     &wait_stages,
+                    readback_fence,
                 ) {
                     let mut out = DispatchOutcome::err_reply(
                         e.as_raw(),
@@ -216,9 +247,42 @@ impl VmVkDevice {
                     }
                     return out;
                 }
+                if (req.flags & WSI_PRESENT_FLAG_ALLOW_SHM_DELTA) != 0 {
+                    if let Some((slab_id, slab_off)) = shm_binding {
+                        let ptr_opt = self.coherent_shm.as_ref().and_then(|c| {
+                            let slab = c.get_slab(slab_id)?;
+                            let end = slab_off.checked_add(frame_bytes)?;
+                            (end <= slab.size && !slab.host_ptr.is_null())
+                                .then(|| unsafe { slab.host_ptr.add(slab_off as usize) })
+                        });
+                        if let (Some(shm_ptr), Ok(sc)) =
+                            (ptr_opt, self.swapchains.get_mut(req.swapchain_handle))
+                        {
+                            // SAFETY: `copy_image_to_buffer_sync` signaled `readback_fence` after
+                            // `TRANSFER_WRITE -> HOST_READ`, and `[slab_off..slab_off+frame_bytes]`
+                            // is verified within `slab.size`.
+                            let shm_slice = unsafe {
+                                core::slice::from_raw_parts_mut(shm_ptr, frame_bytes as usize)
+                            };
+                            let delta = sc.compute_readback_shm_delta(
+                                shm_slice,
+                                stride,
+                                height,
+                                bpp,
+                                (req.flags & WSI_PRESENT_FLAG_ALLOW_RLE4) != 0,
+                                (req.flags & WSI_PRESENT_FLAG_FULL_FRAME) != 0,
+                            );
+                            pixel_encoding = delta.pixel_encoding;
+                            dirty_y_start = delta.dirty_y_start;
+                            dirty_y_end = delta.dirty_y_end;
+                            shm_payload_len = delta.shm_payload_len;
+                        }
+                    }
+                }
             }
             PresentMode::ReadbackStream => {
                 // Fallback tight-stride staging copy for AF_VSOCK/TCP+TLS without COHERENT_SHM.
+                let allow_rle4 = (req.flags & WSI_PRESENT_FLAG_ALLOW_RLE4) != 0 && bpp == 4;
                 match self.readback_image_to_vec(
                     req.swapchain_handle,
                     qkey,
@@ -226,10 +290,14 @@ impl VmVkDevice {
                     width,
                     height,
                     frame_bytes,
+                    allow_rle4,
                     &wait_sems,
                     &wait_stages,
                 ) {
-                    Ok(px) => stream_pixels = px,
+                    Ok((px, enc)) => {
+                        stream_pixels = px;
+                        pixel_encoding = enc;
+                    }
                     Err(e) => {
                         let mut out = DispatchOutcome::err_reply(
                             e.as_raw(),
@@ -277,13 +345,17 @@ impl VmVkDevice {
         }
 
         if wants_reply || active_mode != PresentMode::DirectZeroCopy {
-            let mut w = BinWriter::new();
+            let mut w = BinWriter::with_capacity(44 + stream_pixels.len());
             let resp = WsiPresentResp {
                 vk_result: 0,
                 width,
                 height,
                 stride,
                 stream_pixels,
+                pixel_encoding,
+                dirty_y_start,
+                dirty_y_end,
+                shm_payload_len,
             };
             let _ = resp.encode(&mut w);
             DispatchOutcome::ok_reply(w.into_vec())
@@ -302,6 +374,7 @@ impl VmVkDevice {
         height: u32,
         wait_sems: &[vk::Semaphore],
         wait_stages: &[vk::PipelineStageFlags],
+        readback_fence: vk::Fence,
     ) -> Result<(), vk::Result> {
         // H1: Reclaim ring slot via `recycle_sem` BEFORE resetting command buffer!
         let (cb, q) = {
@@ -391,7 +464,7 @@ impl VmVkDevice {
                 .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
                 .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
                 .src_access_mask(vk::AccessFlags::TRANSFER_READ)
-                .dst_access_mask(vk::AccessFlags::MEMORY_READ)
+                .dst_access_mask(vk::AccessFlags::empty())
                 .image(src_image)
                 .subresource_range(vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -400,12 +473,15 @@ impl VmVkDevice {
                     base_array_layer: 0,
                     layer_count: 1,
                 });
+            let host_visible = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ);
             self.device.cmd_pipeline_barrier(
                 cb,
                 vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::PipelineStageFlags::HOST,
                 vk::DependencyFlags::empty(),
-                &[],
+                &[host_visible],
                 &[],
                 &[to_present],
             );
@@ -417,115 +493,26 @@ impl VmVkDevice {
                     .wait_semaphores(wait_sems)
                     .wait_dst_stage_mask(wait_stages);
             }
-            self.device.queue_submit(q, &[si], vk::Fence::null())?;
-            self.device.queue_wait_idle(q)?;
+            if readback_fence != vk::Fence::null() {
+                self.device.reset_fences(&[readback_fence])?;
+                self.device.queue_submit(q, &[si], readback_fence)?;
+                match self
+                    .device
+                    .wait_for_fences(&[readback_fence], true, 5_000_000_000)
+                {
+                    Ok(()) => {}
+                    Err(vk::Result::TIMEOUT) => {
+                        self.device
+                            .wait_for_fences(&[readback_fence], true, 5_000_000_000)?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                self.device.queue_submit(q, &[si], vk::Fence::null())?;
+                self.device.queue_wait_idle(q)?;
+            }
         }
         Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn readback_image_to_vec(
-        &mut self,
-        sc_handle: HeliosHandle,
-        qkey: (u32, u32),
-        vk_image: vk::Image,
-        width: u32,
-        height: u32,
-        frame_bytes: u64,
-        wait_sems: &[vk::Semaphore],
-        wait_stages: &[vk::PipelineStageFlags],
-    ) -> Result<Vec<u8>, vk::Result> {
-        // Ensure lazy HOST_CACHED staging buffer exists for ReadbackStream.
-        let (staging_buf, staging_mem) = {
-            let sc = self
-                .swapchains
-                .get_mut(sc_handle)
-                .map_err(|_| vk::Result::ERROR_OUT_OF_DATE_KHR)?;
-            if sc.stream_staging_buf == vk::Buffer::null() || sc.stream_staging_size < frame_bytes {
-                if sc.stream_staging_buf != vk::Buffer::null() {
-                    // SAFETY: Old staging buffer belongs to `self.device`.
-                    unsafe {
-                        self.device.destroy_buffer(sc.stream_staging_buf, None);
-                        self.device.free_memory(sc.stream_staging_mem, None);
-                    }
-                    sc.stream_staging_buf = vk::Buffer::null();
-                    sc.stream_staging_mem = vk::DeviceMemory::null();
-                    sc.stream_staging_size = 0;
-                }
-                let bci = vk::BufferCreateInfo::default()
-                    .size(frame_bytes)
-                    .usage(vk::BufferUsageFlags::TRANSFER_DST);
-                // SAFETY: `bci` is valid.
-                let buf = unsafe { self.device.create_buffer(&bci, None)? };
-                // SAFETY: `buf` belongs to `self.device`.
-                let mr = unsafe { self.device.get_buffer_memory_requirements(buf) };
-                let mem_type =
-                    if (mr.memory_type_bits & (1u32 << self.host_visible_cached_mem_type)) != 0 {
-                        self.host_visible_cached_mem_type
-                    } else {
-                        mr.memory_type_bits.trailing_zeros().min(31)
-                    };
-                let ai = vk::MemoryAllocateInfo::default()
-                    .allocation_size(mr.size)
-                    .memory_type_index(mem_type);
-                // SAFETY: `ai` is valid.
-                let mem = match unsafe { self.device.allocate_memory(&ai, None) } {
-                    Ok(m) => m,
-                    Err(e) => {
-                        // SAFETY: Clean up `buf` on allocation failure.
-                        unsafe {
-                            self.device.destroy_buffer(buf, None);
-                        }
-                        return Err(e);
-                    }
-                };
-                // SAFETY: `buf` and `mem` belong to `self.device`.
-                if let Err(e) = unsafe { self.device.bind_buffer_memory(buf, mem, 0) } {
-                    // SAFETY: Clean up `buf` and `mem` on bind failure.
-                    unsafe {
-                        self.device.destroy_buffer(buf, None);
-                        self.device.free_memory(mem, None);
-                    }
-                    return Err(e);
-                }
-                sc.stream_staging_buf = buf;
-                sc.stream_staging_mem = mem;
-                sc.stream_staging_size = frame_bytes;
-            }
-            (sc.stream_staging_buf, sc.stream_staging_mem)
-        };
-
-        self.copy_image_to_buffer_sync(
-            qkey,
-            vk_image,
-            staging_buf,
-            width,
-            height,
-            wait_sems,
-            wait_stages,
-        )?;
-
-        let mut out = vec![0u8; frame_bytes as usize];
-        // SAFETY: `staging_mem` is HOST_VISIBLE and sized >= `frame_bytes`.
-        unsafe {
-            let ptr =
-                self.device
-                    .map_memory(staging_mem, 0, frame_bytes, vk::MemoryMapFlags::empty())?;
-            core::ptr::copy_nonoverlapping(ptr.cast::<u8>(), out.as_mut_ptr(), out.len());
-            self.device.unmap_memory(staging_mem);
-        }
-        Ok(out)
-    }
-
-    pub(super) fn handle_wsi_wait_for_present(&self, req: WsiWaitForPresentReq) -> DispatchOutcome {
-        let vk_res = match self.swapchains.get(req.swapchain_handle) {
-            Ok(sc) if sc.last_completed_present_id >= req.present_id => 0,
-            Ok(_) => vk::Result::TIMEOUT.as_raw(),
-            Err(_) => vk::Result::ERROR_OUT_OF_DATE_KHR.as_raw(),
-        };
-        let mut w = BinWriter::new();
-        VkResultResp { vk_result: vk_res }.encode(&mut w);
-        DispatchOutcome::ok_reply(w.into_vec())
     }
 
     #[allow(clippy::type_complexity)]
@@ -684,6 +671,7 @@ impl VmVkDevice {
             );
             if ack.status == PRESENT_ACK_STATUS_FALLBACK_STAGING {
                 if let Ok(sc) = self.swapchains.get_mut(req.swapchain_handle) {
+                    sc.hprs_downgraded = true;
                     sc.mode = if !req.readback_buffer_handle.is_null() {
                         PresentMode::ReadbackShm
                     } else {
@@ -715,13 +703,17 @@ impl VmVkDevice {
         }
 
         if wants_reply {
-            let mut w = BinWriter::new();
+            let mut w = BinWriter::with_capacity(28);
             let resp = WsiPresentResp {
                 vk_result: 0,
                 width,
                 height,
                 stride,
                 stream_pixels: Vec::new(),
+                pixel_encoding: PIXEL_ENCODING_RAW,
+                dirty_y_start: 0,
+                dirty_y_end: height,
+                shm_payload_len: 0,
             };
             let _ = resp.encode(&mut w);
             DispatchOutcome::ok_reply(w.into_vec())

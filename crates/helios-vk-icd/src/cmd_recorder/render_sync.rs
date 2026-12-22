@@ -81,6 +81,7 @@ impl CmdRecorder {
         color_attachments: &[CmdRenderingAttachmentPod],
         depth_attachment: Option<CmdRenderingAttachmentPod>,
         stencil_attachment: Option<CmdRenderingAttachmentPod>,
+        fsr_attachment: Option<CmdRenderingFsrPod>,
     ) {
         self.writer.mark_flag(HCMD_FLAG_DYNAMIC_RENDERING);
         let hdr = CmdBeginRenderingHeader {
@@ -89,7 +90,8 @@ impl CmdRecorder {
             view_mask,
             has_depth: u8::from(depth_attachment.is_some()),
             has_stencil: u8::from(stencil_attachment.is_some()),
-            _pad: [0; 2],
+            has_fsr: u8::from(fsr_attachment.is_some()),
+            _pad: 0,
             render_area: CmdRect2DPod {
                 x: render_area.offset.x,
                 y: render_area.offset.y,
@@ -106,6 +108,9 @@ impl CmdRecorder {
                 }
                 if let Some(ref s) = stencil_attachment {
                     rb.write_pod(s);
+                }
+                if let Some(ref fsr) = fsr_attachment {
+                    rb.write_pod(fsr);
                 }
             });
     }

@@ -544,6 +544,8 @@ pub struct WriteDescriptorSetDesc {
     pub buffer_infos: Vec<DescriptorBufferInfoDesc>,
     pub texel_buffer_views: Vec<HeliosHandle>,
     pub inline_uniform_block: Vec<u8>,
+    /// `VK_KHR_acceleration_structure`: `VkWriteDescriptorSetAccelerationStructureKHR`.
+    pub acceleration_structures: Vec<HeliosHandle>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -587,7 +589,11 @@ impl UpdateDescriptorSetsReq {
                 w.write_handle(*h);
                 Ok(())
             })?;
-            w.write_bytes(&wr.inline_uniform_block)
+            w.write_bytes(&wr.inline_uniform_block)?;
+            w.write_slice_with(&wr.acceleration_structures, |w, h| {
+                w.write_handle(*h);
+                Ok(())
+            })
         })?;
         w.write_slice_with(&self.copies, |w, cp| {
             w.write_handle(cp.src_set);
@@ -626,6 +632,7 @@ impl UpdateDescriptorSetsReq {
                     })?,
                     texel_buffer_views: r.read_vec_capped(4096, |r| r.read_handle())?,
                     inline_uniform_block: r.read_bytes_capped(65_536)?.to_vec(),
+                    acceleration_structures: r.read_vec_capped(4096, |r| r.read_handle())?,
                 })
             })?,
             copies: r.read_vec_capped(MAX_CODEC_ARRAY_LEN, |r| {

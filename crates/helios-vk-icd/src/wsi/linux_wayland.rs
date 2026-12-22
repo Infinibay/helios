@@ -34,7 +34,7 @@ pub(super) mod linux_dl {
 // Linux Wayland `wl_shm` presenter (double-buffered, dynamic libwayland-client)
 // ---------------------------------------------------------------------------
 
-use super::pixels::{copy_rows_to_bgra, copy_rows_to_bgra_from_ptr, is_rgba_format};
+use super::pixels::{copy_rows_format_to_bgra, copy_rows_format_to_bgra_from_ptr};
 use ash::vk;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::ptr;
@@ -366,7 +366,7 @@ impl WaylandPresenter {
         src_len: usize,
     ) -> vk::Result {
         self.present_with(width, height, |dst, tight_stride| unsafe {
-            copy_rows_to_bgra_from_ptr(
+            copy_rows_format_to_bgra_from_ptr(
                 src_ptr,
                 src_len,
                 src_stride as usize,
@@ -374,7 +374,7 @@ impl WaylandPresenter {
                 tight_stride,
                 width as usize,
                 height as usize,
-                is_rgba_format(format),
+                format,
             )
         })
     }
@@ -388,14 +388,14 @@ impl WaylandPresenter {
         pixels: &[u8],
     ) -> vk::Result {
         self.present_with(width, height, |dst, tight_stride| {
-            copy_rows_to_bgra(
+            copy_rows_format_to_bgra(
                 pixels,
                 src_stride as usize,
                 dst,
                 tight_stride,
                 width as usize,
                 height as usize,
-                is_rgba_format(format),
+                format,
             )
         })
     }

@@ -5,10 +5,19 @@
 
 mod backing;
 mod guest_session;
+pub mod helios_shm_win;
 mod host_session;
 
 pub use backing::{ShmOwnerLock, ShmRegion};
 pub use guest_session::ShmGuestSession;
+#[cfg(target_os = "windows")]
+pub use helios_shm_win::probe_windows_helios_shm_driver;
+pub use helios_shm_win::{
+    HeliosShmInfo, HeliosShmMapResp, HELIOS_SHM_CACHE_WB, HELIOS_SHM_CACHE_WC,
+    HELIOS_SHM_DRIVER_MAGIC, HELIOS_SHM_DRIVER_VERSION, HELIOS_SHM_WIN_DEVICE_PATH,
+    IOCTL_HELIOS_SHM_GET_INFO, IOCTL_HELIOS_SHM_MAP, IOCTL_HELIOS_SHM_UNMAP,
+    MIN_HELIOS_SHM_BAR2_SIZE,
+};
 pub use host_session::ShmHostSession;
 
 use crate::arena::{BulkArenaConsumer, BulkArenaProducer};

@@ -7,8 +7,13 @@ use std::sync::Once;
 const AF_VSOCK_DEFAULT: i32 = 40;
 const SOCK_STREAM: i32 = 1;
 const SOL_SOCKET: i32 = 0xFFFF;
+const SO_SNDBUF: i32 = 0x1001;
+const SO_RCVBUF: i32 = 0x1002;
 const SO_SNDTIMEO: i32 = 0x1005;
 const SO_RCVTIMEO: i32 = 0x1006;
+// Canonical virtio-win viosock.sys stream buffer size options (`vio_sockets.h`, `u64` value).
+const SO_VM_SOCKETS_BUFFER_SIZE: i32 = 0x6000;
+const SO_VM_SOCKETS_BUFFER_MAX_SIZE: i32 = 0x6002;
 const INVALID_SOCKET: usize = usize::MAX;
 const SOCKET_ERROR: i32 = -1;
 // Canonical virtio-win viosock.sys IOCTL_GET_AF (vio_sockets.h).
@@ -134,6 +139,50 @@ impl WinVsockStream {
             if s == INVALID_SOCKET {
                 let code = WSAGetLastError();
                 return Err(TransportError::Io(std::io::Error::from_raw_os_error(code)));
+            }
+            // Enlarge viosock.sys virtio-vsock credit window (`SO_VM_SOCKETS_BUFFER_MAX_SIZE` +
+            // `SO_VM_SOCKETS_BUFFER_SIZE`, `u64`) BEFORE `connect` so the peer sees a wide buffer
+            // instead of the 64 KiB default that caps AF_VSOCK throughput at ~12 MB/s!
+            for &level in &[af, SOL_SOCKET] {
+                let mut applied = false;
+                for &sz in &[4 * 1024 * 1024u64, 2 * 1024 * 1024, 1024 * 1024] {
+                    let _ = setsockopt(
+                        s,
+                        level,
+                        SO_VM_SOCKETS_BUFFER_MAX_SIZE,
+                        (&sz as *const u64).cast(),
+                        core::mem::size_of::<u64>() as i32,
+                    );
+                    if setsockopt(
+                        s,
+                        level,
+                        SO_VM_SOCKETS_BUFFER_SIZE,
+                        (&sz as *const u64).cast(),
+                        core::mem::size_of::<u64>() as i32,
+                    ) == 0
+                    {
+                        applied = true;
+                        break;
+                    }
+                }
+                if applied {
+                    break;
+                }
+            }
+            // Also widen standard Winsock send/receive buffers as belt-and-suspenders.
+            for &opt in &[SO_SNDBUF, SO_RCVBUF] {
+                for &sz in &[4 * 1024 * 1024i32, 2 * 1024 * 1024, 1024 * 1024] {
+                    if setsockopt(
+                        s,
+                        SOL_SOCKET,
+                        opt,
+                        (&sz as *const i32).cast(),
+                        core::mem::size_of::<i32>() as i32,
+                    ) == 0
+                    {
+                        break;
+                    }
+                }
             }
             let addr = SockAddrVm {
                 svm_family: af as u16,

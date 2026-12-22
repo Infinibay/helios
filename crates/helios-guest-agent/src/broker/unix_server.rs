@@ -1,10 +1,8 @@
 //! Linux / Unix domain socket broker server with `SCM_RIGHTS` BAR2 FD passing.
 
 use super::{
-    compute_super_slab_geometry, reclaim_queues_for_epoch, BrokerChunkReq, BrokerChunkResp,
-    BrokerLeaseReply, LeaseGuard, LeaseManager, BROKER_CHUNK_MAGIC, BROKER_CHUNK_OP_ACQUIRE,
-    BROKER_CHUNK_OP_RELEASE, BROKER_CHUNK_STATUS_EXHAUSTED, BROKER_CHUNK_STATUS_GRANTED,
-    SUB_SLAB_CHUNK_SIZE,
+    compute_super_slab_geometry, handle_chunk_request, reclaim_queues_for_epoch, BrokerChunkReq,
+    BrokerLeaseReply, LeaseGuard, LeaseManager, BROKER_CHUNK_MAGIC, SUB_SLAB_CHUNK_SIZE,
 };
 use helios_shm::layout::{
     FEAT_BULK_ARENA, FEAT_COHERENT_SHM, FEAT_MULTI_QUEUE, FEAT_TIMELINE_SLOTS, FEAT_VRAM_PRESSURE,
@@ -292,65 +290,7 @@ pub fn serve_region_with_slab_size(
                                     if req.magic != BROKER_CHUNK_MAGIC {
                                         continue;
                                     }
-                                    let resp = match req.op {
-                                        BROKER_CHUNK_OP_ACQUIRE => {
-                                            let min_bytes = (req.arg0 as u64).max(1);
-                                            let granted = mgr_clone
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner())
-                                                .acquire_chunk(lease_id, min_bytes);
-                                            match granted {
-                                                Some((slab_id, base_offset, chunk_count)) => {
-                                                    BrokerChunkResp {
-                                                        magic: BROKER_CHUNK_MAGIC,
-                                                        status: BROKER_CHUNK_STATUS_GRANTED,
-                                                        slab_id,
-                                                        chunk_count,
-                                                        base_offset,
-                                                    }
-                                                }
-                                                None => BrokerChunkResp {
-                                                    magic: BROKER_CHUNK_MAGIC,
-                                                    status: BROKER_CHUNK_STATUS_EXHAUSTED,
-                                                    slab_id: 0,
-                                                    chunk_count: 0,
-                                                    base_offset: 0,
-                                                },
-                                            }
-                                        }
-                                        BROKER_CHUNK_OP_RELEASE => {
-                                            let slab_id = (req.arg0 & 0xFFFF) as u16;
-                                            let chunk_count = ((req.arg0 >> 16) & 0xFFFF) as u16;
-                                            let base_offset = req.arg1;
-                                            let ok = mgr_clone
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner())
-                                                .release_chunk(
-                                                    lease_id,
-                                                    slab_id,
-                                                    base_offset,
-                                                    chunk_count,
-                                                );
-                                            BrokerChunkResp {
-                                                magic: BROKER_CHUNK_MAGIC,
-                                                status: if ok {
-                                                    BROKER_CHUNK_STATUS_GRANTED
-                                                } else {
-                                                    BROKER_CHUNK_STATUS_EXHAUSTED
-                                                },
-                                                slab_id,
-                                                chunk_count,
-                                                base_offset,
-                                            }
-                                        }
-                                        _ => BrokerChunkResp {
-                                            magic: BROKER_CHUNK_MAGIC,
-                                            status: BROKER_CHUNK_STATUS_EXHAUSTED,
-                                            slab_id: 0,
-                                            chunk_count: 0,
-                                            base_offset: 0,
-                                        },
-                                    };
+                                    let resp = handle_chunk_request(&mgr_clone, lease_id, req);
                                     if stream.write_all(&resp.to_le_bytes()).is_err() {
                                         break;
                                     }

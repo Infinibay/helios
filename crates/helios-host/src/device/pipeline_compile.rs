@@ -7,6 +7,8 @@ pub(super) fn compile_compute_pipeline_raw(
     cache: vk::PipelineCache,
     vk_module: vk::ShaderModule,
     layout: vk::PipelineLayout,
+    maintenance5_active: bool,
+    subgroup_size_control_active: bool,
     desc: &helios_proto::vulkan::ComputePipelineDesc,
 ) -> Result<vk::Pipeline, vk::Result> {
     let entry_name = CString::new(if desc.stage.entry_name.is_empty() {
@@ -29,6 +31,8 @@ pub(super) fn compile_compute_pipeline_raw(
         .map_entries(&spec_entries)
         .data(&desc.stage.spec_data);
 
+    let mut req_sg_ci = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+        .required_subgroup_size(desc.stage.required_subgroup_size);
     let mut stage_ci = vk::PipelineShaderStageCreateInfo::default()
         .flags(vk::PipelineShaderStageCreateFlags::from_raw(
             desc.stage.flags,
@@ -43,14 +47,23 @@ pub(super) fn compile_compute_pipeline_raw(
     if !spec_entries.is_empty() {
         stage_ci = stage_ci.specialization_info(&spec_info);
     }
+    if desc.stage.required_subgroup_size != 0 && subgroup_size_control_active {
+        stage_ci = stage_ci.push_next(&mut req_sg_ci);
+    }
 
     // Strip DERIVATIVE_BIT since basePipelineHandle is not forwarded across RPC.
     let flags =
         vk::PipelineCreateFlags::from_raw(desc.flags) & !vk::PipelineCreateFlags::DERIVATIVE;
-    let cp_ci = vk::ComputePipelineCreateInfo::default()
+    let flags2_raw = desc.flags2 & !(vk::PipelineCreateFlags::DERIVATIVE.as_raw() as u64);
+    let mut flags2_ci = vk::PipelineCreateFlags2CreateInfoKHR::default()
+        .flags(vk::PipelineCreateFlags2KHR::from_raw(flags2_raw));
+    let mut cp_ci = vk::ComputePipelineCreateInfo::default()
         .flags(flags)
         .stage(stage_ci)
         .layout(layout);
+    if flags2_raw != 0 && maintenance5_active {
+        cp_ci = cp_ci.push_next(&mut flags2_ci);
+    }
 
     // SAFETY: All stage/specialization pointers live on the stack for `create_compute_pipelines`.
     match unsafe { device.create_compute_pipelines(cache, &[cp_ci], None) } {
@@ -80,6 +93,11 @@ pub(super) struct GraphicsPipelineCaps {
     provoking_vertex_active: bool,
     line_rasterization_active: bool,
     color_write_enable_active: bool,
+    maintenance5_active: bool,
+    subgroup_size_control_active: bool,
+    conservative_rast_active: bool,
+    fsr_active: bool,
+    dynamic_rendering_local_read_active: bool,
 }
 
 impl VmVkDevice {
@@ -94,6 +112,11 @@ impl VmVkDevice {
             provoking_vertex_active: self.active_provoking_vertex,
             line_rasterization_active: self.line_rasterization_ext.is_some(),
             color_write_enable_active: self.color_write_enable_ext.is_some(),
+            maintenance5_active: self.maintenance5_ext.is_some(),
+            subgroup_size_control_active: self.caps.supported_features13.subgroup_size_control,
+            conservative_rast_active: self.active_conservative_rast,
+            fsr_active: self.active_fsr,
+            dynamic_rendering_local_read_active: self.active_dynamic_rendering_local_read,
         }
     }
 }
@@ -150,11 +173,24 @@ pub(super) fn compile_graphics_pipeline_raw(
             }
         })
         .collect();
+    let mut req_sg_cis: Vec<Option<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'_>>> =
+        desc.stages
+            .iter()
+            .map(|s| {
+                (s.required_subgroup_size != 0 && pipe_caps.subgroup_size_control_active).then(
+                    || {
+                        vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                            .required_subgroup_size(s.required_subgroup_size)
+                    },
+                )
+            })
+            .collect();
     let vk_stages: Vec<vk::PipelineShaderStageCreateInfo<'_>> = desc
         .stages
         .iter()
         .enumerate()
-        .map(|(i, s)| {
+        .zip(req_sg_cis.iter_mut())
+        .map(|((i, s), sg_opt)| {
             let mut st = vk::PipelineShaderStageCreateInfo::default()
                 .flags(vk::PipelineShaderStageCreateFlags::from_raw(s.flags))
                 .stage(vk::ShaderStageFlags::from_raw(s.stage))
@@ -162,6 +198,9 @@ pub(super) fn compile_graphics_pipeline_raw(
                 .name(&stage_names[i]);
             if let Some(ref si) = spec_infos[i] {
                 st = st.specialization_info(si);
+            }
+            if let Some(sg) = sg_opt.as_mut() {
+                st = st.push_next(sg);
             }
             st
         })
@@ -317,8 +356,16 @@ pub(super) fn compile_graphics_pipeline_raw(
     if desc.has_provoking_vertex && pipe_caps.provoking_vertex_active {
         raster_ci = raster_ci.push_next(&mut provoking_ci);
     }
+    let mut cons_rast_ci = vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
+        .conservative_rasterization_mode(vk::ConservativeRasterizationModeEXT::from_raw(
+            desc.conservative_rast_mode,
+        ))
+        .extra_primitive_overestimation_size(desc.extra_primitive_overestimation_size);
     if desc.has_line_state && pipe_caps.line_rasterization_active {
         raster_ci = raster_ci.push_next(&mut line_state_ci);
+    }
+    if desc.has_conservative_rast && pipe_caps.conservative_rast_active {
+        raster_ci = raster_ci.push_next(&mut cons_rast_ci);
     }
 
     let raster_samples = desc.rasterization_samples.max(1);
@@ -398,11 +445,40 @@ pub(super) fn compile_graphics_pipeline_raw(
     // Strip DERIVATIVE_BIT since basePipelineHandle is not forwarded across RPC.
     let flags =
         vk::PipelineCreateFlags::from_raw(desc.flags) & !vk::PipelineCreateFlags::DERIVATIVE;
+    let flags2_raw = desc.flags2 & !(vk::PipelineCreateFlags::DERIVATIVE.as_raw() as u64);
+    let mut flags2_ci = vk::PipelineCreateFlags2CreateInfoKHR::default()
+        .flags(vk::PipelineCreateFlags2KHR::from_raw(flags2_raw));
+    let mut fsr_ci = vk::PipelineFragmentShadingRateStateCreateInfoKHR::default()
+        .fragment_size(vk::Extent2D {
+            width: desc.fsr_fragment_size[0].max(1),
+            height: desc.fsr_fragment_size[1].max(1),
+        })
+        .combiner_ops([
+            vk::FragmentShadingRateCombinerOpKHR::from_raw(desc.fsr_combiner_ops[0]),
+            vk::FragmentShadingRateCombinerOpKHR::from_raw(desc.fsr_combiner_ops[1]),
+        ]);
+    let mut att_loc_ci = vk::RenderingAttachmentLocationInfoKHR::default()
+        .color_attachment_locations(&desc.rendering_attachment_locations);
+    let depth_input_idx = desc.rendering_depth_input_index;
+    let stencil_input_idx = desc.rendering_stencil_input_index;
+    let mut input_idx_ci = vk::RenderingInputAttachmentIndexInfoKHR::default()
+        .color_attachment_input_indices(&desc.rendering_input_attachment_indices);
+    if let Some(ref d) = depth_input_idx {
+        input_idx_ci = input_idx_ci.depth_input_attachment_index(d);
+    }
+    if let Some(ref s) = stencil_input_idx {
+        input_idx_ci = input_idx_ci.stencil_input_attachment_index(s);
+    }
+
+    // Mesh shader pipelines MUST NOT specify vertexInputState or inputAssemblyState per Vulkan VUID.
+    let is_mesh_pipeline = desc.stages.iter().any(|s| {
+        (s.stage
+            & (vk::ShaderStageFlags::MESH_EXT.as_raw() | vk::ShaderStageFlags::TASK_EXT.as_raw()))
+            != 0
+    });
     let mut gp_ci = vk::GraphicsPipelineCreateInfo::default()
         .flags(flags)
         .stages(&vk_stages)
-        .vertex_input_state(&vertex_input_ci)
-        .input_assembly_state(&input_assembly_ci)
         .viewport_state(&viewport_ci)
         .rasterization_state(&raster_ci)
         .multisample_state(&ms_ci)
@@ -412,11 +488,31 @@ pub(super) fn compile_graphics_pipeline_raw(
         .layout(layout)
         .render_pass(render_pass)
         .subpass(desc.subpass);
-    if desc.has_tessellation_state || desc.patch_control_points > 0 {
+    if !is_mesh_pipeline {
+        gp_ci = gp_ci
+            .vertex_input_state(&vertex_input_ci)
+            .input_assembly_state(&input_assembly_ci);
+    }
+    if !is_mesh_pipeline && (desc.has_tessellation_state || desc.patch_control_points > 0) {
         gp_ci = gp_ci.tessellation_state(&tess_ci);
+    }
+    if flags2_raw != 0 && pipe_caps.maintenance5_active {
+        gp_ci = gp_ci.push_next(&mut flags2_ci);
+    }
+    if desc.has_fsr && pipe_caps.fsr_active {
+        gp_ci = gp_ci.push_next(&mut fsr_ci);
     }
     if render_pass == vk::RenderPass::null() && pipe_caps.supports_dynamic_rendering {
         gp_ci = gp_ci.push_next(&mut rendering_ci);
+        if desc.has_rendering_attachment_locations && pipe_caps.dynamic_rendering_local_read_active
+        {
+            gp_ci = gp_ci.push_next(&mut att_loc_ci);
+        }
+        if desc.has_rendering_input_attachment_indices
+            && pipe_caps.dynamic_rendering_local_read_active
+        {
+            gp_ci = gp_ci.push_next(&mut input_idx_ci);
+        }
     }
 
     // SAFETY: All pipeline state structs and vectors live on the stack for `create_graphics_pipelines`.

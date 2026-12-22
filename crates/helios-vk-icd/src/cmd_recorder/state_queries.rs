@@ -209,6 +209,141 @@ impl CmdRecorder {
             .push_pod(cmd_op::SET_RASTERIZATION_STREAM, 0, &args);
     }
 
+    pub fn cmd_begin_conditional_rendering(&mut self, buffer: vk::Buffer, offset: u64, flags: u32) {
+        let args = CmdBeginConditionalRenderingArgs {
+            buffer: HeliosHandle(buffer.as_raw()),
+            offset,
+            flags,
+            _pad: 0,
+        };
+        self.writer
+            .push_pod(cmd_op::BEGIN_CONDITIONAL_RENDERING, 0, &args);
+    }
+
+    pub fn cmd_end_conditional_rendering(&mut self) {
+        self.writer
+            .push_raw_record(cmd_op::END_CONDITIONAL_RENDERING, 0, &[]);
+    }
+
+    pub fn cmd_set_conservative_rasterization_mode(&mut self, mode: i32) {
+        let args = CmdSetU32Arg {
+            value: mode as u32,
+            _pad: 0,
+        };
+        self.writer
+            .push_pod(cmd_op::SET_CONSERVATIVE_RASTERIZATION_MODE, 0, &args);
+    }
+
+    pub fn cmd_set_extra_primitive_overestimation_size(&mut self, size: f32) {
+        let args = CmdSetF32Arg {
+            value: size,
+            _pad: 0,
+        };
+        self.writer
+            .push_pod(cmd_op::SET_EXTRA_PRIMITIVE_OVERESTIMATION_SIZE, 0, &args);
+    }
+
+    pub fn cmd_set_fragment_shading_rate(
+        &mut self,
+        fragment_width: u32,
+        fragment_height: u32,
+        combiner_ops: [i32; 2],
+    ) {
+        let args = CmdSetFragmentShadingRateArgs {
+            width: fragment_width,
+            height: fragment_height,
+            combiner_op_0: combiner_ops[0],
+            combiner_op_1: combiner_ops[1],
+        };
+        self.writer
+            .push_pod(cmd_op::SET_FRAGMENT_SHADING_RATE, 0, &args);
+    }
+
+    pub fn cmd_draw_mesh_tasks(
+        &mut self,
+        group_count_x: u32,
+        group_count_y: u32,
+        group_count_z: u32,
+    ) {
+        let args = CmdDrawMeshTasksArgs {
+            group_count_x,
+            group_count_y,
+            group_count_z,
+            _pad: 0,
+        };
+        self.writer.push_pod(cmd_op::DRAW_MESH_TASKS, 0, &args);
+    }
+
+    pub fn cmd_draw_mesh_tasks_indirect(
+        &mut self,
+        buffer: vk::Buffer,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+    ) {
+        let args = CmdDrawMeshTasksIndirectArgs {
+            buffer: HeliosHandle(buffer.as_raw()),
+            offset,
+            draw_count,
+            stride,
+        };
+        self.writer
+            .push_pod(cmd_op::DRAW_MESH_TASKS_INDIRECT, 0, &args);
+    }
+
+    pub fn cmd_draw_mesh_tasks_indirect_count(
+        &mut self,
+        buffer: vk::Buffer,
+        offset: u64,
+        count_buffer: vk::Buffer,
+        count_buffer_offset: u64,
+        max_draw_count: u32,
+        stride: u32,
+    ) {
+        let args = CmdDrawMeshTasksIndirectCountArgs {
+            buffer: HeliosHandle(buffer.as_raw()),
+            offset,
+            count_buffer: HeliosHandle(count_buffer.as_raw()),
+            count_buffer_offset,
+            max_draw_count,
+            stride,
+        };
+        self.writer
+            .push_pod(cmd_op::DRAW_MESH_TASKS_INDIRECT_COUNT, 0, &args);
+    }
+
+    pub fn cmd_set_rendering_attachment_locations(&mut self, locations: Option<&[u32]>) {
+        let flags = u16::from(locations.is_some());
+        let slice = locations.unwrap_or(&[]);
+        self.writer
+            .push_record_with(cmd_op::SET_RENDERING_ATTACHMENT_LOCATIONS, flags, |rb| {
+                rb.write_pod_slice(slice);
+            });
+    }
+
+    pub fn cmd_set_rendering_input_attachment_indices(
+        &mut self,
+        has_color: bool,
+        color_indices: &[u32],
+        depth_index: Option<u32>,
+        stencil_index: Option<u32>,
+    ) {
+        let hdr = CmdSetRenderingInputAttachmentIndicesHeader {
+            has_color_slice: u8::from(has_color),
+            has_depth: u8::from(depth_index.is_some()),
+            has_stencil: u8::from(stencil_index.is_some()),
+            _pad: 0,
+            depth_index: depth_index.unwrap_or(0),
+            stencil_index: stencil_index.unwrap_or(0),
+            _pad2: 0,
+        };
+        self.writer
+            .push_record_with(cmd_op::SET_RENDERING_INPUT_ATTACHMENT_INDICES, 0, |rb| {
+                rb.write_pod(&hdr);
+                rb.write_pod_slice(color_indices);
+            });
+    }
+
     // -----------------------------------------------------------------------
     // Queries & Secondary Command Buffer Splicing
     // -----------------------------------------------------------------------

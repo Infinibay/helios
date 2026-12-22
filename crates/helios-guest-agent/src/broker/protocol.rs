@@ -6,7 +6,7 @@ use super::{BROKER_LEASE_MAGIC, BROKER_STATUS_OVERFLOW_VSOCK};
 /// persistent broker socket.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 pub struct BrokerChunkReq {
     pub magic: [u8; 4],
     pub op: u32,
@@ -14,7 +14,7 @@ pub struct BrokerChunkReq {
     pub arg1: u32,
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 impl BrokerChunkReq {
     pub const SIZE: usize = 16;
 
@@ -43,7 +43,7 @@ impl BrokerChunkReq {
 /// Fixed 16-byte little-endian reply to `BrokerChunkReq`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 pub struct BrokerChunkResp {
     pub magic: [u8; 4],
     pub status: u32,
@@ -52,7 +52,7 @@ pub struct BrokerChunkResp {
     pub base_offset: u32,
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 impl BrokerChunkResp {
     pub const SIZE: usize = 16;
 

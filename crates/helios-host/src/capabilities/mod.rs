@@ -5,13 +5,18 @@
 
 use ash::vk;
 use helios_proto::vulkan::{
-    eds3_bit, DescriptorIndexingLimitsSnapshot, ExtensionSnapshot, FormatPropertiesEntry,
-    HostExtensionFeaturesSnapshot, MemoryHeapSnapshot, MemoryTypeSnapshot, PhysicalDeviceSnapshot,
-    QueueFamilySnapshot,
+    eds3_bit, f10_bit, f11_bit, f12_bit, f13_bit, ConservativeRasterizationPropertiesSnapshot,
+    DescriptorIndexingLimitsSnapshot, ExtensionSnapshot, FloatControlsPropertiesSnapshot,
+    FormatPropertiesEntry, FragmentShadingRateEntry, FragmentShadingRatePropertiesSnapshot,
+    HostExtensionFeaturesSnapshot, MemoryHeapSnapshot, MemoryTypeSnapshot,
+    MeshShaderPropertiesSnapshot, PhysicalDeviceSnapshot, QueueFamilySnapshot, RayTracingSnapshot,
+    SparseImageFormatEntry, SparseImageFormatPropsDesc, SparsePropertiesSnapshot,
+    SubgroupPropertiesSnapshot,
 };
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 
+mod formats;
 mod probe;
 mod snapshot;
 
@@ -164,6 +169,33 @@ pub const GUEST_ALLOWED_DEVICE_EXTENSIONS: &[&str] = &[
     "VK_EXT_custom_border_color",
     "VK_EXT_conservative_rasterization",
     "VK_KHR_fragment_shader_barycentric",
+    // Wave 1: SM 6.6, FL 12_0/12_1, VRS, Mesh Shaders, Conditional Rendering, Calibrated Timestamps, Subgroup Ballot/Vote
+    "VK_EXT_fragment_shader_interlock",
+    "VK_KHR_workgroup_memory_explicit_layout",
+    "VK_EXT_shader_image_atomic_int64",
+    "VK_KHR_compute_shader_derivatives",
+    "VK_KHR_shader_subgroup_uniform_control_flow",
+    "VK_KHR_shader_maximal_reconvergence",
+    "VK_KHR_shader_quad_control",
+    "VK_KHR_shader_subgroup_rotate",
+    "VK_KHR_shader_clock",
+    "VK_EXT_shader_atomic_float",
+    "VK_EXT_conditional_rendering",
+    "VK_KHR_calibrated_timestamps",
+    "VK_EXT_calibrated_timestamps",
+    "VK_KHR_fragment_shading_rate",
+    "VK_EXT_mesh_shader",
+    "VK_EXT_shader_subgroup_ballot",
+    "VK_EXT_shader_subgroup_vote",
+    // Ray Tracing (DX12 Ultimate / Vulkan RT: Solar Bay, Speed Way, Port Royal)
+    "VK_KHR_deferred_host_operations",
+    "VK_KHR_acceleration_structure",
+    "VK_KHR_ray_query",
+    "VK_KHR_pipeline_library",
+    "VK_KHR_ray_tracing_pipeline",
+    "VK_KHR_ray_tracing_maintenance1",
+    "VK_KHR_ray_tracing_position_fetch",
+    "VK_EXT_pipeline_library_group_handles",
     "VK_KHR_present_id",
     "VK_KHR_present_wait",
     "VK_GOOGLE_display_timing",
@@ -189,6 +221,7 @@ pub struct SupportedVulkan11Features {
 pub struct SupportedVulkan12Features {
     pub timeline_semaphore: bool,
     pub buffer_device_address: bool,
+    pub buffer_device_address_capture_replay: bool,
     pub descriptor_indexing: bool,
     pub shader_input_attachment_array_dynamic_indexing: bool,
     pub shader_uniform_texel_buffer_array_dynamic_indexing: bool,
@@ -266,6 +299,7 @@ pub struct HostGpuCapabilities {
     pub device_name: String,
     pub pipeline_cache_uuid: [u8; 16],
     pub device_uuid: [u8; 16],
+    pub driver_uuid: [u8; 16],
     pub driver_id: i32,
     pub driver_name: String,
     pub driver_info: String,
@@ -330,6 +364,13 @@ pub struct HostGpuCapabilities {
     pub supports_device_fault_feature: bool,
     pub ext_features: HostExtensionFeaturesSnapshot,
     pub descriptor_indexing_limits: DescriptorIndexingLimitsSnapshot,
+    pub sparse_properties: SparsePropertiesSnapshot,
+    pub subgroup_properties: SubgroupPropertiesSnapshot,
+    pub float_controls_properties: FloatControlsPropertiesSnapshot,
+    pub conservative_rasterization_properties: ConservativeRasterizationPropertiesSnapshot,
+    pub fragment_shading_rate_properties: FragmentShadingRatePropertiesSnapshot,
+    pub mesh_shader_properties: MeshShaderPropertiesSnapshot,
+    pub ray_tracing: RayTracingSnapshot,
     pub supported_features10: vk::PhysicalDeviceFeatures,
     pub supported_features11: SupportedVulkan11Features,
     pub supported_features12: SupportedVulkan12Features,
@@ -340,6 +381,9 @@ pub struct HostGpuCapabilities {
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub queue_families: Vec<vk::QueueFamilyProperties>,
     pub raw_limits_bytes: Vec<u8>,
+    pub format_properties: Vec<FormatPropertiesEntry>,
+    pub sparse_image_format_properties: Vec<SparseImageFormatEntry>,
+    pub calibrateable_time_domains: Vec<i32>,
 }
 
 /// Shared host Vulkan 1.3 instance owning the loaded `ash::Entry`, `ash::Instance`, and probed GPUs.
@@ -380,7 +424,7 @@ impl HostVulkanInstance {
         let mut gpus: Vec<HostGpuCapabilities> = pdevs
             .into_iter()
             .enumerate()
-            .map(|(i, pdev)| probe::probe_physical_device(&instance, pdev, i as u32))
+            .map(|(i, pdev)| probe::probe_physical_device(&entry, &instance, pdev, i as u32))
             .collect();
 
         // Sort discrete GPUs first, then integrated, then CPU, keeping original index tie-break.
@@ -400,6 +444,10 @@ impl HostVulkanInstance {
             instance,
             gpus,
         })
+    }
+
+    pub fn entry(&self) -> &ash::Entry {
+        &self._entry
     }
 
     pub fn instance(&self) -> &ash::Instance {

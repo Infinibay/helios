@@ -42,26 +42,193 @@ fn run_stream_connection_with_hook<S: Read + Write>(
     run_stream_connection_with_trust(stream, vm_id, services, false, on_authenticated);
 }
 
+const HOST_STREAM_BUF_CAP: usize = 256 * 1024;
+
+/// Buffered stream wrapper eliminating double `read()`/`write()` syscalls per framed packet
+/// on `AF_VSOCK` and `TCP + TLS 1.3`, bypassing internal buffers on payloads `>= 256 KiB`.
+struct HostBufferedStream<S: Write> {
+    inner: S,
+    rx_buf: Vec<u8>,
+    rx_pos: usize,
+    rx_len: usize,
+    tx_buf: Vec<u8>,
+}
+
+impl<S: Write> HostBufferedStream<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            rx_buf: vec![0u8; HOST_STREAM_BUF_CAP],
+            rx_pos: 0,
+            rx_len: 0,
+            tx_buf: Vec::with_capacity(HOST_STREAM_BUF_CAP),
+        }
+    }
+
+    fn inner_mut(&mut self) -> &mut S {
+        &mut self.inner
+    }
+
+    #[inline]
+    fn has_buffered_tx(&self) -> bool {
+        !self.tx_buf.is_empty()
+    }
+
+    /// Peeks the next packet opcode already buffered in `rx_buf` without blocking on I/O.
+    /// `HeliosPacketHeader` stores `opcode: u16` LE at byte offset 4..6.
+    #[inline]
+    fn peek_next_rx_opcode(&self) -> Option<u16> {
+        if self.rx_len.saturating_sub(self.rx_pos) < helios_shm::HeliosPacketHeader::SIZE {
+            return None;
+        }
+        let off = self.rx_pos + 4;
+        Some(u16::from_le_bytes([self.rx_buf[off], self.rx_buf[off + 1]]))
+    }
+
+    fn flush_tx(&mut self) -> std::io::Result<()> {
+        if !self.tx_buf.is_empty() {
+            let res = self.inner.write_all(&self.tx_buf);
+            self.tx_buf.clear();
+            res?;
+        }
+        Ok(())
+    }
+}
+
+impl<S: Read + Write> Read for HostBufferedStream<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.rx_pos < self.rx_len {
+            let avail = self.rx_len - self.rx_pos;
+            let n = avail.min(buf.len());
+            buf[..n].copy_from_slice(&self.rx_buf[self.rx_pos..self.rx_pos + n]);
+            self.rx_pos += n;
+            return Ok(n);
+        }
+        if buf.len() >= self.rx_buf.len() {
+            return self.inner.read(buf);
+        }
+        let n = self.inner.read(&mut self.rx_buf)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        let take = n.min(buf.len());
+        buf[..take].copy_from_slice(&self.rx_buf[..take]);
+        self.rx_pos = take;
+        self.rx_len = n;
+        Ok(take)
+    }
+}
+
+impl<S: Write> Write for HostBufferedStream<S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if buf.len() >= HOST_STREAM_BUF_CAP {
+            self.flush_tx()?;
+            return self.inner.write(buf);
+        }
+        if self.tx_buf.len() + buf.len() > HOST_STREAM_BUF_CAP {
+            self.flush_tx()?;
+        }
+        self.tx_buf.extend_from_slice(buf);
+        if self.tx_buf.len() >= HOST_STREAM_BUF_CAP {
+            self.flush_tx()?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_tx()?;
+        self.inner.flush()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn tune_host_socket_buffers(fd: libc::c_int, is_vsock: bool) {
+    const SOL_VSOCK: libc::c_int = 287;
+    const SO_VM_SOCKETS_BUFFER_SIZE: libc::c_int = 0;
+    const SO_VM_SOCKETS_BUFFER_MAX_SIZE: libc::c_int = 2;
+
+    // SAFETY: `fd` is a valid open host socket FD.
+    unsafe {
+        if is_vsock {
+            for &level in &[SOL_VSOCK, libc::AF_VSOCK] {
+                let mut applied = false;
+                for &sz in &[4 * 1024 * 1024u64, 2 * 1024 * 1024, 1024 * 1024] {
+                    let _ = libc::setsockopt(
+                        fd,
+                        level,
+                        SO_VM_SOCKETS_BUFFER_MAX_SIZE,
+                        (&sz as *const u64).cast(),
+                        core::mem::size_of::<u64>() as libc::socklen_t,
+                    );
+                    if libc::setsockopt(
+                        fd,
+                        level,
+                        SO_VM_SOCKETS_BUFFER_SIZE,
+                        (&sz as *const u64).cast(),
+                        core::mem::size_of::<u64>() as libc::socklen_t,
+                    ) == 0
+                    {
+                        applied = true;
+                        break;
+                    }
+                }
+                if applied {
+                    break;
+                }
+            }
+        }
+        for &opt in &[libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            for &sz in &[4 * 1024 * 1024i32, 2 * 1024 * 1024, 1024 * 1024] {
+                if libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    opt,
+                    (&sz as *const i32).cast(),
+                    core::mem::size_of::<i32>() as libc::socklen_t,
+                ) == 0
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 fn run_stream_connection_with_trust<S: Read + Write>(
-    mut stream: S,
+    stream: S,
     vm_id: String,
     services: Arc<HostServices>,
     hypervisor_bound: bool,
     mut on_authenticated: impl FnMut(&mut S),
 ) {
+    let mut stream = HostBufferedStream::new(stream);
     let requires_auth = services.auth.requires_auth();
     let sess = VmSession::new(vm_id, services, None);
     sess.set_shm_hypervisor_bound(hypervisor_bound);
     let mut payload = Vec::with_capacity(4096);
+    let mut decomp_buf = Vec::new();
     let mut auth_hook_fired = false;
 
     if !requires_auth {
-        on_authenticated(&mut stream);
+        on_authenticated(stream.inner_mut());
         auth_hook_fired = true;
     }
 
     loop {
-        let limit = if sess.is_authenticated() || !requires_auth {
+        if stream.has_buffered_tx()
+            && stream.peek_next_rx_opcode().is_none()
+            && stream.flush().is_err()
+        {
+            break;
+        }
+        let authenticated = sess.is_authenticated() || !requires_auth;
+        let limit = if authenticated {
             DEFAULT_POST_AUTH_LIMIT
         } else {
             DEFAULT_PRE_AUTH_LIMIT
@@ -70,21 +237,51 @@ fn run_stream_connection_with_trust<S: Read + Write>(
             Ok(h) => h,
             Err(_) => break,
         };
+        let (eff_flags, dispatch_payload): (u16, &[u8]) =
+            if (hdr.flags & helios_shm::layout::FLAG_COMPRESSED) != 0 {
+                if !authenticated {
+                    break;
+                }
+                if helios_proto::vulkan::decompress_stream_payload(
+                    &payload,
+                    DEFAULT_POST_AUTH_LIMIT as usize,
+                    &mut decomp_buf,
+                )
+                .is_err()
+                {
+                    break;
+                }
+                (
+                    hdr.flags & !helios_shm::layout::FLAG_COMPRESSED,
+                    decomp_buf.as_slice(),
+                )
+            } else {
+                (hdr.flags, payload.as_slice())
+            };
         let outcome = sess.handle_packet_with_drr(
             hdr.opcode,
-            hdr.flags,
+            eff_flags,
             hdr.seq_id,
             0,
             hdr.context_id,
-            &payload,
+            dispatch_payload,
             None,
             None,
             None,
         );
+        if decomp_buf.capacity() > 8 * 1024 * 1024 {
+            decomp_buf.clear();
+            decomp_buf.shrink_to(1024 * 1024);
+        }
+        if payload.capacity() > 8 * 1024 * 1024 {
+            payload.clear();
+            payload.shrink_to(1024 * 1024);
+        }
         if !auth_hook_fired && sess.is_authenticated() {
-            on_authenticated(&mut stream);
+            on_authenticated(stream.inner_mut());
             auth_hook_fired = true;
         }
+        let mut wrote_out = false;
         // H6: Deliver unsolicited async events (`OP_EVT_*`) over stream transports too!
         if let Some((evt_op, evt_bytes)) = outcome.async_event {
             if write_stream_packet(
@@ -100,24 +297,50 @@ fn run_stream_connection_with_trust<S: Read + Write>(
             {
                 break;
             }
+            wrote_out = true;
         }
-        if let Some((reply_flags, reply_bytes)) = outcome.reply {
+        if let Some((mut reply_flags, reply_bytes)) = outcome.reply {
+            let allow_compress = authenticated
+                && hdr.opcode != op::OP_CTRL_AUTH_HELLO
+                && hdr.opcode != op::OP_WSI_PRESENT
+                && (reply_flags & helios_shm::layout::FLAG_COMPRESSED) == 0
+                && reply_bytes.len() >= helios_proto::vulkan::STREAM_COMPRESS_MIN_BYTES;
+            let compressed = if allow_compress {
+                helios_proto::vulkan::compress_stream_payload(&reply_bytes)
+            } else {
+                None
+            };
+            let wire_reply = if let Some(ref c) = compressed {
+                reply_flags |= helios_shm::layout::FLAG_COMPRESSED;
+                c.as_slice()
+            } else {
+                reply_bytes.as_slice()
+            };
             if write_stream_packet(
                 &mut stream,
                 hdr.opcode,
                 reply_flags,
                 hdr.seq_id,
                 hdr.context_id,
-                &reply_bytes,
+                wire_reply,
                 false,
             )
             .is_err()
             {
                 break;
             }
-            let _ = stream.flush();
+            wrote_out = true;
+        }
+        // Coalesce pipelined `OP_VK_READ_MEMORY_RANGE` replies into a single `write()` syscall
+        // when another readback request is already waiting in `rx_buf`; flush immediately for all
+        // other opcodes or shutdown.
+        let coalesce_pipelined = !sess.shutdown_requested()
+            && stream.peek_next_rx_opcode() == Some(op::OP_VK_READ_MEMORY_RANGE);
+        if wrote_out && !coalesce_pipelined && stream.flush().is_err() {
+            break;
         }
         if sess.shutdown_requested() {
+            let _ = stream.flush();
             break;
         }
     }
@@ -199,6 +422,11 @@ pub fn spawn_tcp_listener(
                     conn_id += 1;
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_nodelay(true);
+                    #[cfg(target_os = "linux")]
+                    {
+                        use std::os::fd::AsRawFd;
+                        tune_host_socket_buffers(stream.as_raw_fd(), false);
+                    }
                     // H6: Enforce 5s pre-auth read timeout on both TLS and plaintext TCP!
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                     let svc = Arc::clone(&services);
@@ -272,6 +500,8 @@ pub fn spawn_vsock_listener(
     }
     // SAFETY: `fd` was just created by `socket`.
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    // Widen listening vsock buffer defaults so newly accepted guest connections negotiate a large credit window.
+    tune_host_socket_buffers(fd, true);
 
     // SAFETY: `libc::sockaddr_vm` is a plain C POD struct where all-zero is a valid initial state.
     let mut addr: libc::sockaddr_vm = unsafe { core::mem::zeroed() };
@@ -336,6 +566,8 @@ pub fn spawn_vsock_listener(
                 }
                 continue;
             };
+            // Enlarge virtio-vsock credit window + socket buffers on accepted connection.
+            tune_host_socket_buffers(cfd, true);
             // H6: Enforce 5s pre-auth `SO_RCVTIMEO` on accepted `AF_VSOCK` socket.
             let tv = libc::timeval {
                 tv_sec: 5,

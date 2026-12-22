@@ -16,6 +16,11 @@ enum WinShmKind {
     FileMapping { mapping_handle: isize },
     /// WHQL-signed Red Hat `virtio-win` `ivshmem.sys` BAR2 mapping via `IOCTL_IVSHMEM_REQUEST_MMAP`
     IvshmemDevice { device_handle: isize },
+    /// Native multi-process Write-Back/Write-Combined `helios_shm.sys` (`\\.\HeliosShm`)
+    HeliosShm {
+        device_handle: isize,
+        cache_mode: u32,
+    },
 }
 
 pub(super) struct ShmBacking {
@@ -72,6 +77,12 @@ impl Drop for ShmBacking {
                         if device_handle != 0 && device_handle != win_ffi::INVALID_HANDLE_VALUE {
                             let _ = win_ffi::CloseHandle(device_handle);
                         }
+                    }
+                }
+                WinShmKind::HeliosShm { device_handle, .. } => {
+                    // SAFETY: Release caller's BAR2 mapping via `IOCTL_HELIOS_SHM_UNMAP` before closing.
+                    unsafe {
+                        super::helios_shm_win::unmap_and_close_helios_shm(device_handle);
                     }
                 }
             }
@@ -313,6 +324,53 @@ impl ShmRegion {
         self.backing.len == 0
     }
 
+    /// Returns `true` when this SHM backing supports concurrent multi-process mappings
+    /// (Linux/Unix `mmap`, Windows `helios_shm.sys` `\\.\HeliosShm`, or Win32 file mappings;
+    /// `false` for legacy Red Hat single-owner `ivshmem.sys`).
+    #[inline]
+    pub fn is_multi_process_capable(&self) -> bool {
+        #[cfg(unix)]
+        {
+            true
+        }
+        #[cfg(target_os = "windows")]
+        {
+            matches!(
+                self.backing.win_kind,
+                WinShmKind::HeliosShm { .. } | WinShmKind::FileMapping { .. }
+            )
+        }
+        #[cfg(not(any(unix, target_os = "windows")))]
+        {
+            false
+        }
+    }
+
+    /// Returns `true` when CPU reads from this SHM region are Write-Back cached (`MmCached` on
+    /// Windows `helios_shm.sys`, Linux `/dev/helios-shm0` WB / `memfd`), where single-core cached
+    /// AVX2 reads achieve 20–30 GB/s without multi-threaded BAR2 striping.
+    #[inline]
+    pub fn is_cached_wb(&self) -> bool {
+        #[cfg(unix)]
+        {
+            true
+        }
+        #[cfg(target_os = "windows")]
+        {
+            matches!(
+                self.backing.win_kind,
+                WinShmKind::HeliosShm {
+                    cache_mode: super::helios_shm_win::HELIOS_SHM_CACHE_WB,
+                    ..
+                } | WinShmKind::FileMapping { .. }
+            )
+        }
+        #[cfg(not(any(unix, target_os = "windows")))]
+        {
+            false
+        }
+    }
+
     #[cfg(unix)]
     pub fn as_raw_fd(&self) -> Option<std::os::fd::RawFd> {
         use std::os::fd::AsRawFd;
@@ -467,10 +525,33 @@ impl ShmRegion {
         Self::map_fd(fd, len)
     }
 
-    /// Opens the WHQL-signed Red Hat `virtio-win` `ivshmem.sys` PCI BAR2 device on Windows
-    /// via `GUID_DEVINTERFACE_IVSHMEM` + `IOCTL_IVSHMEM_REQUEST_MMAP(IVSHMEM_CACHE_CACHED)` (C6 fix).
+    /// Attempts to open the native multi-process `helios_shm.sys` driver (`\\.\HeliosShm`)
+    /// using `IOCTL_HELIOS_SHM_GET_INFO` + `IOCTL_HELIOS_SHM_MAP`.
+    #[cfg(target_os = "windows")]
+    pub fn try_open_helios_shm() -> Result<Self, ShmError> {
+        let (base, len, device_handle, cache_mode) =
+            super::helios_shm_win::try_open_helios_shm_mapping()?;
+        Ok(Self {
+            backing: Arc::new(ShmBacking {
+                base,
+                len,
+                win_kind: WinShmKind::HeliosShm {
+                    device_handle,
+                    cache_mode,
+                },
+            }),
+        })
+    }
+
+    /// Opens the Helios PCIe ivshmem BAR2 device on Windows: prefers the native multi-process
+    /// Write-Back `helios_shm.sys` driver (`\\.\HeliosShm`) and falls back transparently to
+    /// WHQL-signed Red Hat `virtio-win` `ivshmem.sys` (`GUID_DEVINTERFACE_IVSHMEM`) when absent.
     #[cfg(target_os = "windows")]
     pub fn open_ivshmem() -> Result<Self, ShmError> {
+        if let Ok(region) = Self::try_open_helios_shm() {
+            return Ok(region);
+        }
+        // Fallback: Standard Win32 SetupAPI enumeration for Red Hat `ivshmem.sys`.
         // SAFETY: Standard Win32 SetupAPI device interface enumeration + DeviceIoControl.
         unsafe {
             let dev_info = win_ffi::SetupDiGetClassDevsW(

@@ -3,7 +3,7 @@
 //! (Spec 02 §5 & §9.1 Step 5).
 
 use crate::layout::{BulkArenaRef, BulkSubArenaControl};
-use crate::ring::{volatile_copy_in, volatile_copy_out};
+use crate::ring::{volatile_copy_in, volatile_copy_out_raw};
 use crate::{align_up_64_u64, ShmError, ShmFault};
 use core::ptr::addr_of;
 use core::sync::atomic::Ordering;
@@ -274,13 +274,20 @@ impl BulkArenaConsumer {
             return Err(ShmFault::InvalidArenaRef);
         }
 
-        // Step 4: Single volatile copy-out into private `out_buf`.
+        // Step 4: Single volatile copy-out directly into `out_buf` spare capacity (no zero-fill).
+        let copy_len = arena_ref.len as usize;
         out_buf.clear();
-        out_buf.resize(arena_ref.len as usize, 0);
-        // SAFETY: `arena_ref.offset + arena_ref.len <= end_off <= self.capacity` verified above,
-        // and `obs_head` Acquire load synchronizes with producer's Release store.
+        out_buf.reserve(copy_len);
+        // SAFETY: `arena_ref.offset + copy_len <= end_off <= self.capacity` verified above,
+        // `obs_head` Acquire load synchronizes with producer's Release store, and every byte in
+        // `0..copy_len` is unconditionally initialized before calling `set_len(copy_len)`.
         unsafe {
-            volatile_copy_out(self.buf_base.add(arena_ref.offset as usize), out_buf);
+            volatile_copy_out_raw(
+                self.buf_base.add(arena_ref.offset as usize),
+                out_buf.as_mut_ptr(),
+                copy_len,
+            );
+            out_buf.set_len(copy_len);
         }
 
         // Step 5: Advance host-private `local_tail` and publish `tail` with Release ordering.

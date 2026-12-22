@@ -99,6 +99,9 @@ pub(super) enum MemoryBacking {
         size: u64,
         is_device_local: bool,
         is_host_visible: bool,
+        /// Persistently mapped host CPU pointer for `is_host_visible` allocations (eliminates
+        /// per-chunk `vkMapMemory`/`vkUnmapMemory` kernel ioctls on `AF_VSOCK` `HostShadow` sync).
+        mapped_ptr: *mut u8,
     },
     /// Zero-copy sub-allocation inside a pre-imported `COHERENT_SHM` super-slab.
     CoherentShm {
@@ -108,14 +111,22 @@ pub(super) enum MemoryBacking {
     },
 }
 
+// SAFETY: `MemoryBacking` is exclusively owned by `VmVkDevice::memories` behind the device lock.
+unsafe impl Send for MemoryBacking {}
+unsafe impl Sync for MemoryBacking {}
+
 pub(crate) struct BufferEntry {
     pub(super) flags: u32,
     pub(super) size: u64,
     pub(super) usage: u32,
+    pub(super) usage2: u64,
     pub(super) sharing_mode: u32,
     pub(super) queue_family_indices: Vec<u32>,
     pub(crate) vk_buffer: Option<vk::Buffer>,
     pub(crate) bound_to_shm: bool,
+    /// `(super_slab_id, slab_byte_offset)` when bound to `COHERENT_SHM` (enables host-side
+    /// zero-copy dirty-row diffing and optional `RLE4` compaction for `ReadbackShm`).
+    pub(crate) shm_binding: Option<(u16, u64)>,
 }
 
 pub(crate) struct ImageEntry {
@@ -384,6 +395,20 @@ pub(crate) struct ReplayScratch {
     pub(crate) scissors: Vec<vk::Rect2D>,
     pub(crate) wait_sem_infos: Vec<vk::SemaphoreSubmitInfo<'static>>,
     pub(crate) signal_sem_infos: Vec<vk::SemaphoreSubmitInfo<'static>>,
+    pub(crate) buf_copies: Vec<vk::BufferCopy>,
+    pub(crate) img_copies: Vec<vk::ImageCopy>,
+    pub(crate) buf_img_copies: Vec<vk::BufferImageCopy>,
+    pub(crate) img_blits: Vec<vk::ImageBlit>,
+    pub(crate) img_resolves: Vec<vk::ImageResolve>,
+    pub(crate) subresource_ranges: Vec<vk::ImageSubresourceRange>,
+    pub(crate) clear_values: Vec<vk::ClearValue>,
+    pub(crate) clear_attachments: Vec<vk::ClearAttachment>,
+    pub(crate) clear_rects: Vec<vk::ClearRect>,
+    pub(crate) rendering_colors: Vec<vk::RenderingAttachmentInfo<'static>>,
+    pub(crate) push_desc_images: Vec<vk::DescriptorImageInfo>,
+    pub(crate) push_desc_buffers: Vec<vk::DescriptorBufferInfo>,
+    pub(crate) push_desc_views: Vec<vk::BufferView>,
+    pub(crate) push_desc_as: Vec<vk::AccelerationStructureKHR>,
 }
 
 /// Unified wrapper supporting either `VK_KHR_line_rasterization` or legacy `VK_EXT_line_rasterization`.
@@ -413,6 +438,45 @@ impl LineRasterizationDevice {
                     line_stipple_factor,
                     line_stipple_pattern,
                 ),
+            }
+        }
+    }
+}
+
+/// Unified wrapper supporting either `VK_KHR_calibrated_timestamps` or `VK_EXT_calibrated_timestamps`.
+pub(crate) enum CalibratedTimestampsDevice {
+    Khr(ash::khr::calibrated_timestamps::Device),
+    Ext(ash::ext::calibrated_timestamps::Device),
+}
+
+impl CalibratedTimestampsDevice {
+    pub(crate) unsafe fn get_calibrated_timestamps(
+        &self,
+        domains: &[i32],
+    ) -> Result<(Vec<u64>, u64), vk::Result> {
+        // SAFETY: Caller guarantees `self` belongs to an active `VkDevice` with calibrated timestamps enabled.
+        unsafe {
+            match self {
+                Self::Khr(d) => {
+                    let infos: Vec<vk::CalibratedTimestampInfoKHR<'_>> = domains
+                        .iter()
+                        .map(|&td| {
+                            vk::CalibratedTimestampInfoKHR::default()
+                                .time_domain(vk::TimeDomainKHR::from_raw(td))
+                        })
+                        .collect();
+                    d.get_calibrated_timestamps(&infos)
+                }
+                Self::Ext(d) => {
+                    let infos: Vec<vk::CalibratedTimestampInfoEXT<'_>> = domains
+                        .iter()
+                        .map(|&td| {
+                            vk::CalibratedTimestampInfoEXT::default()
+                                .time_domain(vk::TimeDomainEXT::from_raw(td))
+                        })
+                        .collect();
+                    d.get_calibrated_timestamps(&infos)
+                }
             }
         }
     }

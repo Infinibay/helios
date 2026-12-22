@@ -475,6 +475,10 @@ impl PipelineCas {
         if payload.is_empty() || payload.len() > self.max_blob_bytes {
             return Ok(());
         }
+        // Skip redundant BLAKE3 hashing, disk write, and synchronous `fsync` when unchanged.
+        if self.in_memory_blob.read().as_slice() == payload {
+            return Ok(());
+        }
         *self.in_memory_blob.write() = payload.to_vec();
         let Some(dir) = &self.cache_dir else {
             return Ok(());
@@ -605,13 +609,25 @@ mod tests {
         cas1.store_host_generated_blob(b"HOST-DRIVER-PIPELINE-BLOB-v1")
             .unwrap();
 
+        // Identical blob must short-circuit without rewriting the on-disk file.
+        let blob_path = dir
+            .join(hex::encode(part.fingerprint_blake3()))
+            .join("merged.hlpc");
+        let meta_before = fs::metadata(&blob_path).unwrap();
+        cas1.store_host_generated_blob(b"HOST-DRIVER-PIPELINE-BLOB-v1")
+            .unwrap();
+        let meta_after = fs::metadata(&blob_path).unwrap();
+        assert_eq!(meta_before.modified().ok(), meta_after.modified().ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(meta_before.ino(), meta_after.ino());
+        }
+
         let cas2 = PipelineCas::new(&part, Some(&dir), 1024 * 1024);
         assert_eq!(cas2.read_initial_data(), b"HOST-DRIVER-PIPELINE-BLOB-v1");
 
         // Corrupt a byte on disk -> rejected cleanly (returns empty blob, never crashes).
-        let blob_path = dir
-            .join(hex::encode(part.fingerprint_blake3()))
-            .join("merged.hlpc");
         let mut raw = fs::read(&blob_path).unwrap();
         let last = raw.len() - 1;
         raw[last] ^= 0x55;

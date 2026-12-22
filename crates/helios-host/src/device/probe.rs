@@ -155,6 +155,8 @@ pub(super) fn probe_buffer_memory_req_table(
     device: &ash::Device,
     caps: &HostGpuCapabilities,
     supports_1_3: bool,
+    as_active: bool,
+    rt_pipe_active: bool,
     host_device_local_mem_type: u32,
     host_visible_cached_mem_type: u32,
     coherent_shm_mem_type: Option<u32>,
@@ -162,7 +164,7 @@ pub(super) fn probe_buffer_memory_req_table(
     coherent_shm_bda: bool,
 ) -> BufferMemoryReqTable {
     let coherent_shm_active = coherent_shm_mem_type.is_some();
-    let classes: &[vk::BufferUsageFlags] = &[
+    let mut classes: Vec<vk::BufferUsageFlags> = vec![
         vk::BufferUsageFlags::TRANSFER_SRC,
         vk::BufferUsageFlags::TRANSFER_DST,
         vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER,
@@ -174,12 +176,22 @@ pub(super) fn probe_buffer_memory_req_table(
         vk::BufferUsageFlags::INDIRECT_BUFFER,
         vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
     ];
+    if as_active {
+        classes.push(vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR);
+        classes.push(vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR);
+    }
+    if rt_pipe_active {
+        classes.push(vk::BufferUsageFlags::SHADER_BINDING_TABLE_KHR);
+    }
 
     let mut entries = Vec::with_capacity(classes.len());
     let mut max_coherent_align = 256u64;
 
-    for &usage in classes {
-        let is_bda = usage == vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+    for &usage in &classes {
+        let is_bda = usage == vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+            || usage == vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+            || usage == vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
+            || usage == vk::BufferUsageFlags::SHADER_BINDING_TABLE_KHR;
         let query_one = |sz: u64, external: bool| -> vk::MemoryRequirements {
             let mut ext_ci = vk::ExternalMemoryBufferCreateInfo::default()
                 .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);

@@ -102,19 +102,19 @@ pub(crate) unsafe extern "system" fn vk_allocate_memory(
                     dev.transport.consumed_cmd_seq(q)
                 });
                 if res.is_none() && helios_profile_enabled() && host_visible {
-                    eprintln!(
+                    helios_profile_log(format_args!(
                         "[HELIOS_PROFILE] alloc SHM MISS size={} MiB type={} dedicated={} wants_bda={} shm_bda={}",
                         ai.allocation_size / (1024 * 1024),
                         ai.memory_type_index,
                         is_dedicated,
                         wants_bda,
                         shm_supports_bda
-                    );
+                    ));
                 }
                 res
             } else {
                 if helios_profile_enabled() && host_visible {
-                    eprintln!(
+                    helios_profile_log(format_args!(
                         "[HELIOS_PROFILE] alloc SHM INELIGIBLE size={} KiB type={} coh_type={} shm_active={} dedicated={} wants_bda={} shm_bda={}",
                         ai.allocation_size / 1024,
                         ai.memory_type_index,
@@ -123,13 +123,13 @@ pub(crate) unsafe extern "system" fn vk_allocate_memory(
                         is_dedicated,
                         wants_bda,
                         shm_supports_bda
-                    );
+                    ));
                 }
                 None
             }
         } else {
             if helios_profile_enabled() && host_visible {
-                eprintln!(
+                helios_profile_log(format_args!(
                     "[HELIOS_PROFILE] alloc SHM BLOCKED size={} KiB type={} dedicated={} wants_bda={} shm_bda={} bda_active={}",
                     ai.allocation_size / 1024,
                     ai.memory_type_index,
@@ -137,7 +137,7 @@ pub(crate) unsafe extern "system" fn vk_allocate_memory(
                     wants_bda,
                     shm_supports_bda,
                     dev.bda_active
-                );
+                ));
             }
             None
         };
@@ -290,7 +290,102 @@ pub(crate) unsafe extern "system" fn vk_free_memory(
 
 pub(crate) fn helios_profile_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("HELIOS_PROFILE").ok().as_deref() == Some("1"))
+    *ENABLED.get_or_init(|| {
+        std::env::var("HELIOS_PROFILE").ok().as_deref() == Some("1")
+            || std::env::var("HELIOS_PROFILE_FILE")
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty())
+    })
+}
+
+/// Emits a `[HELIOS_PROFILE]` diagnostic line to `HELIOS_PROFILE_FILE` (when set — works even
+/// inside Windows GUI / CEF sandboxed child processes without an inherited stderr handle) or
+/// falls back to `eprintln!`. Zero cost when profiling is disabled.
+pub(crate) fn helios_profile_log(args: std::fmt::Arguments<'_>) {
+    static LOG_FILE: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let file_opt = LOG_FILE.get_or_init(|| {
+        let path = std::env::var("HELIOS_PROFILE_FILE").ok()?;
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(trimmed)
+            .ok()
+            .map(Mutex::new)
+    });
+    if let Some(m) = file_opt {
+        use std::io::Write;
+        let mut f = m.lock();
+        let _ = writeln!(f, "[pid={}] {args}", std::process::id());
+    } else {
+        eprintln!("{args}");
+    }
+}
+
+/// Uploads a batch of `(memory_handle, offset, data)` shadow ranges cleanly, collapsing
+/// `st.stream.lock()` acquisitions, dependency checks, and handle origin stamps across the batch.
+/// Returns `(total_wire_bytes, stream_lock_wait_ms)` for profiling diagnostics.
+pub(crate) fn write_memory_ranges_batched(
+    dev: &Arc<IcdDeviceInner>,
+    q: u16,
+    ranges: &[(HeliosHandle, u64, Vec<u8>)],
+) -> (usize, f64) {
+    if ranges.is_empty() {
+        return (0, 0.0);
+    }
+    if dev.transport.is_shm() {
+        let mut raw_bytes = 0usize;
+        for (mem_h, offset, data) in ranges {
+            raw_bytes += data.len();
+            write_memory_range_chunked(dev, q, *mem_h, *offset, data);
+        }
+        return (raw_bytes, 0.0);
+    }
+    let max_chunk = dev.transport.max_transfer_chunk_bytes();
+    let mut encoded_packets: Vec<Vec<u8>> = Vec::with_capacity(ranges.len());
+    let mut unique_handles: Vec<HeliosHandle> = Vec::with_capacity(ranges.len().min(8));
+    for (mem_h, offset, data) in ranges {
+        if data.is_empty() {
+            continue;
+        }
+        if !unique_handles.contains(mem_h) {
+            unique_handles.push(*mem_h);
+        }
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let end = (pos + max_chunk).min(data.len());
+            let chunk = &data[pos..end];
+            let mut w = BinWriter::with_capacity(20 + chunk.len());
+            w.write_handle(*mem_h);
+            w.write_u64(offset + pos as u64);
+            if w.write_bytes(chunk).is_ok() {
+                encoded_packets.push(w.into_vec());
+            }
+            pos = end;
+        }
+    }
+    if encoded_packets.is_empty() {
+        return (0, 0.0);
+    }
+    let batch: Vec<(u16, u16, u64, &[u8])> = encoded_packets
+        .iter()
+        .map(|p| (OP_VK_WRITE_MEMORY_RANGE, 0u16, dev.context_id, p.as_slice()))
+        .collect();
+    match dev.transport.send_async_batch_on_queue(q, &batch) {
+        Ok((q_used, last_seq, wire_bytes, lock_wait_ns)) => {
+            if last_seq != 0 {
+                let mut h = dev.handles.lock();
+                for mem_h in unique_handles {
+                    h.stamp_origin(mem_h, q_used, last_seq);
+                }
+            }
+            (wire_bytes, lock_wait_ns as f64 / 1_000_000.0)
+        }
+        Err(_) => (0, 0.0),
+    }
 }
 
 pub(crate) fn write_memory_range_chunked(
@@ -307,16 +402,14 @@ pub(crate) fn write_memory_range_chunked(
     let max_chunk = dev.transport.max_transfer_chunk_bytes();
     let mut pos = 0usize;
     let mut last_seq = None;
+    let mut w = BinWriter::with_capacity(32 + data.len().min(max_chunk));
     while pos < data.len() {
         let end = (pos + max_chunk).min(data.len());
         let chunk = &data[pos..end];
-        let mut w = BinWriter::with_capacity(32 + chunk.len());
-        let req = WriteMemoryRangeReq {
-            memory_handle: mem_h,
-            offset: offset + pos as u64,
-            data: chunk.to_vec(),
-        };
-        if req.encode(&mut w).is_ok() {
+        w.clear();
+        w.write_handle(mem_h);
+        w.write_u64(offset + pos as u64);
+        if w.write_bytes(chunk).is_ok() {
             if let Ok((q_used, seq)) = dev.transport.send_async_on_queue(
                 q,
                 OP_VK_WRITE_MEMORY_RANGE,
@@ -395,18 +488,79 @@ pub(crate) fn sync_mapped_shadows_from_host(dev: &Arc<IcdDeviceInner>, q: u16) {
         None
     };
     let _rb_guard = dev.shadow_readback_lock.lock();
+    let rb_lock_ms = t0.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
     let ranges = dev.memory.lock().take_pending_gpu_readback_shadows();
-    let total_bytes: u64 = ranges.iter().map(|(_, _, sz)| *sz).sum();
-    for (mem_h, off, sz) in ranges {
-        read_memory_range_chunked(dev, q, mem_h, off, sz, true);
+    if ranges.is_empty() {
+        return;
     }
+    let range_count = ranges.len();
+    let total_bytes: u64 = ranges.iter().map(|(_, _, sz)| *sz).sum();
+    let mut stream_lock_ms = 0.0;
+    let t_rpc = t0.map(|_| Instant::now());
+
+    if !dev.transport.is_shm() {
+        // Pipeline ALL pending `OP_VK_READ_MEMORY_RANGE` chunks in a single atomic stream RTT!
+        let max_chunk: u64 = dev.transport.max_transfer_chunk_bytes() as u64;
+        let mut req_meta: Vec<(HeliosHandle, u64)> = Vec::with_capacity(ranges.len());
+        let mut req_payloads: Vec<Vec<u8>> = Vec::with_capacity(ranges.len());
+        for (mem_h, off, sz) in ranges {
+            if sz == 0 {
+                continue;
+            }
+            let mut done = 0u64;
+            while done < sz {
+                let cur_sz = (sz - done).min(max_chunk);
+                let cur_off = off + done;
+                let mut w = BinWriter::with_capacity(24);
+                ReadMemoryRangeReq {
+                    memory_handle: mem_h,
+                    offset: cur_off,
+                    size: cur_sz,
+                }
+                .encode(&mut w);
+                req_meta.push((mem_h, cur_off));
+                req_payloads.push(w.into_vec());
+                done += cur_sz;
+            }
+        }
+        if !req_payloads.is_empty() {
+            let batch: Vec<(u16, u16, u64, &[u8])> = req_payloads
+                .iter()
+                .map(|p| (OP_VK_READ_MEMORY_RANGE, 0u16, dev.context_id, p.as_slice()))
+                .collect();
+            if let Ok(batch_res) = dev.transport.call_sync_batch_on_queue(q, &batch) {
+                stream_lock_ms = batch_res.lock_wait_ns as f64 / 1_000_000.0;
+                let mut mem = dev.memory.lock();
+                for ((mem_h, cur_off), (_, resp_bytes)) in
+                    req_meta.into_iter().zip(batch_res.replies)
+                {
+                    let mut br = BinReader::new(&resp_bytes);
+                    if let Ok(resp) = ReadMemoryRangeResp::decode(&mut br) {
+                        if vk::Result::from_raw(resp.vk_result) == vk::Result::SUCCESS {
+                            mem.write_shadow_range_preserving_cpu_dirty(mem_h, cur_off, &resp.data);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for (mem_h, off, sz) in ranges {
+            read_memory_range_chunked(dev, q, mem_h, off, sz, true);
+        }
+    }
+
     if let Some(start) = t0 {
         if total_bytes > 0 {
-            eprintln!(
-                "[HELIOS_PROFILE] shadow_readback bytes={} KiB dt={:.1}ms",
+            let rpc_ms = t_rpc.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
+            helios_profile_log(format_args!(
+                "[HELIOS_PROFILE] shadow_readback ranges={} bytes={} KiB dt={:.1}ms rblock={:.1}ms slock={:.1}ms rpc={:.1}ms",
+                range_count,
                 total_bytes / 1024,
-                start.elapsed().as_secs_f64() * 1000.0
-            );
+                start.elapsed().as_secs_f64() * 1000.0,
+                rb_lock_ms,
+                stream_lock_ms,
+                rpc_ms
+            ));
         }
     }
 }
@@ -476,8 +630,18 @@ pub(crate) unsafe extern "system" fn vk_map_memory(
         let _rb_guard = dev.shadow_readback_lock.lock();
         let res = {
             let mut mem = dev.memory.lock();
+            let had_shadow = mem.is_shadow_write_watch_active(mem_h).is_some();
             let mapped = mem.map_memory(mem_h, offset, size);
             let pull_ranges = if let Ok((_, false)) = mapped {
+                if !had_shadow && helios_profile_enabled() {
+                    if let Some((alloc_sz, ww)) = mem.is_shadow_write_watch_active(mem_h) {
+                        helios_profile_log(format_args!(
+                            "[HELIOS_PROFILE] write_watch_init size={} KiB ww_active={}",
+                            alloc_sz / 1024,
+                            ww
+                        ));
+                    }
+                }
                 mem.take_shadow_readback_on_map(mem_h)
             } else {
                 Vec::new()
@@ -584,14 +748,21 @@ pub(crate) unsafe extern "system" fn vk_flush_mapped_memory_ranges(
         let ranges = unsafe { slice::from_raw_parts(p_ranges, range_count as usize) };
         let _rb_guard = dev.shadow_readback_lock.lock();
         let q = dev.transport.select_thread_queue();
-        for r in ranges {
-            let mem_h = HeliosHandle(r.memory.as_raw());
-            // Returns `None` for `COHERENT_SHM` (0 wire traffic!).
-            if let Some((off, data)) = dev.memory.lock().read_shadow_range(mem_h, r.offset, r.size)
-            {
-                write_memory_range_chunked(&dev, q, mem_h, off, &data);
+        let merge_gap = if dev.transport.is_shm() { 0 } else { 4096 };
+        let mut batch_ranges: Vec<(HeliosHandle, u64, Vec<u8>)> = Vec::new();
+        {
+            let mut mem = dev.memory.lock();
+            for r in ranges {
+                let mem_h = HeliosHandle(r.memory.as_raw());
+                // Returns empty for `COHERENT_SHM` (0 wire traffic!) and flushes only modified blocks.
+                for (off, data) in
+                    mem.flush_shadow_range_coalesced(mem_h, r.offset, r.size, merge_gap)
+                {
+                    batch_ranges.push((mem_h, off, data));
+                }
             }
         }
+        let _ = write_memory_ranges_batched(&dev, q, &batch_ranges);
         vk::Result::SUCCESS
     })
 }
@@ -618,13 +789,12 @@ pub(crate) unsafe extern "system" fn vk_invalidate_mapped_memory_ranges(
         let q = dev.transport.select_thread_queue();
         for r in ranges {
             let mem_h = HeliosHandle(r.memory.as_raw());
-            // Skip wire readback for `COHERENT_SHM` (already hardware-coherent!).
-            let shadow_len = dev
+            // Skip wire readback for `COHERENT_SHM` (already hardware-coherent!), O(1) bounds check.
+            if let Some((off, sz)) = dev
                 .memory
                 .lock()
-                .read_shadow_range(mem_h, r.offset, r.size)
-                .map(|(off, v)| (off, v.len() as u64));
-            if let Some((off, sz)) = shadow_len {
+                .shadow_range_bounds(mem_h, r.offset, r.size)
+            {
                 read_memory_range_chunked(&dev, q, mem_h, off, sz, false);
             }
         }

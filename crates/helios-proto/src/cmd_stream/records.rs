@@ -235,7 +235,8 @@ pub struct CmdRenderingAttachmentPod {
 }
 
 /// Header for `cmd_op::BEGIN_RENDERING` (`0x0024`), followed by `color_attachments: [CmdRenderingAttachmentPod]`,
-/// optional `depth_attachment` (when `has_depth != 0`), and optional `stencil_attachment` (when `has_stencil != 0`).
+/// optional `depth_attachment` (when `has_depth != 0`), optional `stencil_attachment` (when `has_stencil != 0`),
+/// and optional `CmdRenderingFsrPod` (when `has_fsr != 0`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct CmdBeginRenderingHeader {
@@ -244,8 +245,19 @@ pub struct CmdBeginRenderingHeader {
     pub view_mask: u32,
     pub has_depth: u8,
     pub has_stencil: u8,
-    pub _pad: [u8; 2],
+    pub has_fsr: u8,
+    pub _pad: u8,
     pub render_area: CmdRect2DPod,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct CmdRenderingFsrPod {
+    pub image_view: HeliosHandle,
+    pub image_layout: i32,
+    pub texel_width: u32,
+    pub texel_height: u32,
+    pub _pad: u32,
 }
 
 /// Header for `cmd_op::BEGIN_RENDER_PASS2` (`0x0026`), followed by `clear_values: [CmdClearValuePod]`.
@@ -634,4 +646,71 @@ pub struct CmdDrawIndirectByteCountArgs {
     pub first_instance: u32,
     pub counter_offset: u32,
     pub vertex_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct CmdBeginConditionalRenderingArgs {
+    pub buffer: HeliosHandle,
+    pub offset: u64,
+    pub flags: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct CmdSetF32Arg {
+    pub value: f32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct CmdSetFragmentShadingRateArgs {
+    pub width: u32,
+    pub height: u32,
+    pub combiner_op_0: i32,
+    pub combiner_op_1: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct CmdDrawMeshTasksArgs {
+    pub group_count_x: u32,
+    pub group_count_y: u32,
+    pub group_count_z: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct CmdDrawMeshTasksIndirectArgs {
+    pub buffer: HeliosHandle,
+    pub offset: u64,
+    pub draw_count: u32,
+    pub stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct CmdDrawMeshTasksIndirectCountArgs {
+    pub buffer: HeliosHandle,
+    pub offset: u64,
+    pub count_buffer: HeliosHandle,
+    pub count_buffer_offset: u64,
+    pub max_draw_count: u32,
+    pub stride: u32,
+}
+
+/// Header for `cmd_op::SET_RENDERING_INPUT_ATTACHMENT_INDICES` (`0x006F`), followed by `color_indices: [u32]`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct CmdSetRenderingInputAttachmentIndicesHeader {
+    pub has_depth: u8,
+    pub has_stencil: u8,
+    pub has_color_slice: u8,
+    pub _pad: u8,
+    pub depth_index: u32,
+    pub stencil_index: u32,
+    pub _pad2: u32,
 }

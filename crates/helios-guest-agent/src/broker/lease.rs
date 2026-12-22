@@ -122,7 +122,7 @@ impl LeaseManager {
     /// Grants a disjoint SPSC SHM queue with **zero** upfront SHM slab reservation: processes that
     /// only probe GPUs or stay idle hold `0 B` of `COHERENT_SHM`, while active processes lease
     /// aligned `8 / 16 / 32 MiB` sub-slab chunks on demand via `acquire_chunk()`.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     pub fn acquire_ondemand(&mut self) -> (Option<u64>, BrokerLeaseReply) {
         let Some(queue_id) = self.free_queues.pop() else {
             return (None, BrokerLeaseReply::overflow(self.shm_len));
@@ -155,7 +155,7 @@ impl LeaseManager {
 
     /// Dynamically leases a naturally-aligned power-of-two run of `SUB_SLAB_CHUNK_SIZE` (8 MiB)
     /// chunks within a single host super-slab for `lease_id`.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     pub fn acquire_chunk(&mut self, lease_id: u64, min_bytes: u64) -> Option<(u16, u32, u16)> {
         if !self.has_slabs || !self.active.contains_key(&lease_id) {
             return None;
@@ -193,7 +193,7 @@ impl LeaseManager {
     }
 
     /// Releases a previously leased sub-slab chunk range back to the shared free pool.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     pub fn release_chunk(
         &mut self,
         lease_id: u64,
@@ -248,7 +248,7 @@ impl LeaseManager {
     /// Resets all queues, slabs, and active leases after a `helios-host` restart while keeping
     /// `next_lease_id` strictly monotonic so late `Drop` of stale `LeaseGuard`s from the previous
     /// host epoch cannot accidentally release a new epoch's leases!
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     pub fn reset_geometry(&mut self, total_queues: u32, total_slabs: u32, super_slab_size: u64) {
         let chunks_per_slab = ((super_slab_size / SUB_SLAB_CHUNK_SIZE).clamp(1, 16)) as u8;
         let full_mask = (1u32 << chunks_per_slab) - 1;
@@ -280,7 +280,7 @@ impl LeaseGuard {
         (guard, reply)
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     pub fn acquire_ondemand(mgr: Arc<Mutex<LeaseManager>>) -> (Option<Self>, BrokerLeaseReply) {
         let (id_opt, reply) = mgr
             .lock()
@@ -290,7 +290,7 @@ impl LeaseGuard {
         (guard, reply)
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     pub fn lease_id(&self) -> u64 {
         self.lease_id
     }

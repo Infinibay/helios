@@ -348,7 +348,8 @@ pub(super) fn query_surface_caps(target: SurfaceTarget) -> vk::SurfaceCapabiliti
         supported_usage_flags: vk::ImageUsageFlags::COLOR_ATTACHMENT
             | vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::TRANSFER_DST
-            | vk::ImageUsageFlags::SAMPLED,
+            | vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::STORAGE,
     }
 }
 
@@ -388,6 +389,15 @@ pub(crate) unsafe extern "system" fn vk_get_physical_device_surface_capabilities
         };
         unsafe {
             (*p_surface_capabilities).surface_capabilities = query_surface_caps(target);
+            #[cfg(target_os = "windows")]
+            if let Some(fse) =
+                crate::find_pnext_mut::<vk::SurfaceCapabilitiesFullScreenExclusiveEXT<'_>>(
+                    (*p_surface_capabilities).p_next,
+                    vk::StructureType::SURFACE_CAPABILITIES_FULL_SCREEN_EXCLUSIVE_EXT,
+                )
+            {
+                fse.full_screen_exclusive_supported = vk::TRUE;
+            }
         }
         vk::Result::SUCCESS
     })
@@ -498,5 +508,80 @@ pub(crate) unsafe extern "system" fn vk_get_physical_device_surface_present_mode
                 p_present_modes,
             )
         }
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) unsafe extern "system" fn vk_get_physical_device_surface_present_modes2_ext(
+    _physical_device: vk::PhysicalDevice,
+    p_surface_info: *const vk::PhysicalDeviceSurfaceInfo2KHR<'_>,
+    p_present_mode_count: *mut u32,
+    p_present_modes: *mut vk::PresentModeKHR,
+) -> vk::Result {
+    ffi_guard(vk::Result::ERROR_INITIALIZATION_FAILED, || {
+        if p_surface_info.is_null() {
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        }
+        // SAFETY: `p_surface_info` checked non-null above.
+        let info = unsafe { &*p_surface_info };
+        if unsafe { inspect_surface(info.surface).is_none() } {
+            return vk::Result::ERROR_SURFACE_LOST_KHR;
+        }
+        unsafe {
+            enumerate_slice(
+                SUPPORTED_PRESENT_MODES,
+                p_present_mode_count,
+                p_present_modes,
+            )
+        }
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) unsafe extern "system" fn vk_acquire_full_screen_exclusive_mode_ext(
+    _device: vk::Device,
+    swapchain: vk::SwapchainKHR,
+) -> vk::Result {
+    ffi_guard(vk::Result::ERROR_INITIALIZATION_FAILED, || {
+        if swapchain == vk::SwapchainKHR::null() {
+            vk::Result::ERROR_INITIALIZATION_FAILED
+        } else {
+            vk::Result::SUCCESS
+        }
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) unsafe extern "system" fn vk_release_full_screen_exclusive_mode_ext(
+    _device: vk::Device,
+    swapchain: vk::SwapchainKHR,
+) -> vk::Result {
+    ffi_guard(vk::Result::ERROR_INITIALIZATION_FAILED, || {
+        if swapchain == vk::SwapchainKHR::null() {
+            vk::Result::ERROR_INITIALIZATION_FAILED
+        } else {
+            vk::Result::SUCCESS
+        }
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) unsafe extern "system" fn vk_get_device_group_surface_present_modes2_ext(
+    _device: vk::Device,
+    p_surface_info: *const vk::PhysicalDeviceSurfaceInfo2KHR<'_>,
+    p_modes: *mut vk::DeviceGroupPresentModeFlagsKHR,
+) -> vk::Result {
+    ffi_guard(vk::Result::ERROR_INITIALIZATION_FAILED, || {
+        if p_surface_info.is_null() || p_modes.is_null() {
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        }
+        let info = unsafe { &*p_surface_info };
+        if unsafe { inspect_surface(info.surface).is_none() } {
+            return vk::Result::ERROR_SURFACE_LOST_KHR;
+        }
+        unsafe {
+            *p_modes = vk::DeviceGroupPresentModeFlagsKHR::LOCAL;
+        }
+        vk::Result::SUCCESS
     })
 }

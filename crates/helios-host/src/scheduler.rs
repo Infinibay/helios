@@ -8,6 +8,7 @@
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Default base GPU time quantum per scheduling epoch (4 ms).
@@ -56,6 +57,7 @@ struct SchedulerInner {
 /// Thread-safe work-conserving DRR GPU fair scheduler.
 pub struct DrrScheduler {
     inner: Mutex<SchedulerInner>,
+    vm_count: AtomicUsize,
 }
 
 impl DrrScheduler {
@@ -65,7 +67,15 @@ impl DrrScheduler {
                 base_quantum_ns: base_quantum_ns.max(250_000),
                 vms: HashMap::new(),
             }),
+            vm_count: AtomicUsize::new(0),
         }
+    }
+
+    /// Lock-free fast check indicating whether more than one VM is registered/attached.
+    /// Solo-VM workloads skip per-submit DRR mutex locks and GPU timestamp query bubbles.
+    #[inline]
+    pub fn has_multiple_vms(&self) -> bool {
+        self.vm_count.load(Ordering::Relaxed) > 1
     }
 
     pub fn register_vm(&self, vm_id: impl Into<String>, weight: u32) {
@@ -93,6 +103,7 @@ impl DrrScheduler {
                 control_plane_registered: true,
             },
         );
+        self.vm_count.store(g.vms.len(), Ordering::Relaxed);
     }
 
     pub fn attach_session(&self, vm_id: impl Into<String>, weight: u32) {
@@ -119,6 +130,7 @@ impl DrrScheduler {
                 control_plane_registered: false,
             },
         );
+        self.vm_count.store(g.vms.len(), Ordering::Relaxed);
     }
 
     pub fn detach_session(&self, vm_id: &str) {
@@ -131,6 +143,7 @@ impl DrrScheduler {
         };
         if remove {
             g.vms.remove(vm_id);
+            self.vm_count.store(g.vms.len(), Ordering::Relaxed);
         }
     }
 
@@ -144,6 +157,7 @@ impl DrrScheduler {
         };
         if remove {
             g.vms.remove(vm_id);
+            self.vm_count.store(g.vms.len(), Ordering::Relaxed);
         }
     }
 

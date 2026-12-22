@@ -477,12 +477,21 @@ impl VmVkDevice {
                 } else {
                     None
                 };
+                let fsr_pod = if h.has_fsr != 0 {
+                    Some(
+                        *rec.read_pod::<CmdRenderingFsrPod>()
+                            .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                };
                 if self.supports_dynamic_rendering {
+                    let image_views = &self.image_views;
                     let to_att = |p: &CmdRenderingAttachmentPod| {
                         let view = if p.image_view.is_null() {
                             vk::ImageView::null()
                         } else {
-                            self.image_views
+                            image_views
                                 .get(p.image_view)
                                 .copied()
                                 .unwrap_or(vk::ImageView::null())
@@ -490,7 +499,7 @@ impl VmVkDevice {
                         let resolve_view = if p.resolve_image_view.is_null() {
                             vk::ImageView::null()
                         } else {
-                            self.image_views
+                            image_views
                                 .get(p.resolve_image_view)
                                 .copied()
                                 .unwrap_or(vk::ImageView::null())
@@ -505,8 +514,11 @@ impl VmVkDevice {
                             .store_op(vk::AttachmentStoreOp::from_raw(p.store_op))
                             .clear_value(to_vk_clear_value(p.clear_value))
                     };
-                    let colors: Vec<vk::RenderingAttachmentInfo<'_>> =
-                        color_pods.iter().map(to_att).collect();
+                    self.scratch.rendering_colors.clear();
+                    self.scratch.rendering_colors.reserve(color_pods.len());
+                    for p in color_pods {
+                        self.scratch.rendering_colors.push(to_att(p));
+                    }
                     let depth_att = depth_pod.as_ref().map(to_att);
                     let stencil_att = stencil_pod.as_ref().map(to_att);
                     // Strip `CONTENTS_SECONDARY_COMMAND_BUFFERS` since secondary CBs are spliced inline on guest.
@@ -526,12 +538,34 @@ impl VmVkDevice {
                         })
                         .layer_count(h.layer_count.max(1))
                         .view_mask(h.view_mask)
-                        .color_attachments(&colors);
+                        .color_attachments(&self.scratch.rendering_colors);
                     if let Some(ref da) = depth_att {
                         ri = ri.depth_attachment(da);
                     }
                     if let Some(ref sa) = stencil_att {
                         ri = ri.stencil_attachment(sa);
+                    }
+                    let mut fsr_att_info = fsr_pod.map(|fp| {
+                        let view = if fp.image_view.is_null() {
+                            vk::ImageView::null()
+                        } else {
+                            self.image_views
+                                .get(fp.image_view)
+                                .copied()
+                                .unwrap_or(vk::ImageView::null())
+                        };
+                        vk::RenderingFragmentShadingRateAttachmentInfoKHR::default()
+                            .image_view(view)
+                            .image_layout(vk::ImageLayout::from_raw(fp.image_layout))
+                            .shading_rate_attachment_texel_size(vk::Extent2D {
+                                width: fp.texel_width.max(1),
+                                height: fp.texel_height.max(1),
+                            })
+                    });
+                    if self.active_fsr {
+                        if let Some(ref mut fsr_info) = fsr_att_info {
+                            ri = ri.push_next(fsr_info);
+                        }
                     }
                     // SAFETY: All attachment views belong to `self.device` and `dynamic_rendering` is active.
                     unsafe {
@@ -555,8 +589,11 @@ impl VmVkDevice {
                     self.render_passes.get(h.render_pass),
                     self.framebuffers.get(h.framebuffer),
                 ) {
-                    let clears: Vec<vk::ClearValue> =
-                        clears_pod.iter().copied().map(to_vk_clear_value).collect();
+                    self.scratch.clear_values.clear();
+                    self.scratch.clear_values.reserve(clears_pod.len());
+                    for &c in clears_pod {
+                        self.scratch.clear_values.push(to_vk_clear_value(c));
+                    }
                     let rp_bi = vk::RenderPassBeginInfo::default()
                         .render_pass(rp)
                         .framebuffer(fb)
@@ -570,7 +607,7 @@ impl VmVkDevice {
                                 height: h.render_area.height,
                             },
                         })
-                        .clear_values(&clears);
+                        .clear_values(&self.scratch.clear_values);
                     // Always use `INLINE` because secondary command buffers are spliced inline on guest.
                     if self.caps.api_version >= vk::API_VERSION_1_2 {
                         let sub_bi =
@@ -623,17 +660,19 @@ impl VmVkDevice {
                     rec.read_pod_slice(32).map_err(|e| e.to_string())?;
                 let rects_pod: &[CmdClearRectPod] =
                     rec.read_pod_slice(64).map_err(|e| e.to_string())?;
-                let atts: Vec<vk::ClearAttachment> = atts_pod
-                    .iter()
-                    .map(|a| vk::ClearAttachment {
+                self.scratch.clear_attachments.clear();
+                self.scratch.clear_attachments.reserve(atts_pod.len());
+                for a in atts_pod {
+                    self.scratch.clear_attachments.push(vk::ClearAttachment {
                         aspect_mask: vk::ImageAspectFlags::from_raw(a.aspect_mask),
                         color_attachment: a.color_attachment,
                         clear_value: to_vk_clear_value(a.clear_value),
-                    })
-                    .collect();
-                let rects: Vec<vk::ClearRect> = rects_pod
-                    .iter()
-                    .map(|r| vk::ClearRect {
+                    });
+                }
+                self.scratch.clear_rects.clear();
+                self.scratch.clear_rects.reserve(rects_pod.len());
+                for r in rects_pod {
+                    self.scratch.clear_rects.push(vk::ClearRect {
                         rect: vk::Rect2D {
                             offset: vk::Offset2D {
                                 x: r.rect.x,
@@ -646,12 +685,18 @@ impl VmVkDevice {
                         },
                         base_array_layer: r.base_array_layer,
                         layer_count: r.layer_count,
-                    })
-                    .collect();
-                if !atts.is_empty() && !rects.is_empty() {
+                    });
+                }
+                if !self.scratch.clear_attachments.is_empty()
+                    && !self.scratch.clear_rects.is_empty()
+                {
                     // SAFETY: `cmd_buf` is inside a render pass.
                     unsafe {
-                        self.device.cmd_clear_attachments(cmd_buf, &atts, &rects);
+                        self.device.cmd_clear_attachments(
+                            cmd_buf,
+                            &self.scratch.clear_attachments,
+                            &self.scratch.clear_rects,
+                        );
                     }
                 }
             }

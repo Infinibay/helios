@@ -1,7 +1,7 @@
 //! Linux XCB / Xlib dynamic presenter (`libxcb.so.1` + optional `libX11-xcb.so.1`).
 
 use super::linux_wayland::linux_dl;
-use super::pixels::{copy_rows_to_bgra, is_rgba_format};
+use super::pixels::{copy_rows_format_to_bgra, is_hdr_or_10bit_format, is_rgba_format};
 use ash::vk;
 use std::ffi::{c_int, c_void};
 use std::ptr;
@@ -228,9 +228,10 @@ impl XcbPresenter {
         let Some(needed) = tight_stride.checked_mul(h) else {
             return vk::Result::ERROR_SURFACE_LOST_KHR;
         };
-        let swizzle = is_rgba_format(format);
+        let needs_convert = is_rgba_format(format) || is_hdr_or_10bit_format(format);
         let force_opaque = self.depth == 32 && !self.use_alpha;
-        let data: &[u8] = if !swizzle && !force_opaque && src_stride as usize == tight_stride {
+        let data: &[u8] = if !needs_convert && !force_opaque && src_stride as usize == tight_stride
+        {
             if pixels.len() < needed {
                 return vk::Result::ERROR_SURFACE_LOST_KHR;
             }
@@ -239,14 +240,14 @@ impl XcbPresenter {
             if self.staging.len() != needed {
                 self.staging.resize(needed, 0);
             }
-            if !copy_rows_to_bgra(
+            if !copy_rows_format_to_bgra(
                 pixels,
                 src_stride as usize,
                 &mut self.staging,
                 tight_stride,
                 w,
                 h,
-                swizzle,
+                format,
             ) {
                 return vk::Result::ERROR_SURFACE_LOST_KHR;
             }

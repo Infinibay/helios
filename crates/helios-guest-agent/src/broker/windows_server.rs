@@ -1,5 +1,7 @@
 //! Windows Named Pipe broker server (`\\.\pipe\helios-shm-broker`).
 
+use super::policy::{extract_exe_basename, OverflowPolicy};
+use super::steam_watch::spawn_windows_steam_watcher;
 use super::{
     compute_super_slab_geometry, reclaim_queues_for_epoch, BrokerLeaseReply, BROKER_LEASE_MAGIC,
     BROKER_STATUS_GRANTED,
@@ -32,12 +34,13 @@ const SERVICE_ACCEPT_SHUTDOWN: u32 = 0x0000_0004;
 const SERVICE_CONTROL_STOP: u32 = 0x0000_0001;
 const SERVICE_CONTROL_SHUTDOWN: u32 = 0x0000_0005;
 const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: u32 = 1063;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x0000_1000;
 
 #[repr(C)]
-struct SecurityAttributes {
-    n_length: u32,
-    lp_security_descriptor: *mut c_void,
-    b_inherit_handle: i32,
+pub(super) struct SecurityAttributes {
+    pub(super) n_length: u32,
+    pub(super) lp_security_descriptor: *mut c_void,
+    pub(super) b_inherit_handle: i32,
 }
 
 #[repr(C)]
@@ -89,6 +92,157 @@ unsafe extern "system" {
     fn CloseHandle(h_object: isize) -> i32;
     fn GetLastError() -> u32;
     fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    fn GetNamedPipeClientProcessId(pipe: isize, client_process_id: *mut u32) -> i32;
+    fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+    fn QueryFullProcessImageNameW(
+        h_process: isize,
+        dw_flags: u32,
+        lp_exe_name: *mut u16,
+        lpdw_size: *mut u32,
+    ) -> i32;
+}
+
+struct OwnedWinHandle(isize);
+impl Drop for OwnedWinHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: Handle owned exclusively by this guard.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Queries the connected Named Pipe client's PID and lowercase executable basename.
+pub(super) fn query_pipe_client_process(pipe: isize) -> (Option<u32>, Option<String>) {
+    let mut pid: u32 = 0;
+    // SAFETY: `pipe` is a valid connected Named Pipe handle.
+    let ok = unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) };
+    if ok == 0 || pid == 0 {
+        return (None, None);
+    }
+
+    // SAFETY: Standard Win32 `OpenProcess` with minimal query privilege.
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if proc_handle == 0 || proc_handle == INVALID_HANDLE_VALUE {
+        return (Some(pid), None);
+    }
+    let _guard = OwnedWinHandle(proc_handle);
+
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: Valid process handle and writable UTF-16 output buffer of `len` elements.
+    let name_ok = unsafe { QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len) };
+    if name_ok == 0 || len == 0 {
+        return (Some(pid), None);
+    }
+    let full_path = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+    (Some(pid), extract_exe_basename(&full_path))
+}
+
+/// Creates a duplex byte-mode Named Pipe server instance with optional security attributes.
+pub(super) fn create_broker_pipe_instance(
+    wide_name: &[u16],
+    pipe_sa: Option<&SecurityAttributes>,
+    buf_size: u32,
+) -> Result<isize, String> {
+    // SAFETY: `wide_name` is NUL-terminated UTF-16 and `pipe_sa` (if present) points to a valid
+    // `SecurityAttributes` with an active SD for the duration of the call.
+    let pipe = unsafe {
+        CreateNamedPipeW(
+            wide_name.as_ptr(),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_UNLIMITED_INSTANCES,
+            buf_size,
+            buf_size,
+            0,
+            pipe_sa.map_or(core::ptr::null(), |sa| sa as *const SecurityAttributes),
+        )
+    };
+    if pipe == INVALID_HANDLE_VALUE {
+        Err(format!(
+            "CreateNamedPipeW failed: {}",
+            std::io::Error::last_os_error()
+        ))
+    } else {
+        Ok(pipe)
+    }
+}
+
+/// Blocks until a Named Pipe client connects (handling `ERROR_PIPE_CONNECTED` cleanly).
+pub(super) fn connect_broker_pipe(pipe: isize) -> bool {
+    // SAFETY: `pipe` is a valid Named Pipe server handle.
+    unsafe {
+        let ok = ConnectNamedPipe(pipe, core::ptr::null_mut());
+        ok != 0 || GetLastError() == ERROR_PIPE_CONNECTED
+    }
+}
+
+/// Writes all bytes of `buf` to a connected Named Pipe and flushes pipe buffers.
+pub(super) fn write_pipe_all(pipe: isize, mut buf: &[u8]) -> bool {
+    while !buf.is_empty() {
+        let mut written = 0u32;
+        // SAFETY: `pipe` is a connected Named Pipe handle and `buf` is valid for reads.
+        let ok = unsafe {
+            WriteFile(
+                pipe,
+                buf.as_ptr(),
+                buf.len().min(u32::MAX as usize) as u32,
+                &mut written,
+                core::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || written == 0 {
+            return false;
+        }
+        buf = &buf[written as usize..];
+    }
+    // SAFETY: `pipe` is a connected Named Pipe handle.
+    unsafe {
+        let _ = FlushFileBuffers(pipe);
+    }
+    true
+}
+
+/// Reads exactly `buf.len()` bytes from a connected byte-mode Named Pipe (returns `false` on EOF/error).
+pub(super) fn read_pipe_exact(pipe: isize, mut buf: &mut [u8]) -> bool {
+    while !buf.is_empty() {
+        let mut read_n = 0u32;
+        // SAFETY: `pipe` is a connected Named Pipe handle and `buf` is valid for writes.
+        let ok = unsafe {
+            ReadFile(
+                pipe,
+                buf.as_mut_ptr(),
+                buf.len().min(u32::MAX as usize) as u32,
+                &mut read_n,
+                core::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || read_n == 0 {
+            return false;
+        }
+        buf = &mut buf[read_n as usize..];
+    }
+    true
+}
+
+/// Disconnects and closes a Named Pipe server handle.
+pub(super) fn disconnect_and_close_pipe(pipe: isize) {
+    // SAFETY: `pipe` is owned exclusively by the caller.
+    unsafe {
+        let _ = DisconnectNamedPipe(pipe);
+        let _ = CloseHandle(pipe);
+    }
+}
+
+/// Closes a Named Pipe handle without disconnecting (used when accept was aborted).
+pub(super) fn close_pipe_handle(pipe: isize) {
+    // SAFETY: `pipe` is owned exclusively by the caller.
+    unsafe {
+        let _ = CloseHandle(pipe);
+    }
 }
 
 #[link(name = "advapi32")]
@@ -146,7 +300,7 @@ fn build_pipe_security_descriptor() -> Option<PipeSd> {
 static SERVICE_PIPE_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static SERVICE_STATUS_HANDLE: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
-static SERVICE_STOP_REQUESTED: std::sync::atomic::AtomicBool =
+pub(super) static SERVICE_STOP_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 fn report_service_status(state: u32, exit_code: u32) {
@@ -267,6 +421,8 @@ struct WinExclusiveState {
     total_slabs: u32,
     shm_len: u64,
     current_epoch: u64,
+    owner_pid: Option<u32>,
+    owner_exe: Option<String>,
 }
 
 /// Probes `ivshmem.sys`, completes/refreshes the SHM superblock handshake if needed, and
@@ -300,6 +456,32 @@ pub fn run(pipe_name: &str) -> Result<(), String> {
         .map_err(|e| format!("CreateMutexW failed: {e}"))?
         .ok_or_else(|| "another Helios Windows broker already owns SHM".to_owned())?;
 
+    let pipe_sd = build_pipe_security_descriptor();
+    let pipe_sa = pipe_sd.as_ref().map(|sd| SecurityAttributes {
+        n_length: core::mem::size_of::<SecurityAttributes>() as u32,
+        lp_security_descriptor: sd.0,
+        b_inherit_handle: 0,
+    });
+
+    // Prefer our native multi-process Write-Back `helios_shm.sys` (`\\.\HeliosShm`) when present.
+    // Falls back seamlessly to legacy single-owner Red Hat `ivshmem.sys` if absent.
+    if let Some((bar2_size, cache_mode)) = helios_shm::region::probe_windows_helios_shm_driver() {
+        match super::windows_multi::run_multiprocess(
+            pipe_name,
+            pipe_sa.as_ref(),
+            bar2_size,
+            cache_mode,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(super::windows_multi::MultiStartError::OpenFailed(e)) => {
+                log::warn!(
+                    "helios_shm.sys open failed ({e}); falling back to legacy single-owner ivshmem.sys mode"
+                );
+            }
+            Err(super::windows_multi::MultiStartError::Fatal(e)) => return Err(e),
+        }
+    }
+
     // Initial probe (immediately drops BAR2 mapping so clients can map ivshmem.sys).
     let init_state = match probe_ivshmem_geometry() {
         Ok((q, s, len, ep)) => {
@@ -313,6 +495,8 @@ pub fn run(pipe_name: &str) -> Result<(), String> {
                 total_slabs: s,
                 shm_len: len,
                 current_epoch: ep,
+                owner_pid: None,
+                owner_exe: None,
             }
         }
         Err(e) => {
@@ -325,6 +509,8 @@ pub fn run(pipe_name: &str) -> Result<(), String> {
                 total_slabs: 0,
                 shm_len: 0,
                 current_epoch: 0,
+                owner_pid: None,
+                owner_exe: None,
             }
         }
     };
@@ -334,15 +520,10 @@ pub fn run(pipe_name: &str) -> Result<(), String> {
         .encode_utf16()
         .chain(core::iter::once(0))
         .collect();
-    let pipe_sd = build_pipe_security_descriptor();
-    let pipe_sa = pipe_sd.as_ref().map(|sd| SecurityAttributes {
-        n_length: core::mem::size_of::<SecurityAttributes>() as u32,
-        lp_security_descriptor: sd.0,
-        b_inherit_handle: 0,
-    });
     log::info!(
             "helios-guest-agent Windows Named Pipe broker listening on {pipe_name} (single-owner ivshmem.sys mode)"
         );
+    spawn_windows_steam_watcher(&SERVICE_STOP_REQUESTED);
 
     while !SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
         // SAFETY: Standard Win32 Named Pipe server loop.
@@ -383,6 +564,39 @@ pub fn run(pipe_name: &str) -> Result<(), String> {
 
         let state_clone = state.clone();
         thread::spawn(move || {
+            let (client_pid, client_exe) = query_pipe_client_process(pipe);
+            let policy = OverflowPolicy::load_default();
+            if let Some(ref exe) = client_exe {
+                if policy.should_overflow(exe) {
+                    let shm_len = {
+                        let (lock, _) = &*state_clone;
+                        lock.lock().unwrap_or_else(|e| e.into_inner()).shm_len
+                    };
+                    log::info!(
+                        "helios-guest-agent: pid={} exe={} routed to AF_VSOCK to preserve exclusive ivshmem BAR2 SHM lease for 3D workloads",
+                        client_pid.unwrap_or(0),
+                        exe
+                    );
+                    let reply = BrokerLeaseReply::overflow(shm_len);
+                    let bytes = reply.to_le_bytes();
+                    let mut written = 0u32;
+                    // SAFETY: `pipe` is a connected Win32 Named Pipe handle owned by this thread.
+                    unsafe {
+                        let _ = WriteFile(
+                            pipe,
+                            bytes.as_ptr(),
+                            bytes.len() as u32,
+                            &mut written,
+                            core::ptr::null_mut(),
+                        );
+                        let _ = FlushFileBuffers(pipe);
+                        let _ = DisconnectNamedPipe(pipe);
+                        let _ = CloseHandle(pipe);
+                    }
+                    return;
+                }
+            }
+
             // Acquire exclusive BAR2 lease if idle; if a previous short-lived probe
             // instance just disconnected and is finishing queue reclaim, wait briefly
             // (up to 1s) so the app's real rendering `VkInstance` receives SHM instead
@@ -402,6 +616,13 @@ pub fn run(pipe_name: &str) -> Result<(), String> {
                     st = guard;
                 }
                 if st.phase != WinLeasePhase::Idle {
+                    log::info!(
+                        "helios-guest-agent: pid={} exe={} overflowed to AF_VSOCK (exclusive SHM lease held by pid={} exe={})",
+                        client_pid.unwrap_or(0),
+                        client_exe.as_deref().unwrap_or("<unknown>"),
+                        st.owner_pid.unwrap_or(0),
+                        st.owner_exe.as_deref().unwrap_or("<unknown>"),
+                    );
                     (
                         false,
                         BrokerLeaseReply::overflow(st.shm_len),
@@ -420,6 +641,13 @@ pub fn run(pipe_name: &str) -> Result<(), String> {
                             st.shm_len = len;
                             st.current_epoch = ep;
                             st.phase = WinLeasePhase::Active;
+                            st.owner_pid = client_pid;
+                            st.owner_exe = client_exe.clone();
+                            log::info!(
+                                "helios-guest-agent: pid={} exe={} granted exclusive ivshmem BAR2 SHM lease (queues={q}, slabs={s})",
+                                client_pid.unwrap_or(0),
+                                client_exe.as_deref().unwrap_or("<unknown>"),
+                            );
                             (
                                 true,
                                 BrokerLeaseReply {
@@ -510,6 +738,8 @@ pub fn run(pipe_name: &str) -> Result<(), String> {
                 let (lock, cvar) = &*state_clone;
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                 st.phase = WinLeasePhase::Idle;
+                st.owner_pid = None;
+                st.owner_exe = None;
                 cvar.notify_all();
             }
         });

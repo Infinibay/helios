@@ -44,6 +44,7 @@ pub(super) fn run_graphics_readback_bench(
         flags: 0,
         size: frame_bytes,
         usage: VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        usage2: 0,
         sharing_mode: 0,
         queue_family_indices: Vec::new(),
     }
@@ -93,6 +94,7 @@ pub(super) fn run_graphics_readback_bench(
         image_usage: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
         present_mode_vk: VK_PRESENT_MODE_FIFO_KHR,
         helios_present_mode: PresentMode::ReadbackShm,
+        view_formats: Vec::new(),
     }
     .encode(&mut w)
     .map_err(|e| format!("encode WsiCreateSwapchainReq: {e}"))?;
@@ -182,6 +184,11 @@ pub(super) fn run_graphics_readback_bench(
             resolve_attachments: vec![],
             depth_stencil_attachment: None,
             preserve_attachments: vec![],
+            depth_resolve_mode: 0,
+            stencil_resolve_mode: 0,
+            depth_stencil_resolve_attachment: None,
+            fsr_attachment: None,
+            shading_rate_attachment_texel_size: [0, 0],
         }],
         dependencies: vec![],
         correlated_view_masks: vec![],
@@ -317,6 +324,7 @@ pub(super) fn run_graphics_readback_bench(
                     entry_name: "main".to_owned(),
                     spec_map_entries: vec![],
                     spec_data: vec![],
+                    required_subgroup_size: 0,
                 },
                 PipelineShaderStageDesc {
                     flags: 0,
@@ -325,6 +333,7 @@ pub(super) fn run_graphics_readback_bench(
                     entry_name: "main".to_owned(),
                     spec_map_entries: vec![],
                     spec_data: vec![],
+                    required_subgroup_size: 0,
                 },
             ],
             vertex_bindings: vec![],

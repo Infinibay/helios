@@ -224,37 +224,45 @@ impl VmVkDevice {
                     if let Ok(&layout) = self.pipeline_layouts.get(h.layout) {
                         let mut br = BinReader::new(raw);
                         if let Ok(req) = UpdateDescriptorSetsReq::decode(&mut br) {
-                            let mut image_vecs = Vec::with_capacity(req.writes.len());
-                            let mut buffer_vecs = Vec::with_capacity(req.writes.len());
-                            let mut view_vecs = Vec::with_capacity(req.writes.len());
+                            struct PushDescRanges {
+                                img: (usize, usize),
+                                buf: (usize, usize),
+                                view: (usize, usize),
+                                as_range: (usize, usize),
+                            }
+                            self.scratch.push_desc_images.clear();
+                            self.scratch.push_desc_buffers.clear();
+                            self.scratch.push_desc_views.clear();
+                            self.scratch.push_desc_as.clear();
+                            let mut ranges: Vec<PushDescRanges> =
+                                Vec::with_capacity(req.writes.len());
                             let mut inline_structs: Vec<
                                 Option<vk::WriteDescriptorSetInlineUniformBlock<'_>>,
                             > = Vec::with_capacity(req.writes.len());
                             for wr in &req.writes {
-                                image_vecs.push(
-                                    wr.image_infos
-                                        .iter()
-                                        .map(|ii| vk::DescriptorImageInfo {
-                                            sampler: self
-                                                .samplers
-                                                .get(ii.sampler)
-                                                .copied()
-                                                .unwrap_or(vk::Sampler::null()),
-                                            image_view: self
-                                                .image_views
-                                                .get(ii.image_view)
-                                                .copied()
-                                                .unwrap_or(vk::ImageView::null()),
-                                            image_layout: vk::ImageLayout::from_raw(
-                                                ii.image_layout,
-                                            ),
-                                        })
-                                        .collect::<Vec<_>>(),
-                                );
-                                buffer_vecs.push(
-                                    wr.buffer_infos
-                                        .iter()
-                                        .map(|bi| vk::DescriptorBufferInfo {
+                                let img_s = self.scratch.push_desc_images.len();
+                                for ii in &wr.image_infos {
+                                    self.scratch.push_desc_images.push(vk::DescriptorImageInfo {
+                                        sampler: self
+                                            .samplers
+                                            .get(ii.sampler)
+                                            .copied()
+                                            .unwrap_or(vk::Sampler::null()),
+                                        image_view: self
+                                            .image_views
+                                            .get(ii.image_view)
+                                            .copied()
+                                            .unwrap_or(vk::ImageView::null()),
+                                        image_layout: vk::ImageLayout::from_raw(ii.image_layout),
+                                    });
+                                }
+                                let img_e = self.scratch.push_desc_images.len();
+
+                                let buf_s = self.scratch.push_desc_buffers.len();
+                                for bi in &wr.buffer_infos {
+                                    self.scratch
+                                        .push_desc_buffers
+                                        .push(vk::DescriptorBufferInfo {
                                             buffer: self
                                                 .buffers
                                                 .get(bi.buffer)
@@ -263,20 +271,40 @@ impl VmVkDevice {
                                                 .unwrap_or(vk::Buffer::null()),
                                             offset: bi.offset,
                                             range: bi.range,
-                                        })
-                                        .collect::<Vec<_>>(),
-                                );
-                                view_vecs.push(
-                                    wr.texel_buffer_views
-                                        .iter()
-                                        .map(|&vh| {
-                                            self.buffer_views
-                                                .get(vh)
-                                                .copied()
-                                                .unwrap_or(vk::BufferView::null())
-                                        })
-                                        .collect::<Vec<_>>(),
-                                );
+                                        });
+                                }
+                                let buf_e = self.scratch.push_desc_buffers.len();
+
+                                let view_s = self.scratch.push_desc_views.len();
+                                for &vh in &wr.texel_buffer_views {
+                                    self.scratch.push_desc_views.push(
+                                        self.buffer_views
+                                            .get(vh)
+                                            .copied()
+                                            .unwrap_or(vk::BufferView::null()),
+                                    );
+                                }
+                                let view_e = self.scratch.push_desc_views.len();
+
+                                let as_s = self.scratch.push_desc_as.len();
+                                for &ah in &wr.acceleration_structures {
+                                    self.scratch.push_desc_as.push(if ah.is_null() {
+                                        vk::AccelerationStructureKHR::null()
+                                    } else {
+                                        self.acceleration_structures
+                                            .get(ah)
+                                            .copied()
+                                            .unwrap_or(vk::AccelerationStructureKHR::null())
+                                    });
+                                }
+                                let as_e = self.scratch.push_desc_as.len();
+
+                                ranges.push(PushDescRanges {
+                                    img: (img_s, img_e),
+                                    buf: (buf_s, buf_e),
+                                    view: (view_s, view_e),
+                                    as_range: (as_s, as_e),
+                                });
                                 if !wr.inline_uniform_block.is_empty() {
                                     inline_structs.push(Some(
                                         vk::WriteDescriptorSetInlineUniformBlock::default()
@@ -286,29 +314,66 @@ impl VmVkDevice {
                                     inline_structs.push(None);
                                 }
                             }
+                            let mut as_structs: Vec<
+                                Option<vk::WriteDescriptorSetAccelerationStructureKHR<'_>>,
+                            > = ranges
+                                .iter()
+                                .map(|r| {
+                                    let (as_s, as_e) = r.as_range;
+                                    if as_s == as_e {
+                                        None
+                                    } else {
+                                        Some(
+                                            vk::WriteDescriptorSetAccelerationStructureKHR::default()
+                                                .acceleration_structures(
+                                                    &self.scratch.push_desc_as[as_s..as_e],
+                                                ),
+                                        )
+                                    }
+                                })
+                                .collect();
                             let mut vk_writes = Vec::with_capacity(req.writes.len());
-                            for ((i, wr), inline_opt) in
-                                req.writes.iter().enumerate().zip(inline_structs.iter_mut())
+                            for (((i, wr), inline_opt), as_opt) in req
+                                .writes
+                                .iter()
+                                .enumerate()
+                                .zip(inline_structs.iter_mut())
+                                .zip(as_structs.iter_mut())
                             {
+                                let PushDescRanges {
+                                    img: (img_s, img_e),
+                                    buf: (buf_s, buf_e),
+                                    view: (view_s, view_e),
+                                    ..
+                                } = ranges[i];
                                 let mut wds = vk::WriteDescriptorSet::default()
                                     .dst_binding(wr.dst_binding)
                                     .dst_array_element(wr.dst_array_element)
                                     .descriptor_type(vk::DescriptorType::from_raw(
                                         wr.descriptor_type,
                                     ));
-                                if !image_vecs[i].is_empty() {
-                                    wds = wds.image_info(&image_vecs[i]);
+                                if img_s < img_e {
+                                    wds = wds
+                                        .image_info(&self.scratch.push_desc_images[img_s..img_e]);
                                 }
-                                if !buffer_vecs[i].is_empty() {
-                                    wds = wds.buffer_info(&buffer_vecs[i]);
+                                if buf_s < buf_e {
+                                    wds = wds
+                                        .buffer_info(&self.scratch.push_desc_buffers[buf_s..buf_e]);
                                 }
-                                if !view_vecs[i].is_empty() {
-                                    wds = wds.texel_buffer_view(&view_vecs[i]);
+                                if view_s < view_e {
+                                    wds = wds.texel_buffer_view(
+                                        &self.scratch.push_desc_views[view_s..view_e],
+                                    );
                                 }
                                 if let Some(iub) = inline_opt.as_mut() {
                                     wds = wds
                                         .descriptor_count(wr.inline_uniform_block.len() as u32)
                                         .push_next(iub);
+                                }
+                                if let Some(as_w) = as_opt.as_mut() {
+                                    wds = wds
+                                        .descriptor_count(wr.acceleration_structures.len() as u32)
+                                        .push_next(as_w);
                                 }
                                 if wds.descriptor_count == 0 {
                                     continue;

@@ -113,6 +113,13 @@ impl VmVkDevice {
             } else {
                 vk::ImageTiling::OPTIMAL
             };
+            let view_formats: Vec<vk::Format> = req
+                .view_formats
+                .iter()
+                .map(|&f| vk::Format::from_raw(f))
+                .collect();
+            let mut fmt_list_ci =
+                vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
             let mut ext_img_ci =
                 vk::ExternalMemoryImageCreateInfo::default().handle_types(export_handle_type);
             let mut ici = vk::ImageCreateInfo::default()
@@ -135,6 +142,9 @@ impl VmVkDevice {
                         | vk::ImageUsageFlags::COLOR_ATTACHMENT,
                 )
                 .initial_layout(vk::ImageLayout::UNDEFINED);
+            if !view_formats.is_empty() {
+                ici = ici.push_next(&mut fmt_list_ci);
+            }
             if export_mem {
                 ici = ici.push_next(&mut ext_img_ci);
             }
@@ -354,6 +364,8 @@ impl VmVkDevice {
                 height: req.height,
                 vk_format: req.vk_format,
                 mode: req.helios_present_mode,
+                direct_present_capable: false,
+                hprs_downgraded: false,
                 timeline_sync_slot,
                 present_id_sync_slot,
                 timeline_sem,
@@ -364,6 +376,10 @@ impl VmVkDevice {
                 stream_staging_buf: vk::Buffer::null(),
                 stream_staging_mem: vk::DeviceMemory::null(),
                 stream_staging_size: 0,
+                stream_staging_ptr: std::ptr::null_mut(),
+                readback_fence: vk::Fence::null(),
+                prev_readback_frame: Vec::new(),
+                rle_skip_countdown: 0,
             };
             self.destroy_swapchain_entry(partial, status_block);
             return DispatchOutcome::err_reply(vk_res, code, msg);
@@ -379,12 +395,16 @@ impl VmVkDevice {
         }
 
         let image_count = images.len() as u32;
+        let direct_present_capable =
+            export_mem && !images.is_empty() && images.iter().all(|i| i.exported_mem_fd.is_some());
         let sc = HostSwapchainEntry {
             surface_id,
             width: req.width,
             height: req.height,
             vk_format: req.vk_format,
             mode: req.helios_present_mode,
+            direct_present_capable,
+            hprs_downgraded: false,
             timeline_sync_slot,
             present_id_sync_slot,
             timeline_sem,
@@ -395,6 +415,10 @@ impl VmVkDevice {
             stream_staging_buf: vk::Buffer::null(),
             stream_staging_mem: vk::DeviceMemory::null(),
             stream_staging_size: 0,
+            stream_staging_ptr: std::ptr::null_mut(),
+            readback_fence: vk::Fence::null(),
+            prev_readback_frame: Vec::new(),
+            rle_skip_countdown: 0,
         };
         if let Err((e, sc)) = self.swapchains.try_insert(req.swapchain_handle, sc) {
             self.destroy_swapchain_entry(sc, status_block);
@@ -411,6 +435,7 @@ impl VmVkDevice {
             timeline_sync_slot,
             present_id_sync_slot,
             image_count,
+            direct_present_capable,
         }
         .encode(&mut w);
         DispatchOutcome::ok_reply(w.into_vec())
@@ -436,11 +461,23 @@ impl VmVkDevice {
         self.free_wsi_sync_slot_pair((sc.timeline_sync_slot, sc.present_id_sync_slot));
         self.present_ipc
             .unregister_surface(crate::present::hash_vm_id(&self.vm_id), sc.surface_id);
+        if !sc.stream_staging_ptr.is_null() && sc.stream_staging_mem != vk::DeviceMemory::null() {
+            // SAFETY: Persistently mapped staging memory belongs to `self.device`.
+            unsafe {
+                self.device.unmap_memory(sc.stream_staging_mem);
+            }
+        }
         if sc.stream_staging_buf != vk::Buffer::null() {
             // SAFETY: Staging buffer/memory belong to `self.device`.
             unsafe {
                 self.device.destroy_buffer(sc.stream_staging_buf, None);
                 self.device.free_memory(sc.stream_staging_mem, None);
+            }
+        }
+        if sc.readback_fence != vk::Fence::null() {
+            // SAFETY: `sc.readback_fence` belongs to `self.device`.
+            unsafe {
+                self.device.destroy_fence(sc.readback_fence, None);
             }
         }
         for img in sc.images {
@@ -521,5 +558,175 @@ impl VmVkDevice {
             }
         }
         self.ok_if_sync(wants_reply)
+    }
+
+    pub(super) fn ensure_swapchain_readback_fence(
+        &mut self,
+        sc_handle: HeliosHandle,
+    ) -> Result<vk::Fence, vk::Result> {
+        let sc = self
+            .swapchains
+            .get_mut(sc_handle)
+            .map_err(|_| vk::Result::ERROR_OUT_OF_DATE_KHR)?;
+        if sc.readback_fence == vk::Fence::null() {
+            let fci = vk::FenceCreateInfo::default();
+            // SAFETY: `fci` is valid.
+            sc.readback_fence = unsafe { self.device.create_fence(&fci, None)? };
+        }
+        Ok(sc.readback_fence)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn readback_image_to_vec(
+        &mut self,
+        sc_handle: HeliosHandle,
+        qkey: (u32, u32),
+        vk_image: vk::Image,
+        width: u32,
+        height: u32,
+        frame_bytes: u64,
+        allow_rle4: bool,
+        wait_sems: &[vk::Semaphore],
+        wait_stages: &[vk::PipelineStageFlags],
+    ) -> Result<(Vec<u8>, u8), vk::Result> {
+        use helios_proto::present::{
+            compress_pixels_rle4, PIXEL_ENCODING_RAW, PIXEL_ENCODING_RLE4,
+        };
+        let readback_fence = self.ensure_swapchain_readback_fence(sc_handle)?;
+        // Ensure lazy persistently mapped HOST_CACHED staging buffer exists for ReadbackStream.
+        let (staging_buf, staging_mem, staging_ptr) = {
+            let sc = self
+                .swapchains
+                .get_mut(sc_handle)
+                .map_err(|_| vk::Result::ERROR_OUT_OF_DATE_KHR)?;
+            if sc.stream_staging_buf == vk::Buffer::null()
+                || sc.stream_staging_size < frame_bytes
+                || sc.stream_staging_ptr.is_null()
+            {
+                if !sc.stream_staging_ptr.is_null()
+                    && sc.stream_staging_mem != vk::DeviceMemory::null()
+                {
+                    // SAFETY: Old staging memory belongs to `self.device` and is mapped.
+                    unsafe {
+                        self.device.unmap_memory(sc.stream_staging_mem);
+                    }
+                    sc.stream_staging_ptr = std::ptr::null_mut();
+                }
+                if sc.stream_staging_buf != vk::Buffer::null() {
+                    // SAFETY: Old staging buffer belongs to `self.device`.
+                    unsafe {
+                        self.device.destroy_buffer(sc.stream_staging_buf, None);
+                        self.device.free_memory(sc.stream_staging_mem, None);
+                    }
+                    sc.stream_staging_buf = vk::Buffer::null();
+                    sc.stream_staging_mem = vk::DeviceMemory::null();
+                    sc.stream_staging_size = 0;
+                }
+                let bci = vk::BufferCreateInfo::default()
+                    .size(frame_bytes)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST);
+                // SAFETY: `bci` is valid.
+                let buf = unsafe { self.device.create_buffer(&bci, None)? };
+                // SAFETY: `buf` belongs to `self.device`.
+                let mr = unsafe { self.device.get_buffer_memory_requirements(buf) };
+                let mem_type =
+                    if (mr.memory_type_bits & (1u32 << self.host_visible_cached_mem_type)) != 0 {
+                        self.host_visible_cached_mem_type
+                    } else {
+                        mr.memory_type_bits.trailing_zeros().min(31)
+                    };
+                let ai = vk::MemoryAllocateInfo::default()
+                    .allocation_size(mr.size)
+                    .memory_type_index(mem_type);
+                // SAFETY: `ai` is valid.
+                let mem = match unsafe { self.device.allocate_memory(&ai, None) } {
+                    Ok(m) => m,
+                    Err(e) => {
+                        // SAFETY: Clean up `buf` on allocation failure.
+                        unsafe {
+                            self.device.destroy_buffer(buf, None);
+                        }
+                        return Err(e);
+                    }
+                };
+                // SAFETY: `buf` and `mem` belong to `self.device`.
+                if let Err(e) = unsafe { self.device.bind_buffer_memory(buf, mem, 0) } {
+                    // SAFETY: Clean up `buf` and `mem` on bind failure.
+                    unsafe {
+                        self.device.destroy_buffer(buf, None);
+                        self.device.free_memory(mem, None);
+                    }
+                    return Err(e);
+                }
+                // Persistently map once for the lifetime of this staging buffer (0 per-frame map/unmap ioctls).
+                // SAFETY: `mem` is HOST_VISIBLE and freshly allocated with `mr.size >= frame_bytes`.
+                let ptr = match unsafe {
+                    self.device
+                        .map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                } {
+                    Ok(p) => p.cast::<u8>(),
+                    Err(e) => {
+                        // SAFETY: Clean up `buf` and `mem` on map failure.
+                        unsafe {
+                            self.device.destroy_buffer(buf, None);
+                            self.device.free_memory(mem, None);
+                        }
+                        return Err(e);
+                    }
+                };
+                sc.stream_staging_buf = buf;
+                sc.stream_staging_mem = mem;
+                sc.stream_staging_size = mr.size;
+                sc.stream_staging_ptr = ptr;
+            }
+            (
+                sc.stream_staging_buf,
+                sc.stream_staging_mem,
+                sc.stream_staging_ptr,
+            )
+        };
+
+        self.copy_image_to_buffer_sync(
+            qkey,
+            vk_image,
+            staging_buf,
+            width,
+            height,
+            wait_sems,
+            wait_stages,
+            readback_fence,
+        )?;
+
+        if !self.host_visible_cached_is_coherent {
+            let range = vk::MappedMemoryRange::default()
+                .memory(staging_mem)
+                .offset(0)
+                .size(vk::WHOLE_SIZE);
+            // SAFETY: `staging_mem` is persistently mapped for `WHOLE_SIZE`.
+            unsafe {
+                self.device.invalidate_mapped_memory_ranges(&[range])?;
+            }
+        }
+        // SAFETY: `staging_ptr` is persistently mapped for `>= frame_bytes`, and `readback_fence`
+        // signaled after the GPU copy + HOST_READ memory barrier completed.
+        let raw_slice =
+            unsafe { core::slice::from_raw_parts(staging_ptr as *const u8, frame_bytes as usize) };
+        if allow_rle4 {
+            if let Some(rle) = compress_pixels_rle4(raw_slice) {
+                return Ok((rle, PIXEL_ENCODING_RLE4));
+            }
+        }
+        Ok((raw_slice.to_vec(), PIXEL_ENCODING_RAW))
+    }
+
+    pub(super) fn handle_wsi_wait_for_present(&self, req: WsiWaitForPresentReq) -> DispatchOutcome {
+        let vk_res = match self.swapchains.get(req.swapchain_handle) {
+            Ok(sc) if sc.last_completed_present_id >= req.present_id => 0,
+            Ok(_) => vk::Result::TIMEOUT.as_raw(),
+            Err(_) => vk::Result::ERROR_OUT_OF_DATE_KHR.as_raw(),
+        };
+        let mut w = BinWriter::new();
+        VkResultResp { vk_result: vk_res }.encode(&mut w);
+        DispatchOutcome::ok_reply(w.into_vec())
     }
 }

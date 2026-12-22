@@ -8,11 +8,13 @@
 mod aligned_buf;
 mod reader;
 mod records;
+pub mod rt_records;
 mod writer;
 
 pub use aligned_buf::AlignedBuf;
 pub use reader::{CmdRecordReader, CmdStreamReader};
 pub use records::*;
+pub use rt_records::*;
 pub use writer::{CmdStreamWriter, RecordBuilder};
 
 use bytemuck::{Pod, Zeroable};
@@ -150,4 +152,19 @@ pub mod cmd_op {
     pub const SET_LINE_STIPPLE_ENABLE: u16 = 0x0065;
     pub const SET_TESSELLATION_DOMAIN_ORIGIN: u16 = 0x0066;
     pub const SET_RASTERIZATION_STREAM: u16 = 0x0067;
+    pub const SET_CONSERVATIVE_RASTERIZATION_MODE: u16 = 0x0068;
+    pub const SET_EXTRA_PRIMITIVE_OVERESTIMATION_SIZE: u16 = 0x0069;
+    pub const SET_FRAGMENT_SHADING_RATE: u16 = 0x006A;
+    pub const DRAW_MESH_TASKS: u16 = 0x006B;
+    pub const DRAW_MESH_TASKS_INDIRECT: u16 = 0x006C;
+    pub const DRAW_MESH_TASKS_INDIRECT_COUNT: u16 = 0x006D;
+    pub const SET_RENDERING_ATTACHMENT_LOCATIONS: u16 = 0x006E;
+    pub const SET_RENDERING_INPUT_ATTACHMENT_INDICES: u16 = 0x006F;
+
+    // 0x0070..=0x007F: Vulkan Ray Tracing (AS build/copy/properties & TraceRays)
+    pub use super::rt_records::rt_cmd_op::{
+        BUILD_AS, BUILD_AS_INDIRECT, COPY_AS, COPY_AS_TO_MEMORY, COPY_MEMORY_TO_AS,
+        SET_RT_PIPELINE_STACK_SIZE, TRACE_RAYS, TRACE_RAYS_INDIRECT, TRACE_RAYS_INDIRECT2,
+        WRITE_AS_PROPERTIES,
+    };
 }

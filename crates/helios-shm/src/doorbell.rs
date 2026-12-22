@@ -1,12 +1,15 @@
-//! Adaptive spin-then-sleep Dekker doorbell primitives (`FUTEX` on Linux, portable backoff elsewhere).
+//! Adaptive spin-then-sleep Dekker doorbell primitives (`FUTEX` on Linux, high-resolution
+//! waitable timers on Windows 10 1803+/11, portable backoff elsewhere).
 //!
 //! Uses **single-variable** `FUTEX_WAIT` / `FUTEX_WAKE` directly on `cons_state` (or `prod_state`)
 //! per Spec 02 §6.1–§6.2, closing the two-variable futex lost-wakeup race.
 
+#[cfg(not(target_os = "windows"))]
+use crate::layout::DEFAULT_SPIN_BUDGET_NS;
 use crate::layout::{
-    CONS_STATE_POLLING, CONS_STATE_SLEEPING, DEFAULT_SPIN_BUDGET_NS, DOORBELL_MODE_EVENTFD,
-    DOORBELL_MODE_FUTEX, DOORBELL_MODE_IVSHMEM_MSIX, DOORBELL_MODE_SPIN_POLL, PROD_STATE_ACTIVE,
-    PROD_STATE_WAITING_FOR_SPACE,
+    CONS_STATE_POLLING, CONS_STATE_SLEEPING, DOORBELL_MODE_EVENTFD, DOORBELL_MODE_FUTEX,
+    DOORBELL_MODE_IVSHMEM_MSIX, DOORBELL_MODE_SPIN_POLL, PROD_STATE_ACTIVE,
+    PROD_STATE_WAITING_FOR_SPACE, WINDOWS_DEFAULT_SPIN_BUDGET_NS,
 };
 use core::sync::atomic::{self, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -53,15 +56,193 @@ pub struct DoorbellConfig {
     pub max_poll_sleep_us: u64,
 }
 
+/// Converts a positive [`Duration`] to a negative Win32 `SetWaitableTimer` relative due time
+/// in 100-nanosecond ticks (clamped to `[-i64::MAX, -1]`).
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(crate) fn duration_to_win32_relative_due_time(dur: Duration) -> i64 {
+    let ticks_100ns = dur.as_nanos().div_ceil(100).clamp(1, i64::MAX as u128) as i64;
+    -ticks_100ns
+}
+
+/// Computes the effective spin budget for a guest SHM session given the host-advertised value.
+///
+/// On Windows in [`DoorbellMode::SpinPoll`], enforces a [`WINDOWS_DEFAULT_SPIN_BUDGET_NS`] (2 ms)
+/// floor whenever spinning is enabled (`advertised_ns > 0`), preventing active sub-millisecond
+/// SHM RPC bursts from falling into OS timer waits on every >50 us GPU call.
+#[inline]
+pub(crate) fn effective_spin_budget_ns(
+    mode: DoorbellMode,
+    advertised_ns: u64,
+    is_windows: bool,
+) -> u64 {
+    if is_windows && mode == DoorbellMode::SpinPoll && advertised_ns > 0 {
+        advertised_ns.max(WINDOWS_DEFAULT_SPIN_BUDGET_NS)
+    } else {
+        advertised_ns
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_timer {
+    use super::duration_to_win32_relative_due_time;
+    use core::ffi::c_void;
+    use std::time::Duration;
+
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateWaitableTimerExW(
+            lp_timer_attributes: *const c_void,
+            lp_timer_name: *const u16,
+            dw_flags: u32,
+            dw_desired_access: u32,
+        ) -> isize;
+        fn SetWaitableTimer(
+            h_timer: isize,
+            lp_due_time: *const i64,
+            l_period: i32,
+            pfn_completion_routine: *const c_void,
+            lp_arg_to_completion_routine: *const c_void,
+            f_resume: i32,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    struct ThreadHighResTimer {
+        handle: isize,
+    }
+
+    impl ThreadHighResTimer {
+        fn new() -> Self {
+            // SAFETY: Null attributes and name create an unnamed auto-reset high-resolution
+            // waitable timer; returns 0 (NULL) on Windows versions prior to 10 1803.
+            let handle = unsafe {
+                CreateWaitableTimerExW(
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            Self { handle }
+        }
+    }
+
+    impl Drop for ThreadHighResTimer {
+        fn drop(&mut self) {
+            if self.handle != 0 {
+                // SAFETY: `self.handle` was returned by `CreateWaitableTimerExW` and is owned here.
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static HIGH_RES_TIMER: ThreadHighResTimer = ThreadHighResTimer::new();
+    }
+
+    pub(super) fn sleep_high_res_win32(dur: Duration) {
+        let due_time = duration_to_win32_relative_due_time(dur);
+        let waited = HIGH_RES_TIMER
+            .try_with(|timer| {
+                if timer.handle == 0 {
+                    return false;
+                }
+                // SAFETY: `timer.handle` is a valid auto-reset waitable timer handle owned by
+                // this thread, and `due_time` points to a valid stack `i64`.
+                let armed = unsafe {
+                    SetWaitableTimer(
+                        timer.handle,
+                        &due_time,
+                        0,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        0,
+                    )
+                };
+                if armed == 0 {
+                    return false;
+                }
+                // SAFETY: `timer.handle` was just armed above.
+                let rc = unsafe { WaitForSingleObject(timer.handle, INFINITE) };
+                rc == WAIT_OBJECT_0
+            })
+            .unwrap_or(false);
+
+        if !waited {
+            std::thread::sleep(dur);
+        }
+    }
+}
+
+/// Sleeps for `dur` using a high-resolution timer where available.
+///
+/// On Windows 10 1803+/11, `std::thread::sleep` quantizes to the default 64 Hz system tick
+/// (~15.625 ms). This helper uses a per-thread cached `CreateWaitableTimerExW` handle with
+/// `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` (zero per-wait kernel object creation, RAII cleanup
+/// on thread exit) and falls back cleanly to `std::thread::sleep` on older Windows versions or
+/// during thread-local teardown. On Unix/Linux, delegates to `std::thread::sleep` (hrtimers).
+#[inline]
+pub fn sleep_high_res(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win_timer::sleep_high_res_win32(dur);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::thread::sleep(dur);
+    }
+}
+
+#[inline]
+fn initial_poll_backoff_us(max_poll_sleep_us: u64) -> u64 {
+    #[cfg(target_os = "windows")]
+    let base = 250u64;
+    #[cfg(not(target_os = "windows"))]
+    let base = 50u64;
+    base.min(max_poll_sleep_us.max(1))
+}
+
 impl Default for DoorbellConfig {
     fn default() -> Self {
+        #[cfg(target_os = "windows")]
+        let (spin_budget_ns, yield_iters) = (WINDOWS_DEFAULT_SPIN_BUDGET_NS, 32);
+        #[cfg(not(target_os = "windows"))]
+        let (spin_budget_ns, yield_iters) = (DEFAULT_SPIN_BUDGET_NS, 16);
+
         Self {
-            // C4 fix: Default to cross-VM safe adaptive SpinPoll (bounded 50 us..1 ms backoff
+            // C4 fix: Default to cross-VM safe adaptive SpinPoll (bounded sub-ms..1 ms backoff
             // or companion DoorbellKicker). Futex is opt-in for same-kernel local processes only.
             mode: DoorbellMode::SpinPoll,
-            spin_budget_ns: DEFAULT_SPIN_BUDGET_NS,
-            yield_iters: 16,
+            spin_budget_ns,
+            yield_iters,
             max_poll_sleep_us: 1_000,
+        }
+    }
+}
+
+impl DoorbellConfig {
+    /// Constructs a guest-side [`DoorbellConfig`] from superblock-advertised parameters.
+    pub fn for_guest_session(mode: DoorbellMode, host_spin_budget_ns: u64) -> Self {
+        Self {
+            mode,
+            spin_budget_ns: effective_spin_budget_ns(
+                mode,
+                host_spin_budget_ns,
+                cfg!(target_os = "windows"),
+            ),
+            ..Self::default()
         }
     }
 }
@@ -113,7 +294,7 @@ pub fn futex_wake(word: &AtomicU32, count: i32) {
 #[cfg(not(target_os = "linux"))]
 #[inline]
 pub fn futex_wait(_word: &AtomicU32, _expected: u32, timeout: Option<Duration>) {
-    std::thread::sleep(timeout.unwrap_or(Duration::from_micros(200)));
+    sleep_high_res(timeout.unwrap_or(Duration::from_micros(200)));
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -129,6 +310,12 @@ pub fn notify_consumer_if_sleeping(
     queue_id: u32,
     kicker: Option<&dyn DoorbellKicker>,
 ) {
+    // Fast path: in cross-VM `SpinPoll` without an external interrupt kicker, the consumer polls
+    // `head` directly after its spin/sleep cadence — skip the expensive `SeqCst` fence and
+    // cross-cacheline `cons_state` load completely!
+    if mode != DoorbellMode::Futex && kicker.is_none() {
+        return;
+    }
     // Pairs with consumer's SeqCst store(SLEEPING) + SeqCst load(head).
     atomic::fence(Ordering::SeqCst);
     if cons_state.load(Ordering::Acquire) == CONS_STATE_SLEEPING {
@@ -176,13 +363,15 @@ pub fn wait_for_data(
             (Some(s), None) => Some(s),
             (None, dl) => dl,
         };
+        let mut iter = 0u32;
         loop {
             if head.load(Ordering::Acquire) != local_tail {
                 return true;
             }
-            if spin_until.is_some_and(|su| Instant::now() >= su) {
+            if (iter & 15) == 15 && spin_until.is_some_and(|su| Instant::now() >= su) {
                 break;
             }
+            iter = iter.wrapping_add(1);
             core::hint::spin_loop();
         }
     }
@@ -199,7 +388,8 @@ pub fn wait_for_data(
     }
 
     // Phase 3: Dekker-safe sleep loop (0.0% idle CPU)
-    let mut backoff_us = 50u64;
+    let max_sleep_us = cfg.max_poll_sleep_us.max(1);
+    let mut backoff_us = initial_poll_backoff_us(max_sleep_us);
     loop {
         if let Some(dl) = overall_deadline {
             if Instant::now() >= dl {
@@ -222,22 +412,13 @@ pub fn wait_for_data(
             DoorbellMode::Futex => {
                 futex_wait(cons_state, CONS_STATE_SLEEPING, remaining);
             }
-            DoorbellMode::EventFd | DoorbellMode::IvshmemMsix => {
+            DoorbellMode::EventFd | DoorbellMode::IvshmemMsix | DoorbellMode::SpinPoll => {
                 if let Some(k) = kicker {
                     k.wait_kick(queue_id, remaining.unwrap_or(Duration::from_millis(5)));
                 } else {
                     let sleep_for = Duration::from_micros(backoff_us);
-                    std::thread::sleep(remaining.map_or(sleep_for, |r| r.min(sleep_for)));
-                    backoff_us = (backoff_us * 2).min(cfg.max_poll_sleep_us);
-                }
-            }
-            DoorbellMode::SpinPoll => {
-                if let Some(k) = kicker {
-                    k.wait_kick(queue_id, remaining.unwrap_or(Duration::from_millis(5)));
-                } else {
-                    let sleep_for = Duration::from_micros(backoff_us);
-                    std::thread::sleep(remaining.map_or(sleep_for, |r| r.min(sleep_for)));
-                    backoff_us = (backoff_us * 2).min(cfg.max_poll_sleep_us);
+                    sleep_high_res(remaining.map_or(sleep_for, |r| r.min(sleep_for)));
+                    backoff_us = (backoff_us.saturating_mul(2)).min(max_sleep_us);
                 }
             }
         }
@@ -258,6 +439,10 @@ pub fn notify_producer_if_waiting(
     queue_id: u32,
     kicker: Option<&dyn DoorbellKicker>,
 ) {
+    // Fast path: skip `SeqCst` fence + `prod_state` load when no futex/kicker wakeup exists.
+    if mode != DoorbellMode::Futex && kicker.is_none() {
+        return;
+    }
     atomic::fence(Ordering::SeqCst);
     if prod_state.load(Ordering::Acquire) == PROD_STATE_WAITING_FOR_SPACE {
         match mode {
@@ -301,7 +486,7 @@ pub fn wait_for_space(
         used <= capacity && (capacity - used) >= needed
     };
 
-    // Short hot spin first
+    // Phase 1: Hot spin first
     if cfg.spin_budget_ns > 0 {
         let spin_dur = Duration::from_nanos(cfg.spin_budget_ns);
         let spin_until = match (start.checked_add(spin_dur), overall_deadline) {
@@ -309,18 +494,32 @@ pub fn wait_for_space(
             (Some(s), None) => Some(s),
             (None, dl) => dl,
         };
+        let mut iter = 0u32;
         loop {
             if has_space(tail.load(Ordering::Acquire)) {
                 return true;
             }
-            if spin_until.is_some_and(|su| Instant::now() >= su) {
+            if (iter & 15) == 15 && spin_until.is_some_and(|su| Instant::now() >= su) {
                 break;
             }
+            iter = iter.wrapping_add(1);
             core::hint::spin_loop();
         }
     }
 
-    let mut backoff_us = 50u64;
+    // Phase 2: Short yield burst
+    for _ in 0..cfg.yield_iters {
+        if has_space(tail.load(Ordering::Acquire)) {
+            return true;
+        }
+        if overall_deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+
+    let max_sleep_us = cfg.max_poll_sleep_us.clamp(1, 1_000);
+    let mut backoff_us = initial_poll_backoff_us(max_sleep_us);
     loop {
         if let Some(dl) = overall_deadline {
             if Instant::now() >= dl {
@@ -345,17 +544,13 @@ pub fn wait_for_space(
             DoorbellMode::Futex => {
                 futex_wait(prod_state, PROD_STATE_WAITING_FOR_SPACE, Some(capped));
             }
-            DoorbellMode::EventFd | DoorbellMode::IvshmemMsix => {
+            DoorbellMode::EventFd | DoorbellMode::IvshmemMsix | DoorbellMode::SpinPoll => {
                 if let Some(k) = kicker {
                     k.wait_kick(queue_id, capped);
                 } else {
-                    std::thread::sleep(Duration::from_micros(backoff_us).min(capped));
-                    backoff_us = (backoff_us * 2).min(1_000);
+                    sleep_high_res(Duration::from_micros(backoff_us).min(capped));
+                    backoff_us = (backoff_us.saturating_mul(2)).min(max_sleep_us);
                 }
-            }
-            DoorbellMode::SpinPoll => {
-                std::thread::sleep(Duration::from_micros(backoff_us).min(capped));
-                backoff_us = (backoff_us * 2).min(1_000);
             }
         }
 

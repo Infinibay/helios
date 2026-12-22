@@ -215,6 +215,12 @@ pub struct ReadMemoryRangeResp {
 }
 
 impl ReadMemoryRangeResp {
+    /// Writes the fixed 8-byte header (`vk_result: i32 LE`, `len: u32 LE`) preceding `len` raw bytes.
+    #[inline]
+    pub fn write_raw_header(out: &mut Vec<u8>, vk_result: i32, byte_len: u32) {
+        out.extend_from_slice(&vk_result.to_le_bytes());
+        out.extend_from_slice(&byte_len.to_le_bytes());
+    }
     pub fn encode(&self, w: &mut BinWriter) -> Result<(), ProtoError> {
         w.write_i32(self.vk_result);
         w.write_bytes(&self.data)
@@ -235,6 +241,8 @@ pub struct CreateBufferReq {
     pub usage: u32,
     pub sharing_mode: u32,
     pub queue_family_indices: Vec<u32>,
+    /// Optional 64-bit `VkBufferUsageFlags2KHR` from `VkBufferUsageFlags2CreateInfoKHR` (0 = unset).
+    pub usage2: u64,
 }
 
 impl CreateBufferReq {
@@ -249,6 +257,7 @@ impl CreateBufferReq {
         for &q in &self.queue_family_indices[..qf_len] {
             w.write_u32(q);
         }
+        w.write_u64(self.usage2);
     }
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
         let buffer_handle = r.read_handle()?;
@@ -261,6 +270,7 @@ impl CreateBufferReq {
         } else {
             Vec::new()
         };
+        let usage2 = if r.remaining() >= 8 { r.read_u64()? } else { 0 };
         Ok(Self {
             buffer_handle,
             flags,
@@ -268,6 +278,7 @@ impl CreateBufferReq {
             usage,
             sharing_mode,
             queue_family_indices,
+            usage2,
         })
     }
 }
@@ -609,3 +620,9 @@ impl QueueSubmit2Req {
         })
     }
 }
+
+#[path = "stream_compress.rs"]
+mod stream_compress;
+pub use stream_compress::{
+    compress_stream_payload, decompress_stream_payload, STREAM_COMPRESS_MIN_BYTES,
+};

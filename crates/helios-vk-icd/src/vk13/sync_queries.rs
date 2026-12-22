@@ -323,7 +323,10 @@ pub(crate) unsafe extern "system" fn vk_signal_semaphore(
         }
         // SAFETY: `p_signal_info` checked non-null above.
         let si = unsafe { &*p_signal_info };
-        let sh = HeliosHandle(si.semaphore.as_raw());
+        let sh = dev
+            .handles
+            .lock()
+            .resolve_semaphore_host_handle(HeliosHandle(si.semaphore.as_raw()));
         let q = dev.transport.select_thread_queue();
         ensure_deps_on_queue(&dev, q, &[sh]);
         let mut w = BinWriter::with_capacity(24);
@@ -374,99 +377,111 @@ pub(crate) unsafe extern "system" fn vk_wait_semaphores(
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
         // SAFETY: Caller supplies `semaphore_count` semaphores and values.
-        let semaphores: Vec<HeliosHandle> =
+        let guest_sems: Vec<HeliosHandle> =
             unsafe { slice::from_raw_parts(wi.p_semaphores, count) }
                 .iter()
                 .map(|s| HeliosHandle(s.as_raw()))
                 .collect();
+        let (semaphores, slot_states): (
+            Vec<HeliosHandle>,
+            Vec<Option<(u16, crate::handles::OriginStamp)>>,
+        ) = {
+            let h = dev.handles.lock();
+            let mut resolved = Vec::with_capacity(guest_sems.len());
+            let mut slots = Vec::with_capacity(guest_sems.len());
+            for &gs in &guest_sems {
+                if let Some((host_h, is_timeline, sync_slot, origin)) = h.semaphore_payload_info(gs)
+                {
+                    resolved.push(host_h);
+                    slots.push(
+                        (is_timeline && sync_slot != u16::MAX).then_some((sync_slot, origin)),
+                    );
+                } else {
+                    resolved.push(gs);
+                    slots.push(None);
+                }
+            }
+            (resolved, slots)
+        };
         let values: Vec<u64> = unsafe { slice::from_raw_parts(wi.p_values, count) }.to_vec();
 
         // ~15 ns SHM sync_slot local wait for timeline semaphores — NEVER blocks the host SHM
         // queue worker thread, eliminating Vulkan 1.2 wait-before-signal & multithreaded
         // submission deadlocks (e.g. Blender EEVEE background shader compilation).
         let wait_any = wi.flags.contains(vk::SemaphoreWaitFlags::ANY);
-        if dev.transport.is_shm() {
-            let slot_states: Vec<Option<(u16, crate::handles::OriginStamp)>> = {
-                let h = dev.handles.lock();
-                semaphores
-                    .iter()
-                    .map(|sh| {
-                        h.semaphores
-                            .get(&sh.raw())
-                            .filter(|s| s.is_timeline && s.sync_slot != u16::MAX)
-                            .map(|s| (s.sync_slot, s.origin))
-                    })
-                    .collect()
+        if dev.transport.is_shm() && slot_states.iter().all(|opt| opt.is_some()) {
+            let slots: Vec<(u16, crate::handles::OriginStamp)> =
+                slot_states.into_iter().flatten().collect();
+            let satisfied = || -> bool {
+                let mut any_ok = false;
+                let mut all_ok = true;
+                for (&(slot, origin), &target) in slots.iter().zip(values.iter()) {
+                    let ready =
+                        dev.transport.consumed_cmd_seq(origin.origin_queue) >= origin.origin_seq;
+                    let ok = ready
+                        && dev
+                            .transport
+                            .read_sync_slot(slot)
+                            .is_some_and(|cur| cur >= target);
+                    any_ok |= ok;
+                    all_ok &= ok;
+                }
+                if wait_any {
+                    any_ok
+                } else {
+                    all_ok
+                }
             };
-            if slot_states.iter().all(|opt| opt.is_some()) {
-                let slots: Vec<(u16, crate::handles::OriginStamp)> =
-                    slot_states.into_iter().flatten().collect();
-                let satisfied = || -> bool {
-                    let mut any_ok = false;
-                    let mut all_ok = true;
-                    for (&(slot, origin), &target) in slots.iter().zip(values.iter()) {
-                        let ready = dev.transport.consumed_cmd_seq(origin.origin_queue)
-                            >= origin.origin_seq;
-                        let ok = ready
-                            && dev
-                                .transport
-                                .read_sync_slot(slot)
-                                .is_some_and(|cur| cur >= target);
-                        any_ok |= ok;
-                        all_ok &= ok;
-                    }
-                    if wait_any {
-                        any_ok
-                    } else {
-                        all_ok
-                    }
-                };
+            if satisfied() {
+                let q = dev.transport.select_thread_queue();
+                crate::sync_mapped_shadows_from_host(&dev, q);
+                return vk::Result::SUCCESS;
+            }
+            if timeout == 0 {
+                return vk::Result::TIMEOUT;
+            }
+            let start = Instant::now();
+            let spin_us = if cfg!(target_os = "windows") {
+                500
+            } else {
+                100
+            };
+            let spin_deadline = start.checked_add(Duration::from_micros(spin_us));
+            let total_deadline = if timeout == u64::MAX {
+                None
+            } else {
+                start.checked_add(Duration::from_nanos(timeout))
+            };
+            let mut yields = 0u32;
+            let mut sleep_us = 100u64;
+            loop {
+                if dev.transport.is_device_lost() {
+                    return vk::Result::ERROR_DEVICE_LOST;
+                }
                 if satisfied() {
                     let q = dev.transport.select_thread_queue();
                     crate::sync_mapped_shadows_from_host(&dev, q);
                     return vk::Result::SUCCESS;
                 }
-                if timeout == 0 {
-                    return vk::Result::TIMEOUT;
+                let now = Instant::now();
+                if let Some(dl) = total_deadline {
+                    if now >= dl {
+                        return vk::Result::TIMEOUT;
+                    }
                 }
-                let start = Instant::now();
-                let spin_deadline = start.checked_add(Duration::from_micros(100));
-                let total_deadline = if timeout == u64::MAX {
-                    None
+                if spin_deadline.is_some_and(|sd| now < sd) {
+                    std::hint::spin_loop();
+                } else if yields < 16 {
+                    yields += 1;
+                    std::thread::yield_now();
                 } else {
-                    start.checked_add(Duration::from_nanos(timeout))
-                };
-                let mut yields = 0u32;
-                let mut sleep_us = 100u64;
-                loop {
-                    if dev.transport.is_device_lost() {
-                        return vk::Result::ERROR_DEVICE_LOST;
+                    let nap = Duration::from_micros(sleep_us);
+                    let capped =
+                        total_deadline.map_or(nap, |dl| nap.min(dl.saturating_duration_since(now)));
+                    if !capped.is_zero() {
+                        sleep_high_res(capped);
                     }
-                    if satisfied() {
-                        let q = dev.transport.select_thread_queue();
-                        crate::sync_mapped_shadows_from_host(&dev, q);
-                        return vk::Result::SUCCESS;
-                    }
-                    let now = Instant::now();
-                    if let Some(dl) = total_deadline {
-                        if now >= dl {
-                            return vk::Result::TIMEOUT;
-                        }
-                    }
-                    if spin_deadline.is_some_and(|sd| now < sd) {
-                        std::hint::spin_loop();
-                    } else if yields < 16 {
-                        yields += 1;
-                        std::thread::yield_now();
-                    } else {
-                        let nap = Duration::from_micros(sleep_us);
-                        let capped = total_deadline
-                            .map_or(nap, |dl| nap.min(dl.saturating_duration_since(now)));
-                        if !capped.is_zero() {
-                            std::thread::sleep(capped);
-                        }
-                        sleep_us = (sleep_us * 2).min(500);
-                    }
+                    sleep_us = (sleep_us * 2).min(500);
                 }
             }
         }

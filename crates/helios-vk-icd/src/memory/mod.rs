@@ -10,11 +10,11 @@ use std::sync::Arc;
 pub const SLAB_GRANULARITY: u64 = 4096;
 pub const MIN_SUPER_SLAB_SIZE: u64 = 16 * 1024 * 1024;
 pub const MAX_SUPER_SLAB_SIZE: u64 = 32 * 1024 * 1024;
-const SHADOW_PAGE_SIZE: usize = 256;
+pub(super) const SHADOW_PAGE_SIZE: usize = 256;
 
-/// Fast, non-cryptographic 64-bit word-mixing hash for 4 KiB `HostShadow` dirty-page tracking.
+/// Fast, non-cryptographic 64-bit word-mixing hash for 256-byte `HostShadow` dirty-block tracking.
 #[inline]
-fn hash_shadow_page(bytes: &[u8]) -> u64 {
+pub(super) fn hash_shadow_page(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
     let (chunks, rem) = bytes.as_chunks::<8>();
     for c in chunks {
@@ -38,6 +38,25 @@ fn compute_page_hashes(buf: &[u8]) -> Vec<u64> {
     let mut hashes = Vec::with_capacity(pages);
     for page in buf.chunks(SHADOW_PAGE_SIZE) {
         hashes.push(hash_shadow_page(page));
+    }
+    hashes
+}
+
+/// Initializes `page_hashes` for a freshly zero-allocated `len`-byte `HostShadow` buffer in O(1)
+/// hashing work without touching demand-zero OS pages (preserving clean `MEM_WRITE_WATCH` state).
+fn compute_zero_page_hashes(len: usize) -> Vec<u64> {
+    if len == 0 {
+        return Vec::new();
+    }
+    const ZERO_BLOCK: [u8; SHADOW_PAGE_SIZE] = [0u8; SHADOW_PAGE_SIZE];
+    let full_hash = hash_shadow_page(&ZERO_BLOCK);
+    let pages = len.div_ceil(SHADOW_PAGE_SIZE);
+    let mut hashes = vec![full_hash; pages];
+    let rem = len % SHADOW_PAGE_SIZE;
+    if rem != 0 {
+        if let Some(last) = hashes.last_mut() {
+            *last = hash_shadow_page(&ZERO_BLOCK[..rem]);
+        }
     }
     hashes
 }
@@ -106,13 +125,16 @@ fn take_overlapping_ranges(
     taken
 }
 
-/// Scans `buf[start..end]` in 4 KiB pages, updates `page_hashes` for any changed pages, and
-/// returns minimal coalesced `(byte_offset, bytes)` ranges strictly within `[start..end]`.
+/// Scans `buf[start..end]` in 256-byte blocks, updates `page_hashes` for any changed blocks, and
+/// returns coalesced `(byte_offset, bytes)` ranges strictly within `[start..end]`.
+/// Gaps up to `max_merge_gap` bytes between dirty blocks are bridged into a single contiguous range
+/// (caller must pass `0` when `pending_readback_ranges` is non-empty).
 fn collect_dirty_shadow_ranges(
     buf: &[u8],
     page_hashes: &mut [u64],
     start: usize,
     end: usize,
+    max_merge_gap: usize,
 ) -> Vec<(u64, Vec<u8>)> {
     let end = end.min(buf.len());
     if start >= end || page_hashes.is_empty() {
@@ -133,7 +155,7 @@ fn collect_dirty_shadow_ranges(
             let cs = ps.max(start);
             let ce = pe.min(end);
             match run_start {
-                Some(_) if cs <= run_end => {
+                Some(_) if cs <= run_end.saturating_add(max_merge_gap) => {
                     run_end = run_end.max(ce);
                 }
                 Some(rs) => {
@@ -187,8 +209,10 @@ pub fn compute_tier2_min_slot(
 
 mod buddy;
 mod manager;
+mod shadow_sync;
 #[cfg(test)]
 mod tests;
+mod write_watch;
 
 pub use buddy::{SharedShmPool, ShmChunkAcquirer, ShmChunkReleaser};
 pub use manager::GuestMemoryManager;

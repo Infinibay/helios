@@ -52,6 +52,8 @@ pub enum HandleType {
     CommandPool = 0x1C,
     DescriptorUpdateTmpl = 0x1D,
     PrivateDataSlot = 0x1E,
+    AccelerationStructure = 0x1F,
+    DeferredOperation = 0x20,
 }
 
 impl TryFrom<u8> for HandleType {
@@ -90,6 +92,8 @@ impl TryFrom<u8> for HandleType {
             0x1C => Ok(Self::CommandPool),
             0x1D => Ok(Self::DescriptorUpdateTmpl),
             0x1E => Ok(Self::PrivateDataSlot),
+            0x1F => Ok(Self::AccelerationStructure),
+            0x20 => Ok(Self::DeferredOperation),
             _ => Err(ProtoError::InvalidEnumValue {
                 field: "HandleType",
                 value: raw as u64,
@@ -204,4 +208,6 @@ pub mod handle_caps {
     pub const MAX_SWAPCHAINS: usize = 64;
     pub const MAX_COMMAND_POOLS: usize = 512;
     pub const MAX_COMMAND_BUFFERS: usize = 8_192;
+    pub const MAX_ACCELERATION_STRUCTURES: usize = 65_536;
+    pub const MAX_DEFERRED_OPERATIONS: usize = 4_096;
 }

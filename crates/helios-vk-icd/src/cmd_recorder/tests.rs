@@ -74,6 +74,7 @@ fn record_dynamic_rendering_renderpass_and_transfers() {
         &[color_att],
         None,
         None,
+        None,
     );
     rec.cmd_set_cull_front_topology(0, vk::CullModeFlags::BACK.as_raw());
     rec.cmd_end_rendering();
@@ -178,6 +179,141 @@ fn record_barrier_dependency_flags_and_new_dynamic_states() {
     let (h5, mut r5) = reader.next_record().unwrap().unwrap();
     assert_eq!(h5.opcode, cmd_op::SET_RASTERIZATION_STREAM);
     assert_eq!(r5.read_pod::<CmdSetU32Arg>().unwrap().value, 2);
+
+    assert!(reader.next_record().unwrap().is_none());
+}
+
+#[test]
+fn record_ray_tracing_hcmd_and_host_shadow_gpu_write_ranges() {
+    use helios_proto::cmd_stream::rt_records::{
+        CmdAsBuildRangePod, CmdAsGeometryPod, CmdBuildAsHeader, CmdBuildAsInfoPod, CmdCopyAsArgs,
+        CmdSetRtPipelineStackSizeArgs, CmdStridedDeviceAddressRegionPod, CmdTraceRaysArgs,
+        CmdTraceRaysIndirect2Args, CmdWriteAsPropertiesHeader,
+    };
+
+    let mut rec = CmdRecorder::new(vk::CommandBufferLevel::PRIMARY);
+    rec.begin();
+
+    let buf_h = HeliosHandle::pack(HandleType::Buffer, 1, 1, 10);
+    let as_src = HeliosHandle::pack(HandleType::AccelerationStructure, 1, 1, 1);
+    let as_dst = HeliosHandle::pack(HandleType::AccelerationStructure, 1, 1, 2);
+    let qp_h = HeliosHandle::pack(HandleType::QueryPool, 1, 1, 3);
+
+    let info = CmdBuildAsInfoPod {
+        ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL.as_raw(),
+        flags: vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE.as_raw(),
+        mode: vk::BuildAccelerationStructureModeKHR::BUILD.as_raw(),
+        geometry_count: 1,
+        src_as: HeliosHandle::NULL,
+        dst_as: as_src,
+        scratch_data_addr: 0x1000_0000,
+        first_geometry: 0,
+        _pad: 0,
+    };
+    let geom = CmdAsGeometryPod {
+        geometry_type: vk::GeometryTypeKHR::TRIANGLES.as_raw(),
+        flags: vk::GeometryFlagsKHR::OPAQUE.as_raw(),
+        addr0: 0x2000_0000,
+        addr1: 0,
+        addr2: 0,
+        stride: 12,
+        format_or_aop: vk::Format::R32G32B32_SFLOAT.as_raw(),
+        max_vertex: 3,
+        index_type: vk::IndexType::NONE_KHR.as_raw(),
+        _pad: 0,
+    };
+    let range = CmdAsBuildRangePod {
+        primitive_count: 1,
+        primitive_offset: 0,
+        first_vertex: 0,
+        transform_offset: 0,
+    };
+    rec.cmd_build_acceleration_structures(&[info], &[geom], &[range], &[(buf_h, 256, 4096)]);
+    rec.cmd_copy_acceleration_structure(
+        vk::AccelerationStructureKHR::from_raw(as_src.raw()),
+        vk::AccelerationStructureKHR::from_raw(as_dst.raw()),
+        vk::CopyAccelerationStructureModeKHR::COMPACT,
+        Some((buf_h, 4352, 2048)),
+    );
+    rec.cmd_write_acceleration_structures_properties(
+        &[as_src],
+        vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+        vk::QueryPool::from_raw(qp_h.raw()),
+        0,
+    );
+    rec.cmd_set_ray_tracing_pipeline_stack_size(1024);
+    let rgen = CmdStridedDeviceAddressRegionPod {
+        device_address: 0x5000_0000,
+        stride: 64,
+        size: 64,
+    };
+    rec.cmd_trace_rays(
+        rgen,
+        CmdStridedDeviceAddressRegionPod::default(),
+        CmdStridedDeviceAddressRegionPod::default(),
+        CmdStridedDeviceAddressRegionPod::default(),
+        1920,
+        1080,
+        1,
+    );
+    rec.cmd_trace_rays_indirect2(0x6000_0000);
+    assert_eq!(rec.end(), vk::Result::SUCCESS);
+    assert!(rec.has_compute_dispatch);
+    assert_eq!(
+        rec.gpu_write_ranges,
+        vec![(buf_h, 256, 4096), (buf_h, 4352, 2048)]
+    );
+
+    let mut aligned = AlignedBuf::new();
+    aligned.copy_from_slice(&rec.finalized_bytes);
+    let mut reader = CmdStreamReader::new(aligned.as_bytes()).unwrap();
+    assert_eq!(reader.header().cmd_count, 6);
+
+    let (h1, mut r1) = reader.next_record().unwrap().unwrap();
+    assert_eq!(h1.opcode, cmd_op::BUILD_AS);
+    let bh: &CmdBuildAsHeader = r1.read_pod().unwrap();
+    assert_eq!((bh.info_count, bh.total_geometries), (1, 1));
+    assert_eq!(r1.read_pod_slice::<CmdBuildAsInfoPod>(16).unwrap(), &[info]);
+    assert_eq!(r1.read_pod_slice::<CmdAsGeometryPod>(16).unwrap(), &[geom]);
+    assert_eq!(
+        r1.read_pod_slice::<CmdAsBuildRangePod>(16).unwrap(),
+        &[range]
+    );
+
+    let (h2, mut r2) = reader.next_record().unwrap().unwrap();
+    assert_eq!(h2.opcode, cmd_op::COPY_AS);
+    let ca: &CmdCopyAsArgs = r2.read_pod().unwrap();
+    assert_eq!((ca.src, ca.dst), (as_src, as_dst));
+
+    let (h3, mut r3) = reader.next_record().unwrap().unwrap();
+    assert_eq!(h3.opcode, cmd_op::WRITE_AS_PROPERTIES);
+    let wp: &CmdWriteAsPropertiesHeader = r3.read_pod().unwrap();
+    assert_eq!(wp.query_pool, qp_h);
+    assert_eq!(r3.read_pod_slice::<HeliosHandle>(16).unwrap(), &[as_src]);
+
+    let (h4, mut r4) = reader.next_record().unwrap().unwrap();
+    assert_eq!(h4.opcode, cmd_op::SET_RT_PIPELINE_STACK_SIZE);
+    assert_eq!(
+        r4.read_pod::<CmdSetRtPipelineStackSizeArgs>()
+            .unwrap()
+            .pipeline_stack_size,
+        1024
+    );
+
+    let (h5, mut r5) = reader.next_record().unwrap().unwrap();
+    assert_eq!(h5.opcode, cmd_op::TRACE_RAYS);
+    let tr: &CmdTraceRaysArgs = r5.read_pod().unwrap();
+    assert_eq!((tr.width, tr.height, tr.depth), (1920, 1080, 1));
+    assert_eq!(tr.raygen, rgen);
+
+    let (h6, mut r6) = reader.next_record().unwrap().unwrap();
+    assert_eq!(h6.opcode, cmd_op::TRACE_RAYS_INDIRECT2);
+    assert_eq!(
+        r6.read_pod::<CmdTraceRaysIndirect2Args>()
+            .unwrap()
+            .indirect_device_address,
+        0x6000_0000
+    );
 
     assert!(reader.next_record().unwrap().is_none());
 }

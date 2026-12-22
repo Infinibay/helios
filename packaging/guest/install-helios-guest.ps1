@@ -3,7 +3,7 @@
 .SYNOPSIS
   Unattended Windows 10/11 guest installer for the Helios Vulkan 1.3 ICD,
   Microsoft WHQL-signed virtio-win ivshmem/viosock transport drivers,
-  and DXVK / VKD3D-Proton / Mesa Zink translation layers.
+  helios-ctl per-app binder/launcher, and DXVK / VKD3D-Proton / Mesa Zink layers.
 
 .DESCRIPTION
   Deploys Helios cleanly under C:\Program Files\Infinibay\Helios without ever
@@ -13,10 +13,18 @@
 param(
     [string]$InstallDir = "C:\Program Files\Infinibay\Helios",
     [string]$SourceDir = "",
+    [string]$VirtioIsoDrive = "",
     [ValidateSet("auto", "shm", "vsock", "tcp")]
     [string]$Transport = "auto",
     [ValidateSet("hybrid", "direct", "readback", "tcp")]
     [string]$PresentMode = "hybrid",
+    [string]$Vkd3dFeatureLevel = "",
+    [string]$Vkd3dDebug = "none",
+    [string]$DxvkLogLevel = "none",
+    [string[]]$BindDir = @(),
+    [switch]$SkipBindSteam,
+    [switch]$UseRedHatIvshmem,
+    [switch]$KeepDxvkConf,
     [switch]$SkipDrivers,
     [switch]$Uninstall
 )
@@ -30,12 +38,86 @@ if ([string]::IsNullOrWhiteSpace($SourceDir)) {
 
 $Reg64 = "HKLM:\SOFTWARE\Khronos\Vulkan\Drivers"
 $Reg32 = "HKLM:\SOFTWARE\WOW6432Node\Khronos\Vulkan\Drivers"
+$EnvRegKey = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
 $IcdJson64 = Join-Path $InstallDir "bin\helios_vk_icd.json"
 $IcdJson32 = Join-Path $InstallDir "bin\helios_vk_icd_x86.json"
 $ShellKey = "Registry::HKEY_CLASSES_ROOT\exefile\shell\RunWithHeliosGPU"
+$BinDir = Join-Path $InstallDir "bin"
+
+function Update-MachinePath {
+    param(
+        [string]$Entry,
+        [switch]$Remove
+    )
+    $current = [Environment]::GetEnvironmentVariable("Path", "Machine")
+    $parts = @()
+    if (-not [string]::IsNullOrWhiteSpace($current)) {
+        $parts = @($current.Split(';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+    $normEntry = $Entry.TrimEnd('\')
+    $filtered = @($parts | Where-Object { $_.TrimEnd('\') -ine $normEntry })
+    if (-not $Remove) {
+        $filtered += $normEntry
+    }
+    $newPath = ($filtered -join ';')
+    if ($newPath -ne $current) {
+        [Environment]::SetEnvironmentVariable("Path", $newPath, "Machine")
+    }
+}
+
+function Remove-MachineEnvVar {
+    param([string]$Name)
+    [Environment]::SetEnvironmentVariable($Name, $null, "Machine")
+    if (Test-Path $EnvRegKey) {
+        Remove-ItemProperty -Path $EnvRegKey -Name $Name -ErrorAction SilentlyContinue
+    }
+}
+
+function Find-VirtioDriverInf {
+    param(
+        [string]$DriverName,
+        [string]$InfLeaf
+    )
+    # 1. Bundled driver inside $SourceDir\drivers\<DriverName>\<InfLeaf>
+    $bundled = Join-Path $SourceDir "drivers\$DriverName\$InfLeaf"
+    if (Test-Path $bundled) {
+        return $bundled
+    }
+
+    # 2. Explicit -VirtioIsoDrive or auto-discovered virtio-win ISO drive (D..Z)
+    $drives = @()
+    if (-not [string]::IsNullOrWhiteSpace($VirtioIsoDrive)) {
+        $d = $VirtioIsoDrive.TrimEnd('\', ':')
+        $drives = @("${d}:")
+    } else {
+        foreach ($letter in @('D','E','F','G','H','I','J','K','L','M','N','O','P','Q','R','S','T','U','V','W','X','Y','Z')) {
+            if (Test-Path "${letter}:\") {
+                $drives += "${letter}:"
+            }
+        }
+    }
+
+    foreach ($drvRoot in $drives) {
+        foreach ($osSub in @("w11\amd64", "w10\amd64")) {
+            $cand = Join-Path $drvRoot "$DriverName\$osSub\$InfLeaf"
+            if (Test-Path $cand) {
+                return $cand
+            }
+        }
+    }
+    return $null
+}
 
 function Remove-Helios {
     Write-Host "[helios] Uninstalling Helios Windows guest components..."
+    $ctlBin = Join-Path $BinDir "helios-ctl.exe"
+    if (Test-Path $ctlBin) {
+        try {
+            & $ctlBin unbind --all | Out-Host
+        } catch {
+            Write-Warning "[helios] helios-ctl unbind --all returned an error: $($_.Exception.Message)"
+        }
+    }
     if (Test-Path $Reg64) {
         Remove-ItemProperty -Path $Reg64 -Name $IcdJson64 -ErrorAction SilentlyContinue
     }
@@ -45,9 +127,10 @@ function Remove-Helios {
     if (Test-Path $ShellKey) {
         Remove-Item -Path $ShellKey -Recurse -Force -ErrorAction SilentlyContinue
     }
-    foreach ($var in @("HELIOS_TRANSPORT", "HELIOS_PRESENT_MODE", "DXVK_CONFIG_FILE", "VKD3D_FEATURE_LEVEL")) {
-        [Environment]::SetEnvironmentVariable($var, $null, "Machine")
+    foreach ($var in @("HELIOS_TRANSPORT", "HELIOS_PRESENT_MODE", "DXVK_CONFIG_FILE", "DXVK_LOG_LEVEL", "DXVK_STATE_CACHE_PATH", "VKD3D_FEATURE_LEVEL", "VKD3D_DEBUG", "VKD3D_SHADER_CACHE_PATH")) {
+        Remove-MachineEnvVar -Name $var
     }
+    Update-MachinePath -Entry $BinDir -Remove
     if (Get-Service -Name "HeliosGuestAgent" -ErrorAction SilentlyContinue) {
         Stop-Service -Name "HeliosGuestAgent" -Force -ErrorAction SilentlyContinue
         & sc.exe delete HeliosGuestAgent | Out-Null
@@ -73,50 +156,25 @@ $Dirs = @(
     "dxvk\x64", "dxvk\x32",
     "vkd3d\x64", "vkd3d\x32",
     "zink\x64", "zink\x32",
-    "drivers\ivshmem", "drivers\viosock"
+    "drivers\helios_shm", "drivers\ivshmem", "drivers\viosock"
 )
 foreach ($sub in $Dirs) {
     New-Item -Path (Join-Path $InstallDir $sub) -ItemType Directory -Force | Out-Null
 }
 
-# 1. Install WHQL-signed virtio-win ivshmem.sys & viosock.sys (works with Secure Boot ON)
-if (-not $SkipDrivers) {
-    foreach ($drv in @("ivshmem\ivshmem.inf", "viosock\viosock.inf")) {
-        $srcInf = Join-Path $SourceDir "drivers\$drv"
-        if (Test-Path $srcInf) {
-            $srcDirDrv = Split-Path $srcInf -Parent
-            $dstDir = Split-Path (Join-Path $InstallDir "drivers\$drv") -Parent
-            $items = @(Get-ChildItem -Path $srcDirDrv -Force -ErrorAction SilentlyContinue)
-            if ($items.Count -gt 0) {
-                Copy-Item -Path (Join-Path $srcDirDrv "*") -Destination $dstDir -Recurse -Force
-            }
-            Write-Host "[helios] Installing WHQL-signed driver: $drv"
-            $dstInf = Join-Path $dstDir (Split-Path $srcInf -Leaf)
-            # Trust Authenticode catalog publisher cert in LocalMachine\TrustedPublisher for unattended install
-            $dstCat = [System.IO.Path]::ChangeExtension($dstInf, ".cat")
-            if (Test-Path $dstCat) {
-                try {
-                    $sig = Get-AuthenticodeSignature -FilePath $dstCat -ErrorAction SilentlyContinue
-                    if ($sig -and $sig.SignerCertificate) {
-                        $store = New-Object System.Security.Cryptography.X509Certificates.X509Store("TrustedPublisher", "LocalMachine")
-                        $store.Open("ReadWrite")
-                        $store.Add($sig.SignerCertificate)
-                        $store.Close()
-                    }
-                } catch {
-                    Write-Warning "[helios] Could not import catalog publisher cert for ${drv}: $($_.Exception.Message)"
-                }
-            }
-            & pnputil.exe /add-driver $dstInf /install | Out-Host
-            # pnputil returns 0 (success), 259 (no matching device yet), or 3010 (reboot required)
-            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 259 -and $LASTEXITCODE -ne 3010) {
-                Write-Warning "[helios] pnputil returned exit code $LASTEXITCODE for $drv"
-            }
-            # Windows binds QEMU ivshmem (PCI\VEN_1AF4&DEV_1110) to the inbox dummy "PCI standard RAM controller",
-            # so pnputil /install alone will not replace it; force-bind via UpdateDriverForPlugAndPlayDevicesW.
-            if ($drv -like "ivshmem\*") {
-                try {
-                    Add-Type -TypeDefinition @"
+function Test-WindowsTestSigningEnabled {
+    try {
+        $bcdOut = (& bcdedit.exe /enum "{current}" 2>$null | Out-String)
+        return ($bcdOut -match "testsigning\s+Yes")
+    } catch {
+        return $false
+    }
+}
+
+function Invoke-HeliosForceBindIvshmemPci {
+    param([string]$InfPath, [string]$Label)
+    try {
+        Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public static class HeliosDriverBind {
@@ -129,21 +187,117 @@ public static class HeliosDriverBind {
         out bool rebootRequired);
 }
 "@ -ErrorAction SilentlyContinue
-                    $reboot = $false
-                    # INSTALLFLAG_FORCE = 0x1
-                    $ok = [HeliosDriverBind]::UpdateDriverForPlugAndPlayDevicesW([IntPtr]::Zero, "PCI\VEN_1AF4&DEV_1110", $dstInf, 1, [ref]$reboot)
-                    if ($ok) {
-                        Write-Host "[helios] Bound ivshmem.sys to PCI\VEN_1AF4&DEV_1110 (rebootRequired=$reboot)"
-                    } else {
-                        $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-                        Write-Warning "[helios] UpdateDriverForPlugAndPlayDevicesW for ivshmem returned error $err"
+        $reboot = $false
+        # INSTALLFLAG_FORCE = 0x1
+        $ok = [HeliosDriverBind]::UpdateDriverForPlugAndPlayDevicesW([IntPtr]::Zero, "PCI\VEN_1AF4&DEV_1110", $InfPath, 1, [ref]$reboot)
+        if ($ok) {
+            Write-Host "[helios] Bound $Label to PCI\VEN_1AF4&DEV_1110 (rebootRequired=$reboot)"
+            return $true
+        } else {
+            $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            Write-Warning "[helios] UpdateDriverForPlugAndPlayDevicesW for $Label returned error $err"
+            return $false
+        }
+    } catch {
+        Write-Warning "[helios] $Label force-bind helper failed: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+# 1. Install SHM & Vsock kernel drivers:
+#    - Prefer Infinibay's custom Write-Back multi-process helios_shm.sys (~15-25 GB/s, concurrent SHM)
+#      when bundled and loadable (WHQL-signed or test-signing ON).
+#    - Fall back cleanly to WHQL-signed Red Hat ivshmem.sys when -UseRedHatIvshmem is set or when
+#      Secure Boot / test-signing prevents loading an unattested helios_shm.sys.
+if (-not $SkipDrivers) {
+    $HeliosShmBound = $false
+    $HeliosShmSrcInf = Join-Path $SourceDir "drivers\helios_shm\helios_shm.inf"
+    if (-not $UseRedHatIvshmem -and (Test-Path $HeliosShmSrcInf)) {
+        $srcDirDrv = Split-Path $HeliosShmSrcInf -Parent
+        $dstDir = Join-Path $InstallDir "drivers\helios_shm"
+        Copy-Item -Path (Join-Path $srcDirDrv "*") -Destination $dstDir -Recurse -Force
+        $dstInf = Join-Path $dstDir "helios_shm.inf"
+        $dstSys = Join-Path $dstDir "helios_shm.sys"
+        $dstCat = Join-Path $dstDir "helios_shm.cat"
+
+        # Import test/publisher certificate into Root & TrustedPublisher if present (.cer or embedded signature)
+        $sigFile = if (Test-Path $dstCat) { $dstCat } elseif (Test-Path $dstSys) { $dstSys } else { $null }
+        $isTrustedSig = $false
+        if ($sigFile) {
+            try {
+                $sig = Get-AuthenticodeSignature -FilePath $sigFile -ErrorAction SilentlyContinue
+                if ($sig -and $sig.SignerCertificate) {
+                    foreach ($storeName in @("TrustedPublisher", "Root")) {
+                        $store = New-Object System.Security.Cryptography.X509Certificates.X509Store($storeName, "LocalMachine")
+                        $store.Open("ReadWrite")
+                        $store.Add($sig.SignerCertificate)
+                        $store.Close()
                     }
-                } catch {
-                    Write-Warning "[helios] ivshmem force-bind helper failed: $($_.Exception.Message)"
+                    $sigAfter = Get-AuthenticodeSignature -FilePath $sigFile -ErrorAction SilentlyContinue
+                    if ($sigAfter -and $sigAfter.Status -eq "Valid") {
+                        $isTrustedSig = $true
+                    }
                 }
+            } catch {
+                Write-Warning "[helios] Could not import helios_shm cert: $($_.Exception.Message)"
+            }
+        }
+
+        $testSignOn = Test-WindowsTestSigningEnabled
+        if ($testSignOn -or $isTrustedSig) {
+            Write-Host "[helios] Installing custom Write-Back multi-process driver: helios_shm.sys ($dstInf)"
+            & pnputil.exe /add-driver $dstInf /install | Out-Host
+            if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 259 -or $LASTEXITCODE -eq 3010) {
+                $HeliosShmBound = Invoke-HeliosForceBindIvshmemPci -InfPath $dstInf -Label "helios_shm.sys"
+            } else {
+                Write-Warning "[helios] pnputil returned exit code $LASTEXITCODE for helios_shm.inf; will fall back to Red Hat ivshmem.sys"
             }
         } else {
-            Write-Warning "[helios] Optional driver not found in bundle: $srcInf (ensure virtio-win ivshmem/viosock installed)"
+            Write-Warning "[helios] helios_shm.sys requires either WHQL attestation signing or Windows test-signing enabled ('bcdedit /set testsigning on' with Secure Boot OFF). Falling back to WHQL-signed Red Hat ivshmem.sys."
+        }
+    }
+
+    $VirtioDrivers = @(@{ Name = "viosock"; Inf = "viosock.inf" })
+    if (-not $HeliosShmBound) {
+        $VirtioDrivers = @(@{ Name = "ivshmem"; Inf = "ivshmem.inf" }) + $VirtioDrivers
+    }
+
+    foreach ($spec in $VirtioDrivers) {
+        $drvName = $spec.Name
+        $infLeaf = $spec.Inf
+        $srcInf = Find-VirtioDriverInf -DriverName $drvName -InfLeaf $infLeaf
+        if ($srcInf) {
+            $srcDirDrv = Split-Path $srcInf -Parent
+            $dstDir = Join-Path $InstallDir "drivers\$drvName"
+            $items = @(Get-ChildItem -Path $srcDirDrv -Force -ErrorAction SilentlyContinue)
+            if ($items.Count -gt 0) {
+                Copy-Item -Path (Join-Path $srcDirDrv "*") -Destination $dstDir -Recurse -Force
+            }
+            Write-Host "[helios] Installing WHQL-signed driver: $drvName ($srcInf)"
+            $dstInf = Join-Path $dstDir $infLeaf
+            $dstCat = [System.IO.Path]::ChangeExtension($dstInf, ".cat")
+            if (Test-Path $dstCat) {
+                try {
+                    $sig = Get-AuthenticodeSignature -FilePath $dstCat -ErrorAction SilentlyContinue
+                    if ($sig -and $sig.SignerCertificate) {
+                        $store = New-Object System.Security.Cryptography.X509Certificates.X509Store("TrustedPublisher", "LocalMachine")
+                        $store.Open("ReadWrite")
+                        $store.Add($sig.SignerCertificate)
+                        $store.Close()
+                    }
+                } catch {
+                    Write-Warning "[helios] Could not import catalog publisher cert for ${drvName}: $($_.Exception.Message)"
+                }
+            }
+            & pnputil.exe /add-driver $dstInf /install | Out-Host
+            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 259 -and $LASTEXITCODE -ne 3010) {
+                Write-Warning "[helios] pnputil returned exit code $LASTEXITCODE for $drvName"
+            }
+            if ($drvName -eq "ivshmem") {
+                [void](Invoke-HeliosForceBindIvshmemPci -InfPath $dstInf -Label "ivshmem.sys")
+            }
+        } else {
+            Write-Warning "[helios] Optional driver not found in bundle or virtio-win ISO: $drvName\$infLeaf (ensure virtio-win ivshmem/viosock installed)"
         }
     }
 }
@@ -154,7 +308,7 @@ if (-not (Test-Path $Dll64Src)) {
     $Dll64Src = Join-Path $SourceDir "bin\helios_vk_icd.dll"
 }
 if (Test-Path $Dll64Src) {
-    Copy-Item -Path $Dll64Src -Destination (Join-Path $InstallDir "bin\helios_vk_icd.dll") -Force
+    Copy-Item -Path $Dll64Src -Destination (Join-Path $BinDir "helios_vk_icd.dll") -Force
     $Manifest64 = @{
         file_format_version = "1.0.1"
         ICD = @{
@@ -177,7 +331,7 @@ if (-not (Test-Path $CudaDll64Src)) {
     $CudaDll64Src = Join-Path $SourceDir "bin\helios_cuda_icd.dll"
 }
 if (Test-Path $CudaDll64Src) {
-    Copy-Item -Path $CudaDll64Src -Destination (Join-Path $InstallDir "bin\helios_cuda_icd.dll") -Force
+    Copy-Item -Path $CudaDll64Src -Destination (Join-Path $BinDir "helios_cuda_icd.dll") -Force
     Copy-Item -Path $CudaDll64Src -Destination (Join-Path $InstallDir "cuda\x64\nvcuda.dll") -Force
 }
 
@@ -186,7 +340,7 @@ if (-not (Test-Path $CudaDll32Src)) {
     $CudaDll32Src = Join-Path $SourceDir "bin\helios_cuda_icd_x86.dll"
 }
 if (Test-Path $CudaDll32Src) {
-    Copy-Item -Path $CudaDll32Src -Destination (Join-Path $InstallDir "bin\helios_cuda_icd_x86.dll") -Force
+    Copy-Item -Path $CudaDll32Src -Destination (Join-Path $BinDir "helios_cuda_icd_x86.dll") -Force
     Copy-Item -Path $CudaDll32Src -Destination (Join-Path $InstallDir "cuda\x32\nvcuda.dll") -Force
 }
 
@@ -195,7 +349,7 @@ if (-not (Test-Path $Dll32Src)) {
     $Dll32Src = Join-Path $SourceDir "bin\helios_vk_icd_x86.dll"
 }
 if (Test-Path $Dll32Src) {
-    Copy-Item -Path $Dll32Src -Destination (Join-Path $InstallDir "bin\helios_vk_icd_x86.dll") -Force
+    Copy-Item -Path $Dll32Src -Destination (Join-Path $BinDir "helios_vk_icd_x86.dll") -Force
     $Manifest32 = @{
         file_format_version = "1.0.1"
         ICD = @{
@@ -221,19 +375,30 @@ foreach ($layer in @("dxvk", "vkd3d", "zink")) {
 }
 
 $BenchBin = Join-Path $SourceDir "bin\helios-bench.exe"
+if (-not (Test-Path $BenchBin)) {
+    $BenchBin = Join-Path $SourceDir "helios-bench.exe"
+}
 if (Test-Path $BenchBin) {
-    Copy-Item -Path $BenchBin -Destination (Join-Path $InstallDir "bin\helios-bench.exe") -Force
+    Copy-Item -Path $BenchBin -Destination (Join-Path $BinDir "helios-bench.exe") -Force
 }
 
 $DxvkConfPath = Join-Path $InstallDir "dxvk\dxvk.conf"
-if (-not (Test-Path $DxvkConfPath)) {
+if (-not ($KeepDxvkConf -and (Test-Path $DxvkConfPath))) {
 @"
-# Tuned Helios defaults for DXVK (D3D8/9/10/11 -> Vulkan 1.3)
+# Tuned Helios defaults for DXVK (D3D8/9/10/11 + shared DXGI for VKD3D-Proton)
+# Multi-vendor neutral: disables DXVK's Wine NVIDIA->AMD vendor spoofing so the
+# real host GPU vendor/device reported by helios_vk_icd.dll is preserved.
+dxgi.hideNvidiaGpu = False
 dxgi.maxFrameLatency = 2
 dxgi.enableDummyCompositionSwapchain = True
-dxvk.enableGraphicsPipelineLibrary = False
+dxvk.enableGraphicsPipelineLibrary = Auto
+dxvk.stateCache = True
 dxvk.numCompilerThreads = 0
 d3d9.deferSurfaceCreation = True
+
+# Keep Chromium/CEF launcher UIs responsive without flooding host GPU/AF_VSOCK readback
+[3DMark.exe]
+dxgi.maxFrameRate = 60
 "@ | Set-Content -Path $DxvkConfPath -Encoding Ascii
 }
 
@@ -246,18 +411,76 @@ if ((-not $HasVulkan64 -or -not $HasVulkan32) -and (Test-Path $VulkanRt)) {
     Start-Process -FilePath $VulkanRt -ArgumentList "/S" -Wait
 }
 
-# 5. Machine-wide environment variables
+# 5. Machine-wide environment variables & shared shader cache
+# NOTE: Never set global VK_ICD_FILENAMES / VK_DRIVER_FILES on Windows (breaks 32-bit WOW64).
+# Dual Khronos Registry keys above handle both x64 and x86 Vulkan loader discovery cleanly.
+$ProgramDataBase = if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) { $env:ProgramData } else { "C:\ProgramData" }
+$Vkd3dCacheDir = Join-Path $ProgramDataBase "Infinibay\Helios\vkd3d-cache"
+$DxvkCacheDir = Join-Path $ProgramDataBase "Infinibay\Helios\dxvk-cache"
+foreach ($cacheDir in @($Vkd3dCacheDir, $DxvkCacheDir)) {
+    New-Item -Path $cacheDir -ItemType Directory -Force | Out-Null
+    # Grant BUILTIN\Users (*S-1-5-32-545) and Authenticated Users (*S-1-5-11) Modify access using
+    # locale-independent SIDs so non-English Windows (e.g. Spanish "Usuarios") works identically.
+    & icacls.exe $cacheDir /grant "*S-1-5-32-545:(OI)(CI)M" "*S-1-5-11:(OI)(CI)M" /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "[helios] icacls returned exit code $LASTEXITCODE for $cacheDir"
+    }
+}
+
 [Environment]::SetEnvironmentVariable("HELIOS_TRANSPORT", $Transport, "Machine")
 [Environment]::SetEnvironmentVariable("HELIOS_PRESENT_MODE", $PresentMode, "Machine")
 [Environment]::SetEnvironmentVariable("DXVK_CONFIG_FILE", $DxvkConfPath, "Machine")
-[Environment]::SetEnvironmentVariable("VKD3D_FEATURE_LEVEL", "12_1", "Machine")
+[Environment]::SetEnvironmentVariable("DXVK_LOG_LEVEL", $DxvkLogLevel, "Machine")
+[Environment]::SetEnvironmentVariable("DXVK_STATE_CACHE_PATH", $DxvkCacheDir, "Machine")
+[Environment]::SetEnvironmentVariable("VKD3D_DEBUG", $Vkd3dDebug, "Machine")
+[Environment]::SetEnvironmentVariable("VKD3D_SHADER_CACHE_PATH", $Vkd3dCacheDir, "Machine")
 
-# 6. Register HeliosGuestAgent service and Explorer context menu if binaries are present
+# Do NOT artificially cap VKD3D_FEATURE_LEVEL at 12_1 unless explicitly requested;
+# leaving it unset lets vkd3d-proton auto-negotiate up to DirectX 12 Ultimate (12_2).
+if (-not [string]::IsNullOrWhiteSpace($Vkd3dFeatureLevel)) {
+    [Environment]::SetEnvironmentVariable("VKD3D_FEATURE_LEVEL", $Vkd3dFeatureLevel, "Machine")
+} else {
+    Remove-MachineEnvVar -Name "VKD3D_FEATURE_LEVEL"
+}
+
+Update-MachinePath -Entry $BinDir
+
+# 6. Install helios-ctl.exe (per-app DXVK/VKD3D/Zink binder & launcher) BEFORE starting
+#    HeliosGuestAgent so the background Steam library auto-bind watcher finds it immediately.
+$CtlBin = Join-Path $SourceDir "bin\helios-ctl.exe"
+if (-not (Test-Path $CtlBin)) {
+    $CtlBin = Join-Path $SourceDir "helios-ctl.exe"
+}
+$CtlDst = Join-Path $BinDir "helios-ctl.exe"
+if (Test-Path $CtlBin) {
+    Copy-Item -Path $CtlBin -Destination $CtlDst -Force
+    New-Item -Path "$ShellKey\command" -Force | Out-Null
+    Set-ItemProperty -Path $ShellKey -Name "(Default)" -Value "Run with Helios GPU"
+    Set-ItemProperty -Path "$ShellKey\command" -Name "(Default)" -Value "`"$CtlDst`" launch `"%1`""
+} else {
+    $LauncherBin = Join-Path $SourceDir "bin\helios-launch.exe"
+    if (Test-Path $LauncherBin) {
+        $LauncherDst = Join-Path $BinDir "helios-launch.exe"
+        Copy-Item -Path $LauncherBin -Destination $LauncherDst -Force
+        New-Item -Path "$ShellKey\command" -Force | Out-Null
+        Set-ItemProperty -Path $ShellKey -Name "(Default)" -Value "Run with Helios GPU"
+        Set-ItemProperty -Path "$ShellKey\command" -Name "(Default)" -Value "`"$LauncherDst`" `"%1`""
+    }
+}
+
+# 7. Register HeliosGuestAgent service (SHM lease broker + Steam auto-bind watcher)
 $AgentBin = Join-Path $SourceDir "bin\helios-guest-agent.exe"
+if (-not (Test-Path $AgentBin)) {
+    $AgentBin = Join-Path $SourceDir "helios-guest-agent.exe"
+}
 if (Test-Path $AgentBin) {
-    $AgentDst = Join-Path $InstallDir "bin\helios-guest-agent.exe"
+    $AgentDst = Join-Path $BinDir "helios-guest-agent.exe"
+    $svc = Get-Service -Name "HeliosGuestAgent" -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -eq "Running") {
+        Stop-Service -Name "HeliosGuestAgent" -Force -ErrorAction SilentlyContinue
+    }
     Copy-Item -Path $AgentBin -Destination $AgentDst -Force
-    if (-not (Get-Service -Name "HeliosGuestAgent" -ErrorAction SilentlyContinue)) {
+    if (-not $svc) {
         & sc.exe create HeliosGuestAgent binPath= "`"$AgentDst`"" start= auto | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "[helios] sc.exe create HeliosGuestAgent failed with exit code $LASTEXITCODE"
@@ -274,16 +497,29 @@ if (Test-Path $AgentBin) {
     }
 }
 
-$LauncherBin = Join-Path $SourceDir "bin\helios-launch.exe"
-if (Test-Path $LauncherBin) {
-    $LauncherDst = Join-Path $InstallDir "bin\helios-launch.exe"
-    Copy-Item -Path $LauncherBin -Destination $LauncherDst -Force
-    New-Item -Path "$ShellKey\command" -Force | Out-Null
-    Set-ItemProperty -Path $ShellKey -Name "(Default)" -Value "Run with Helios GPU"
-    Set-ItemProperty -Path "$ShellKey\command" -Name "(Default)" -Value "`"$LauncherDst`" `"%1`""
+# 8. Refresh existing bindings, auto-bind Steam libraries (default ON), and bind requested -BindDir trees
+if (Test-Path $CtlDst) {
+    & $CtlDst --helios-dir $InstallDir rebind | Out-Host
+    if (-not $SkipBindSteam) {
+        & $CtlDst --helios-dir $InstallDir bind-steam --only-new | Out-Host
+    }
+    $FmsiDir = "C:\Program Files (x86)\Futuremark\SystemInfo"
+    if (Test-Path $FmsiDir) {
+        & $CtlDst --helios-dir $InstallDir bind $FmsiDir --only-new | Out-Host
+    }
+    foreach ($dir in $BindDir) {
+        if (-not [string]::IsNullOrWhiteSpace($dir) -and (Test-Path $dir)) {
+            Write-Host "[helios] Binding application directory: $dir"
+            & $CtlDst --helios-dir $InstallDir bind $dir --recursive | Out-Host
+        } elseif (-not [string]::IsNullOrWhiteSpace($dir)) {
+            Write-Warning "[helios] -BindDir target not found: $dir"
+        }
+    }
 }
 
 Write-Host "[helios] Windows guest installation complete."
 Write-Host "  64-bit ICD manifest : $IcdJson64"
-Write-Host "  DXVK config         : $DxvkConfPath"
+Write-Host "  DXVK config         : $DxvkConfPath (DXVK_LOG_LEVEL=$DxvkLogLevel)"
+Write-Host "  VKD3D shader cache  : $Vkd3dCacheDir (VKD3D_DEBUG=$Vkd3dDebug)"
+Write-Host "  VKD3D feature level : $(if ([string]::IsNullOrWhiteSpace($Vkd3dFeatureLevel)) { 'auto (up to 12_2)' } else { $Vkd3dFeatureLevel })"
 Write-Host "  Transport / Present : $Transport / $PresentMode"

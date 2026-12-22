@@ -131,23 +131,36 @@ impl TransportClient {
                 Ok((idx as u16, seq))
             }
             TransportBackend::Stream(st) => {
-                if st.broken.load(Ordering::Acquire) {
-                    return Err(TransportError::Io(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "stream transport disconnected",
-                    )));
-                }
-                let seq = st.next_seq.fetch_add(1, Ordering::Relaxed);
-                let mut io = st.stream.lock();
-                if let Err(e) =
-                    write_stream_packet(&mut *io, opcode, flags, seq, context_id, payload, false)
-                {
-                    st.broken.store(true, Ordering::Release);
-                    self.local_device_lost.store(true, Ordering::Release);
-                    return Err(TransportError::Io(e));
-                }
-                Ok((0, seq))
+                self.stream_send_async(st, opcode, flags, context_id, payload)
             }
+        }
+    }
+
+    /// Enqueues a batch of Class B fire-and-forget packets on `queue_id`.
+    ///
+    /// On `StreamTransport`, compresses all eligible payloads **outside** `st.stream.lock()` and
+    /// writes the entire batch under a single mutex acquisition without intermediate flushes,
+    /// returning `(last_queue, last_seq, total_wire_bytes, lock_wait_ns)`.
+    pub fn send_async_batch_on_queue(
+        &self,
+        queue_id: u16,
+        packets: &[(u16, u16, u64, &[u8])],
+    ) -> Result<(u16, u64, usize, u64), TransportError> {
+        if packets.is_empty() {
+            return Ok((queue_id, 0, 0, 0));
+        }
+        match &self.backend {
+            TransportBackend::Shm(_) => {
+                let mut last = (queue_id, 0u64);
+                let mut total_bytes = 0usize;
+                for &(opcode, flags, context_id, payload) in packets {
+                    last =
+                        self.send_async_on_queue(queue_id, opcode, flags, context_id, payload)?;
+                    total_bytes += payload.len();
+                }
+                Ok((last.0, last.1, total_bytes, 0))
+            }
+            TransportBackend::Stream(st) => self.stream_send_async_batch(st, packets),
         }
     }
 
@@ -311,72 +324,45 @@ impl TransportClient {
                 }
             }
             TransportBackend::Stream(st) => {
-                if st.broken.load(Ordering::Acquire) {
-                    return Err(TransportError::Io(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "stream transport disconnected",
-                    )));
-                }
-                let seq = st.next_seq.fetch_add(1, Ordering::Relaxed);
-                let mut io = st.stream.lock();
-                io.set_read_timeout(timeout);
-                if let Err(e) =
-                    write_stream_packet(&mut *io, opcode, flags, seq, context_id, payload, false)
-                {
-                    st.broken.store(true, Ordering::Release);
-                    self.local_device_lost.store(true, Ordering::Release);
-                    return Err(TransportError::Io(e));
-                }
-                let mut body = Vec::new();
-                loop {
-                    let hdr = match read_stream_packet(
-                        &mut *io,
-                        DEFAULT_POST_AUTH_LIMIT,
-                        false,
-                        &mut body,
-                    ) {
-                        Ok(h) => h,
-                        Err(helios_proto::stream::StreamReadError::Io(ioe)) => {
-                            // A mid-packet read failure or timeout leaves the TCP/vsock byte stream
-                            // out of sync — mark stream broken so subsequent calls fail cleanly.
-                            st.broken.store(true, Ordering::Release);
-                            self.local_device_lost.store(true, Ordering::Release);
-                            return Err(TransportError::Io(ioe));
-                        }
-                        Err(helios_proto::stream::StreamReadError::Proto(pe)) => {
-                            st.broken.store(true, Ordering::Release);
-                            self.local_device_lost.store(true, Ordering::Release);
-                            return Err(TransportError::Proto(pe));
-                        }
-                    };
-                    if (hdr.flags & FLAG_ASYNC_EVENT) != 0 || hdr.seq_id == 0 {
-                        if let Some(ack) = self.handle_async_event(hdr.opcode, &body) {
-                            let ack_seq = st.next_seq.fetch_add(1, Ordering::Relaxed);
-                            let _ = write_stream_packet(
-                                &mut *io,
-                                OP_EVT_VRAM_PRESSURE_ACK,
-                                0,
-                                ack_seq,
-                                hdr.context_id,
-                                bytemuck::bytes_of(&ack),
-                                false,
-                            );
-                        }
-                        continue;
-                    }
-                    if hdr.seq_id != seq {
-                        continue;
-                    }
-                    if (hdr.flags & FLAG_ERROR) != 0 {
-                        return Err(TransportError::HostError {
-                            opcode: hdr.opcode,
-                            flags: hdr.flags,
-                            payload: body,
-                        });
-                    }
-                    return Ok((hdr, body));
-                }
+                self.stream_call_sync(st, opcode, flags, context_id, payload, timeout)
             }
+        }
+    }
+
+    /// Executes a pipelined batch of Class C synchronous RPCs on `queue_id`.
+    ///
+    /// On `StreamTransport`, all requests are written under a single `st.stream.lock()` and
+    /// flushed ONCE, then all replies are read in exact FIFO order — collapsing `N` sequential
+    /// `AF_VSOCK` RTTs (e.g. `HostShadow` GPU readbacks) into 1 atomic round-trip!
+    pub fn call_sync_batch_on_queue(
+        &self,
+        queue_id: u16,
+        requests: &[(u16, u16, u64, &[u8])],
+    ) -> Result<SyncBatchResult, TransportError> {
+        if requests.is_empty() {
+            return Ok(SyncBatchResult {
+                replies: Vec::new(),
+                lock_wait_ns: 0,
+            });
+        }
+        match &self.backend {
+            TransportBackend::Shm(_) => {
+                let mut replies = Vec::with_capacity(requests.len());
+                for &(opcode, extra_flags, context_id, payload) in requests {
+                    replies.push(self.call_sync_on_queue(
+                        queue_id,
+                        opcode,
+                        extra_flags,
+                        context_id,
+                        payload,
+                    )?);
+                }
+                Ok(SyncBatchResult {
+                    replies,
+                    lock_wait_ns: 0,
+                })
+            }
+            TransportBackend::Stream(st) => self.stream_call_sync_batch(st, requests),
         }
     }
 

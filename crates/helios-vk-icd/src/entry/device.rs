@@ -31,7 +31,11 @@ pub(crate) unsafe extern "system" fn vk_create_device(
                 )
             };
             for &p in slice_ptrs {
-                enabled_extensions.push(unsafe { cstr_to_string(p, "") });
+                let name = unsafe { cstr_to_string(p, "") };
+                // Client-emulated Win32 external semaphore extension is handled inside the ICD.
+                if name != "VK_KHR_external_semaphore_win32" {
+                    enabled_extensions.push(name);
+                }
             }
         }
 
@@ -46,21 +50,23 @@ pub(crate) unsafe extern "system" fn vk_create_device(
             }
         }
 
-        let request_bda = enabled_extensions
-            .iter()
-            .any(|e| e == "VK_KHR_buffer_device_address")
-            || unsafe {
-                find_pnext_const::<vk::PhysicalDeviceVulkan12Features<'_>>(
+        let request_bda = enabled_extensions.iter().any(|e| {
+            e == "VK_KHR_buffer_device_address"
+                || e == "VK_KHR_acceleration_structure"
+                || e == "VK_KHR_ray_tracing_pipeline"
+                || e == "VK_KHR_ray_query"
+        }) || unsafe {
+            find_pnext_const::<vk::PhysicalDeviceVulkan12Features<'_>>(
+                ci.p_next,
+                vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+            )
+            .is_some_and(|f| f.buffer_device_address != vk::FALSE)
+                || find_pnext_const::<vk::PhysicalDeviceBufferDeviceAddressFeatures<'_>>(
                     ci.p_next,
-                    vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                    vk::StructureType::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
                 )
                 .is_some_and(|f| f.buffer_device_address != vk::FALSE)
-                    || find_pnext_const::<vk::PhysicalDeviceBufferDeviceAddressFeatures<'_>>(
-                        ci.p_next,
-                        vk::StructureType::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
-                    )
-                    .is_some_and(|f| f.buffer_device_address != vk::FALSE)
-            };
+        };
         let Some(device_slot) = try_alloc_device_slot() else {
             return vk::Result::ERROR_TOO_MANY_OBJECTS;
         };
@@ -182,6 +188,9 @@ pub(crate) unsafe extern "system" fn vk_create_device(
             memory: Mutex::new(mem_mgr),
             shadow_readback_lock: Mutex::new(()),
             private_data: Mutex::new(HashMap::new()),
+            device_image_mem_reqs_cache: Mutex::new(HashMap::new()),
+            device_image_sparse_reqs_cache: Mutex::new(HashMap::new()),
+            image_sparse_reqs_cache: Mutex::new(HashMap::new()),
             started_at: Instant::now(),
         });
 

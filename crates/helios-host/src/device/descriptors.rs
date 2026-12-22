@@ -500,6 +500,8 @@ impl VmVkDevice {
         let mut buffer_vecs: Vec<Vec<vk::DescriptorBufferInfo>> =
             Vec::with_capacity(req.writes.len());
         let mut view_vecs: Vec<Vec<vk::BufferView>> = Vec::with_capacity(req.writes.len());
+        let mut as_vecs: Vec<Vec<vk::AccelerationStructureKHR>> =
+            Vec::with_capacity(req.writes.len());
         let mut inline_structs: Vec<Option<vk::WriteDescriptorSetInlineUniformBlock<'_>>> =
             Vec::with_capacity(req.writes.len());
 
@@ -563,6 +565,20 @@ impl VmVkDevice {
             }
             view_vecs.push(views);
 
+            let mut ases = Vec::with_capacity(wr.acceleration_structures.len());
+            for &ah in &wr.acceleration_structures {
+                let vk_as = if ah.is_null() {
+                    vk::AccelerationStructureKHR::null()
+                } else {
+                    self.acceleration_structures
+                        .get(ah)
+                        .copied()
+                        .unwrap_or(vk::AccelerationStructureKHR::null())
+                };
+                ases.push(vk_as);
+            }
+            as_vecs.push(ases);
+
             if !wr.inline_uniform_block.is_empty() {
                 inline_structs.push(Some(
                     vk::WriteDescriptorSetInlineUniformBlock::default()
@@ -573,8 +589,28 @@ impl VmVkDevice {
             }
         }
 
+        let mut as_structs: Vec<Option<vk::WriteDescriptorSetAccelerationStructureKHR<'_>>> =
+            as_vecs
+                .iter()
+                .map(|v| {
+                    if v.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            vk::WriteDescriptorSetAccelerationStructureKHR::default()
+                                .acceleration_structures(v),
+                        )
+                    }
+                })
+                .collect();
+
         let mut vk_writes = Vec::with_capacity(req.writes.len());
-        for ((idx, wr), inline_opt) in req.writes.iter().enumerate().zip(inline_structs.iter_mut())
+        for (((idx, wr), inline_opt), as_opt) in req
+            .writes
+            .iter()
+            .enumerate()
+            .zip(inline_structs.iter_mut())
+            .zip(as_structs.iter_mut())
         {
             let Ok(dst_entry) = self.descriptor_sets.get(wr.dst_set) else {
                 continue;
@@ -597,6 +633,11 @@ impl VmVkDevice {
                 wds = wds
                     .descriptor_count(wr.inline_uniform_block.len() as u32)
                     .push_next(iub);
+            }
+            if let Some(as_w) = as_opt.as_mut() {
+                wds = wds
+                    .descriptor_count(wr.acceleration_structures.len() as u32)
+                    .push_next(as_w);
             }
             // Never pass a WriteDescriptorSet with descriptor_count > 0 and all NULL info pointers!
             if wds.descriptor_count == 0 {

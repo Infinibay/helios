@@ -12,22 +12,38 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Copies `dst.len()` bytes from raw untrusted SHM pointer `src` into private slice `dst`
+/// Copies `len` bytes from raw untrusted SHM pointer `src` into private destination `out`
 /// using strictly single-read volatile operations (never forms a Rust `&[u8]` over SHM).
 ///
 /// # Safety
-/// `src` must be valid for reads of `dst.len()` bytes within the mapped SHM region.
+/// - `src` must be valid for reads of `len` bytes within the mapped SHM region.
+/// - `out` must be valid for writes of `len` bytes and non-overlapping with `src`.
 #[inline]
-pub(crate) unsafe fn volatile_copy_out(mut src: *const u8, dst: &mut [u8]) {
-    let mut len = dst.len();
-    let mut out = dst.as_mut_ptr();
-
-    // Fast path: 8-byte aligned u64 volatile loads when `src` is 8-byte aligned.
+pub(crate) unsafe fn volatile_copy_out_raw(mut src: *const u8, mut out: *mut u8, mut len: usize) {
+    // Fast path: 8-byte aligned volatile loads, 4x-unrolled (32 B/iter) for wide SIMD/pipelined copy.
     if (src as usize) & 7 == 0 {
+        let mut chunks32 = len / 32;
+        while chunks32 > 0 {
+            // SAFETY: Caller guarantees `src` and `out` are valid for `len` bytes and `src` is 8-byte aligned.
+            unsafe {
+                let v0 = core::ptr::read_volatile(src.cast::<u64>());
+                let v1 = core::ptr::read_volatile(src.add(8).cast::<u64>());
+                let v2 = core::ptr::read_volatile(src.add(16).cast::<u64>());
+                let v3 = core::ptr::read_volatile(src.add(24).cast::<u64>());
+                core::ptr::write_unaligned(out.cast::<u64>(), v0);
+                core::ptr::write_unaligned(out.add(8).cast::<u64>(), v1);
+                core::ptr::write_unaligned(out.add(16).cast::<u64>(), v2);
+                core::ptr::write_unaligned(out.add(24).cast::<u64>(), v3);
+                src = src.add(32);
+                out = out.add(32);
+            }
+            chunks32 -= 1;
+        }
+        len &= 31;
+
         let mut qwords = len / 8;
         while qwords > 0 {
-            // SAFETY: Caller guarantees `src` is valid for `dst.len()` bytes; `src` is 8-byte
-            // aligned and `out` is valid for `dst.len()` bytes via `write_unaligned`.
+            // SAFETY: Caller guarantees `src` and `out` remain valid for `len` bytes; `src` is 8-byte aligned.
             unsafe {
                 let v = core::ptr::read_volatile(src.cast::<u64>());
                 core::ptr::write_unaligned(out.cast::<u64>(), v);
@@ -50,6 +66,19 @@ pub(crate) unsafe fn volatile_copy_out(mut src: *const u8, dst: &mut [u8]) {
     }
 }
 
+/// Copies `dst.len()` bytes from raw untrusted SHM pointer `src` into private slice `dst`
+/// using strictly single-read volatile operations (never forms a Rust `&[u8]` over SHM).
+///
+/// # Safety
+/// `src` must be valid for reads of `dst.len()` bytes within the mapped SHM region.
+#[inline]
+pub(crate) unsafe fn volatile_copy_out(src: *const u8, dst: &mut [u8]) {
+    // SAFETY: Caller guarantees `src` is valid for `dst.len()` bytes and disjoint from `dst`.
+    unsafe {
+        volatile_copy_out_raw(src, dst.as_mut_ptr(), dst.len());
+    }
+}
+
 /// Copies `src.len()` bytes from private slice `src` into SHM pointer `dst` using
 /// volatile writes so the compiler cannot tear, elide, or reorder stores across SHM boundaries.
 ///
@@ -62,6 +91,25 @@ pub(crate) unsafe fn volatile_copy_in(mut dst: *mut u8, src: &[u8]) {
     let mut inp = src.as_ptr();
 
     if (dst as usize) & 7 == 0 {
+        let mut chunks32 = len / 32;
+        while chunks32 > 0 {
+            // SAFETY: Caller guarantees exclusive producer ownership and bounds for `src.len()`.
+            unsafe {
+                let v0 = core::ptr::read_unaligned(inp.cast::<u64>());
+                let v1 = core::ptr::read_unaligned(inp.add(8).cast::<u64>());
+                let v2 = core::ptr::read_unaligned(inp.add(16).cast::<u64>());
+                let v3 = core::ptr::read_unaligned(inp.add(24).cast::<u64>());
+                core::ptr::write_volatile(dst.cast::<u64>(), v0);
+                core::ptr::write_volatile(dst.add(8).cast::<u64>(), v1);
+                core::ptr::write_volatile(dst.add(16).cast::<u64>(), v2);
+                core::ptr::write_volatile(dst.add(24).cast::<u64>(), v3);
+                dst = dst.add(32);
+                inp = inp.add(32);
+            }
+            chunks32 -= 1;
+        }
+        len &= 31;
+
         let mut qwords = len / 8;
         while qwords > 0 {
             // SAFETY: Caller guarantees exclusive producer ownership and bounds for `src.len()`.
@@ -550,7 +598,6 @@ impl RingConsumer {
     /// peer knows async commands up to `seq` have been decoded & dispatched.
     #[inline]
     pub fn publish_consumed_seq(&self, seq: u64) {
-        crate::wc_store_fence();
         // SAFETY: `self.ctrl` is valid for lifetime of `self._keepalive`; project atomic field only.
         unsafe {
             match self.direction {
@@ -661,13 +708,19 @@ impl RingConsumer {
                 return Err(ShmFault::MalformedPacket);
             }
 
-            // Step 4: Copy bytes `8..total_len` ONCE into private `out_buf`, reusing `prefix` for `0..8`.
+            // Step 4: Copy bytes `8..total_len` ONCE directly into `out_buf`'s spare capacity
+            // (eliminates redundant zero-fill `memset` before volatile copy-out).
+            let total_usize = total_len as usize;
             out_buf.clear();
-            out_buf.resize(total_len as usize, 0);
-            out_buf[0..8].copy_from_slice(&prefix);
-            // SAFETY: `(off as u64) + total_u64 <= capacity` and `total_len >= 32` checked above.
+            out_buf.reserve(total_usize);
+            // SAFETY: `out_buf` has capacity >= `total_usize >= 32`; bytes `0..8` are filled from
+            // `prefix` and bytes `8..total_usize` are unconditionally filled from validated SHM
+            // range `[off + 8 .. off + total_usize)` before calling `set_len(total_usize)`.
             unsafe {
-                volatile_copy_out(self.buf_base.add(off + 8), &mut out_buf[8..]);
+                let dst = out_buf.as_mut_ptr();
+                core::ptr::copy_nonoverlapping(prefix.as_ptr(), dst, 8);
+                volatile_copy_out_raw(self.buf_base.add(off + 8), dst.add(8), total_usize - 8);
+                out_buf.set_len(total_usize);
             }
 
             // Advance and publish tail BEFORE downstream decoding so producer can reuse ring space

@@ -227,6 +227,7 @@ fn wsi_queue_submit_and_stream_framing_roundtrip() {
         image_usage: 0x10,
         present_mode_vk: 2,
         helios_present_mode: PresentMode::DirectZeroCopy,
+        view_formats: vec![],
     };
     let mut w = BinWriter::new();
     sc_req.encode(&mut w).unwrap();
@@ -411,6 +412,7 @@ fn full_vulkan_1_3_graphics_descriptors_renderpass_and_cuda_roundtrip() {
             buffer_infos: vec![],
             texel_buffer_views: vec![],
             inline_uniform_block: vec![1, 2, 3, 4],
+            acceleration_structures: vec![],
         }],
         copies: vec![],
     };
@@ -437,6 +439,7 @@ fn full_vulkan_1_3_graphics_descriptors_renderpass_and_cuda_roundtrip() {
                 buffer_infos: vec![],
                 texel_buffer_views: vec![],
                 inline_uniform_block: vec![],
+                acceleration_structures: vec![],
             })
             .collect(),
         copies: vec![],
@@ -456,7 +459,8 @@ fn full_vulkan_1_3_graphics_descriptors_renderpass_and_cuda_roundtrip() {
         view_mask: 0,
         has_depth: 0,
         has_stencil: 0,
-        _pad: [0; 2],
+        has_fsr: 0,
+        _pad: 0,
         render_area: CmdRect2DPod {
             x: 0,
             y: 0,

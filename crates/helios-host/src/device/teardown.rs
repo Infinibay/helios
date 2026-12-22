@@ -26,17 +26,6 @@ impl VmVkDevice {
             let _ = unsafe { self.device.device_wait_idle() };
         }
 
-        // Persist updated host-generated pipeline cache back to PipelineCas (host-only, trusted).
-        if self.shared_pipeline_cache != vk::PipelineCache::null() && !self.device_lost {
-            // SAFETY: `self.shared_pipeline_cache` belongs to `self.device`.
-            if let Ok(blob) = unsafe {
-                self.device
-                    .get_pipeline_cache_data(self.shared_pipeline_cache)
-            } {
-                let _ = self.pipeline_cas.store_host_generated_blob(&blob);
-            }
-        }
-
         // Stage 2: Free per-queue command buffers, internal timeline semaphores & timestamp pools.
         for qs in self.queues.values_mut() {
             let cbs: Vec<vk::CommandBuffer> = qs.cmd_ring.drain(..).map(|(cb, _)| cb).collect();
@@ -91,8 +80,25 @@ impl VmVkDevice {
             }
         }
 
-        // Stage 7: Pipeline caches (VM-private).
-        for pc in self.pipeline_caches.drain_live() {
+        // Stage 7: Merge & persist live pipeline caches, then destroy them (VM-private).
+        let live_caches = self.pipeline_caches.drain_live();
+        if self.shared_pipeline_cache != vk::PipelineCache::null() && !self.device_lost {
+            if !live_caches.is_empty() {
+                // SAFETY: `self.shared_pipeline_cache` and `live_caches` belong to `self.device`.
+                let _ = unsafe {
+                    self.device
+                        .merge_pipeline_caches(self.shared_pipeline_cache, &live_caches)
+                };
+            }
+            // SAFETY: `self.shared_pipeline_cache` belongs to `self.device`.
+            if let Ok(blob) = unsafe {
+                self.device
+                    .get_pipeline_cache_data(self.shared_pipeline_cache)
+            } {
+                let _ = self.pipeline_cas.store_host_generated_blob(&blob);
+            }
+        }
+        for pc in live_caches {
             // SAFETY: `pc` belongs to `self.device`.
             unsafe {
                 self.device.destroy_pipeline_cache(pc, None);
@@ -166,6 +172,17 @@ impl VmVkDevice {
             }
         }
 
+        // Stage 14b: Acceleration structures (strictly BEFORE backing buffers & memory!).
+        let live_ases = self.acceleration_structures.drain_live();
+        if let Some(ref as_ext) = self.acceleration_structure_ext {
+            for vk_as in live_ases {
+                // SAFETY: `vk_as` belongs to `self.device` and backing `VkBuffer`s are still live.
+                unsafe {
+                    as_ext.destroy_acceleration_structure(vk_as, None);
+                }
+            }
+        }
+
         // Stage 15: Swapchains (unregister HPRS, close exported FDs, destroy images & memory).
         let scs = self.swapchains.drain_live();
         for sc in scs {
@@ -224,11 +241,15 @@ impl VmVkDevice {
                 vk_memory,
                 size,
                 is_device_local,
+                mapped_ptr,
                 ..
             } = backing
             {
-                // SAFETY: `vk_memory` belongs to `self.device`.
+                // SAFETY: `vk_memory` belongs to `self.device`; unmap persistent mapping before free.
                 unsafe {
+                    if !mapped_ptr.is_null() {
+                        self.device.unmap_memory(vk_memory);
+                    }
                     self.device.free_memory(vk_memory, None);
                 }
                 if is_device_local {

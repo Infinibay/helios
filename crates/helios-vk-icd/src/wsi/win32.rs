@@ -1,9 +1,12 @@
 //! Windows Win32 persistent `CreateDIBSection` + `BitBlt` presenter.
 
-use super::pixels::{copy_rows_to_bgra, copy_rows_to_bgra_from_ptr, is_rgba_format};
+use super::parallel_copy::parallel_copy_rows_format_from_shm;
+use super::pixels::{copy_rows_format_to_bgra, decode_rle4_format_to_bgra};
+use super::PresentTiming;
 use ash::vk;
 use std::ffi::c_void;
 use std::ptr;
+use std::time::Instant;
 
 const BI_RGB: u32 = 0;
 const DIB_RGB_COLORS: u32 = 0;
@@ -164,6 +167,7 @@ pub struct Win32Presenter {
     dib_bits: *mut u8,
     dib_w: u32,
     dib_h: u32,
+    has_presented: bool,
 }
 
 // SAFETY: `Win32Presenter` is guarded by `IcdSwapchain::presenter` mutex.
@@ -179,7 +183,13 @@ impl Win32Presenter {
             dib_bits: ptr::null_mut(),
             dib_w: 0,
             dib_h: 0,
+            has_presented: false,
         }
+    }
+
+    #[inline]
+    pub fn needs_full_frame(&self) -> bool {
+        !self.has_presented || self.dib == 0 || self.dib_bits.is_null()
     }
 
     fn release_dib(&mut self) {
@@ -201,6 +211,7 @@ impl Win32Presenter {
         self.dib_bits = ptr::null_mut();
         self.dib_w = 0;
         self.dib_h = 0;
+        self.has_presented = false;
     }
 
     fn ensure_dib(&mut self, hdc: isize, width: u32, height: u32) -> bool {
@@ -248,30 +259,73 @@ impl Win32Presenter {
         }
     }
 
-    /// Zero-staging present copying directly from a validated raw SHM pointer into `self.dib_bits`.
+    /// Zero-staging present copying rows `[y0..y1)` directly from a validated raw `COHERENT_SHM`
+    /// pointer into `self.dib_bits` using the parallel striped BAR2 reader pool + partial `BitBlt`.
     ///
     /// # Safety
     /// `src_ptr` must be valid for reads of `src_len` bytes for the duration of this call.
-    pub unsafe fn present_from_raw_ptr(
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn present_from_raw_ptr_rect(
         &mut self,
         width: u32,
         height: u32,
+        y0: u32,
+        y1: u32,
         src_stride: u32,
         format: i32,
         src_ptr: *const u8,
         src_len: usize,
-    ) -> vk::Result {
-        self.present_with(width, height, |dst, tight_stride| unsafe {
-            copy_rows_to_bgra_from_ptr(
-                src_ptr,
-                src_len,
-                src_stride as usize,
-                dst,
-                tight_stride,
+        cached_wb: bool,
+    ) -> (vk::Result, PresentTiming) {
+        let y0 = y0.min(height);
+        let y1 = y1.min(height);
+        self.present_rect_with(width, height, y0, y1, |dst_band, tight_stride| {
+            let band_rows = (y1 - y0) as usize;
+            let Some(src_off) = (y0 as usize).checked_mul(src_stride as usize) else {
+                return (false, 1);
+            };
+            if src_off > src_len {
+                return (false, 1);
+            }
+            // SAFETY: `src_off <= src_len`, caller guarantees `src_ptr` valid for `src_len`.
+            unsafe {
+                parallel_copy_rows_format_from_shm(
+                    src_ptr.add(src_off),
+                    src_len - src_off,
+                    src_stride as usize,
+                    dst_band,
+                    tight_stride,
+                    width as usize,
+                    band_rows,
+                    format,
+                    cached_wb,
+                )
+            }
+        })
+    }
+
+    /// Zero-staging RLE4 present decoding rows `[y0..y1)` directly into `self.dib_bits` with fused
+    /// RGBA→BGRA swizzle + partial `BitBlt`.
+    pub fn present_rle4_rect(
+        &mut self,
+        width: u32,
+        height: u32,
+        y0: u32,
+        y1: u32,
+        format: i32,
+        encoded: &[u8],
+    ) -> (vk::Result, PresentTiming) {
+        let y0 = y0.min(height);
+        let y1 = y1.min(height);
+        self.present_rect_with(width, height, y0, y1, |dst_band, _tight_stride| {
+            let ok = decode_rle4_format_to_bgra(
+                encoded,
+                dst_band,
                 width as usize,
-                height as usize,
-                is_rgba_format(format),
-            )
+                (y1 - y0) as usize,
+                format,
+            );
+            (ok, 1)
         })
     }
 
@@ -282,67 +336,104 @@ impl Win32Presenter {
         src_stride: u32,
         format: i32,
         pixels: &[u8],
-    ) -> vk::Result {
-        self.present_with(width, height, |dst, tight_stride| {
-            copy_rows_to_bgra(
+    ) -> (vk::Result, PresentTiming) {
+        self.present_rect_with(width, height, 0, height, |dst, tight_stride| {
+            let ok = copy_rows_format_to_bgra(
                 pixels,
                 src_stride as usize,
                 dst,
                 tight_stride,
                 width as usize,
                 height as usize,
-                is_rgba_format(format),
-            )
+                format,
+            );
+            (ok, 1)
         })
     }
 
-    fn present_with(
+    fn present_rect_with(
         &mut self,
         width: u32,
         height: u32,
-        fill_dst: impl FnOnce(&mut [u8], usize) -> bool,
-    ) -> vk::Result {
+        y0: u32,
+        y1: u32,
+        fill_dst: impl FnOnce(&mut [u8], usize) -> (bool, usize),
+    ) -> (vk::Result, PresentTiming) {
         if self.hwnd == 0 {
-            return vk::Result::ERROR_SURFACE_LOST_KHR;
+            return (vk::Result::ERROR_SURFACE_LOST_KHR, PresentTiming::default());
+        }
+        let y0 = y0.min(height);
+        let y1 = y1.min(height);
+        if y0 >= y1 && self.has_presented && self.dib != 0 && self.dib_w == width && self.dib_h == height
+        {
+            return (vk::Result::SUCCESS, PresentTiming::default());
         }
         let Some(tight_stride) = (width as usize).checked_mul(4) else {
-            return vk::Result::ERROR_SURFACE_LOST_KHR;
+            return (vk::Result::ERROR_SURFACE_LOST_KHR, PresentTiming::default());
         };
         let Some(needed) = tight_stride.checked_mul(height as usize) else {
-            return vk::Result::ERROR_SURFACE_LOST_KHR;
+            return (vk::Result::ERROR_SURFACE_LOST_KHR, PresentTiming::default());
         };
+        let prof = crate::helios_profile_enabled();
         // SAFETY: Valid Win32 `HWND` and persistent DIB buffer of `needed` bytes.
         unsafe {
             let hdc = GetDC(self.hwnd);
             if hdc == 0 {
-                return vk::Result::ERROR_SURFACE_LOST_KHR;
+                return (vk::Result::ERROR_SURFACE_LOST_KHR, PresentTiming::default());
             }
             if !self.ensure_dib(hdc, width, height) {
                 ReleaseDC(self.hwnd, hdc);
-                return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
+                return (vk::Result::ERROR_OUT_OF_HOST_MEMORY, PresentTiming::default());
             }
+            let band_h = y1.saturating_sub(y0);
+            if band_h == 0 {
+                ReleaseDC(self.hwnd, hdc);
+                return (vk::Result::SUCCESS, PresentTiming::default());
+            }
+            let band_start = (y0 as usize) * tight_stride;
+            let band_end = (y1 as usize) * tight_stride;
+            debug_assert!(band_end <= needed);
             let dst = core::slice::from_raw_parts_mut(self.dib_bits, needed);
-            let copied = fill_dst(dst, tight_stride);
+            let t_copy = prof.then(Instant::now);
+            let (copied, threads) = fill_dst(&mut dst[band_start..band_end], tight_stride);
+            let copy_ms = t_copy.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+            let t_blt = prof.then(Instant::now);
             let ok = if copied {
                 BitBlt(
                     hdc,
                     0,
-                    0,
+                    y0 as i32,
                     width as i32,
-                    height as i32,
+                    band_h as i32,
                     self.mem_dc,
                     0,
-                    0,
+                    y0 as i32,
                     SRCCOPY,
                 ) != 0
             } else {
                 false
             };
+            let blt_ms = t_blt.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
             ReleaseDC(self.hwnd, hdc);
             if ok {
-                vk::Result::SUCCESS
+                self.has_presented = true;
+                (
+                    vk::Result::SUCCESS,
+                    PresentTiming {
+                        copy_ms,
+                        blt_ms,
+                        threads,
+                    },
+                )
             } else {
-                vk::Result::ERROR_SURFACE_LOST_KHR
+                (
+                    vk::Result::ERROR_SURFACE_LOST_KHR,
+                    PresentTiming {
+                        copy_ms,
+                        blt_ms,
+                        threads,
+                    },
+                )
             }
         }
     }

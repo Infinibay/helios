@@ -28,15 +28,24 @@ impl VmVkDevice {
                         .ok()
                         .and_then(|b| b.vk_buffer),
                 ) {
+                    self.scratch.buf_copies.clear();
+                    self.scratch.buf_copies.reserve(regions.len());
                     for reg in regions {
-                        let c = vk::BufferCopy {
+                        self.scratch.buf_copies.push(vk::BufferCopy {
                             src_offset: reg.src_offset,
                             dst_offset: reg.dst_offset,
                             size: reg.size,
-                        };
+                        });
+                    }
+                    if !self.scratch.buf_copies.is_empty() {
                         // SAFETY: `src` and `dst` belong to `self.device`.
                         unsafe {
-                            self.device.cmd_copy_buffer(cmd_buf, src, dst, &[c]);
+                            self.device.cmd_copy_buffer(
+                                cmd_buf,
+                                src,
+                                dst,
+                                &self.scratch.buf_copies,
+                            );
                         }
                     }
                 }
@@ -48,9 +57,12 @@ impl VmVkDevice {
                 if let (Ok(src), Ok(dst)) =
                     (self.images.get(h.src_image), self.images.get(h.dst_image))
                 {
-                    let regs: Vec<vk::ImageCopy> = regs_pod
-                        .iter()
-                        .map(|r| vk::ImageCopy {
+                    let src_img = src.vk_image;
+                    let dst_img = dst.vk_image;
+                    self.scratch.img_copies.clear();
+                    self.scratch.img_copies.reserve(regs_pod.len());
+                    for r in regs_pod {
+                        self.scratch.img_copies.push(vk::ImageCopy {
                             src_subresource: to_vk_subresource_layers(r.src_subresource),
                             src_offset: vk::Offset3D {
                                 x: r.src_offset[0],
@@ -68,18 +80,18 @@ impl VmVkDevice {
                                 height: r.extent[1],
                                 depth: r.extent[2],
                             },
-                        })
-                        .collect();
-                    if !regs.is_empty() {
-                        // SAFETY: `src` and `dst` belong to `self.device`.
+                        });
+                    }
+                    if !self.scratch.img_copies.is_empty() {
+                        // SAFETY: `src_img` and `dst_img` belong to `self.device`.
                         unsafe {
                             self.device.cmd_copy_image(
                                 cmd_buf,
-                                src.vk_image,
+                                src_img,
                                 vk::ImageLayout::from_raw(h.src_image_layout),
-                                dst.vk_image,
+                                dst_img,
                                 vk::ImageLayout::from_raw(h.dst_image_layout),
-                                &regs,
+                                &self.scratch.img_copies,
                             );
                         }
                     }
@@ -93,9 +105,11 @@ impl VmVkDevice {
                     self.buffers.get(h.buffer).ok().and_then(|b| b.vk_buffer),
                     self.images.get(h.image),
                 ) {
-                    let regs: Vec<vk::BufferImageCopy> = regs_pod
-                        .iter()
-                        .map(|r| vk::BufferImageCopy {
+                    let vk_img = img.vk_image;
+                    self.scratch.buf_img_copies.clear();
+                    self.scratch.buf_img_copies.reserve(regs_pod.len());
+                    for r in regs_pod {
+                        self.scratch.buf_img_copies.push(vk::BufferImageCopy {
                             buffer_offset: r.buffer_offset,
                             buffer_row_length: r.buffer_row_length,
                             buffer_image_height: r.buffer_image_height,
@@ -110,17 +124,17 @@ impl VmVkDevice {
                                 height: r.image_extent[1],
                                 depth: r.image_extent[2],
                             },
-                        })
-                        .collect();
-                    if !regs.is_empty() {
-                        // SAFETY: `buf` and `img` belong to `self.device`.
+                        });
+                    }
+                    if !self.scratch.buf_img_copies.is_empty() {
+                        // SAFETY: `buf` and `vk_img` belong to `self.device`.
                         unsafe {
                             self.device.cmd_copy_buffer_to_image(
                                 cmd_buf,
                                 buf,
-                                img.vk_image,
+                                vk_img,
                                 vk::ImageLayout::from_raw(h.image_layout),
-                                &regs,
+                                &self.scratch.buf_img_copies,
                             );
                         }
                     }
@@ -134,9 +148,11 @@ impl VmVkDevice {
                     self.buffers.get(h.buffer).ok().and_then(|b| b.vk_buffer),
                     self.images.get(h.image),
                 ) {
-                    let regs: Vec<vk::BufferImageCopy> = regs_pod
-                        .iter()
-                        .map(|r| vk::BufferImageCopy {
+                    let vk_img = img.vk_image;
+                    self.scratch.buf_img_copies.clear();
+                    self.scratch.buf_img_copies.reserve(regs_pod.len());
+                    for r in regs_pod {
+                        self.scratch.buf_img_copies.push(vk::BufferImageCopy {
                             buffer_offset: r.buffer_offset,
                             buffer_row_length: r.buffer_row_length,
                             buffer_image_height: r.buffer_image_height,
@@ -151,17 +167,17 @@ impl VmVkDevice {
                                 height: r.image_extent[1],
                                 depth: r.image_extent[2],
                             },
-                        })
-                        .collect();
-                    if !regs.is_empty() {
-                        // SAFETY: `buf` and `img` belong to `self.device`.
+                        });
+                    }
+                    if !self.scratch.buf_img_copies.is_empty() {
+                        // SAFETY: `buf` and `vk_img` belong to `self.device`.
                         unsafe {
                             self.device.cmd_copy_image_to_buffer(
                                 cmd_buf,
-                                img.vk_image,
+                                vk_img,
                                 vk::ImageLayout::from_raw(h.image_layout),
                                 buf,
-                                &regs,
+                                &self.scratch.buf_img_copies,
                             );
                         }
                     }
@@ -174,9 +190,12 @@ impl VmVkDevice {
                 if let (Ok(src), Ok(dst)) =
                     (self.images.get(h.src_image), self.images.get(h.dst_image))
                 {
-                    let regs: Vec<vk::ImageBlit> = regs_pod
-                        .iter()
-                        .map(|r| vk::ImageBlit {
+                    let src_img = src.vk_image;
+                    let dst_img = dst.vk_image;
+                    self.scratch.img_blits.clear();
+                    self.scratch.img_blits.reserve(regs_pod.len());
+                    for r in regs_pod {
+                        self.scratch.img_blits.push(vk::ImageBlit {
                             src_subresource: to_vk_subresource_layers(r.src_subresource),
                             src_offsets: [
                                 vk::Offset3D {
@@ -203,18 +222,18 @@ impl VmVkDevice {
                                     z: r.dst_offsets[1][2],
                                 },
                             ],
-                        })
-                        .collect();
-                    if !regs.is_empty() {
-                        // SAFETY: `src` and `dst` belong to `self.device`.
+                        });
+                    }
+                    if !self.scratch.img_blits.is_empty() {
+                        // SAFETY: `src_img` and `dst_img` belong to `self.device`.
                         unsafe {
                             self.device.cmd_blit_image(
                                 cmd_buf,
-                                src.vk_image,
+                                src_img,
                                 vk::ImageLayout::from_raw(h.src_image_layout),
-                                dst.vk_image,
+                                dst_img,
                                 vk::ImageLayout::from_raw(h.dst_image_layout),
-                                &regs,
+                                &self.scratch.img_blits,
                                 vk::Filter::from_raw(h.filter),
                             );
                         }
@@ -228,9 +247,12 @@ impl VmVkDevice {
                 if let (Ok(src), Ok(dst)) =
                     (self.images.get(h.src_image), self.images.get(h.dst_image))
                 {
-                    let regs: Vec<vk::ImageResolve> = regs_pod
-                        .iter()
-                        .map(|r| vk::ImageResolve {
+                    let src_img = src.vk_image;
+                    let dst_img = dst.vk_image;
+                    self.scratch.img_resolves.clear();
+                    self.scratch.img_resolves.reserve(regs_pod.len());
+                    for r in regs_pod {
+                        self.scratch.img_resolves.push(vk::ImageResolve {
                             src_subresource: to_vk_subresource_layers(r.src_subresource),
                             src_offset: vk::Offset3D {
                                 x: r.src_offset[0],
@@ -248,18 +270,18 @@ impl VmVkDevice {
                                 height: r.extent[1],
                                 depth: r.extent[2],
                             },
-                        })
-                        .collect();
-                    if !regs.is_empty() {
-                        // SAFETY: `src` and `dst` belong to `self.device`.
+                        });
+                    }
+                    if !self.scratch.img_resolves.is_empty() {
+                        // SAFETY: `src_img` and `dst_img` belong to `self.device`.
                         unsafe {
                             self.device.cmd_resolve_image(
                                 cmd_buf,
-                                src.vk_image,
+                                src_img,
                                 vk::ImageLayout::from_raw(h.src_image_layout),
-                                dst.vk_image,
+                                dst_img,
                                 vk::ImageLayout::from_raw(h.dst_image_layout),
-                                &regs,
+                                &self.scratch.img_resolves,
                             );
                         }
                     }
@@ -306,23 +328,26 @@ impl VmVkDevice {
                 let ranges_pod: &[CmdImageSubresourceRangePod] =
                     rec.read_pod_slice(4096).map_err(|e| e.to_string())?;
                 if let Ok(img) = self.images.get(h.image) {
-                    let ranges: Vec<vk::ImageSubresourceRange> = ranges_pod
-                        .iter()
-                        .copied()
-                        .map(to_vk_subresource_range)
-                        .collect();
-                    if !ranges.is_empty() {
+                    let vk_img = img.vk_image;
+                    self.scratch.subresource_ranges.clear();
+                    self.scratch.subresource_ranges.reserve(ranges_pod.len());
+                    for &r in ranges_pod {
+                        self.scratch
+                            .subresource_ranges
+                            .push(to_vk_subresource_range(r));
+                    }
+                    if !self.scratch.subresource_ranges.is_empty() {
                         let color = vk::ClearColorValue {
                             uint32: h.color.words,
                         };
-                        // SAFETY: `img` belongs to `self.device`.
+                        // SAFETY: `vk_img` belongs to `self.device`.
                         unsafe {
                             self.device.cmd_clear_color_image(
                                 cmd_buf,
-                                img.vk_image,
+                                vk_img,
                                 vk::ImageLayout::from_raw(h.image_layout),
                                 &color,
-                                &ranges,
+                                &self.scratch.subresource_ranges,
                             );
                         }
                     }
@@ -334,24 +359,27 @@ impl VmVkDevice {
                 let ranges_pod: &[CmdImageSubresourceRangePod] =
                     rec.read_pod_slice(4096).map_err(|e| e.to_string())?;
                 if let Ok(img) = self.images.get(h.image) {
-                    let ranges: Vec<vk::ImageSubresourceRange> = ranges_pod
-                        .iter()
-                        .copied()
-                        .map(to_vk_subresource_range)
-                        .collect();
-                    if !ranges.is_empty() {
+                    let vk_img = img.vk_image;
+                    self.scratch.subresource_ranges.clear();
+                    self.scratch.subresource_ranges.reserve(ranges_pod.len());
+                    for &r in ranges_pod {
+                        self.scratch
+                            .subresource_ranges
+                            .push(to_vk_subresource_range(r));
+                    }
+                    if !self.scratch.subresource_ranges.is_empty() {
                         let ds = vk::ClearDepthStencilValue {
                             depth: h.depth,
                             stencil: h.stencil,
                         };
-                        // SAFETY: `img` belongs to `self.device`.
+                        // SAFETY: `vk_img` belongs to `self.device`.
                         unsafe {
                             self.device.cmd_clear_depth_stencil_image(
                                 cmd_buf,
-                                img.vk_image,
+                                vk_img,
                                 vk::ImageLayout::from_raw(h.image_layout),
                                 &ds,
-                                &ranges,
+                                &self.scratch.subresource_ranges,
                             );
                         }
                     }

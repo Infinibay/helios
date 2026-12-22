@@ -115,6 +115,20 @@ pub const OP_VK_QUEUE_SUBMIT2: u16 = 0x0200;
 pub const OP_VK_QUEUE_WAIT_IDLE: u16 = 0x0201;
 pub const OP_VK_DEVICE_WAIT_IDLE: u16 = 0x0202;
 
+// Ray Tracing (0x0220..=0x023F)
+pub use crate::vulkan::ray_tracing::rt_op::{
+    OP_VK_CREATE_AS, OP_VK_CREATE_RT_PIPELINES, OP_VK_DESTROY_AS, OP_VK_GET_AS_BUILD_SIZES,
+    OP_VK_GET_AS_DEVICE_ADDRESS, OP_VK_GET_DEVICE_AS_COMPATIBILITY,
+    OP_VK_GET_RT_CAPTURE_REPLAY_HANDLES, OP_VK_GET_RT_SHADER_GROUP_HANDLES,
+    OP_VK_GET_RT_SHADER_GROUP_STACK_SIZE,
+};
+pub const OP_VK_GET_SPARSE_IMAGE_FORMAT_PROPS: u16 = 0x0203;
+pub const OP_VK_GET_IMAGE_SPARSE_MEM_REQS: u16 = 0x0204;
+pub const OP_VK_GET_DEVICE_IMAGE_SPARSE_MEM_REQS: u16 = 0x0205;
+pub const OP_VK_QUEUE_BIND_SPARSE: u16 = 0x0206;
+pub const OP_VK_GET_CALIBRATEABLE_TIME_DOMAINS: u16 = 0x0207;
+pub const OP_VK_GET_CALIBRATED_TIMESTAMPS: u16 = 0x0208;
+
 // ---------------------------------------------------------------------------
 // 0x0801..=0x0805: WSI & Zero-Copy Present (Spec 04 §5.3)
 // ---------------------------------------------------------------------------

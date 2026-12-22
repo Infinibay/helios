@@ -47,15 +47,63 @@ impl VmVkDevice {
             Vec::with_capacity(req.subpasses.len());
         let mut sp_ds: Vec<Option<vk::AttachmentReference2<'_>>> =
             Vec::with_capacity(req.subpasses.len());
+        let mut sp_ds_resolve_att: Vec<Option<vk::AttachmentReference2<'_>>> =
+            Vec::with_capacity(req.subpasses.len());
+        let mut sp_fsr_att: Vec<Option<vk::AttachmentReference2<'_>>> =
+            Vec::with_capacity(req.subpasses.len());
         for sp in &req.subpasses {
             sp_inputs.push(sp.input_attachments.iter().map(to_ref).collect());
             sp_colors.push(sp.color_attachments.iter().map(to_ref).collect());
             sp_resolves.push(sp.resolve_attachments.iter().map(to_ref).collect());
             sp_ds.push(sp.depth_stencil_attachment.as_ref().map(to_ref));
+            sp_ds_resolve_att.push(sp.depth_stencil_resolve_attachment.as_ref().map(to_ref));
+            sp_fsr_att.push(sp.fsr_attachment.as_ref().map(to_ref));
+        }
+
+        let mut sp_ds_resolve: Vec<Option<vk::SubpassDescriptionDepthStencilResolve<'_>>> =
+            Vec::with_capacity(req.subpasses.len());
+        let mut sp_fsr_info: Vec<Option<vk::FragmentShadingRateAttachmentInfoKHR<'_>>> =
+            Vec::with_capacity(req.subpasses.len());
+        for (i, sp) in req.subpasses.iter().enumerate() {
+            if sp_ds_resolve_att[i].is_some()
+                || sp.depth_resolve_mode != 0
+                || sp.stencil_resolve_mode != 0
+            {
+                let mut dsr = vk::SubpassDescriptionDepthStencilResolve::default()
+                    .depth_resolve_mode(vk::ResolveModeFlags::from_raw(sp.depth_resolve_mode))
+                    .stencil_resolve_mode(vk::ResolveModeFlags::from_raw(sp.stencil_resolve_mode));
+                if let Some(ref att) = sp_ds_resolve_att[i] {
+                    dsr = dsr.depth_stencil_resolve_attachment(att);
+                }
+                sp_ds_resolve.push(Some(dsr));
+            } else {
+                sp_ds_resolve.push(None);
+            }
+            if self.active_fsr {
+                if let Some(ref att) = sp_fsr_att[i] {
+                    sp_fsr_info.push(Some(
+                        vk::FragmentShadingRateAttachmentInfoKHR::default()
+                            .fragment_shading_rate_attachment(att)
+                            .shading_rate_attachment_texel_size(vk::Extent2D {
+                                width: sp.shading_rate_attachment_texel_size[0].max(1),
+                                height: sp.shading_rate_attachment_texel_size[1].max(1),
+                            }),
+                    ));
+                } else {
+                    sp_fsr_info.push(None);
+                }
+            } else {
+                sp_fsr_info.push(None);
+            }
         }
 
         let mut vk_subpasses = Vec::with_capacity(req.subpasses.len());
-        for (i, sp) in req.subpasses.iter().enumerate() {
+        for ((i, sp), (dsr_opt, fsr_opt)) in req
+            .subpasses
+            .iter()
+            .enumerate()
+            .zip(sp_ds_resolve.iter_mut().zip(sp_fsr_info.iter_mut()))
+        {
             let mut s = vk::SubpassDescription2::default()
                 .flags(vk::SubpassDescriptionFlags::from_raw(sp.flags))
                 .pipeline_bind_point(vk::PipelineBindPoint::from_raw(sp.pipeline_bind_point))
@@ -68,6 +116,12 @@ impl VmVkDevice {
             }
             if let Some(ref ds) = sp_ds[i] {
                 s = s.depth_stencil_attachment(ds);
+            }
+            if let Some(dsr) = dsr_opt.as_mut() {
+                s = s.push_next(dsr);
+            }
+            if let Some(fsr) = fsr_opt.as_mut() {
+                s = s.push_next(fsr);
             }
             vk_subpasses.push(s);
         }

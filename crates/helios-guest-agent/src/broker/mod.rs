@@ -96,8 +96,8 @@ pub const BROKER_STATUS_GRANTED: u32 = 0;
 pub const BROKER_STATUS_OVERFLOW_VSOCK: u32 = 1;
 /// Sentinel `slab_start` in `BrokerLeaseReply` (paired with `slab_count = 0`) signaling that the
 /// broker manages the `COHERENT_SHM` heap dynamically in `SUB_SLAB_CHUNK_SIZE` (8 MiB) on-demand
-/// chunks over the persistent client socket (`BrokerChunkReq` / `BrokerChunkResp`).
-#[cfg_attr(not(unix), allow(dead_code))]
+/// chunks over the persistent client socket/pipe (`BrokerChunkReq` / `BrokerChunkResp`).
+#[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
 pub const BROKER_ONDEMAND_SLAB_MARKER: u32 = u32::MAX;
 
 /// Granularity of on-demand sub-slab chunks leased within each host `32 MiB` super-slab.
@@ -106,29 +106,91 @@ pub const BROKER_ONDEMAND_SLAB_MARKER: u32 = u32::MAX;
 /// coalescing contiguous `16 MiB` / `32 MiB` runs for huge allocations!
 pub const SUB_SLAB_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
 pub const BROKER_CHUNK_MAGIC: [u8; 4] = *b"HLBC";
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
 pub const BROKER_CHUNK_OP_ACQUIRE: u32 = 1;
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
 pub const BROKER_CHUNK_OP_RELEASE: u32 = 2;
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
 pub const BROKER_CHUNK_STATUS_GRANTED: u32 = 0;
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
 pub const BROKER_CHUNK_STATUS_EXHAUSTED: u32 = 1;
 
+/// Dispatches a validated 16-byte `BrokerChunkReq` against `LeaseManager` for `lease_id`
+/// (shared between the Linux Unix-socket broker and Windows `helios_shm.sys` Named Pipe broker).
+#[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
+pub(crate) fn handle_chunk_request(
+    mgr: &std::sync::Arc<std::sync::Mutex<LeaseManager>>,
+    lease_id: u64,
+    req: BrokerChunkReq,
+) -> BrokerChunkResp {
+    match req.op {
+        BROKER_CHUNK_OP_ACQUIRE => {
+            let min_bytes = (req.arg0 as u64).max(1);
+            let granted = mgr
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .acquire_chunk(lease_id, min_bytes);
+            match granted {
+                Some((slab_id, base_offset, chunk_count)) => BrokerChunkResp {
+                    magic: BROKER_CHUNK_MAGIC,
+                    status: BROKER_CHUNK_STATUS_GRANTED,
+                    slab_id,
+                    chunk_count,
+                    base_offset,
+                },
+                None => BrokerChunkResp {
+                    magic: BROKER_CHUNK_MAGIC,
+                    status: BROKER_CHUNK_STATUS_EXHAUSTED,
+                    slab_id: 0,
+                    chunk_count: 0,
+                    base_offset: 0,
+                },
+            }
+        }
+        BROKER_CHUNK_OP_RELEASE => {
+            let slab_id = (req.arg0 & 0xFFFF) as u16;
+            let chunk_count = ((req.arg0 >> 16) & 0xFFFF) as u16;
+            let base_offset = req.arg1;
+            let ok = mgr
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .release_chunk(lease_id, slab_id, base_offset, chunk_count);
+            BrokerChunkResp {
+                magic: BROKER_CHUNK_MAGIC,
+                status: if ok {
+                    BROKER_CHUNK_STATUS_GRANTED
+                } else {
+                    BROKER_CHUNK_STATUS_EXHAUSTED
+                },
+                slab_id,
+                chunk_count,
+                base_offset,
+            }
+        }
+        _ => BrokerChunkResp {
+            magic: BROKER_CHUNK_MAGIC,
+            status: BROKER_CHUNK_STATUS_EXHAUSTED,
+            slab_id: 0,
+            chunk_count: 0,
+            base_offset: 0,
+        },
+    }
+}
+
 mod lease;
+pub mod policy;
 mod protocol;
+pub mod steam_watch;
 #[cfg(test)]
 mod tests;
 #[cfg(unix)]
 pub mod unix_server;
 #[cfg(windows)]
+mod windows_multi;
+#[cfg(windows)]
 pub mod windows_server;
 
-pub use lease::compute_super_slab_geometry;
-#[cfg(any(unix, test))]
-pub use lease::{LeaseGuard, LeaseManager};
-pub use protocol::BrokerLeaseReply;
-#[cfg(any(unix, test))]
-pub use protocol::{BrokerChunkReq, BrokerChunkResp};
+pub use lease::{compute_super_slab_geometry, LeaseGuard, LeaseManager};
+pub use protocol::{BrokerChunkReq, BrokerChunkResp, BrokerLeaseReply};

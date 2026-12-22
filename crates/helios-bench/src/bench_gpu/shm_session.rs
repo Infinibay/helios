@@ -145,6 +145,7 @@ pub(super) fn bench_live_shm_session(
             flags: 0,
             size: 4096,
             usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            usage2: 0,
             sharing_mode: 0,
             queue_family_indices: Vec::new(),
         }
@@ -207,6 +208,7 @@ pub(super) fn bench_live_shm_session(
             flags: 0,
             size: 4096,
             usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            usage2: 0,
             sharing_mode: 0,
             queue_family_indices: Vec::new(),
         }

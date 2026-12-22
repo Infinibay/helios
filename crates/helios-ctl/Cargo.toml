@@ -1,0 +1,18 @@
+[package]
+name = "helios-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Helios Windows guest app binder, unbinder, and launcher for DXVK, VKD3D-Proton, and Zink"
+
+[[bin]]
+name = "helios-ctl"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

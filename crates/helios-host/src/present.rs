@@ -12,10 +12,10 @@
 use ash::vk;
 use helios_proto::handle::HeliosHandle;
 use helios_proto::present::{
-    PresentAck, PresentMode, PresentSlot, RegisterSwapchainImage, UnregisterSurface,
-    HELIOS_PRESENT_MAGIC, HPRS_MSG_PRESENT_ACK, HPRS_MSG_PRESENT_SLOT,
-    HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE, HPRS_MSG_UNREGISTER_SURFACE, REG_FLAG_HAS_TIMELINE_SEM,
-    REG_FLAG_OPAQUE_FD,
+    compress_pixels_rle4_with_ratio, PresentAck, PresentMode, PresentSlot, RegisterSwapchainImage,
+    UnregisterSurface, HELIOS_PRESENT_MAGIC, HPRS_MSG_PRESENT_ACK, HPRS_MSG_PRESENT_SLOT,
+    HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE, HPRS_MSG_UNREGISTER_SURFACE, PIXEL_ENCODING_RAW,
+    PIXEL_ENCODING_RLE4, REG_FLAG_HAS_TIMELINE_SEM, REG_FLAG_OPAQUE_FD,
 };
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
@@ -43,6 +43,10 @@ pub struct HostSwapchainEntry {
     pub height: u32,
     pub vk_format: i32,
     pub mode: PresentMode,
+    /// `true` iff swapchain images were exported to a connected `HPRS` compositor/encoder.
+    pub direct_present_capable: bool,
+    /// `true` iff `HPRS` explicitly requested `PRESENT_ACK_STATUS_FALLBACK_STAGING`.
+    pub hprs_downgraded: bool,
     pub timeline_sync_slot: u16,
     pub present_id_sync_slot: u16,
     pub timeline_sem: vk::Semaphore,
@@ -54,9 +58,152 @@ pub struct HostSwapchainEntry {
     pub stream_staging_buf: vk::Buffer,
     pub stream_staging_mem: vk::DeviceMemory,
     pub stream_staging_size: u64,
+    /// Persistently mapped pointer into `stream_staging_mem` (valid iff non-null).
+    pub stream_staging_ptr: *mut u8,
+    /// Reusable per-swapchain fence avoiding full `vkQueueWaitIdle` stalls during readback.
+    pub readback_fence: vk::Fence,
+    /// Previous tight-stride `ReadbackShm` frame kept in fast cached host RAM for dirty-row diffing.
+    pub prev_readback_frame: Vec<u8>,
+    /// Adaptive backoff counter skipping `RLE4` attempts on incompressible 3D gameplay frames.
+    pub rle_skip_countdown: u8,
 }
 
+/// Host-side `ReadbackShm` delta/compaction metadata returned to the guest in `WsiPresentResp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadbackShmDelta {
+    pub pixel_encoding: u8,
+    pub dirty_y_start: u32,
+    pub dirty_y_end: u32,
+    pub shm_payload_len: u32,
+}
+
+// SAFETY: `HostSwapchainEntry` is exclusively owned by `VmVkDevice::swapchains` behind the device lock.
+unsafe impl Send for HostSwapchainEntry {}
+unsafe impl Sync for HostSwapchainEntry {}
+
 impl HostSwapchainEntry {
+    /// Resolves the effective present mode for an incoming `OP_WSI_PRESENT`, honoring an
+    /// explicit `HPRS` staging downgrade without misclassifying normal `Hybrid`/`DirectZeroCopy`
+    /// transitions.
+    #[inline]
+    pub fn effective_present_mode(&self, req_mode: PresentMode) -> PresentMode {
+        if req_mode == PresentMode::DirectZeroCopy && self.hprs_downgraded {
+            self.mode
+        } else {
+            req_mode
+        }
+    }
+
+    /// Computes minimal dirty horizontal row bounds `[dirty_y_start, dirty_y_end)` against
+    /// `self.prev_readback_frame` in fast cached host RAM, and optionally writes a compact
+    /// `PIXEL_ENCODING_RLE4` payload into `shm_slice[..rle_len]` when it cuts guest `ivshmem`
+    /// BAR2 reads by at least 33%.
+    pub fn compute_readback_shm_delta(
+        &mut self,
+        shm_slice: &mut [u8],
+        stride: u32,
+        height: u32,
+        bpp: u32,
+        allow_rle4: bool,
+        full_frame: bool,
+    ) -> ReadbackShmDelta {
+        let row_bytes = stride as usize;
+        let h = height as usize;
+        let Some(frame_bytes) = row_bytes.checked_mul(h) else {
+            return ReadbackShmDelta {
+                pixel_encoding: PIXEL_ENCODING_RAW,
+                dirty_y_start: 0,
+                dirty_y_end: height,
+                shm_payload_len: 0,
+            };
+        };
+        if frame_bytes == 0 || shm_slice.len() < frame_bytes {
+            return ReadbackShmDelta {
+                pixel_encoding: PIXEL_ENCODING_RAW,
+                dirty_y_start: 0,
+                dirty_y_end: height,
+                shm_payload_len: 0,
+            };
+        }
+
+        let (dirty_y_start, dirty_y_end) =
+            if full_frame || self.prev_readback_frame.len() != frame_bytes {
+                self.prev_readback_frame.clear();
+                self.prev_readback_frame
+                    .extend_from_slice(&shm_slice[..frame_bytes]);
+                self.rle_skip_countdown = 0;
+                (0usize, h)
+            } else {
+                let mut y0 = h;
+                for y in 0..h {
+                    let off = y * row_bytes;
+                    if shm_slice[off..off + row_bytes]
+                        != self.prev_readback_frame[off..off + row_bytes]
+                    {
+                        y0 = y;
+                        break;
+                    }
+                }
+                if y0 == h {
+                    // Frame is 100% byte-identical to previous frame -> 0 BAR2 reads on guest!
+                    return ReadbackShmDelta {
+                        pixel_encoding: PIXEL_ENCODING_RAW,
+                        dirty_y_start: 0,
+                        dirty_y_end: 0,
+                        shm_payload_len: 0,
+                    };
+                }
+                let mut y1 = y0 + 1;
+                for y in (y0 + 1..h).rev() {
+                    let off = y * row_bytes;
+                    if shm_slice[off..off + row_bytes]
+                        != self.prev_readback_frame[off..off + row_bytes]
+                    {
+                        y1 = y + 1;
+                        break;
+                    }
+                }
+                let bs = y0 * row_bytes;
+                let be = y1 * row_bytes;
+                self.prev_readback_frame[bs..be].copy_from_slice(&shm_slice[bs..be]);
+                (y0, y1)
+            };
+
+        let dirty_bs = dirty_y_start * row_bytes;
+        let dirty_be = dirty_y_end * row_bytes;
+        let dirty_bytes = dirty_be - dirty_bs;
+
+        if allow_rle4 && bpp == 4 && dirty_bytes >= 64 * 1024 {
+            if self.rle_skip_countdown > 0 {
+                self.rle_skip_countdown -= 1;
+            } else if let Some(rle) =
+                compress_pixels_rle4_with_ratio(&self.prev_readback_frame[dirty_bs..dirty_be], 2, 3)
+            {
+                if rle.len() <= shm_slice.len() {
+                    shm_slice[..rle.len()].copy_from_slice(&rle);
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                    return ReadbackShmDelta {
+                        pixel_encoding: PIXEL_ENCODING_RLE4,
+                        dirty_y_start: dirty_y_start as u32,
+                        dirty_y_end: dirty_y_end as u32,
+                        shm_payload_len: rle.len() as u32,
+                    };
+                }
+            } else {
+                // Skip RLE4 attempts for the next 15 frames on noisy 3D gameplay (0.0 ms cost),
+                // re-probing every 16 frames (~4x/sec) to re-engage on menus/loading screens.
+                self.rle_skip_countdown = 15;
+            }
+        }
+
+        ReadbackShmDelta {
+            pixel_encoding: PIXEL_ENCODING_RAW,
+            dirty_y_start: dirty_y_start as u32,
+            dirty_y_end: dirty_y_end as u32,
+            shm_payload_len: 0,
+        }
+    }
+
     pub fn bytes_per_pixel(vk_format: i32) -> u32 {
         match vk::Format::from_raw(vk_format) {
             vk::Format::R16G16B16A16_SFLOAT | vk::Format::R16G16B16A16_UNORM => 8,
@@ -499,5 +646,114 @@ fn send_seqpacket_with_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> std::i
             continue;
         }
         return Err(err);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_present_mode_honors_explicit_hprs_downgrade_only() {
+        let mut sc = HostSwapchainEntry {
+            surface_id: 1,
+            width: 1920,
+            height: 1080,
+            vk_format: vk::Format::B8G8R8A8_UNORM.as_raw(),
+            mode: PresentMode::ReadbackShm,
+            direct_present_capable: false,
+            hprs_downgraded: false,
+            timeline_sync_slot: 384,
+            present_id_sync_slot: 385,
+            timeline_sem: vk::Semaphore::null(),
+            exported_sem_fd: None,
+            timeline_counter: 0,
+            last_completed_present_id: 0,
+            images: Vec::new(),
+            stream_staging_buf: vk::Buffer::null(),
+            stream_staging_mem: vk::DeviceMemory::null(),
+            stream_staging_size: 0,
+            stream_staging_ptr: std::ptr::null_mut(),
+            readback_fence: vk::Fence::null(),
+            prev_readback_frame: Vec::new(),
+            rle_skip_countdown: 0,
+        };
+        // Normal ReadbackShm swapchain does not falsely hijack DirectZeroCopy requests.
+        assert_eq!(
+            sc.effective_present_mode(PresentMode::ReadbackShm),
+            PresentMode::ReadbackShm
+        );
+        assert_eq!(
+            sc.effective_present_mode(PresentMode::DirectZeroCopy),
+            PresentMode::DirectZeroCopy
+        );
+        // Once HPRS explicitly requests fallback staging, DirectZeroCopy downgrades to `sc.mode`.
+        sc.hprs_downgraded = true;
+        assert_eq!(
+            sc.effective_present_mode(PresentMode::DirectZeroCopy),
+            PresentMode::ReadbackShm
+        );
+    }
+
+    #[test]
+    fn compute_readback_shm_delta_detects_identical_partial_and_rle4_frames() {
+        let w = 256u32;
+        let h = 128u32;
+        let stride = w * 4;
+        let mut sc = HostSwapchainEntry {
+            surface_id: 1,
+            width: w,
+            height: h,
+            vk_format: vk::Format::B8G8R8A8_UNORM.as_raw(),
+            mode: PresentMode::ReadbackShm,
+            direct_present_capable: false,
+            hprs_downgraded: false,
+            timeline_sync_slot: 384,
+            present_id_sync_slot: 385,
+            timeline_sem: vk::Semaphore::null(),
+            exported_sem_fd: None,
+            timeline_counter: 0,
+            last_completed_present_id: 0,
+            images: Vec::new(),
+            stream_staging_buf: vk::Buffer::null(),
+            stream_staging_mem: vk::DeviceMemory::null(),
+            stream_staging_size: 0,
+            stream_staging_ptr: std::ptr::null_mut(),
+            readback_fence: vk::Fence::null(),
+            prev_readback_frame: Vec::new(),
+            rle_skip_countdown: 0,
+        };
+
+        // 1. Frame 1 (flat splash screen): full dirty (0..128) + compacts via RLE4 into SHM!
+        let mut shm = vec![0u8; (stride * h) as usize];
+        for px in shm.as_chunks_mut::<4>().0 {
+            *px = [0x10, 0x20, 0x30, 0xFF];
+        }
+        let d1 = sc.compute_readback_shm_delta(&mut shm, stride, h, 4, true, true);
+        assert_eq!(d1.pixel_encoding, PIXEL_ENCODING_RLE4);
+        assert_eq!((d1.dirty_y_start, d1.dirty_y_end), (0, h));
+        assert!(d1.shm_payload_len > 0 && (d1.shm_payload_len as usize) < 1024);
+
+        // 2. Frame 2 identical raw pixels -> dirty_y_start == dirty_y_end == 0 (0 BAR2 reads!).
+        for px in shm.as_chunks_mut::<4>().0 {
+            *px = [0x10, 0x20, 0x30, 0xFF];
+        }
+        let d2 = sc.compute_readback_shm_delta(&mut shm, stride, h, 4, true, false);
+        assert_eq!(d2.pixel_encoding, PIXEL_ENCODING_RAW);
+        assert_eq!((d2.dirty_y_start, d2.dirty_y_end, d2.shm_payload_len), (0, 0, 0));
+
+        // 3. Frame 3 changes ONLY rows 40..45 (noise) -> tight dirty band 40..45!
+        for y in 40..45usize {
+            for x in 0..w as usize {
+                let o = y * stride as usize + x * 4;
+                shm[o] = (x ^ y) as u8;
+                shm[o + 1] = ((x * 7 + y) & 0xFF) as u8;
+                shm[o + 2] = ((x * 13) & 0xFF) as u8;
+                shm[o + 3] = 0xFF;
+            }
+        }
+        let d3 = sc.compute_readback_shm_delta(&mut shm, stride, h, 4, false, false);
+        assert_eq!(d3.pixel_encoding, PIXEL_ENCODING_RAW);
+        assert_eq!((d3.dirty_y_start, d3.dirty_y_end, d3.shm_payload_len), (40, 45, 0));
     }
 }

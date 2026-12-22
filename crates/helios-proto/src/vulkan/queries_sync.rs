@@ -355,3 +355,70 @@ impl GetDeviceImageSubresourceLayoutReq {
         })
     }
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GetCalibrateableTimeDomainsResp {
+    pub vk_result: i32,
+    pub time_domains: Vec<i32>,
+}
+
+impl GetCalibrateableTimeDomainsResp {
+    pub fn encode(&self, w: &mut BinWriter) -> Result<(), ProtoError> {
+        w.write_i32(self.vk_result);
+        w.write_slice_with(&self.time_domains, |w, &d| {
+            w.write_i32(d);
+            Ok(())
+        })
+    }
+    pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            vk_result: r.read_i32()?,
+            time_domains: r.read_vec_capped(32, |r| r.read_i32())?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GetCalibratedTimestampsReq {
+    pub time_domains: Vec<i32>,
+}
+
+impl GetCalibratedTimestampsReq {
+    pub fn encode(&self, w: &mut BinWriter) -> Result<(), ProtoError> {
+        w.write_slice_with(&self.time_domains, |w, &d| {
+            w.write_i32(d);
+            Ok(())
+        })
+    }
+    pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            time_domains: r.read_vec_capped(32, |r| r.read_i32())?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GetCalibratedTimestampsResp {
+    pub vk_result: i32,
+    pub timestamps: Vec<u64>,
+    pub max_deviation: u64,
+}
+
+impl GetCalibratedTimestampsResp {
+    pub fn encode(&self, w: &mut BinWriter) -> Result<(), ProtoError> {
+        w.write_i32(self.vk_result);
+        w.write_slice_with(&self.timestamps, |w, &t| {
+            w.write_u64(t);
+            Ok(())
+        })?;
+        w.write_u64(self.max_deviation);
+        Ok(())
+    }
+    pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            vk_result: r.read_i32()?,
+            timestamps: r.read_vec_capped(32, |r| r.read_u64())?,
+            max_deviation: r.read_u64()?,
+        })
+    }
+}
