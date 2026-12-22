@@ -204,6 +204,95 @@ public static class HeliosDriverBind {
     }
 }
 
+function Add-HeliosCertToMachineStores {
+    param([System.Security.Cryptography.X509Certificates.X509Certificate2]$Cert)
+    if (-not $Cert) { return }
+    # Import public certificate only so private keys remain exclusively in LocalMachine\My.
+    $pubCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(,$Cert.RawData)
+    foreach ($storeName in @("TrustedPublisher", "Root")) {
+        $store = New-Object System.Security.Cryptography.X509Certificates.X509Store($storeName, "LocalMachine")
+        try {
+            $store.Open("ReadWrite")
+            $store.Add($pubCert)
+        } finally {
+            $store.Close()
+        }
+    }
+}
+
+function Ensure-HeliosShmTestSignedCatalog {
+    param(
+        [string]$DriverDir,
+        [string]$InfPath,
+        [string]$SysPath,
+        [string]$CatPath
+    )
+    if (-not (Test-Path $InfPath) -or -not (Test-Path $SysPath)) {
+        Write-Warning "[helios] Missing helios_shm.inf or helios_shm.sys in $DriverDir; cannot generate catalog."
+        return $false
+    }
+    try {
+        $subject = "CN=Infinibay Helios Test Driver"
+        $cert = Get-ChildItem -Path "Cert:\LocalMachine\My" -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.Subject -eq $subject -and
+                $_.HasPrivateKey -and
+                $_.NotAfter -gt (Get-Date).AddDays(7)
+            } |
+            Sort-Object NotAfter -Descending |
+            Select-Object -First 1
+
+        if (-not $cert) {
+            Write-Host "[helios] Creating local test-signing certificate ($subject)..."
+            $cert = New-SelfSignedCertificate `
+                -Type CodeSigningCert `
+                -Subject $subject `
+                -CertStoreLocation "Cert:\LocalMachine\My" `
+                -KeyAlgorithm RSA `
+                -KeyLength 2048 `
+                -HashAlgorithm SHA256 `
+                -NotAfter (Get-Date).AddYears(5)
+        }
+
+        Add-HeliosCertToMachineStores -Cert $cert
+
+        # 1. Sign helios_shm.sys BEFORE hashing it into the catalog so catalog hashes match.
+        $sysSig = Set-AuthenticodeSignature -FilePath $SysPath -Certificate $cert -HashAlgorithm SHA256
+        if ($sysSig.Status -ne "Valid") {
+            Write-Warning "[helios] Signing helios_shm.sys returned status $($sysSig.Status): $($sysSig.StatusMessage)"
+            return $false
+        }
+
+        # 2. Generate helios_shm.cat from a clean staging folder containing ONLY the INF + SYS
+        #    so no extraneous files (old .cat, .cer, README) pollute the catalog hash table.
+        $catStage = Join-Path ([System.IO.Path]::GetTempPath()) ("helios-cat-" + [Guid]::NewGuid().ToString("N"))
+        New-Item -Path $catStage -ItemType Directory -Force | Out-Null
+        try {
+            Copy-Item -Path $InfPath -Destination (Join-Path $catStage "helios_shm.inf") -Force
+            Copy-Item -Path $SysPath -Destination (Join-Path $catStage "helios_shm.sys") -Force
+            if (Test-Path $CatPath) {
+                Remove-Item -Path $CatPath -Force -ErrorAction SilentlyContinue
+            }
+            New-FileCatalog -Path $catStage -CatalogFilePath $CatPath -CatalogVersion 2.0 | Out-Null
+        } finally {
+            Remove-Item -Path $catStage -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        # 3. Sign the generated catalog with the same trusted test certificate.
+        $catSig = Set-AuthenticodeSignature -FilePath $CatPath -Certificate $cert -HashAlgorithm SHA256
+        if ($catSig.Status -ne "Valid") {
+            Write-Warning "[helios] Signing helios_shm.cat returned status $($catSig.Status): $($catSig.StatusMessage)"
+            return $false
+        }
+
+        Write-Host "[helios] Generated and test-signed helios_shm.sys + helios_shm.cat (thumbprint $($cert.Thumbprint))"
+        return $true
+    } catch {
+        Write-Warning "[helios] Failed to generate/sign helios_shm.cat: $($_.Exception.Message)"
+        return $false
+    }
+}
+
 # 1. Install SHM & Vsock kernel drivers:
 #    - Prefer Infinibay's custom Write-Back multi-process helios_shm.sys (~15-25 GB/s, concurrent SHM)
 #      when bundled and loadable (WHQL-signed or test-signing ON).
@@ -220,22 +309,20 @@ if (-not $SkipDrivers) {
         $dstSys = Join-Path $dstDir "helios_shm.sys"
         $dstCat = Join-Path $dstDir "helios_shm.cat"
 
-        # Import test/publisher certificate into Root & TrustedPublisher if present (.cer or embedded signature)
+        # Import pre-signed test/publisher certificate into Root & TrustedPublisher if present
         $sigFile = if (Test-Path $dstCat) { $dstCat } elseif (Test-Path $dstSys) { $dstSys } else { $null }
         $isTrustedSig = $false
         if ($sigFile) {
             try {
                 $sig = Get-AuthenticodeSignature -FilePath $sigFile -ErrorAction SilentlyContinue
                 if ($sig -and $sig.SignerCertificate) {
-                    foreach ($storeName in @("TrustedPublisher", "Root")) {
-                        $store = New-Object System.Security.Cryptography.X509Certificates.X509Store($storeName, "LocalMachine")
-                        $store.Open("ReadWrite")
-                        $store.Add($sig.SignerCertificate)
-                        $store.Close()
-                    }
+                    Add-HeliosCertToMachineStores -Cert $sig.SignerCertificate
                     $sigAfter = Get-AuthenticodeSignature -FilePath $sigFile -ErrorAction SilentlyContinue
-                    if ($sigAfter -and $sigAfter.Status -eq "Valid") {
-                        $isTrustedSig = $true
+                    if ($sigAfter -and $sigAfter.Status -eq "Valid" -and (Test-Path $dstCat)) {
+                        $catSigAfter = Get-AuthenticodeSignature -FilePath $dstCat -ErrorAction SilentlyContinue
+                        if ($catSigAfter -and $catSigAfter.Status -eq "Valid") {
+                            $isTrustedSig = $true
+                        }
                     }
                 }
             } catch {
@@ -244,7 +331,17 @@ if (-not $SkipDrivers) {
         }
 
         $testSignOn = Test-WindowsTestSigningEnabled
-        if ($testSignOn -or $isTrustedSig) {
+        # helios_shm.inf declares CatalogFile = helios_shm.cat; pnputil fails with 0xE000022F if the
+        # catalog is missing or unsigned. When testsigning is enabled and no valid signed catalog was
+        # bundled, generate and test-sign helios_shm.sys + helios_shm.cat using built-in PowerShell
+        # cmdlets (no WDK tools required).
+        $driverPackageReady = $isTrustedSig
+        if (-not $driverPackageReady -and $testSignOn) {
+            $driverPackageReady = Ensure-HeliosShmTestSignedCatalog `
+                -DriverDir $dstDir -InfPath $dstInf -SysPath $dstSys -CatPath $dstCat
+        }
+
+        if ($driverPackageReady) {
             Write-Host "[helios] Installing custom Write-Back multi-process driver: helios_shm.sys ($dstInf)"
             & pnputil.exe /add-driver $dstInf /install | Out-Host
             if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 259 -or $LASTEXITCODE -eq 3010) {
