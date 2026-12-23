@@ -232,7 +232,40 @@ impl Default for DoorbellConfig {
     }
 }
 
+/// Computes the activity-aware host `DoorbellConfig` for cross-VM `SpinPoll` queues.
+///
+/// While a host queue has received packets recently (`active == true`), expands the hot spin
+/// budget to 200 µs and caps backoff sleep at 100 µs to slash inter-packet wakeup latency on
+/// multi-queue 3D bursts. Once idle past [`DoorbellConfig::HOST_ACTIVE_IDLE_DECAY`], decays
+/// back to `base` (50 µs spin / 1 ms max poll sleep) so idle queues sit at ~0% host CPU.
+#[inline]
+pub(crate) fn adaptive_host_doorbell_config(
+    base: DoorbellConfig,
+    active: bool,
+    is_windows: bool,
+) -> DoorbellConfig {
+    if !active || is_windows || base.mode != DoorbellMode::SpinPoll || base.spin_budget_ns == 0 {
+        return base;
+    }
+    DoorbellConfig {
+        spin_budget_ns: base
+            .spin_budget_ns
+            .max(DoorbellConfig::HOST_ACTIVE_SPIN_BUDGET_NS),
+        max_poll_sleep_us: base
+            .max_poll_sleep_us
+            .min(DoorbellConfig::HOST_ACTIVE_MAX_POLL_SLEEP_US),
+        ..base
+    }
+}
+
 impl DoorbellConfig {
+    /// Host `SpinPoll` hot-spin budget while a queue has recently observed packets (200 µs).
+    pub const HOST_ACTIVE_SPIN_BUDGET_NS: u64 = 200_000;
+    /// Host `SpinPoll` maximum backoff sleep while a queue is actively handling bursts (100 µs).
+    pub const HOST_ACTIVE_MAX_POLL_SLEEP_US: u64 = 100;
+    /// Idle window after the last packet before decaying back to low-CPU idle polling (50 ms).
+    pub const HOST_ACTIVE_IDLE_DECAY: Duration = Duration::from_millis(50);
+
     /// Constructs a guest-side [`DoorbellConfig`] from superblock-advertised parameters.
     pub fn for_guest_session(mode: DoorbellMode, host_spin_budget_ns: u64) -> Self {
         Self {
@@ -244,6 +277,12 @@ impl DoorbellConfig {
             ),
             ..Self::default()
         }
+    }
+
+    /// Returns an activity-adapted host [`DoorbellConfig`] for a queue worker thread.
+    #[inline]
+    pub fn for_host_activity(base: Self, active: bool) -> Self {
+        adaptive_host_doorbell_config(base, active, cfg!(target_os = "windows"))
     }
 }
 

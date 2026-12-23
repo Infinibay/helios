@@ -228,6 +228,7 @@ fn wsi_queue_submit_and_stream_framing_roundtrip() {
         present_mode_vk: 2,
         helios_present_mode: PresentMode::DirectZeroCopy,
         view_formats: vec![],
+        allow_direct_export: true,
     };
     let mut w = BinWriter::new();
     sc_req.encode(&mut w).unwrap();

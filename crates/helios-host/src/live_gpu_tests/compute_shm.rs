@@ -499,6 +499,7 @@ fn live_gpu_coherent_shm_zero_copy_compute_and_fence_epoch_and_readback_shm() {
         present_mode_vk: vk::PresentModeKHR::FIFO.as_raw(),
         helios_present_mode: PresentMode::ReadbackShm,
         view_formats: Vec::new(),
+        allow_direct_export: false,
     }
     .encode(&mut w)
     .unwrap();
@@ -555,7 +556,58 @@ fn live_gpu_coherent_shm_zero_copy_compute_and_fence_epoch_and_readback_shm() {
         Some(42)
     );
 
+    // 7b. Verify 2-slot pipelined async ReadbackShm (`WSI_PRESENT_FLAG_ASYNC_READBACK`, no reply)
+    //     retires asynchronously via `RetirePoller` into `timeline_sync_slot` & `present_id_sync_slot`!
+    let mut w = BinWriter::new();
+    WsiPresentReq {
+        swapchain_handle: sc_h,
+        queue_family_index: dev.primary_queue_family(),
+        queue_index: 0,
+        image_index: 0,
+        mode: PresentMode::ReadbackShm,
+        flags: helios_proto::present::WSI_PRESENT_FLAG_ASYNC_READBACK,
+        present_id: 43,
+        guest_submit_ns: 2000,
+        readback_buffer_handle: buf_h,
+        wait_semaphores: vec![],
+    }
+    .encode(&mut w)
+    .unwrap();
+    let dev_mutex = parking_lot::Mutex::new(dev);
+    let async_out = VmVkDevice::dispatch_with_mutex(
+        &dev_mutex,
+        op::OP_WSI_PRESENT,
+        0, // fire-and-forget async!
+        11,
+        0,
+        &w.into_vec(),
+        None,
+        Some(region.status_block()),
+        None,
+    );
+    assert!(async_out.reply.is_none());
+    let wait_start = std::time::Instant::now();
+    while region
+        .status_block()
+        .read_sync_slot(sc_resp.timeline_sync_slot)
+        .unwrap_or(0)
+        < 4
+    {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(3),
+            "async ReadbackShm did not retire via RetirePoller"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        region
+            .status_block()
+            .read_sync_slot(sc_resp.present_id_sync_slot),
+        Some(43)
+    );
+
     // 8. 22-stage reverse-order teardown frees COHERENT_SHM VkDeviceMemory BEFORE munmap!
+    let mut dev = dev_mutex.into_inner();
     dev.destroy(Some(region.status_block()));
     drop(dev);
     assert_eq!(vram_ledger.unregister_vm("live-test"), 0);

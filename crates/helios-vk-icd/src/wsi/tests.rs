@@ -423,13 +423,78 @@ fn parallel_striped_shm_copy_matches_reference_at_1080p_and_odd_heights() {
     let flat_len = 1_048_576 + 13;
     let flat_src: Vec<u8> = (0..flat_len).map(|i| ((i * 19 + 7) & 0xFF) as u8).collect();
     let mut flat_dst = vec![0u8; flat_len];
-    let flat_thr =
-        unsafe { parallel_copy::parallel_copy_bytes_from_shm(flat_src.as_ptr(), &mut flat_dst, false) };
+    let flat_thr = unsafe {
+        parallel_copy::parallel_copy_bytes_from_shm(flat_src.as_ptr(), &mut flat_dst, false)
+    };
     assert!(flat_thr >= 1);
     assert_eq!(flat_dst, flat_src);
     let mut flat_wb = vec![0u8; flat_len];
-    let flat_wb_thr =
-        unsafe { parallel_copy::parallel_copy_bytes_from_shm(flat_src.as_ptr(), &mut flat_wb, true) };
+    let flat_wb_thr = unsafe {
+        parallel_copy::parallel_copy_bytes_from_shm(flat_src.as_ptr(), &mut flat_wb, true)
+    };
     assert_eq!(flat_wb_thr, 1);
     assert_eq!(flat_wb, flat_src);
+}
+
+#[test]
+fn hybrid_demotion_signals_full_frame_refresh_and_demote_flag() {
+    let mut h = HybridPromoteState::default();
+    // 3 consecutive fullscreen frames promote to DirectZeroCopy (never demoting).
+    assert_eq!(
+        present::evaluate_hybrid_transition(PresentPolicy::Hybrid, false, true, true, &mut h),
+        (false, false)
+    );
+    assert_eq!(
+        present::evaluate_hybrid_transition(PresentPolicy::Hybrid, false, true, true, &mut h),
+        (false, false)
+    );
+    assert_eq!(
+        present::evaluate_hybrid_transition(PresentPolicy::Hybrid, false, true, true, &mut h),
+        (true, false)
+    );
+    // 1-2 non-fullscreen frames do not demote yet; 3rd consecutive frame demotes AND sets demoted=true.
+    assert_eq!(
+        present::evaluate_hybrid_transition(PresentPolicy::Hybrid, false, true, false, &mut h),
+        (true, false)
+    );
+    assert_eq!(
+        present::evaluate_hybrid_transition(PresentPolicy::Hybrid, false, true, false, &mut h),
+        (true, false)
+    );
+    assert_eq!(
+        present::evaluate_hybrid_transition(PresentPolicy::Hybrid, false, true, false, &mut h),
+        (false, true)
+    );
+    // Subsequent windowed frames report demoted=false.
+    assert_eq!(
+        present::evaluate_hybrid_transition(PresentPolicy::Hybrid, false, true, false, &mut h),
+        (false, false)
+    );
+}
+
+#[test]
+fn wsi_create_swapchain_req_allow_direct_export_roundtrip_and_compat() {
+    let req = WsiCreateSwapchainReq {
+        swapchain_handle: HeliosHandle::pack(HandleType::Swapchain, 0, 1, 1),
+        old_swapchain: HeliosHandle::NULL,
+        image_handles: vec![HeliosHandle::pack(HandleType::Image, 0, 1, 2)],
+        width: 2560,
+        height: 1440,
+        vk_format: vk::Format::B8G8R8A8_UNORM.as_raw(),
+        image_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw(),
+        present_mode_vk: vk::PresentModeKHR::FIFO.as_raw(),
+        helios_present_mode: PresentMode::ReadbackShm,
+        view_formats: vec![vk::Format::B8G8R8A8_SRGB.as_raw()],
+        allow_direct_export: true,
+    };
+    let mut w = BinWriter::new();
+    req.encode(&mut w).unwrap();
+    let decoded = WsiCreateSwapchainReq::decode(&mut BinReader::new(w.as_slice())).unwrap();
+    assert_eq!(decoded, req);
+
+    // Backward-compatibility: legacy wire payload without trailing `allow_direct_export` byte
+    // defaults to `helios_present_mode == DirectZeroCopy`.
+    let legacy = &w.as_slice()[..w.as_slice().len() - 1];
+    let dec_legacy = WsiCreateSwapchainReq::decode(&mut BinReader::new(legacy)).unwrap();
+    assert!(!dec_legacy.allow_direct_export);
 }

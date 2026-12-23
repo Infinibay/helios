@@ -532,6 +532,7 @@ pub(crate) unsafe extern "system" fn vk_update_descriptor_sets(
         }
 
         let q = dev.transport.select_thread_queue();
+        let track_shadows = crate::memory::GuestMemoryManager::any_host_shadow_active();
         let mut deps = Vec::new();
         let mut storage_buf_bindings: Vec<(HeliosHandle, u64, u64, bool)> = Vec::new();
         let mut storage_texel_views: Vec<HeliosHandle> = Vec::new();
@@ -545,9 +546,10 @@ pub(crate) unsafe extern "system" fn vk_update_descriptor_sets(
                     deps.push(i.image_view);
                 }
             }
-            let is_storage_buf = wr.descriptor_type == vk::DescriptorType::STORAGE_BUFFER.as_raw();
-            let is_storage_dyn =
-                wr.descriptor_type == vk::DescriptorType::STORAGE_BUFFER_DYNAMIC.as_raw();
+            let is_storage_buf =
+                track_shadows && wr.descriptor_type == vk::DescriptorType::STORAGE_BUFFER.as_raw();
+            let is_storage_dyn = track_shadows
+                && wr.descriptor_type == vk::DescriptorType::STORAGE_BUFFER_DYNAMIC.as_raw();
             for b in &wr.buffer_infos {
                 if !b.buffer.is_null() {
                     deps.push(b.buffer);
@@ -556,7 +558,9 @@ pub(crate) unsafe extern "system" fn vk_update_descriptor_sets(
                     }
                 }
             }
-            if wr.descriptor_type == vk::DescriptorType::STORAGE_TEXEL_BUFFER.as_raw() {
+            if track_shadows
+                && wr.descriptor_type == vk::DescriptorType::STORAGE_TEXEL_BUFFER.as_raw()
+            {
                 for &vh in &wr.texel_buffer_views {
                     if !vh.is_null() {
                         storage_texel_views.push(vh);

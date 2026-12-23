@@ -199,13 +199,50 @@ impl PendingRetire {
 pub(super) struct RetirePollerState {
     pub(super) stop: bool,
     pub(super) pending: VecDeque<PendingRetire>,
+    /// Semaphores being synchronously drained by `drain_semaphore()` prior to `vkDestroySemaphore`.
+    pub(super) draining_sems: Vec<vk::Semaphore>,
+    /// Monotonic epoch incremented whenever the poller purges `draining_sems` outside `vkWaitSemaphores`.
+    pub(super) drain_ack_epoch: u64,
+    /// `true` while the poller thread is parked inside `vkWaitSemaphores`.
+    pub(super) waiting_in_vk: bool,
+    /// Snapshot of `(recycle_sem, min_retire_val)` currently passed to `vkWaitSemaphores`.
+    pub(super) watched_sems: Vec<(vk::Semaphore, u64)>,
+    /// Highest value signaled on `wakeup_sem` so far (strictly monotonic under `lock`).
+    pub(super) wakeup_next_val: u64,
+}
+
+fn purge_draining_jobs(in_flight: &mut Vec<PendingRetire>, g: &mut RetirePollerState) {
+    g.pending.retain(|job| {
+        if g.draining_sems.contains(&job.recycle_sem) {
+            job.release_ts_slot();
+            false
+        } else {
+            true
+        }
+    });
+    let mut i = 0;
+    while i < in_flight.len() {
+        if g.draining_sems.contains(&in_flight[i].recycle_sem) {
+            let job = in_flight.swap_remove(i);
+            job.release_ts_slot();
+        } else {
+            i += 1;
+        }
+    }
+    g.drain_ack_epoch = g.drain_ack_epoch.saturating_add(1);
 }
 
 /// Background completion poller ensuring GPU jobs taking `> 50 µs` always mirror
 /// `fence_epoch` / timeline semaphore values into `HostStatusBlock::sync_slots` and
 /// report real GPU timestamps to `DrrScheduler` (H2) without head-of-line starvation.
+///
+/// Uses a dedicated host-signaled timeline `wakeup_sem` inside `vkWaitSemaphores(ANY_BIT)` so
+/// newly submitted jobs on sibling queues, `drain_semaphore()`, and `stop_and_join()` wake
+/// the poller in `< 5 µs` instead of waiting for a 10 ms poll timeout.
 pub(super) struct RetirePoller {
     pub(super) shared: Arc<(Mutex<RetirePollerState>, Condvar)>,
+    device: Arc<ash::Device>,
+    wakeup_sem: Option<vk::Semaphore>,
     pub(super) thread: Option<JoinHandle<()>>,
 }
 
@@ -217,14 +254,27 @@ impl RetirePoller {
         scheduler: Arc<DrrScheduler>,
         timestamp_period: f32,
     ) -> Self {
+        let mut tl_ci = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let sem_ci = vk::SemaphoreCreateInfo::default().push_next(&mut tl_ci);
+        // SAFETY: `device` is a live Vulkan 1.2+ device supporting timeline semaphores.
+        let wakeup_sem = unsafe { device.create_semaphore(&sem_ci, None) }.ok();
+
         let shared = Arc::new((
             Mutex::new(RetirePollerState {
                 stop: false,
                 pending: VecDeque::new(),
+                draining_sems: Vec::new(),
+                drain_ack_epoch: 0,
+                waiting_in_vk: false,
+                watched_sems: Vec::new(),
+                wakeup_next_val: 0,
             }),
             Condvar::new(),
         ));
         let shared_bg = Arc::clone(&shared);
+        let bg_device = Arc::clone(&device);
         let thread = std::thread::Builder::new()
             .name(format!("helios-retire-{vm_id}"))
             .spawn(move || {
@@ -232,11 +282,105 @@ impl RetirePoller {
                 let mut in_flight: Vec<PendingRetire> = Vec::new();
                 let mut wait_sems: Vec<vk::Semaphore> = Vec::new();
                 let mut wait_vals: Vec<u64> = Vec::new();
+                let wait_timeout_ns = if wakeup_sem.is_some() {
+                    50_000_000
+                } else {
+                    10_000_000
+                };
                 loop {
                     {
                         let mut g = lock.lock();
-                        while in_flight.is_empty() && g.pending.is_empty() && !g.stop {
+                        loop {
+                            if !g.draining_sems.is_empty() {
+                                purge_draining_jobs(&mut in_flight, &mut g);
+                                cvar.notify_all();
+                            }
+                            if g.stop {
+                                for job in in_flight.drain(..) {
+                                    job.release_ts_slot();
+                                }
+                                for job in g.pending.drain(..) {
+                                    job.release_ts_slot();
+                                }
+                                cvar.notify_all();
+                                return;
+                            }
+                            if !g.pending.is_empty() {
+                                in_flight.extend(g.pending.drain(..));
+                                if !g.draining_sems.is_empty() {
+                                    purge_draining_jobs(&mut in_flight, &mut g);
+                                    cvar.notify_all();
+                                }
+                            }
+                            if !in_flight.is_empty() {
+                                break;
+                            }
                             cvar.wait(&mut g);
+                        }
+
+                        // Wait with ANY_BIT across ALL in-flight queues (deduplicated per
+                        // `recycle_sem` using the earliest pending `retire_val` on each queue)
+                        // plus host-signaled `wakeup_sem` so sibling queue submissions wake
+                        // `vkWaitSemaphores` in `< 5 µs`.
+                        wait_sems.clear();
+                        wait_vals.clear();
+                        for job in &in_flight {
+                            if let Some(pos) = wait_sems.iter().position(|&s| s == job.recycle_sem)
+                            {
+                                if job.retire_val < wait_vals[pos] {
+                                    wait_vals[pos] = job.retire_val;
+                                }
+                            } else {
+                                wait_sems.push(job.recycle_sem);
+                                wait_vals.push(job.retire_val);
+                            }
+                        }
+                        g.watched_sems.clear();
+                        for (&s, &v) in wait_sems.iter().zip(wait_vals.iter()) {
+                            g.watched_sems.push((s, v));
+                        }
+                        if let Some(wsem) = wakeup_sem {
+                            wait_sems.push(wsem);
+                            wait_vals.push(g.wakeup_next_val.saturating_add(1));
+                        }
+                        g.waiting_in_vk = true;
+                    }
+
+                    let wi = vk::SemaphoreWaitInfo::default()
+                        .flags(vk::SemaphoreWaitFlags::ANY)
+                        .semaphores(&wait_sems)
+                        .values(&wait_vals);
+                    // SAFETY: All semaphores in `wait_sems` belong to `bg_device` and remain alive
+                    // until either `drain_semaphore()` completes or `stop_and_join()` finishes in Stage 0.
+                    match unsafe { bg_device.wait_semaphores(&wi, wait_timeout_ns) } {
+                        Ok(()) | Err(vk::Result::TIMEOUT) => {}
+                        Err(e) => {
+                            log::warn!(
+                                "helios-host RetirePoller wait_semaphores failed vm={vm_id}: {e:?}"
+                            );
+                            if e == vk::Result::ERROR_DEVICE_LOST {
+                                let mut g = lock.lock();
+                                g.waiting_in_vk = false;
+                                g.watched_sems.clear();
+                                for job in in_flight.drain(..) {
+                                    job.release_ts_slot();
+                                }
+                                if !g.draining_sems.is_empty() {
+                                    purge_draining_jobs(&mut in_flight, &mut g);
+                                    cvar.notify_all();
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
+                    {
+                        let mut g = lock.lock();
+                        g.waiting_in_vk = false;
+                        g.watched_sems.clear();
+                        if !g.draining_sems.is_empty() {
+                            purge_draining_jobs(&mut in_flight, &mut g);
+                            cvar.notify_all();
                         }
                         if g.stop {
                             for job in in_flight.drain(..) {
@@ -245,57 +389,17 @@ impl RetirePoller {
                             for job in g.pending.drain(..) {
                                 job.release_ts_slot();
                             }
-                            break;
-                        }
-                        in_flight.extend(g.pending.drain(..));
-                    }
-
-                    if in_flight.is_empty() {
-                        continue;
-                    }
-
-                    // Wait with ANY_BIT across ALL in-flight queues (deduplicated per
-                    // `recycle_sem` using the earliest pending `retire_val` on each queue) so a
-                    // slow compute job on one queue never starves completions on sibling queues
-                    // and drivers never see duplicate semaphore handles in `pSemaphores`!
-                    wait_sems.clear();
-                    wait_vals.clear();
-                    for job in &in_flight {
-                        if let Some(pos) = wait_sems.iter().position(|&s| s == job.recycle_sem) {
-                            if job.retire_val < wait_vals[pos] {
-                                wait_vals[pos] = job.retire_val;
-                            }
-                        } else {
-                            wait_sems.push(job.recycle_sem);
-                            wait_vals.push(job.retire_val);
-                        }
-                    }
-                    let wi = vk::SemaphoreWaitInfo::default()
-                        .flags(vk::SemaphoreWaitFlags::ANY)
-                        .semaphores(&wait_sems)
-                        .values(&wait_vals);
-                    // SAFETY: All `recycle_sem` handles belong to `device` and remain alive until
-                    // `RetirePoller::stop_and_join()` finishes in Stage 0 of `destroy()`.
-                    match unsafe { device.wait_semaphores(&wi, 10_000_000) } {
-                        Ok(()) | Err(vk::Result::TIMEOUT) => {}
-                        Err(e) => {
-                            log::warn!(
-                                "helios-host RetirePoller wait_semaphores failed vm={vm_id}: {e:?}"
-                            );
-                            if e == vk::Result::ERROR_DEVICE_LOST {
-                                for job in in_flight.drain(..) {
-                                    job.release_ts_slot();
-                                }
-                                continue;
-                            }
+                            cvar.notify_all();
+                            return;
                         }
                     }
 
                     // Drain every job whose timeline semaphore has reached `retire_val`.
                     let mut i = 0;
                     while i < in_flight.len() {
-                        let completed =
-                            unsafe { device.get_semaphore_counter_value(in_flight[i].recycle_sem) };
+                        let completed = unsafe {
+                            bg_device.get_semaphore_counter_value(in_flight[i].recycle_sem)
+                        };
                         let done = match completed {
                             Ok(cur) => cur >= in_flight[i].retire_val,
                             Err(_) => true,
@@ -319,7 +423,7 @@ impl RetirePoller {
                             // SAFETY: `ts_pool` completed via `job.recycle_sem` and `busy_arr[slot_idx]`
                             // prevents `handle_queue_submit2` from resetting this slot until released below.
                             if unsafe {
-                                device.get_query_pool_results(
+                                bg_device.get_query_pool_results(
                                     ts_pool,
                                     ts_base,
                                     &mut ticks,
@@ -338,17 +442,101 @@ impl RetirePoller {
                 }
             })
             .ok();
-        Self { shared, thread }
+        Self {
+            shared,
+            device,
+            wakeup_sem,
+            thread,
+        }
+    }
+
+    fn signal_wakeup_locked(&self, g: &mut RetirePollerState) {
+        if let Some(wsem) = self.wakeup_sem {
+            let next_val = g.wakeup_next_val.saturating_add(1);
+            let si = vk::SemaphoreSignalInfo::default()
+                .semaphore(wsem)
+                .value(next_val);
+            // SAFETY: `wsem` stays alive until after `self.thread.join()` in `stop_and_join()`;
+            // holding `lock` serializes `wakeup_next_val` so timeline values strictly increase.
+            if unsafe { self.device.signal_semaphore(&si) }.is_ok() {
+                g.wakeup_next_val = next_val;
+            }
+        }
     }
 
     pub(super) fn enqueue(&self, job: PendingRetire) {
         let (lock, cvar) = &*self.shared;
         let mut g = lock.lock();
         if !g.stop {
+            // Wake `vkWaitSemaphores` in `< 5 µs` only when the poller is parked in Vulkan AND
+            // this job introduces an unwatched semaphore or an earlier target value (so single-queue
+            // bursts incur zero extra `vkSignalSemaphore` calls).
+            let needs_vk_wake = g.waiting_in_vk
+                && !g
+                    .watched_sems
+                    .iter()
+                    .any(|&(s, v)| s == job.recycle_sem && v <= job.retire_val);
             g.pending.push_back(job);
+            if needs_vk_wake {
+                self.signal_wakeup_locked(&mut g);
+            }
             cvar.notify_one();
         } else {
             job.release_ts_slot();
+        }
+    }
+
+    /// Enqueues an arbitrary timeline semaphore (e.g. a swapchain present/encode timeline) whose
+    /// completion mirrors `timeline_updates` (`(sync_slot, value)`) into `HostStatusBlock`.
+    #[allow(dead_code)]
+    pub(super) fn enqueue_timeline_slots(
+        &self,
+        sem: vk::Semaphore,
+        target_val: u64,
+        timeline_updates: Vec<(u16, u64)>,
+    ) {
+        self.enqueue(PendingRetire {
+            recycle_sem: sem,
+            retire_val: target_val,
+            fence_slot: None,
+            timeline_updates,
+            ts_query: None,
+            provisional_ns: 0,
+        });
+    }
+
+    /// Synchronously purges all pending/in-flight jobs referencing `sem` and blocks until the
+    /// poller thread confirms `sem` is no longer passed to `vkWaitSemaphores` or queried.
+    /// Call before `vkDestroySemaphore(sem)` (e.g. swapchain teardown) to guarantee UAF freedom.
+    #[allow(dead_code)]
+    pub(super) fn drain_semaphore(&self, sem: vk::Semaphore) {
+        if sem == vk::Semaphore::null() {
+            return;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut g = lock.lock();
+        g.pending.retain(|job| {
+            if job.recycle_sem == sem {
+                job.release_ts_slot();
+                false
+            } else {
+                true
+            }
+        });
+        if g.stop || self.thread.is_none() {
+            return;
+        }
+        let target_epoch = g.drain_ack_epoch.saturating_add(1);
+        g.draining_sems.push(sem);
+        if g.waiting_in_vk {
+            self.signal_wakeup_locked(&mut g);
+        }
+        cvar.notify_all();
+        while !g.stop && g.drain_ack_epoch < target_epoch {
+            cvar.wait(&mut g);
+        }
+        if let Some(pos) = g.draining_sems.iter().position(|&s| s == sem) {
+            g.draining_sems.swap_remove(pos);
         }
     }
 
@@ -360,10 +548,19 @@ impl RetirePoller {
             for job in g.pending.drain(..) {
                 job.release_ts_slot();
             }
+            if g.waiting_in_vk {
+                self.signal_wakeup_locked(&mut g);
+            }
             cvar.notify_all();
         }
         if let Some(h) = self.thread.take() {
             let _ = h.join();
+        }
+        if let Some(wsem) = self.wakeup_sem.take() {
+            // SAFETY: Poller thread has joined above; no thread can touch `wsem` anymore.
+            unsafe {
+                self.device.destroy_semaphore(wsem, None);
+            }
         }
     }
 }
@@ -379,6 +576,25 @@ pub(super) struct QueueState {
     pub(super) ts_query_pool: vk::QueryPool,
     /// Per-slot busy flags preventing `cmd_reset_query_pool` from racing with `RetirePoller`.
     pub(super) ts_slot_busy: Arc<[AtomicBool; CMD_RING_SLOTS]>,
+}
+
+/// Flat slice-range record for one resolved descriptor write inside `ReplayScratch`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DescWriteRanges {
+    pub(crate) dst_set: vk::DescriptorSet,
+    pub(crate) dst_binding: u32,
+    pub(crate) dst_array_element: u32,
+    pub(crate) descriptor_type: vk::DescriptorType,
+    pub(crate) img_start: usize,
+    pub(crate) img_len: usize,
+    pub(crate) buf_start: usize,
+    pub(crate) buf_len: usize,
+    pub(crate) view_start: usize,
+    pub(crate) view_len: usize,
+    pub(crate) as_struct_idx: Option<usize>,
+    pub(crate) inline_struct_idx: Option<usize>,
+    pub(crate) inline_len: u32,
+    pub(crate) as_len: u32,
 }
 
 /// Pre-allocated scratch buffers cleared between `HCMD` records (0 heap allocs per command).
@@ -409,6 +625,18 @@ pub(crate) struct ReplayScratch {
     pub(crate) push_desc_buffers: Vec<vk::DescriptorBufferInfo>,
     pub(crate) push_desc_views: Vec<vk::BufferView>,
     pub(crate) push_desc_as: Vec<vk::AccelerationStructureKHR>,
+    // Flat reusable scratch buffers for `handle_update_desc_sets` (0 heap allocs/call).
+    pub(crate) desc_images: Vec<vk::DescriptorImageInfo>,
+    pub(crate) desc_buffers: Vec<vk::DescriptorBufferInfo>,
+    pub(crate) desc_views: Vec<vk::BufferView>,
+    pub(crate) desc_as: Vec<vk::AccelerationStructureKHR>,
+    pub(crate) desc_write_ranges: Vec<DescWriteRanges>,
+    pub(crate) desc_as_ranges: Vec<(usize, usize)>,
+    pub(crate) desc_inline_indices: Vec<usize>,
+    pub(crate) desc_copies: Vec<vk::CopyDescriptorSet<'static>>,
+    // Flat reusable scratch buffers for `replay_ray_tracing` (`BUILD_AS` / `BUILD_AS_INDIRECT`).
+    pub(crate) rt_geoms: Vec<vk::AccelerationStructureGeometryKHR<'static>>,
+    pub(crate) rt_ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR>,
 }
 
 /// Unified wrapper supporting either `VK_KHR_line_rasterization` or legacy `VK_EXT_line_rasterization`.
@@ -478,6 +706,126 @@ impl CalibratedTimestampsDevice {
                     d.get_calibrated_timestamps(&infos)
                 }
             }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use helios_shm::layout::ShmLayoutConfig;
+    use helios_shm::region::ShmHostSession;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn retire_poller_wakes_immediately_on_sibling_queue_and_drains_semaphore() {
+        let Ok(entry) = (unsafe { ash::Entry::load() }) else {
+            return;
+        };
+        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
+        let inst_ci = vk::InstanceCreateInfo::default().application_info(&app);
+        let Ok(instance) = (unsafe { entry.create_instance(&inst_ci, None) }) else {
+            return;
+        };
+        let Ok(pdevs) = (unsafe { instance.enumerate_physical_devices() }) else {
+            unsafe { instance.destroy_instance(None) };
+            return;
+        };
+        let Some(&pdev) = pdevs.first() else {
+            unsafe { instance.destroy_instance(None) };
+            return;
+        };
+        let mut feat12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        let q_prios = [1.0f32];
+        let q_ci = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(0)
+            .queue_priorities(&q_prios)];
+        let dev_ci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&q_ci)
+            .push_next(&mut feat12);
+        let Ok(raw_dev) = (unsafe { instance.create_device(pdev, &dev_ci, None) }) else {
+            unsafe { instance.destroy_instance(None) };
+            return;
+        };
+        let device = Arc::new(raw_dev);
+
+        let region = ShmRegion::create_memfd("helios-retire-poller-test", 4 * 1024 * 1024).unwrap();
+        let _host = ShmHostSession::init(region.clone(), ShmLayoutConfig::compact_for_testing(1))
+            .expect("host init");
+        let scheduler = Arc::new(DrrScheduler::new(10_000_000));
+
+        let mut tl0 = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let sem_slow = unsafe {
+            device
+                .create_semaphore(
+                    &vk::SemaphoreCreateInfo::default().push_next(&mut tl0),
+                    None,
+                )
+                .unwrap()
+        };
+        let mut tl1 = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(1);
+        let sem_fast = unsafe {
+            device
+                .create_semaphore(
+                    &vk::SemaphoreCreateInfo::default().push_next(&mut tl1),
+                    None,
+                )
+                .unwrap()
+        };
+
+        let mut poller = RetirePoller::spawn(
+            "test-vm".to_owned(),
+            Arc::clone(&device),
+            Some(region.clone()),
+            scheduler,
+            1.0,
+        );
+
+        // 1. Park poller inside `vkWaitSemaphores` on unsignaled `sem_slow`.
+        poller.enqueue_timeline_slots(sem_slow, 1, vec![(3, 99)]);
+        let wait_park = Instant::now();
+        while wait_park.elapsed() < Duration::from_millis(50) {
+            if poller.shared.0.lock().waiting_in_vk {
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        assert!(poller.shared.0.lock().waiting_in_vk);
+
+        // 2. Enqueue already-signaled `sem_fast` on sibling queue: must wake via `wakeup_sem`
+        //    in << 5 ms (NOT blocked for the 50 ms wait_semaphores timeout!).
+        let t_fast = Instant::now();
+        poller.enqueue_timeline_slots(sem_fast, 1, vec![(7, 42)]);
+        while region.status_block().read_sync_slot(7) != Some(42) {
+            assert!(
+                t_fast.elapsed() < Duration::from_millis(15),
+                "RetirePoller did not wake immediately on sibling queue submission: {:?}",
+                t_fast.elapsed()
+            );
+            std::thread::sleep(Duration::from_micros(100));
+        }
+
+        // 3. Synchronously drain `sem_slow` while poller is parked on it, then safely destroy it.
+        let t_drain = Instant::now();
+        poller.drain_semaphore(sem_slow);
+        assert!(
+            t_drain.elapsed() < Duration::from_millis(15),
+            "drain_semaphore stalled: {:?}",
+            t_drain.elapsed()
+        );
+        unsafe {
+            device.destroy_semaphore(sem_slow, None);
+        }
+
+        poller.stop_and_join();
+        unsafe {
+            device.destroy_semaphore(sem_fast, None);
+            device.destroy_device(None);
+            instance.destroy_instance(None);
         }
     }
 }

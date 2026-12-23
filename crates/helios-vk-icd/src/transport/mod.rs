@@ -16,9 +16,9 @@ use helios_proto::opcodes::{
 use helios_proto::stream::{read_stream_packet, write_stream_packet, DEFAULT_POST_AUTH_LIMIT};
 use helios_proto::vulkan::{sign_auth_ticket, AuthAckResp, AuthHelloReq, ClientKind};
 use helios_shm::layout::{
-    StatusBlockRef, FEAT_BULK_ARENA, FEAT_COHERENT_SHM, FEAT_MULTI_QUEUE, FEAT_TIMELINE_SLOTS,
-    FEAT_VRAM_PRESSURE, FLAG_ASYNC_EVENT, FLAG_BULK_REF, FLAG_ERROR, FLAG_SYNC_REPLY,
-    HELIOS_PROTO_VERSION,
+    QueuePairControl, StatusBlockRef, FEAT_BULK_ARENA, FEAT_COHERENT_SHM, FEAT_MULTI_QUEUE,
+    FEAT_TIMELINE_SLOTS, FEAT_VRAM_PRESSURE, FLAG_ASYNC_EVENT, FLAG_BULK_REF, FLAG_ERROR,
+    FLAG_SYNC_REPLY, HELIOS_PROTO_VERSION, QUEUE_PAIR_CONTROL_STRIDE,
 };
 use helios_shm::region::{GuestQueueChannel, ShmGuestSession, ShmOwnerLock, ShmRegion};
 use helios_shm::{HeliosPacketHeader, ShmError};
@@ -474,14 +474,40 @@ impl TransportClient {
         None
     }
 
-    /// Reads `consumed_cmd_seq` for `queue_id` (used for quarantine recycling & cross-queue barriers).
+    /// Lock-free read of `consumed_cmd_seq` for local `queue_id` (used for quarantine recycling,
+    /// cross-queue causal barriers, and `vkWaitSemaphores` / `vkWaitForFences` spin loops).
+    ///
+    /// Projects ONLY `QueuePairControl::consumed_cmd_seq` directly from the mapped SHM queue
+    /// table via `addr_of!` (C5 aliasing-safe) without acquiring `s.queues[queue_id]`'s mutex,
+    /// eliminating sibling-queue mutex contention during `barrier_all_queues_on` and spin waits.
+    #[inline]
     pub fn consumed_cmd_seq(&self, queue_id: u16) -> u64 {
         match &self.backend {
-            TransportBackend::Shm(s) => s
-                .queues
-                .get(queue_id as usize)
-                .map(|m| m.lock().cmd_tx.consumed_seq())
-                .unwrap_or(u64::MAX),
+            TransportBackend::Shm(s) => {
+                if (queue_id as usize) >= s.queues.len() {
+                    return u64::MAX;
+                }
+                let global_q = self.global_queue_id(queue_id) as usize;
+                let geom = s.session.geometry();
+                if global_q >= geom.queue_count as usize {
+                    return u64::MAX;
+                }
+                let off = geom.queue_table_offset as usize
+                    + global_q * QUEUE_PAIR_CONTROL_STRIDE as usize;
+                // SAFETY: `ShmGuestSession::parse_and_validate_geometry` verified that
+                // `queue_table_offset + queue_count * QUEUE_PAIR_CONTROL_STRIDE <= region.len()`
+                // and 64-byte alignment. Project ONLY the `AtomicU64` field via `addr_of!`
+                // without ever forming `&QueuePairControl` over concurrent SHM (C5).
+                unsafe {
+                    let ctrl_ptr = s
+                        .session
+                        .region()
+                        .base_ptr()
+                        .add(off)
+                        .cast::<QueuePairControl>();
+                    (*core::ptr::addr_of!((*ctrl_ptr).consumed_cmd_seq)).load(Ordering::Acquire)
+                }
+            }
             TransportBackend::Stream(_) => u64::MAX,
         }
     }

@@ -565,6 +565,19 @@ impl RingConsumer {
         self.local_tail
     }
 
+    /// Returns the consumer's current adaptive spin/sleep [`DoorbellConfig`].
+    #[inline]
+    pub fn doorbell_config(&self) -> DoorbellConfig {
+        self.doorbell_cfg
+    }
+
+    /// Updates the consumer's adaptive spin/sleep [`DoorbellConfig`] (e.g., host queue workers
+    /// switching between active burst polling and low-CPU idle decay).
+    #[inline]
+    pub fn set_doorbell_config(&mut self, cfg: DoorbellConfig) {
+        self.doorbell_cfg = cfg;
+    }
+
     /// Resynchronizes this consumer's `local_tail` and shared `tail` to the current `head`
     /// (snapping any corrupt unaligned `head` forward to an 8-byte boundary), dropping any
     /// corrupt/unconsumed bytes and waking a space-waiting producer so a single faulted queue

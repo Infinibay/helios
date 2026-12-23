@@ -714,3 +714,56 @@ fn generic_ondemand_chunk_callbacks_roundtrip_acquire_and_release() {
     rel(2, 8 * 1024 * 1024, 8 * 1024 * 1024);
     srv.join().unwrap();
 }
+
+#[test]
+fn consumed_cmd_seq_is_lock_free_while_queue_mutex_held() {
+    let mut cfg = ShmLayoutConfig::compact_for_testing(4);
+    cfg.total_shm_size = 16 * 1024 * 1024;
+    cfg.host_features = FEAT_MULTI_QUEUE | FEAT_BULK_ARENA;
+    let region = ShmRegion::create_memfd("helios-lockfree-seq-test", cfg.total_shm_size).unwrap();
+    let guest_region = region.clone();
+    let mut host = ShmHostSession::init(region, cfg).unwrap();
+
+    let host_thread = thread::spawn(move || {
+        let _ = host
+            .wait_guest_handshake(Duration::from_secs(3))
+            .expect("handshake");
+        let ch2 = host.take_queue_channel(2, None).unwrap();
+        let ch3 = host.take_queue_channel(3, None).unwrap();
+        ch2.cmd_rx.publish_consumed_seq(42);
+        ch3.cmd_rx.publish_consumed_seq(99);
+        (ch2, ch3)
+    });
+
+    let mut guest = ShmGuestSession::attach(
+        guest_region,
+        FEAT_MULTI_QUEUE | FEAT_BULK_ARENA,
+        4,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let (_ch2, _ch3) = host_thread.join().unwrap();
+    // Simulate a brokered client owning global queues [2..4) mapped as local queues [0..2).
+    let q2 = Mutex::new(guest.take_queue_channel(2, None).unwrap());
+    let q3 = Mutex::new(guest.take_queue_channel(3, None).unwrap());
+    let client = TransportClient::from_backend(TransportBackend::Shm(Box::new(ShmTransport {
+        session: guest,
+        queues: vec![q2, q3],
+        last_sent_seq: vec![AtomicU64::new(0), AtomicU64::new(0)],
+        leased_slab_range: None,
+        leased_queue_range: Some((2, 2, 4)),
+        _owner_lock: None,
+        _broker_keepalive: None,
+    })));
+
+    // Hold BOTH local queue mutexes simultaneously; `consumed_cmd_seq` MUST read directly from
+    // SHM without touching `shm.queues[q]`'s mutex (otherwise this would self-deadlock!).
+    let TransportBackend::Shm(ref shm) = client.backend else {
+        panic!("expected SHM backend");
+    };
+    let _g0 = shm.queues[0].lock();
+    let _g1 = shm.queues[1].lock();
+    assert_eq!(client.consumed_cmd_seq(0), 42);
+    assert_eq!(client.consumed_cmd_seq(1), 99);
+    assert_eq!(client.consumed_cmd_seq(2), u64::MAX);
+}

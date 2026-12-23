@@ -290,6 +290,8 @@ pub struct SupportedVulkan13Features {
 pub struct HostGpuCapabilities {
     pub physical_device: vk::PhysicalDevice,
     pub gpu_index: u32,
+    /// PCI bus address `(domain, bus, device, function)` from `VK_EXT_pci_bus_info`, when exposed.
+    pub pci_bus_info: Option<(u32, u32, u32, u32)>,
     pub vendor: GpuVendor,
     pub api_version: u32,
     pub driver_version: u32,
@@ -311,6 +313,9 @@ pub struct HostGpuCapabilities {
     pub min_uniform_buffer_offset_alignment: u64,
     pub min_storage_buffer_offset_alignment: u64,
     pub device_local_vram_bytes: u64,
+    /// Live free device-local VRAM bytes queried via `VK_EXT_memory_budget` at probe time
+    /// (falls back to `device_local_vram_bytes` when `VK_EXT_memory_budget` is unavailable).
+    pub device_local_vram_free_bytes: u64,
 
     // Probed extensions & features
     pub supports_external_memory_host: bool,
@@ -427,14 +432,10 @@ impl HostVulkanInstance {
             .map(|(i, pdev)| probe::probe_physical_device(&entry, &instance, pdev, i as u32))
             .collect();
 
-        // Sort discrete GPUs first, then integrated, then CPU, keeping original index tie-break.
-        gpus.sort_by_key(|g| match g.device_type {
-            vk::PhysicalDeviceType::DISCRETE_GPU => 0u8,
-            vk::PhysicalDeviceType::INTEGRATED_GPU => 1u8,
-            vk::PhysicalDeviceType::VIRTUAL_GPU => 2u8,
-            vk::PhysicalDeviceType::CPU => 3u8,
-            _ => 4u8,
-        });
+        // Sort discrete GPUs first, then integrated, virtual, CPU; within each tier, sort
+        // deterministically by PCI bus `(domain, bus, device, function)` (ascending) so multi-GPU
+        // `gpu_index` ordering never depends on arbitrary ICD enumeration order.
+        gpus.sort_by_key(|g| gpu_sort_key(g.device_type, g.pci_bus_info));
         for (idx, g) in gpus.iter_mut().enumerate() {
             g.gpu_index = idx as u32;
         }
@@ -463,6 +464,77 @@ impl HostVulkanInstance {
             .get(index as usize)
             .unwrap_or_else(|| &self.gpus[0])
     }
+
+    /// Queries live free device-local VRAM bytes for `gpu` via `VK_EXT_memory_budget`
+    /// (multi-vendor; falls back to total `device_local_vram_bytes` when unsupported).
+    pub fn query_gpu_free_vram_bytes(&self, gpu: &HostGpuCapabilities) -> u64 {
+        probe::probe_device_local_vram(
+            &self.instance,
+            gpu.physical_device,
+            &gpu.memory_properties,
+            gpu.supports_memory_budget,
+        )
+        .1
+    }
+
+    /// Selects the optimal GPU index automatically when `HELIOS_GPU_INDEX` is not explicitly set:
+    /// prefers the highest hardware class (Discrete > Integrated > Virtual > CPU) and within that
+    /// class picks the GPU with the most free device-local VRAM, breaking ties within
+    /// `AUTO_GPU_FREE_VRAM_TIE_BYTES` (1 GiB) deterministically by ascending PCI bus order.
+    pub fn select_best_gpu_index(&self) -> u32 {
+        let candidates: Vec<(u32, vk::PhysicalDeviceType, u64)> = self
+            .gpus
+            .iter()
+            .map(|g| {
+                (
+                    g.gpu_index,
+                    g.device_type,
+                    self.query_gpu_free_vram_bytes(g),
+                )
+            })
+            .collect();
+        pick_best_gpu_index(&candidates)
+    }
+}
+
+/// Free-VRAM tie-breaking window (1 GiB) for multi-GPU auto-selection: candidate GPUs within 1 GiB
+/// of the maximum free VRAM break ties deterministically by lowest PCI-sorted `gpu_index`.
+pub const AUTO_GPU_FREE_VRAM_TIE_BYTES: u64 = 1024 * 1024 * 1024;
+
+#[inline]
+fn device_type_rank(device_type: vk::PhysicalDeviceType) -> u8 {
+    match device_type {
+        vk::PhysicalDeviceType::DISCRETE_GPU => 0u8,
+        vk::PhysicalDeviceType::INTEGRATED_GPU => 1u8,
+        vk::PhysicalDeviceType::VIRTUAL_GPU => 2u8,
+        vk::PhysicalDeviceType::CPU => 3u8,
+        _ => 4u8,
+    }
+}
+
+/// Pure multi-vendor free-VRAM GPU selector operating on PCI-sorted `(gpu_index, device_type,
+/// free_vram_bytes)` candidates.
+pub(crate) fn pick_best_gpu_index(candidates: &[(u32, vk::PhysicalDeviceType, u64)]) -> u32 {
+    let Some(best_rank) = candidates
+        .iter()
+        .map(|&(_, ty, _)| device_type_rank(ty))
+        .min()
+    else {
+        return 0;
+    };
+    let max_free = candidates
+        .iter()
+        .filter(|&&(_, ty, _)| device_type_rank(ty) == best_rank)
+        .map(|&(_, _, free)| free)
+        .max()
+        .unwrap_or(0);
+    let threshold = max_free.saturating_sub(AUTO_GPU_FREE_VRAM_TIE_BYTES);
+    candidates
+        .iter()
+        .filter(|&&(_, ty, free)| device_type_rank(ty) == best_rank && free >= threshold)
+        .min_by_key(|&&(idx, _, _)| idx)
+        .map(|&(idx, _, _)| idx)
+        .unwrap_or(0)
 }
 
 impl Drop for HostVulkanInstance {
@@ -471,5 +543,89 @@ impl Drop for HostVulkanInstance {
         unsafe {
             self.instance.destroy_instance(None);
         }
+    }
+}
+
+/// Deterministic physical-device sort key: hardware class first (discrete -> integrated -> virtual
+/// -> CPU -> other), then ascending PCI bus `(domain, bus, device, function)` from
+/// `VK_EXT_pci_bus_info` (devices without PCI bus info sort after PCI devices of the same class).
+pub(crate) fn gpu_sort_key(
+    device_type: vk::PhysicalDeviceType,
+    pci_bus_info: Option<(u32, u32, u32, u32)>,
+) -> (u8, (u32, u32, u32, u32)) {
+    let type_rank = device_type_rank(device_type);
+    let pci_key = pci_bus_info.unwrap_or((u32::MAX, u32::MAX, u32::MAX, u32::MAX));
+    (type_rank, pci_key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_sort_key_orders_multi_gpu_by_pci_bus_and_hardware_class() {
+        let mut devs = [
+            ("cpu", vk::PhysicalDeviceType::CPU, None),
+            (
+                "gpu-41",
+                vk::PhysicalDeviceType::DISCRETE_GPU,
+                Some((0, 0x41, 0, 0)),
+            ),
+            (
+                "igpu",
+                vk::PhysicalDeviceType::INTEGRATED_GPU,
+                Some((0, 0x00, 2, 0)),
+            ),
+            (
+                "discrete-no-pci",
+                vk::PhysicalDeviceType::DISCRETE_GPU,
+                None,
+            ),
+            (
+                "gpu-21",
+                vk::PhysicalDeviceType::DISCRETE_GPU,
+                Some((0, 0x21, 0, 0)),
+            ),
+        ];
+        devs.sort_by_key(|&(_, ty, pci)| gpu_sort_key(ty, pci));
+        let names: Vec<&str> = devs.iter().map(|d| d.0).collect();
+        assert_eq!(
+            names,
+            vec!["gpu-21", "gpu-41", "discrete-no-pci", "igpu", "cpu"]
+        );
+    }
+
+    #[test]
+    fn pick_best_gpu_index_prefers_idle_discrete_gpu_and_tie_breaks_by_pci_order() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // GPU 0 heavily occupied by external workload (3.2 GiB free), GPU 1 idle (18.8 GiB free).
+        assert_eq!(
+            pick_best_gpu_index(&[
+                (0, vk::PhysicalDeviceType::DISCRETE_GPU, 3 * GIB),
+                (1, vk::PhysicalDeviceType::DISCRETE_GPU, 19 * GIB),
+                (2, vk::PhysicalDeviceType::CPU, 64 * GIB),
+            ]),
+            1
+        );
+        // Both discrete GPUs within 1 GiB of each other -> deterministic PCI bus tie-break to GPU 0.
+        assert_eq!(
+            pick_best_gpu_index(&[
+                (0, vk::PhysicalDeviceType::DISCRETE_GPU, 22 * GIB),
+                (
+                    1,
+                    vk::PhysicalDeviceType::DISCRETE_GPU,
+                    22 * GIB + 512 * 1024 * 1024
+                ),
+            ]),
+            0
+        );
+        // Discrete GPU always beats integrated/CPU even when integrated reports more shared RAM.
+        assert_eq!(
+            pick_best_gpu_index(&[
+                (0, vk::PhysicalDeviceType::DISCRETE_GPU, 4 * GIB),
+                (1, vk::PhysicalDeviceType::INTEGRATED_GPU, 32 * GIB),
+            ]),
+            0
+        );
     }
 }

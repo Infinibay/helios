@@ -7,22 +7,35 @@ use super::{
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// Computes `(super_slab_size, super_slab_count)` matching Spec 03 §2.1.1 & `helios-vk-icd`.
-pub fn compute_super_slab_geometry(coherent_heap_size: u64) -> (u64, u32) {
-    const MIN_SLAB: u64 = 16 * 1024 * 1024;
-    const MAX_SLAB: u64 = 32 * 1024 * 1024;
-    if coherent_heap_size < MIN_SLAB {
-        return (0, 0);
-    }
-    let largest_pow2 = 1u64 << (63 - coherent_heap_size.leading_zeros());
-    let slab_size = largest_pow2.clamp(MIN_SLAB, MAX_SLAB);
-    (slab_size, (coherent_heap_size / slab_size) as u32)
-}
+/// Canonical adaptive `(super_slab_size, super_slab_count)` matching `helios-shm`, `helios-host`,
+/// and `helios-vk-icd`.
+pub use helios_shm::compute_super_slab_geometry;
 
-/// Computes `super_slab_count` matching Spec 03 §2.1.1 & `helios-vk-icd`.
+/// Computes `super_slab_count` matching `helios-shm` & `helios-vk-icd`.
 #[allow(dead_code)]
 pub fn compute_super_slab_count(coherent_heap_size: u64) -> u32 {
     compute_super_slab_geometry(coherent_heap_size).1
+}
+
+/// Builds a bitmask with the lowest `count` bits set (`0..=32`) without shift overflow.
+#[inline]
+const fn chunk_bits_mask(count: u8) -> u32 {
+    if count == 0 {
+        0
+    } else if count >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX >> (32 - count)
+    }
+}
+
+/// Computes the bitmask for `count` contiguous chunks starting at `start_chunk` without overflow.
+#[inline]
+const fn chunk_run_bits(start_chunk: u8, count: u8) -> u32 {
+    match chunk_bits_mask(count).checked_shl(start_chunk as u32) {
+        Some(bits) => bits,
+        None => 0,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,8 +79,8 @@ impl LeaseManager {
         super_slab_size: u64,
         shm_len: u64,
     ) -> Self {
-        let chunks_per_slab = ((super_slab_size / SUB_SLAB_CHUNK_SIZE).clamp(1, 16)) as u8;
-        let full_mask = (1u32 << chunks_per_slab) - 1;
+        let chunks_per_slab = ((super_slab_size / SUB_SLAB_CHUNK_SIZE).clamp(1, 32)) as u8;
+        let full_mask = chunk_bits_mask(chunks_per_slab);
         Self {
             shm_len,
             has_slabs: total_slabs > 0,
@@ -166,27 +179,44 @@ impl LeaseManager {
             return None;
         }
         let need = need_u64 as u8;
-        let run_mask = (1u32 << need) - 1;
+        let full_mask = chunk_bits_mask(self.chunks_per_slab);
+        let run_mask = chunk_bits_mask(need);
+        let chunks_per_slab = self.chunks_per_slab;
 
-        for (s_idx, mask) in self.slab_chunk_free.iter_mut().enumerate() {
-            let mut c = 0u8;
-            while c.saturating_add(need) <= self.chunks_per_slab {
-                let bits = run_mask << c;
-                if (*mask & bits) == bits {
-                    *mask &= !bits;
-                    let chunk = LeasedChunk {
-                        slab_id: s_idx as u16,
-                        start_chunk: c,
-                        chunk_count: need,
-                    };
-                    if let Some(lease) = self.active.get_mut(&lease_id) {
-                        lease.chunks.push(chunk);
-                    }
-                    let base_offset = (c as u32) * (SUB_SLAB_CHUNK_SIZE as u32);
-                    return Some((s_idx as u16, base_offset, need as u16));
+        // Best-fit pass for sub-slab requests (`need < chunks_per_slab`): pack into already-
+        // partially-allocated slabs first so pristine empty super-slabs stay unfragmented for
+        // large 64/128 MiB allocations and host `ensure_slab()` avoids pinning extra super-slabs.
+        let passes: &[bool] = if need < chunks_per_slab {
+            &[true, false]
+        } else {
+            &[false]
+        };
+
+        for &partial_only in passes {
+            for (s_idx, mask) in self.slab_chunk_free.iter_mut().enumerate() {
+                let is_pristine = *mask == full_mask;
+                if partial_only == is_pristine {
+                    continue;
                 }
-                // Step by `need` so `base_offset` is naturally aligned to `need * 8 MiB`.
-                c = c.saturating_add(need);
+                let mut c = 0u8;
+                while c.saturating_add(need) <= chunks_per_slab {
+                    let bits = run_mask.checked_shl(c as u32).unwrap_or(0);
+                    if bits != 0 && (*mask & bits) == bits {
+                        *mask &= !bits;
+                        let chunk = LeasedChunk {
+                            slab_id: s_idx as u16,
+                            start_chunk: c,
+                            chunk_count: need,
+                        };
+                        if let Some(lease) = self.active.get_mut(&lease_id) {
+                            lease.chunks.push(chunk);
+                        }
+                        let base_offset = (c as u32) * (SUB_SLAB_CHUNK_SIZE as u32);
+                        return Some((s_idx as u16, base_offset, need as u16));
+                    }
+                    // Step by `need` so `base_offset` is naturally aligned to `need * 8 MiB`.
+                    c = c.saturating_add(need);
+                }
             }
         }
         None
@@ -218,7 +248,7 @@ impl LeaseManager {
         };
         lease.chunks.swap_remove(pos);
         if let Some(mask) = self.slab_chunk_free.get_mut(slab_id as usize) {
-            let bits = ((1u32 << target.chunk_count) - 1) << target.start_chunk;
+            let bits = chunk_run_bits(target.start_chunk, target.chunk_count);
             *mask |= bits;
         }
         true
@@ -233,12 +263,12 @@ impl LeaseManager {
                 self.free_slabs.push(s);
                 self.free_slabs.sort_unstable_by(|a, b| b.cmp(a));
                 if let Some(mask) = self.slab_chunk_free.get_mut(s as usize) {
-                    *mask = (1u32 << self.chunks_per_slab) - 1;
+                    *mask = chunk_bits_mask(self.chunks_per_slab);
                 }
             }
             for ch in lease.chunks {
                 if let Some(mask) = self.slab_chunk_free.get_mut(ch.slab_id as usize) {
-                    let bits = ((1u32 << ch.chunk_count) - 1) << ch.start_chunk;
+                    let bits = chunk_run_bits(ch.start_chunk, ch.chunk_count);
                     *mask |= bits;
                 }
             }
@@ -250,8 +280,8 @@ impl LeaseManager {
     /// host epoch cannot accidentally release a new epoch's leases!
     #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     pub fn reset_geometry(&mut self, total_queues: u32, total_slabs: u32, super_slab_size: u64) {
-        let chunks_per_slab = ((super_slab_size / SUB_SLAB_CHUNK_SIZE).clamp(1, 16)) as u8;
-        let full_mask = (1u32 << chunks_per_slab) - 1;
+        let chunks_per_slab = ((super_slab_size / SUB_SLAB_CHUNK_SIZE).clamp(1, 32)) as u8;
+        let full_mask = chunk_bits_mask(chunks_per_slab);
         self.has_slabs = total_slabs > 0;
         self.chunks_per_slab = chunks_per_slab;
         self.free_queues = (0..total_queues).rev().collect();

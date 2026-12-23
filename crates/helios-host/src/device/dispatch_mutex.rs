@@ -288,41 +288,124 @@ impl VmVkDevice {
                 DispatchOutcome::none()
             }
             op::OP_WSI_PRESENT => {
+                use helios_proto::present::{
+                    PRESENT_FLAG_DEMOTE_DESKTOP, WSI_PRESENT_FLAG_ASYNC_READBACK,
+                };
                 let mut r = BinReader::new(payload);
                 let Ok(req) = WsiPresentReq::decode(&mut r) else {
                     return dev_mutex.lock().malformed(wants_reply);
                 };
-                // For DirectZeroCopy with a live PresentIpcClient, submit GPU work under lock,
-                // release `dev_mutex` across the blocking `send_present_slot` IPC roundtrip, then
-                // re-lock to update pacing & sync slots!
-                let ipc_stage = {
+
+                // If a `Hybrid` swapchain just demoted `DirectZeroCopy -> ReadbackShm`, notify
+                // `infinigpu-host` with `PRESENT_FLAG_DEMOTE_DESKTOP` OUTSIDE `dev_mutex` so it
+                // releases the HPRS desktop override immediately (`#106` Gap #7 / `#118`).
+                let demote_notify = {
+                    let dev = dev_mutex.lock();
+                    if dev.device_lost {
+                        return dev.device_lost_outcome(wants_reply);
+                    }
+                    if req.mode != PresentMode::DirectZeroCopy
+                        && (req.flags & PRESENT_FLAG_DEMOTE_DESKTOP) != 0
+                        && dev.present_ipc.is_connected()
+                    {
+                        dev.swapchains
+                            .get(req.swapchain_handle)
+                            .ok()
+                            .filter(|sc| sc.direct_present_capable)
+                            .map(|sc| {
+                                (
+                                    Arc::clone(&dev.present_ipc),
+                                    crate::present::hash_vm_id(&dev.vm_id),
+                                    sc.surface_id,
+                                )
+                            })
+                    } else {
+                        None
+                    }
+                };
+                if let Some((ipc, vm_hash, sid)) = demote_notify {
+                    ipc.notify_demote_desktop(vm_hash, sid, req.present_id);
+                }
+
+                // Classify present execution mode under `dev_mutex`, releasing `dev_mutex` across
+                // BOTH HPRS `send_present_slot` IPC AND sync `ReadbackShm` GPU/DMA waits!
+                enum PresentStage {
+                    DirectIpc(
+                        Arc<PresentIpcClient>,
+                        helios_shm::layout::PresentSlot,
+                        present_submit::DirectPresentMeta,
+                    ),
+                    SyncReadbackShm(
+                        Arc<ash::Device>,
+                        vk::Semaphore,
+                        u64,
+                        present_readback::SyncReadbackMeta,
+                    ),
+                    Done(DispatchOutcome),
+                }
+
+                let stage = {
                     let mut dev = dev_mutex.lock();
                     if dev.device_lost {
                         return dev.device_lost_outcome(wants_reply);
                     }
-                    let is_direct_ipc = dev.present_ipc.is_connected()
-                        && dev
-                            .swapchains
-                            .get(req.swapchain_handle)
-                            .is_ok_and(|sc| {
-                                sc.direct_present_capable
-                                    && sc.effective_present_mode(req.mode)
-                                        == PresentMode::DirectZeroCopy
-                            });
-                    if !is_direct_ipc {
-                        return dev.handle_wsi_present(
-                            req,
-                            wants_reply,
-                            seq_id,
-                            queue_id,
-                            status_block,
-                        );
+                    let eff_mode = dev.swapchains.get(req.swapchain_handle).ok().map(|sc| {
+                        (
+                            sc.direct_present_capable,
+                            sc.effective_present_mode(req.mode),
+                        )
+                    });
+                    match eff_mode {
+                        Some((true, PresentMode::DirectZeroCopy))
+                            if dev.present_ipc.is_connected() =>
+                        {
+                            match dev.prepare_direct_wsi_present(&req) {
+                                Ok((ipc, msg, meta)) => PresentStage::DirectIpc(ipc, msg, meta),
+                                Err(early) => PresentStage::Done(early),
+                            }
+                        }
+                        Some((_, PresentMode::ReadbackShm))
+                            if !wants_reply
+                                && (req.flags & WSI_PRESENT_FLAG_ASYNC_READBACK) != 0
+                                && dev.supports_timeline_sem
+                                && dev.shm_keepalive.is_some()
+                                && dev.retire_poller.is_some() =>
+                        {
+                            PresentStage::Done(dev.handle_async_readback_shm_present(
+                                &req,
+                                seq_id,
+                                queue_id,
+                                status_block,
+                            ))
+                        }
+                        Some((_, PresentMode::ReadbackShm)) if dev.supports_timeline_sem => {
+                            match dev.prepare_sync_readback_shm(
+                                &req,
+                                seq_id,
+                                queue_id,
+                                status_block,
+                            ) {
+                                Ok((vk_dev, sem, rv, meta)) => {
+                                    PresentStage::SyncReadbackShm(vk_dev, sem, rv, meta)
+                                }
+                                Err(early) => PresentStage::Done(early),
+                            }
+                        }
+                        _ => {
+                            return dev.handle_wsi_present(
+                                req,
+                                wants_reply,
+                                seq_id,
+                                queue_id,
+                                status_block,
+                            );
+                        }
                     }
-                    dev.prepare_direct_wsi_present(&req)
                 };
-                match ipc_stage {
-                    Err(early) => early,
-                    Ok((ipc_client, msg, meta)) => {
+
+                match stage {
+                    PresentStage::Done(out) => out,
+                    PresentStage::DirectIpc(ipc_client, msg, meta) => {
                         // Blocking Unix socket send/recv runs OUTSIDE `dev_mutex`!
                         let ack_opt = ipc_client.send_present_slot(&msg).ok().flatten();
                         let mut dev = dev_mutex.lock();
@@ -331,6 +414,31 @@ impl VmVkDevice {
                             meta,
                             ack_opt,
                             wants_reply,
+                            status_block,
+                        )
+                    }
+                    PresentStage::SyncReadbackShm(vk_dev, recycle_sem, rv, meta) => {
+                        // Blocking GPU/DMA timeline wait runs OUTSIDE `dev_mutex` so sibling
+                        // queues submit & compile concurrently! (`recycle_sem` stays alive under
+                        // caller's `OwnedVmDevice.alive.read()` guard.)
+                        let wi = vk::SemaphoreWaitInfo::default()
+                            .semaphores(std::slice::from_ref(&recycle_sem))
+                            .values(std::slice::from_ref(&rv));
+                        // SAFETY: `recycle_sem` belongs to `vk_dev` and stays alive under `alive.read()`.
+                        let wait_res = match unsafe { vk_dev.wait_semaphores(&wi, 5_000_000_000) } {
+                            Ok(()) => Ok(()),
+                            Err(vk::Result::TIMEOUT) => unsafe {
+                                vk_dev.wait_semaphores(&wi, 5_000_000_000)
+                            },
+                            Err(e) => Err(e),
+                        };
+                        let mut dev = dev_mutex.lock();
+                        dev.finish_sync_readback_shm(
+                            &req,
+                            meta,
+                            wait_res,
+                            seq_id,
+                            queue_id,
                             status_block,
                         )
                     }

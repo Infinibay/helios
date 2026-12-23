@@ -30,14 +30,16 @@ use helios_proto::opcodes::{
     OP_VK_QUEUE_SUBMIT2, OP_VK_QUEUE_WAIT_IDLE, OP_VK_READ_MEMORY_RANGE, OP_VK_REGISTER_SHM_MEMORY,
     OP_VK_RESET_FENCES, OP_VK_WAIT_FOR_FENCES, OP_VK_WRITE_MEMORY_RANGE,
 };
+#[cfg(test)]
+use helios_proto::vulkan::QueueSubmit2Req;
 use helios_proto::vulkan::{
     eds3_bit, f10_bit, f11_bit, f12_bit, f13_bit, AllocateMemoryReq, BindMemoryBatchReq,
     BindMemoryEntry, BufferMemoryReqTable, CreateBufferReq, CreateContextReq, CreateContextResp,
     CreateDeviceReq, CreateDeviceResp, CreateFenceReq, CreateImageReq, CreateSemaphoreReq,
     CreateShaderModuleReq, DestroyHandleReq, GetCalibrateableTimeDomainsResp,
     GetSparseImageFormatPropsReq, GetSparseImageFormatPropsResp, MemoryRequirementsResp,
-    PhysicalDeviceSnapshot, QueueSubmit2Req, ReadMemoryRangeReq, ReadMemoryRangeResp,
-    RegisterShmMemoryReq, ResetFencesReq, SemaphoreSubmitDesc, VkResultResp, WaitForFencesReq,
+    PhysicalDeviceSnapshot, ReadMemoryRangeReq, ReadMemoryRangeResp, RegisterShmMemoryReq,
+    ResetFencesReq, SemaphoreSubmitDesc, VkResultResp, WaitForFencesReq,
 };
 use memory::GuestMemoryManager;
 use parking_lot::Mutex;

@@ -2,11 +2,94 @@
 
 use super::*;
 use helios_proto::present::{
-    PIXEL_ENCODING_RAW, WSI_PRESENT_FLAG_ALLOW_RLE4, WSI_PRESENT_FLAG_ALLOW_SHM_DELTA,
-    WSI_PRESENT_FLAG_FULL_FRAME,
+    PIXEL_ENCODING_RAW, PRESENT_ACK_STATUS_OK, WSI_PRESENT_FLAG_ALLOW_RLE4,
+    WSI_PRESENT_FLAG_ALLOW_SHM_DELTA, WSI_PRESENT_FLAG_ASYNC_READBACK, WSI_PRESENT_FLAG_FULL_FRAME,
 };
 
+/// Mask preserving HPRS `PresentSlot::flags` bits (`0..=11`) while stripping guest-only
+/// `WSI_PRESENT_FLAG_*` bits (`12..=15`).
+const HPRS_PRESENT_FLAGS_MASK: u16 = 0x0FFF;
+
+pub(super) struct DirectPresentMeta {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) stride: u32,
+    pub(super) timeline_sync_slot: u16,
+    pub(super) present_id_sync_slot: u16,
+    pub(super) encode_done_val: u64,
+    pub(super) timeline_sem: vk::Semaphore,
+    /// Host `monotonic_ns()` timestamp captured immediately before sending `PresentSlot` over HPRS
+    /// so `last_encode_us` is measured on a single host monotonic clock (never cross-VM).
+    pub(super) host_submit_ns: u64,
+}
+
+/// Computes host-side present/encode roundtrip duration in microseconds from two timestamps on the
+/// same host monotonic clock, capped at `100_000` us (`100 ms`).
+#[inline]
+pub(crate) fn compute_host_encode_us(host_submit_ns: u64, now_ns: u64) -> u32 {
+    (now_ns.saturating_sub(host_submit_ns).min(100_000_000) / 1000) as u32
+}
+
 impl VmVkDevice {
+    /// Host-signals a swapchain timeline semaphore to at least `target` when its current counter
+    /// is behind, ensuring external CUDA waiters (`infinigpu-host`) and `RetirePoller` unblock
+    /// immediately on swapchain teardown or failed/OOM direct present submits.
+    pub(super) fn signal_timeline_semaphore_to_at_least(&self, sem: vk::Semaphore, target: u64) {
+        if !self.supports_timeline_sem || sem == vk::Semaphore::null() || target == 0 {
+            return;
+        }
+        // SAFETY: `sem` is a valid timeline `VkSemaphore` owned by `self.device`.
+        let current = unsafe { self.device.get_semaphore_counter_value(sem) }.unwrap_or(0);
+        if current < target {
+            let info = vk::SemaphoreSignalInfo::default()
+                .semaphore(sem)
+                .value(target);
+            // SAFETY: `sem` belongs to `self.device` and `target > current`.
+            let _ = unsafe { self.device.signal_semaphore(&info) };
+        }
+    }
+
+    pub(super) fn resolve_present_wait_sems(
+        &self,
+        wait_handles: &[HeliosHandle],
+    ) -> (
+        Vec<vk::Semaphore>,
+        Vec<vk::PipelineStageFlags>,
+        Vec<vk::SemaphoreSubmitInfo<'static>>,
+    ) {
+        let mut wait_sems = Vec::with_capacity(wait_handles.len());
+        let mut wait_stages = Vec::with_capacity(wait_handles.len());
+        let mut wait_sem_infos2 = Vec::with_capacity(wait_handles.len());
+        for &wh in wait_handles {
+            if let Ok(s) = self.semaphores.get(wh) {
+                wait_sems.push(s.vk_semaphore);
+                wait_stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
+                wait_sem_infos2.push(
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(s.vk_semaphore)
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+                );
+            }
+        }
+        (wait_sems, wait_stages, wait_sem_infos2)
+    }
+
+    pub(super) fn build_wsi_slot_writes(
+        timeline_sync_slot: u16,
+        encode_done_val: u64,
+        present_id_sync_slot: u16,
+        present_id: u64,
+    ) -> Vec<(u16, u64)> {
+        let mut slots = Vec::with_capacity(2);
+        if (timeline_sync_slot as usize) < SYNC_SLOT_COUNT {
+            slots.push((timeline_sync_slot, encode_done_val));
+        }
+        if (present_id_sync_slot as usize) < SYNC_SLOT_COUNT && present_id > 0 {
+            slots.push((present_id_sync_slot, present_id));
+        }
+        slots
+    }
+
     pub(super) fn handle_wsi_present(
         &mut self,
         req: WsiPresentReq,
@@ -73,23 +156,8 @@ impl VmVkDevice {
         let qkey = self.resolve_queue_key(req.queue_family_index, req.queue_index);
         let q_handle = self.queues[&qkey].queue;
 
-        // H1: Resolve all guest `wait_semaphores` before executing present or readback copy!
-        let mut wait_sems: Vec<vk::Semaphore> = Vec::with_capacity(req.wait_semaphores.len());
-        let mut wait_stages: Vec<vk::PipelineStageFlags> =
-            Vec::with_capacity(req.wait_semaphores.len());
-        let mut wait_sem_infos2: Vec<vk::SemaphoreSubmitInfo<'static>> =
-            Vec::with_capacity(req.wait_semaphores.len());
-        for &wh in &req.wait_semaphores {
-            if let Ok(s) = self.semaphores.get(wh) {
-                wait_sems.push(s.vk_semaphore);
-                wait_stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
-                wait_sem_infos2.push(
-                    vk::SemaphoreSubmitInfo::default()
-                        .semaphore(s.vk_semaphore)
-                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
-                );
-            }
-        }
+        let (wait_sems, wait_stages, wait_sem_infos2) =
+            self.resolve_present_wait_sems(&req.wait_semaphores);
 
         let mut stream_pixels = Vec::new();
         let mut pixel_encoding = PIXEL_ENCODING_RAW;
@@ -110,10 +178,33 @@ impl VmVkDevice {
                         .wait_semaphore_infos(&wait_sem_infos2)
                         .signal_semaphore_infos(std::slice::from_ref(&sig));
                     // SAFETY: `q_handle`, `wait_sem_infos2`, and `timeline_sem` belong to `self.device`.
-                    let _ = unsafe {
+                    if let Err(e) = unsafe {
                         self.device
                             .queue_submit2(q_handle, &[si], vk::Fence::null())
-                    };
+                    } {
+                        log::warn!(
+                            "helios-host: direct present queue_submit2 failed surface_id={surface_id} render_done={render_done_val}: {e:?}; signaling timeline_sem to {encode_done_val}"
+                        );
+                        self.signal_timeline_semaphore_to_at_least(timeline_sem, encode_done_val);
+                        let mut out = DispatchOutcome::err_reply(
+                            e.as_raw(),
+                            if e == vk::Result::ERROR_DEVICE_LOST {
+                                HeliosErrorCode::DeviceLost
+                            } else {
+                                HeliosErrorCode::InternalError
+                            },
+                            format!("direct present queue_submit2 failed: {e:?}"),
+                        );
+                        if e == vk::Result::ERROR_DEVICE_LOST {
+                            out.async_event = Some(self.mark_device_lost(
+                                seq_id,
+                                queue_id,
+                                op::OP_WSI_PRESENT,
+                                status_block,
+                            ));
+                        }
+                        return out;
+                    }
                 } else if !wait_sems.is_empty() {
                     let si = vk::SubmitInfo::default()
                         .wait_semaphores(&wait_sems)
@@ -127,11 +218,12 @@ impl VmVkDevice {
                         surface_id,
                         req.present_id,
                         req.image_index,
-                        req.flags,
+                        req.flags & HPRS_PRESENT_FLAGS_MASK,
                         render_done_val,
                         encode_done_val,
                         req.guest_submit_ns,
                     );
+                    let host_submit_ns = monotonic_ns();
                     // H1: Inspect `PresentAck` for live pacing telemetry and staging fallback downgrade!
                     if let Ok(Some(ack)) = self.present_ipc.send_present_slot(&msg) {
                         let now_ns = monotonic_ns();
@@ -140,10 +232,7 @@ impl VmVkDevice {
                         } else {
                             now_ns
                         };
-                        let encode_us = complete_ns
-                            .saturating_sub(req.guest_submit_ns)
-                            .min(100_000_000)
-                            / 1000;
+                        let encode_us = compute_host_encode_us(host_submit_ns, now_ns);
                         ack_pacing = (
                             complete_ns,
                             ack.encoder_queue_depth,
@@ -152,7 +241,7 @@ impl VmVkDevice {
                             } else {
                                 60_000
                             },
-                            encode_us as u32,
+                            encode_us,
                             ack.reserved,
                         );
                         if ack.status == PRESENT_ACK_STATUS_FALLBACK_STAGING {
@@ -171,41 +260,61 @@ impl VmVkDevice {
             PresentMode::ReadbackShm => {
                 // Zero host memcpy: vkCmdCopyImageToBuffer(bufferRowLength=0) directly into guest's
                 // COHERENT_SHM VkBuffer handle (Spec 04 §2.6 & H1 buffer size validation)!
-                let Some((dst_buf, buf_size, shm_binding)) = self
-                    .buffers
-                    .get(req.readback_buffer_handle)
-                    .ok()
-                    .and_then(|b| b.vk_buffer.map(|vb| (vb, b.size, b.shm_binding)))
-                else {
-                    let diag = match self.buffers.get(req.readback_buffer_handle) {
-                        Ok(b) => format!(
-                            "exists=true has_vk_buf={} bound_to_shm={} size={}",
-                            b.vk_buffer.is_some(),
-                            b.bound_to_shm,
-                            b.size
-                        ),
-                        Err(e) => format!("exists=false err={e:?}"),
+                let (dst_buf, shm_binding) =
+                    match self.resolve_readback_shm_buffer(&req, frame_bytes, active_mode) {
+                        Ok(v) => v,
+                        Err(e) => return e,
                     };
-                    return DispatchOutcome::err_reply(
-                        vk::Result::ERROR_INITIALIZATION_FAILED.as_raw(),
-                        HeliosErrorCode::InvalidHandle,
-                        format!(
-                            "ReadbackShm requires bound COHERENT_SHM readback_buffer_handle \
-                             (handle={:#x}, {diag}, req_mode={:?}, active_mode={:?})",
-                            req.readback_buffer_handle.raw(),
-                            req.mode,
-                            active_mode
-                        ),
+                // Async 2-slot pipelined ReadbackShm fallback when invoked via `dispatch_packet`.
+                if !wants_reply
+                    && (req.flags & WSI_PRESENT_FLAG_ASYNC_READBACK) != 0
+                    && self.supports_timeline_sem
+                    && self.shm_keepalive.is_some()
+                    && self.retire_poller.is_some()
+                {
+                    if let Err(e) = self.submit_image_to_buffer_copy_async(
+                        qkey,
+                        vk_image,
+                        dst_buf,
+                        width,
+                        height,
+                        &wait_sems,
+                        &wait_stages,
+                        &wait_sem_infos2,
+                        Some((timeline_sem, encode_done_val)),
+                    ) {
+                        let mut out = DispatchOutcome::err_reply(
+                            e.as_raw(),
+                            if e == vk::Result::ERROR_DEVICE_LOST {
+                                HeliosErrorCode::DeviceLost
+                            } else {
+                                HeliosErrorCode::InternalError
+                            },
+                            format!("Async ReadbackShm copy failed: {e:?}"),
+                        );
+                        if e == vk::Result::ERROR_DEVICE_LOST {
+                            out.async_event = Some(self.mark_device_lost(
+                                seq_id,
+                                queue_id,
+                                op::OP_WSI_PRESENT,
+                                status_block,
+                            ));
+                        }
+                        return out;
+                    }
+                    if let Ok(sc) = self.swapchains.get_mut(req.swapchain_handle) {
+                        sc.last_completed_present_id = req.present_id;
+                    }
+                    let slot_writes = Self::build_wsi_slot_writes(
+                        timeline_sync_slot,
+                        encode_done_val,
+                        present_id_sync_slot,
+                        req.present_id,
                     );
-                };
-                if buf_size < frame_bytes {
-                    return DispatchOutcome::err_reply(
-                        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.as_raw(),
-                        HeliosErrorCode::InvalidArenaRef,
-                        format!(
-                            "ReadbackShm buffer too small: buf_size={buf_size} < frame_bytes={frame_bytes}"
-                        ),
-                    );
+                    if let Some(ref poller) = self.retire_poller {
+                        poller.enqueue_timeline_slots(timeline_sem, encode_done_val, slot_writes);
+                    }
+                    return DispatchOutcome::none();
                 }
                 let readback_fence =
                     match self.ensure_swapchain_readback_fence(req.swapchain_handle) {
@@ -364,158 +473,6 @@ impl VmVkDevice {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn copy_image_to_buffer_sync(
-        &mut self,
-        qkey: (u32, u32),
-        src_image: vk::Image,
-        dst_buf: vk::Buffer,
-        width: u32,
-        height: u32,
-        wait_sems: &[vk::Semaphore],
-        wait_stages: &[vk::PipelineStageFlags],
-        readback_fence: vk::Fence,
-    ) -> Result<(), vk::Result> {
-        // H1: Reclaim ring slot via `recycle_sem` BEFORE resetting command buffer!
-        let (cb, q) = {
-            let qs = self.queues.get_mut(&qkey).expect("queue exists");
-            let slot_idx = qs.next_slot % qs.cmd_ring.len();
-            let (cb, prev_retire) = qs.cmd_ring[slot_idx];
-            if prev_retire > 0 && self.supports_timeline_sem {
-                // SAFETY: `qs.recycle_sem` belongs to `self.device`.
-                let completed = unsafe { self.device.get_semaphore_counter_value(qs.recycle_sem) }?;
-                if completed < prev_retire {
-                    let wi = vk::SemaphoreWaitInfo::default()
-                        .semaphores(std::slice::from_ref(&qs.recycle_sem))
-                        .values(std::slice::from_ref(&prev_retire));
-                    // SAFETY: `qs.recycle_sem` is a valid timeline semaphore.
-                    match unsafe { self.device.wait_semaphores(&wi, 5_000_000_000) } {
-                        Ok(()) => {}
-                        Err(vk::Result::TIMEOUT) => {
-                            // Retry once before aborting so we never reset an in-flight CB.
-                            unsafe { self.device.wait_semaphores(&wi, 5_000_000_000) }?;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-            qs.cmd_ring[slot_idx] = (cb, 0);
-            qs.next_slot = qs.next_slot.wrapping_add(1);
-            (cb, qs.queue)
-        };
-        // SAFETY: `cb` is retired and belongs to a pool with `RESET_COMMAND_BUFFER`.
-        unsafe {
-            self.device
-                .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
-            let bi = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.device.begin_command_buffer(cb, &bi)?;
-
-            // H1: Transition from `PRESENT_SRC_KHR` (NOT `UNDEFINED`!) to preserve rendered pixels.
-            let to_src = vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::PRESENT_SRC_KHR)
-                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                .src_access_mask(
-                    vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                )
-                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
-                .image(src_image)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
-            self.device.cmd_pipeline_barrier(
-                cb,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[to_src],
-            );
-
-            let region = vk::BufferImageCopy::default()
-                .buffer_offset(0)
-                .buffer_row_length(0) // tight stride!
-                .buffer_image_height(0)
-                .image_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .image_extent(vk::Extent3D {
-                    width,
-                    height,
-                    depth: 1,
-                });
-            self.device.cmd_copy_image_to_buffer(
-                cb,
-                src_image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                dst_buf,
-                &[region],
-            );
-
-            let to_present = vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
-                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
-                .dst_access_mask(vk::AccessFlags::empty())
-                .image(src_image)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
-            let host_visible = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ);
-            self.device.cmd_pipeline_barrier(
-                cb,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                &[host_visible],
-                &[],
-                &[to_present],
-            );
-            self.device.end_command_buffer(cb)?;
-
-            let mut si = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cb));
-            if !wait_sems.is_empty() {
-                si = si
-                    .wait_semaphores(wait_sems)
-                    .wait_dst_stage_mask(wait_stages);
-            }
-            if readback_fence != vk::Fence::null() {
-                self.device.reset_fences(&[readback_fence])?;
-                self.device.queue_submit(q, &[si], readback_fence)?;
-                match self
-                    .device
-                    .wait_for_fences(&[readback_fence], true, 5_000_000_000)
-                {
-                    Ok(()) => {}
-                    Err(vk::Result::TIMEOUT) => {
-                        self.device
-                            .wait_for_fences(&[readback_fence], true, 5_000_000_000)?;
-                    }
-                    Err(e) => return Err(e),
-                }
-            } else {
-                self.device.queue_submit(q, &[si], vk::Fence::null())?;
-                self.device.queue_wait_idle(q)?;
-            }
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::type_complexity)]
     pub(super) fn prepare_direct_wsi_present(
         &mut self,
         req: &WsiPresentReq,
@@ -523,7 +480,7 @@ impl VmVkDevice {
         (
             Arc<PresentIpcClient>,
             helios_shm::layout::PresentSlot,
-            (u32, u32, u32, u16, u16, u64),
+            DirectPresentMeta,
         ),
         DispatchOutcome,
     > {
@@ -573,23 +530,8 @@ impl VmVkDevice {
         };
         let qkey = self.resolve_queue_key(req.queue_family_index, req.queue_index);
         let q_handle = self.queues[&qkey].queue;
-
-        let mut wait_sems: Vec<vk::Semaphore> = Vec::with_capacity(req.wait_semaphores.len());
-        let mut wait_stages: Vec<vk::PipelineStageFlags> =
-            Vec::with_capacity(req.wait_semaphores.len());
-        let mut wait_sem_infos2: Vec<vk::SemaphoreSubmitInfo<'static>> =
-            Vec::with_capacity(req.wait_semaphores.len());
-        for &wh in &req.wait_semaphores {
-            if let Ok(s) = self.semaphores.get(wh) {
-                wait_sems.push(s.vk_semaphore);
-                wait_stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
-                wait_sem_infos2.push(
-                    vk::SemaphoreSubmitInfo::default()
-                        .semaphore(s.vk_semaphore)
-                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
-                );
-            }
-        }
+        let (wait_sems, wait_stages, wait_sem_infos2) =
+            self.resolve_present_wait_sems(&req.wait_semaphores);
 
         if self.supports_sync2 && self.supports_timeline_sem {
             let sig = vk::SemaphoreSubmitInfo::default()
@@ -600,10 +542,24 @@ impl VmVkDevice {
                 .wait_semaphore_infos(&wait_sem_infos2)
                 .signal_semaphore_infos(std::slice::from_ref(&sig));
             // SAFETY: `q_handle`, `wait_sem_infos2`, and `timeline_sem` belong to `self.device`.
-            let _ = unsafe {
+            if let Err(e) = unsafe {
                 self.device
                     .queue_submit2(q_handle, &[si], vk::Fence::null())
-            };
+            } {
+                log::warn!(
+                    "helios-host: direct present queue_submit2 failed surface_id={surface_id} render_done={render_done_val}: {e:?}; signaling timeline_sem to {encode_done_val}"
+                );
+                self.signal_timeline_semaphore_to_at_least(timeline_sem, encode_done_val);
+                return Err(DispatchOutcome::err_reply(
+                    e.as_raw(),
+                    if e == vk::Result::ERROR_DEVICE_LOST {
+                        HeliosErrorCode::DeviceLost
+                    } else {
+                        HeliosErrorCode::InternalError
+                    },
+                    format!("direct present queue_submit2 failed: {e:?}"),
+                ));
+            }
         } else if !wait_sems.is_empty() {
             let si = vk::SubmitInfo::default()
                 .wait_semaphores(&wait_sems)
@@ -617,7 +573,7 @@ impl VmVkDevice {
             surface_id,
             req.present_id,
             req.image_index,
-            req.flags,
+            req.flags & HPRS_PRESENT_FLAGS_MASK,
             render_done_val,
             encode_done_val,
             req.guest_submit_ns,
@@ -625,28 +581,29 @@ impl VmVkDevice {
         Ok((
             Arc::clone(&self.present_ipc),
             msg,
-            (
+            DirectPresentMeta {
                 width,
                 height,
                 stride,
                 timeline_sync_slot,
                 present_id_sync_slot,
                 encode_done_val,
-            ),
+                timeline_sem,
+                host_submit_ns: monotonic_ns(),
+            },
         ))
     }
 
     pub(super) fn finish_direct_wsi_present(
         &mut self,
         req: &WsiPresentReq,
-        meta: (u32, u32, u32, u16, u16, u64),
+        meta: DirectPresentMeta,
         ack_opt: Option<helios_shm::layout::PresentAck>,
         wants_reply: bool,
         status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
-        let (width, height, stride, timeline_sync_slot, present_id_sync_slot, encode_done_val) =
-            meta;
         let mut ack_pacing = (monotonic_ns(), 0u32, 60_000u32, 500u32, 0u32);
+        let ack_ok = ack_opt.is_some_and(|ack| ack.status == PRESENT_ACK_STATUS_OK);
         if let Some(ack) = ack_opt {
             let now_ns = monotonic_ns();
             let complete_ns = if ack.encode_complete_ns != 0 {
@@ -654,10 +611,7 @@ impl VmVkDevice {
             } else {
                 now_ns
             };
-            let encode_us = complete_ns
-                .saturating_sub(req.guest_submit_ns)
-                .min(100_000_000)
-                / 1000;
+            let encode_us = compute_host_encode_us(meta.host_submit_ns, now_ns);
             ack_pacing = (
                 complete_ns,
                 ack.encoder_queue_depth,
@@ -666,7 +620,7 @@ impl VmVkDevice {
                 } else {
                     60_000
                 },
-                encode_us as u32,
+                encode_us,
                 ack.reserved,
             );
             if ack.status == PRESENT_ACK_STATUS_FALLBACK_STAGING {
@@ -684,13 +638,11 @@ impl VmVkDevice {
         if let Ok(sc) = self.swapchains.get_mut(req.swapchain_handle) {
             sc.last_completed_present_id = req.present_id;
         }
+        // Mirror CL2 pacing telemetry immediately, but defer `timeline_sync_slot` +
+        // `present_id_sync_slot` to `RetirePoller` when `infinigpu-host` accepted the slot
+        // (`PRESENT_ACK_STATUS_OK`) so the guest only reuses the swapchain image AFTER GPU/NVENC
+        // actually signals `encode_done_val` on `sc.timeline_sem` (`#106` Gap #2).
         if let Some(sb) = status_block {
-            if (timeline_sync_slot as usize) < SYNC_SLOT_COUNT {
-                sb.write_sync_slot(timeline_sync_slot, encode_done_val);
-            }
-            if (present_id_sync_slot as usize) < SYNC_SLOT_COUNT {
-                sb.write_sync_slot(present_id_sync_slot, req.present_id);
-            }
             sb.mirror_present_pacing(
                 req.present_id,
                 ack_pacing.0,
@@ -701,18 +653,47 @@ impl VmVkDevice {
                 0,
             );
         }
+        let deferred_to_poller = if ack_ok
+            && self.supports_timeline_sem
+            && self.shm_keepalive.is_some()
+        {
+            if let Some(ref poller) = self.retire_poller {
+                let slot_writes = Self::build_wsi_slot_writes(
+                    meta.timeline_sync_slot,
+                    meta.encode_done_val,
+                    meta.present_id_sync_slot,
+                    req.present_id,
+                );
+                poller.enqueue_timeline_slots(meta.timeline_sem, meta.encode_done_val, slot_writes);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !deferred_to_poller {
+            if let Some(sb) = status_block {
+                if (meta.timeline_sync_slot as usize) < SYNC_SLOT_COUNT {
+                    sb.write_sync_slot(meta.timeline_sync_slot, meta.encode_done_val);
+                }
+                if (meta.present_id_sync_slot as usize) < SYNC_SLOT_COUNT {
+                    sb.write_sync_slot(meta.present_id_sync_slot, req.present_id);
+                }
+            }
+        }
 
         if wants_reply {
             let mut w = BinWriter::with_capacity(28);
             let resp = WsiPresentResp {
                 vk_result: 0,
-                width,
-                height,
-                stride,
+                width: meta.width,
+                height: meta.height,
+                stride: meta.stride,
                 stream_pixels: Vec::new(),
                 pixel_encoding: PIXEL_ENCODING_RAW,
                 dirty_y_start: 0,
-                dirty_y_end: height,
+                dirty_y_end: meta.height,
                 shm_payload_len: 0,
             };
             let _ = resp.encode(&mut w);
@@ -720,5 +701,17 @@ impl VmVkDevice {
         } else {
             DispatchOutcome::none()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_host_encode_us;
+
+    #[test]
+    fn compute_host_encode_us_measures_same_clock_duration_and_caps_at_100ms() {
+        assert_eq!(compute_host_encode_us(1_000_000, 1_350_500), 350);
+        assert_eq!(compute_host_encode_us(5_000_000, 4_000_000), 0);
+        assert_eq!(compute_host_encode_us(0, 250_000_000), 100_000);
     }
 }

@@ -410,19 +410,30 @@ pub(crate) unsafe extern "system" fn vk_wait_semaphores(
         // submission deadlocks (e.g. Blender EEVEE background shader compilation).
         let wait_any = wi.flags.contains(vk::SemaphoreWaitFlags::ANY);
         if dev.transport.is_shm() && slot_states.iter().all(|opt| opt.is_some()) {
-            let slots: Vec<(u16, crate::handles::OriginStamp)> =
-                slot_states.into_iter().flatten().collect();
-            let satisfied = || -> bool {
+            let mut slots: Vec<(u16, crate::handles::OriginStamp, bool)> = slot_states
+                .into_iter()
+                .flatten()
+                .map(|(slot, origin)| (slot, origin, false))
+                .collect();
+            let mut satisfied = || -> bool {
                 let mut any_ok = false;
                 let mut all_ok = true;
-                for (&(slot, origin), &target) in slots.iter().zip(values.iter()) {
-                    let ready =
-                        dev.transport.consumed_cmd_seq(origin.origin_queue) >= origin.origin_seq;
-                    let ok = ready
-                        && dev
-                            .transport
-                            .read_sync_slot(slot)
-                            .is_some_and(|cur| cur >= target);
+                for ((slot, origin, origin_consumed), &target) in
+                    slots.iter_mut().zip(values.iter())
+                {
+                    if !*origin_consumed {
+                        if dev.transport.consumed_cmd_seq(origin.origin_queue) >= origin.origin_seq
+                        {
+                            *origin_consumed = true;
+                        } else {
+                            all_ok = false;
+                            continue;
+                        }
+                    }
+                    let ok = dev
+                        .transport
+                        .read_sync_slot(*slot)
+                        .is_some_and(|cur| cur >= target);
                     any_ok |= ok;
                     all_ok &= ok;
                 }
@@ -433,8 +444,12 @@ pub(crate) unsafe extern "system" fn vk_wait_semaphores(
                 }
             };
             if satisfied() {
-                let q = dev.transport.select_thread_queue();
-                crate::sync_mapped_shadows_from_host(&dev, q);
+                if crate::memory::GuestMemoryManager::any_host_shadow_active()
+                    && dev.memory.lock().has_pending_gpu_readbacks()
+                {
+                    let q = dev.transport.select_thread_queue();
+                    crate::sync_mapped_shadows_from_host(&dev, q);
+                }
                 return vk::Result::SUCCESS;
             }
             if timeout == 0 {
@@ -452,6 +467,8 @@ pub(crate) unsafe extern "system" fn vk_wait_semaphores(
             } else {
                 start.checked_add(Duration::from_nanos(timeout))
             };
+            let mut in_spin_phase = spin_deadline.is_some();
+            let mut spin_iters = 0u32;
             let mut yields = 0u32;
             let mut sleep_us = 100u64;
             loop {
@@ -459,9 +476,31 @@ pub(crate) unsafe extern "system" fn vk_wait_semaphores(
                     return vk::Result::ERROR_DEVICE_LOST;
                 }
                 if satisfied() {
-                    let q = dev.transport.select_thread_queue();
-                    crate::sync_mapped_shadows_from_host(&dev, q);
+                    if crate::memory::GuestMemoryManager::any_host_shadow_active()
+                        && dev.memory.lock().has_pending_gpu_readbacks()
+                    {
+                        let q = dev.transport.select_thread_queue();
+                        crate::sync_mapped_shadows_from_host(&dev, q);
+                    }
                     return vk::Result::SUCCESS;
+                }
+                if in_spin_phase {
+                    spin_iters = spin_iters.wrapping_add(1);
+                    if (spin_iters & 15) != 0 {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    let now = Instant::now();
+                    if let Some(dl) = total_deadline {
+                        if now >= dl {
+                            return vk::Result::TIMEOUT;
+                        }
+                    }
+                    if spin_deadline.is_some_and(|sd| now < sd) {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    in_spin_phase = false;
                 }
                 let now = Instant::now();
                 if let Some(dl) = total_deadline {
@@ -469,9 +508,7 @@ pub(crate) unsafe extern "system" fn vk_wait_semaphores(
                         return vk::Result::TIMEOUT;
                     }
                 }
-                if spin_deadline.is_some_and(|sd| now < sd) {
-                    std::hint::spin_loop();
-                } else if yields < 16 {
+                if yields < 16 {
                     yields += 1;
                     std::thread::yield_now();
                 } else {
@@ -532,7 +569,11 @@ pub(crate) unsafe extern "system" fn vk_wait_semaphores(
                         .map(|vr| vk::Result::from_raw(vr.vk_result))
                         .unwrap_or(vk::Result::ERROR_DEVICE_LOST);
                     if vr == vk::Result::SUCCESS {
-                        crate::sync_mapped_shadows_from_host(&dev, q);
+                        if crate::memory::GuestMemoryManager::any_host_shadow_active()
+                            && dev.memory.lock().has_pending_gpu_readbacks()
+                        {
+                            crate::sync_mapped_shadows_from_host(&dev, q);
+                        }
                         return vk::Result::SUCCESS;
                     }
                     if vr != vk::Result::TIMEOUT || timeout == 0 {

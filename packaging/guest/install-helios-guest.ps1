@@ -24,6 +24,7 @@ param(
     [string[]]$BindDir = @(),
     [switch]$SkipBindSteam,
     [switch]$UseRedHatIvshmem,
+    [switch]$UseRedHatViogpu,
     [switch]$KeepDxvkConf,
     [switch]$SkipDrivers,
     [switch]$Uninstall
@@ -156,7 +157,7 @@ $Dirs = @(
     "dxvk\x64", "dxvk\x32",
     "vkd3d\x64", "vkd3d\x32",
     "zink\x64", "zink\x32",
-    "drivers\helios_shm", "drivers\ivshmem", "drivers\viosock"
+    "drivers\helios_shm", "drivers\helios_vga", "drivers\ivshmem", "drivers\viogpudo", "drivers\viosock"
 )
 foreach ($sub in $Dirs) {
     New-Item -Path (Join-Path $InstallDir $sub) -ItemType Directory -Force | Out-Null
@@ -171,8 +172,12 @@ function Test-WindowsTestSigningEnabled {
     }
 }
 
-function Invoke-HeliosForceBindIvshmemPci {
-    param([string]$InfPath, [string]$Label)
+function Invoke-HeliosForceBindPci {
+    param(
+        [string]$HardwareId,
+        [string]$InfPath,
+        [string]$Label
+    )
     try {
         Add-Type -TypeDefinition @"
 using System;
@@ -189,13 +194,13 @@ public static class HeliosDriverBind {
 "@ -ErrorAction SilentlyContinue
         $reboot = $false
         # INSTALLFLAG_FORCE = 0x1
-        $ok = [HeliosDriverBind]::UpdateDriverForPlugAndPlayDevicesW([IntPtr]::Zero, "PCI\VEN_1AF4&DEV_1110", $InfPath, 1, [ref]$reboot)
+        $ok = [HeliosDriverBind]::UpdateDriverForPlugAndPlayDevicesW([IntPtr]::Zero, $HardwareId, $InfPath, 1, [ref]$reboot)
         if ($ok) {
-            Write-Host "[helios] Bound $Label to PCI\VEN_1AF4&DEV_1110 (rebootRequired=$reboot)"
+            Write-Host "[helios] Bound $Label to $HardwareId (rebootRequired=$reboot)"
             return $true
         } else {
             $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-            Write-Warning "[helios] UpdateDriverForPlugAndPlayDevicesW for $Label returned error $err"
+            Write-Warning "[helios] UpdateDriverForPlugAndPlayDevicesW for $Label ($HardwareId) returned error $err"
             return $false
         }
     } catch {
@@ -220,15 +225,16 @@ function Add-HeliosCertToMachineStores {
     }
 }
 
-function Ensure-HeliosShmTestSignedCatalog {
+function Ensure-HeliosDriverTestSignedCatalog {
     param(
+        [string]$DriverName,
         [string]$DriverDir,
         [string]$InfPath,
         [string]$SysPath,
         [string]$CatPath
     )
     if (-not (Test-Path $InfPath) -or -not (Test-Path $SysPath)) {
-        Write-Warning "[helios] Missing helios_shm.inf or helios_shm.sys in $DriverDir; cannot generate catalog."
+        Write-Warning "[helios] Missing ${DriverName}.inf or ${DriverName}.sys in $DriverDir; cannot generate catalog."
         return $false
     }
     try {
@@ -256,20 +262,20 @@ function Ensure-HeliosShmTestSignedCatalog {
 
         Add-HeliosCertToMachineStores -Cert $cert
 
-        # 1. Sign helios_shm.sys BEFORE hashing it into the catalog so catalog hashes match.
+        # 1. Sign <DriverName>.sys BEFORE hashing it into the catalog so catalog hashes match.
         $sysSig = Set-AuthenticodeSignature -FilePath $SysPath -Certificate $cert -HashAlgorithm SHA256
         if ($sysSig.Status -ne "Valid") {
-            Write-Warning "[helios] Signing helios_shm.sys returned status $($sysSig.Status): $($sysSig.StatusMessage)"
+            Write-Warning "[helios] Signing ${DriverName}.sys returned status $($sysSig.Status): $($sysSig.StatusMessage)"
             return $false
         }
 
-        # 2. Generate helios_shm.cat from a clean staging folder containing ONLY the INF + SYS
+        # 2. Generate <DriverName>.cat from a clean staging folder containing ONLY the INF + SYS
         #    so no extraneous files (old .cat, .cer, README) pollute the catalog hash table.
         $catStage = Join-Path ([System.IO.Path]::GetTempPath()) ("helios-cat-" + [Guid]::NewGuid().ToString("N"))
         New-Item -Path $catStage -ItemType Directory -Force | Out-Null
         try {
-            Copy-Item -Path $InfPath -Destination (Join-Path $catStage "helios_shm.inf") -Force
-            Copy-Item -Path $SysPath -Destination (Join-Path $catStage "helios_shm.sys") -Force
+            Copy-Item -Path $InfPath -Destination (Join-Path $catStage "${DriverName}.inf") -Force
+            Copy-Item -Path $SysPath -Destination (Join-Path $catStage "${DriverName}.sys") -Force
             if (Test-Path $CatPath) {
                 Remove-Item -Path $CatPath -Force -ErrorAction SilentlyContinue
             }
@@ -281,87 +287,120 @@ function Ensure-HeliosShmTestSignedCatalog {
         # 3. Sign the generated catalog with the same trusted test certificate.
         $catSig = Set-AuthenticodeSignature -FilePath $CatPath -Certificate $cert -HashAlgorithm SHA256
         if ($catSig.Status -ne "Valid") {
-            Write-Warning "[helios] Signing helios_shm.cat returned status $($catSig.Status): $($catSig.StatusMessage)"
+            Write-Warning "[helios] Signing ${DriverName}.cat returned status $($catSig.Status): $($catSig.StatusMessage)"
             return $false
         }
 
-        Write-Host "[helios] Generated and test-signed helios_shm.sys + helios_shm.cat (thumbprint $($cert.Thumbprint))"
+        Write-Host "[helios] Generated and test-signed ${DriverName}.sys + ${DriverName}.cat (thumbprint $($cert.Thumbprint))"
         return $true
     } catch {
-        Write-Warning "[helios] Failed to generate/sign helios_shm.cat: $($_.Exception.Message)"
+        Write-Warning "[helios] Failed to generate/sign ${DriverName}.cat: $($_.Exception.Message)"
         return $false
     }
 }
 
-# 1. Install SHM & Vsock kernel drivers:
-#    - Prefer Infinibay's custom Write-Back multi-process helios_shm.sys (~15-25 GB/s, concurrent SHM)
-#      when bundled and loadable (WHQL-signed or test-signing ON).
-#    - Fall back cleanly to WHQL-signed Red Hat ivshmem.sys when -UseRedHatIvshmem is set or when
-#      Secure Boot / test-signing prevents loading an unattested helios_shm.sys.
-if (-not $SkipDrivers) {
-    $HeliosShmBound = $false
-    $HeliosShmSrcInf = Join-Path $SourceDir "drivers\helios_shm\helios_shm.inf"
-    if (-not $UseRedHatIvshmem -and (Test-Path $HeliosShmSrcInf)) {
-        $srcDirDrv = Split-Path $HeliosShmSrcInf -Parent
-        $dstDir = Join-Path $InstallDir "drivers\helios_shm"
-        Copy-Item -Path (Join-Path $srcDirDrv "*") -Destination $dstDir -Recurse -Force
-        $dstInf = Join-Path $dstDir "helios_shm.inf"
-        $dstSys = Join-Path $dstDir "helios_shm.sys"
-        $dstCat = Join-Path $dstDir "helios_shm.cat"
+function Install-HeliosCustomKernelDriver {
+    param(
+        [string]$DriverName,
+        [string]$HardwareId,
+        [string]$Description,
+        [string]$FallbackDescription
+    )
+    $srcInf = Join-Path $SourceDir "drivers\$DriverName\${DriverName}.inf"
+    if (-not (Test-Path $srcInf)) {
+        return $false
+    }
 
-        # Import pre-signed test/publisher certificate into Root & TrustedPublisher if present
-        $sigFile = if (Test-Path $dstCat) { $dstCat } elseif (Test-Path $dstSys) { $dstSys } else { $null }
-        $isTrustedSig = $false
-        if ($sigFile) {
-            try {
-                $sig = Get-AuthenticodeSignature -FilePath $sigFile -ErrorAction SilentlyContinue
-                if ($sig -and $sig.SignerCertificate) {
-                    Add-HeliosCertToMachineStores -Cert $sig.SignerCertificate
-                    $sigAfter = Get-AuthenticodeSignature -FilePath $sigFile -ErrorAction SilentlyContinue
-                    if ($sigAfter -and $sigAfter.Status -eq "Valid" -and (Test-Path $dstCat)) {
-                        $catSigAfter = Get-AuthenticodeSignature -FilePath $dstCat -ErrorAction SilentlyContinue
-                        if ($catSigAfter -and $catSigAfter.Status -eq "Valid") {
-                            $isTrustedSig = $true
-                        }
+    $srcDirDrv = Split-Path $srcInf -Parent
+    $dstDir = Join-Path $InstallDir "drivers\$DriverName"
+    Copy-Item -Path (Join-Path $srcDirDrv "*") -Destination $dstDir -Recurse -Force
+    $dstInf = Join-Path $dstDir "${DriverName}.inf"
+    $dstSys = Join-Path $dstDir "${DriverName}.sys"
+    $dstCat = Join-Path $dstDir "${DriverName}.cat"
+
+    # Import pre-signed test/publisher certificate into Root & TrustedPublisher if present
+    $sigFile = if (Test-Path $dstCat) { $dstCat } elseif (Test-Path $dstSys) { $dstSys } else { $null }
+    $isTrustedSig = $false
+    if ($sigFile) {
+        try {
+            $sig = Get-AuthenticodeSignature -FilePath $sigFile -ErrorAction SilentlyContinue
+            if ($sig -and $sig.SignerCertificate) {
+                Add-HeliosCertToMachineStores -Cert $sig.SignerCertificate
+                $sigAfter = Get-AuthenticodeSignature -FilePath $sigFile -ErrorAction SilentlyContinue
+                if ($sigAfter -and $sigAfter.Status -eq "Valid" -and (Test-Path $dstCat)) {
+                    $catSigAfter = Get-AuthenticodeSignature -FilePath $dstCat -ErrorAction SilentlyContinue
+                    if ($catSigAfter -and $catSigAfter.Status -eq "Valid") {
+                        $isTrustedSig = $true
                     }
                 }
-            } catch {
-                Write-Warning "[helios] Could not import helios_shm cert: $($_.Exception.Message)"
             }
-        }
-
-        $testSignOn = Test-WindowsTestSigningEnabled
-        # helios_shm.inf declares CatalogFile = helios_shm.cat; pnputil fails with 0xE000022F if the
-        # catalog is missing or unsigned. When testsigning is enabled and no valid signed catalog was
-        # bundled, generate and test-sign helios_shm.sys + helios_shm.cat using built-in PowerShell
-        # cmdlets (no WDK tools required).
-        $driverPackageReady = $isTrustedSig
-        if (-not $driverPackageReady -and $testSignOn) {
-            $driverPackageReady = Ensure-HeliosShmTestSignedCatalog `
-                -DriverDir $dstDir -InfPath $dstInf -SysPath $dstSys -CatPath $dstCat
-        }
-
-        if ($driverPackageReady) {
-            Write-Host "[helios] Installing custom Write-Back multi-process driver: helios_shm.sys ($dstInf)"
-            & pnputil.exe /add-driver $dstInf /install | Out-Host
-            if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 259 -or $LASTEXITCODE -eq 3010) {
-                $HeliosShmBound = Invoke-HeliosForceBindIvshmemPci -InfPath $dstInf -Label "helios_shm.sys"
-            } else {
-                Write-Warning "[helios] pnputil returned exit code $LASTEXITCODE for helios_shm.inf; will fall back to Red Hat ivshmem.sys"
-            }
-        } else {
-            Write-Warning "[helios] helios_shm.sys requires either WHQL attestation signing or Windows test-signing enabled ('bcdedit /set testsigning on' with Secure Boot OFF). Falling back to WHQL-signed Red Hat ivshmem.sys."
+        } catch {
+            Write-Warning "[helios] Could not import ${DriverName} cert: $($_.Exception.Message)"
         }
     }
 
-    $VirtioDrivers = @(@{ Name = "viosock"; Inf = "viosock.inf" })
+    $testSignOn = Test-WindowsTestSigningEnabled
+    # INF declares CatalogFile = <DriverName>.cat; pnputil fails with 0xE000022F if the catalog is
+    # missing or unsigned. When testsigning is enabled and no valid signed catalog was bundled,
+    # generate and test-sign <DriverName>.sys + <DriverName>.cat via built-in PowerShell cmdlets.
+    $driverPackageReady = $isTrustedSig
+    if (-not $driverPackageReady -and $testSignOn) {
+        $driverPackageReady = Ensure-HeliosDriverTestSignedCatalog `
+            -DriverName $DriverName -DriverDir $dstDir -InfPath $dstInf -SysPath $dstSys -CatPath $dstCat
+    }
+
+    if ($driverPackageReady) {
+        Write-Host "[helios] Installing custom ${Description}: ${DriverName}.sys ($dstInf)"
+        & pnputil.exe /add-driver $dstInf /install | Out-Host
+        if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 259 -or $LASTEXITCODE -eq 3010) {
+            return (Invoke-HeliosForceBindPci -HardwareId $HardwareId -InfPath $dstInf -Label "${DriverName}.sys")
+        } else {
+            Write-Warning "[helios] pnputil returned exit code $LASTEXITCODE for ${DriverName}.inf; will fall back to $FallbackDescription"
+            return $false
+        }
+    } else {
+        Write-Warning "[helios] ${DriverName}.sys requires either WHQL attestation signing or Windows test-signing enabled ('bcdedit /set testsigning on' with Secure Boot OFF). Falling back to $FallbackDescription."
+        return $false
+    }
+}
+
+# 1. Install SHM, Display, & Vsock kernel drivers:
+#    - Prefer Infinibay's custom Write-Back multi-process helios_shm.sys (~15-25 GB/s, concurrent SHM)
+#      and custom 60 Hz WDDM 1.2 KMDOD helios_vga.sys (real EDID/60 Hz VideoSignalInfo) when bundled
+#      and loadable (WHQL-signed or test-signing ON).
+#    - Fall back cleanly to WHQL-signed Red Hat ivshmem.sys / viogpudo.sys when -UseRedHatIvshmem or
+#      -UseRedHatViogpu is set, or when Secure Boot / test-signing prevents loading custom drivers.
+if (-not $SkipDrivers) {
+    $HeliosShmBound = $false
+    if (-not $UseRedHatIvshmem) {
+        $HeliosShmBound = Install-HeliosCustomKernelDriver `
+            -DriverName "helios_shm" `
+            -HardwareId "PCI\VEN_1AF4&DEV_1110" `
+            -Description "Write-Back multi-process SHM driver" `
+            -FallbackDescription "WHQL-signed Red Hat ivshmem.sys"
+    }
+
+    $HeliosVgaBound = $false
+    if (-not $UseRedHatViogpu) {
+        $HeliosVgaBound = Install-HeliosCustomKernelDriver `
+            -DriverName "helios_vga" `
+            -HardwareId "PCI\VEN_1AF4&DEV_1050" `
+            -Description "60 Hz WDDM 1.2 Virtual Display driver" `
+            -FallbackDescription "WHQL-signed Red Hat viogpudo.sys"
+    }
+
+    $VirtioDrivers = @(@{ Name = "viosock"; Inf = "viosock.inf"; HwId = "" })
     if (-not $HeliosShmBound) {
-        $VirtioDrivers = @(@{ Name = "ivshmem"; Inf = "ivshmem.inf" }) + $VirtioDrivers
+        $VirtioDrivers = @(@{ Name = "ivshmem"; Inf = "ivshmem.inf"; HwId = "PCI\VEN_1AF4&DEV_1110" }) + $VirtioDrivers
+    }
+    if (-not $HeliosVgaBound) {
+        $VirtioDrivers = @(@{ Name = "viogpudo"; Inf = "viogpudo.inf"; HwId = "PCI\VEN_1AF4&DEV_1050" }) + $VirtioDrivers
     }
 
     foreach ($spec in $VirtioDrivers) {
         $drvName = $spec.Name
         $infLeaf = $spec.Inf
+        $hwId = $spec.HwId
         $srcInf = Find-VirtioDriverInf -DriverName $drvName -InfLeaf $infLeaf
         if ($srcInf) {
             $srcDirDrv = Split-Path $srcInf -Parent
@@ -390,11 +429,11 @@ if (-not $SkipDrivers) {
             if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 259 -and $LASTEXITCODE -ne 3010) {
                 Write-Warning "[helios] pnputil returned exit code $LASTEXITCODE for $drvName"
             }
-            if ($drvName -eq "ivshmem") {
-                [void](Invoke-HeliosForceBindIvshmemPci -InfPath $dstInf -Label "ivshmem.sys")
+            if (-not [string]::IsNullOrWhiteSpace($hwId)) {
+                [void](Invoke-HeliosForceBindPci -HardwareId $hwId -InfPath $dstInf -Label "${drvName}.sys")
             }
         } else {
-            Write-Warning "[helios] Optional driver not found in bundle or virtio-win ISO: $drvName\$infLeaf (ensure virtio-win ivshmem/viosock installed)"
+            Write-Warning "[helios] Optional driver not found in bundle or virtio-win ISO: $drvName\$infLeaf (ensure virtio-win drivers installed)"
         }
     }
 }

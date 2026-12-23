@@ -251,6 +251,7 @@ fn live_gpu_graphics_render_pass_triangle_golden_pixels_readback_shm() {
         present_mode_vk: vk::PresentModeKHR::FIFO.as_raw(),
         helios_present_mode: PresentMode::ReadbackShm,
         view_formats: Vec::new(),
+        allow_direct_export: false,
     }
     .encode(&mut w)
     .unwrap();

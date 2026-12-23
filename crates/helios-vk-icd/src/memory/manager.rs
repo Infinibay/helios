@@ -4,6 +4,12 @@ use super::buddy::{SharedShmPool, ShmBlockKind};
 use super::write_watch::ShadowBuffer;
 use super::*;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Process-wide count of live `HostShadow { host_visible: true }` allocations across all
+/// `GuestMemoryManager` instances. When 0 (the common case under `COHERENT_SHM`), hot submit,
+/// descriptor-update, and sync-wait paths bypass `dev.memory.lock()` / `dev.handles.lock()` in ~1 ns.
+static ACTIVE_HOST_SHADOW_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// A live guest `VkDeviceMemory` allocation record (either zero-copy `COHERENT_SHM` or host VRAM/shadow).
 #[derive(Debug)]
@@ -52,6 +58,9 @@ pub struct GuestMemoryManager {
     pub(super) pending_readback_handles: Vec<u64>,
     /// Shared scratch buffer reused across `GetWriteWatch` calls (zero per-flush heap churn).
     pub(super) ww_scratch: Vec<*mut c_void>,
+    /// Live count of `HostShadow { host_visible: true }` allocations owned by this manager,
+    /// kept in exact sync with [`ACTIVE_HOST_SHADOW_COUNT`] across register, free, and `Drop`.
+    live_host_shadow_count: usize,
 }
 
 #[inline]
@@ -168,7 +177,16 @@ impl GuestMemoryManager {
             storage_shadow_handles: Vec::new(),
             pending_readback_handles: Vec::new(),
             ww_scratch: Vec::new(),
+            live_host_shadow_count: 0,
         }
+    }
+
+    /// Lock-free (~1 ns) process-wide check for whether ANY `HOST_VISIBLE` `HostShadow` fallback
+    /// allocation exists. When `false`, all `HOST_VISIBLE` memory is backed by hardware-coherent
+    /// `COHERENT_SHM` and hot paths can skip shadow flush/readback/storage tracking without locking.
+    #[inline]
+    pub fn any_host_shadow_active() -> bool {
+        ACTIVE_HOST_SHADOW_COUNT.load(Ordering::Acquire) > 0
     }
 
     #[inline]
@@ -241,7 +259,11 @@ impl GuestMemoryManager {
         _memory_type_index: u32,
         host_visible: bool,
     ) {
-        self.allocations.insert(
+        if host_visible {
+            self.live_host_shadow_count += 1;
+            ACTIVE_HOST_SHADOW_COUNT.fetch_add(1, Ordering::Release);
+        }
+        let prev = self.allocations.insert(
             handle.raw(),
             GuestMemoryBacking::HostShadow {
                 size,
@@ -255,6 +277,13 @@ impl GuestMemoryManager {
                 mapped_size: 0,
             },
         );
+        if let Some(GuestMemoryBacking::HostShadow {
+            host_visible: true, ..
+        }) = prev
+        {
+            self.live_host_shadow_count -= 1;
+            ACTIVE_HOST_SHADOW_COUNT.fetch_sub(1, Ordering::Release);
+        }
     }
 
     /// Maps `memory` at `[offset .. offset + size)` into guest CPU virtual memory.
@@ -492,7 +521,11 @@ impl GuestMemoryManager {
                         .quarantine_block(block, origin_queue, destroy_seq);
                 }
             }
-            GuestMemoryBacking::HostShadow { .. } => {
+            GuestMemoryBacking::HostShadow { host_visible, .. } => {
+                if host_visible {
+                    self.live_host_shadow_count -= 1;
+                    ACTIVE_HOST_SHADOW_COUNT.fetch_sub(1, Ordering::Release);
+                }
                 let raw = handle.raw();
                 untrack_handle(&mut self.mapped_shadow_handles, raw);
                 untrack_handle(&mut self.storage_shadow_handles, raw);
@@ -537,6 +570,10 @@ impl GuestMemoryManager {
 
 impl Drop for GuestMemoryManager {
     fn drop(&mut self) {
+        if self.live_host_shadow_count > 0 {
+            ACTIVE_HOST_SHADOW_COUNT.fetch_sub(self.live_host_shadow_count, Ordering::Release);
+            self.live_host_shadow_count = 0;
+        }
         // Release any still-live COHERENT_SHM blocks back to the process-shared pool when
         // this VkDevice is destroyed so sibling VkDevices in the same process reclaim the space.
         if let Some(ref pool) = self.shm_pool {

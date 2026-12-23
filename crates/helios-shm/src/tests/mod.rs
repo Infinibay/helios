@@ -54,6 +54,43 @@ fn canonical_geometry_256m_and_64m() {
 }
 
 #[test]
+fn adaptive_super_slab_geometry_scales_256m_1g_2g_4g_bar2() {
+    const MIB: u64 = 1024 * 1024;
+    // 12-queue production VM layout across 256 / 1024 / 2048 / 4096 MiB BAR2
+    for &(bar_mib, expected_heap_mib, expected_slab_mib, expected_count) in &[
+        (256u64, 178u64, 32u64, 5u32),
+        (1024u64, 946u64, 128u64, 7u32),
+        (2048u64, 1970u64, 128u64, 15u32),
+        (4096u64, 4018u64, 128u64, 31u32),
+    ] {
+        let cfg = ShmLayoutConfig {
+            total_shm_size: bar_mib * MIB,
+            queue_count: 12,
+            ..ShmLayoutConfig::default()
+        };
+        let geom = ComputedShmGeometry::compute(&cfg).expect("12-queue geometry");
+        assert_eq!(geom.coherent_heap_size, expected_heap_mib * MIB);
+        assert_eq!(
+            compute_super_slab_geometry(geom.coherent_heap_size),
+            (expected_slab_mib * MIB, expected_count),
+            "BAR2={bar_mib} MiB"
+        );
+    }
+
+    // Boundary checks around 16 MiB, 512 MiB, and 1024 MiB heaps
+    assert_eq!(compute_super_slab_geometry(12 * MIB), (0, 0));
+    assert_eq!(compute_super_slab_geometry(16 * MIB), (16 * MIB, 1));
+    assert_eq!(compute_super_slab_geometry(510 * MIB), (32 * MIB, 15));
+    assert_eq!(compute_super_slab_geometry(512 * MIB), (128 * MIB, 4));
+    assert_eq!(compute_super_slab_geometry(1024 * MIB), (128 * MIB, 8));
+    // Alignment exceeding adaptive max slab disables COHERENT_SHM cleanly
+    assert_eq!(
+        compute_super_slab_geometry_aligned(256 * MIB, 64 * MIB),
+        (0, 0)
+    );
+}
+
+#[test]
 fn host_status_block_telemetry_and_fence_epoch_slots() {
     let region = test_region(4 * 1024 * 1024);
     let host = ShmHostSession::init(region.clone(), ShmLayoutConfig::compact_for_testing(2))

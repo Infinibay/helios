@@ -8,32 +8,24 @@
 
 use crate::capabilities::HostGpuCapabilities;
 use ash::vk;
-use helios_shm::ShmRegion;
+use helios_shm::{
+    compute_super_slab_geometry_aligned, ShmRegion, COHERENT_MAX_SUPER_SLAB_SIZE,
+    COHERENT_MIN_SUPER_SLAB_SIZE,
+};
 
-pub const MIN_SUPER_SLAB_SIZE: u64 = 16 * 1024 * 1024; // 16 MiB
-pub const MAX_SUPER_SLAB_SIZE: u64 = 32 * 1024 * 1024; // 32 MiB clean super-slabs (6x32 MiB in 256 MiB SHM)
-const TWO_MIB: u64 = 2 * 1024 * 1024;
+pub const MIN_SUPER_SLAB_SIZE: u64 = COHERENT_MIN_SUPER_SLAB_SIZE;
+pub const MAX_SUPER_SLAB_SIZE: u64 = COHERENT_MAX_SUPER_SLAB_SIZE;
 
-/// Computes `super_slab_size = min(64 MiB, largest_pow2_le(coherent_heap_size))` clamped down
-/// to `16 MiB` (aligned to `max(2 MiB, min_host_align)`). Returns `None` if `< 16 MiB`.
+/// Computes canonical adaptive `(super_slab_size, super_slab_count)` via `helios-shm`
+/// (`32 MiB` for `< 512 MiB` heap, `128 MiB` for `>= 512 MiB` heap),
+/// aligned to `max(2 MiB, min_host_align)`. Returns `None` if `< 16 MiB`.
 pub fn compute_super_slab_geometry(
     coherent_heap_size: u64,
     min_host_align: u64,
 ) -> Option<(u64, u32)> {
-    let align = TWO_MIB.max(min_host_align.next_power_of_two());
-    if coherent_heap_size < MIN_SUPER_SLAB_SIZE || align > MAX_SUPER_SLAB_SIZE {
-        return None;
-    }
-    let largest_pow2 = 1u64 << (63 - coherent_heap_size.leading_zeros());
-    let mut slab_size = largest_pow2.clamp(MIN_SUPER_SLAB_SIZE, MAX_SUPER_SLAB_SIZE);
-    if slab_size < align {
-        slab_size = align;
-    }
-    if slab_size > coherent_heap_size {
-        return None;
-    }
-    let count = (coherent_heap_size / slab_size) as u32;
-    if count == 0 {
+    let (slab_size, count) =
+        compute_super_slab_geometry_aligned(coherent_heap_size, min_host_align);
+    if slab_size == 0 || count == 0 {
         None
     } else {
         Some((slab_size, count))
@@ -375,6 +367,16 @@ mod tests {
         assert_eq!(
             compute_super_slab_geometry(228 * 1024 * 1024, 4096),
             Some((32 * 1024 * 1024, 7))
+        );
+        // 1024 MiB SHM (12 queues -> 946 MiB heap) -> 7x128 MiB.
+        assert_eq!(
+            compute_super_slab_geometry(946 * 1024 * 1024, 4096),
+            Some((128 * 1024 * 1024, 7))
+        );
+        // 2048 MiB SHM (12 queues -> 1970 MiB heap) -> 15x128 MiB.
+        assert_eq!(
+            compute_super_slab_geometry(1970 * 1024 * 1024, 4096),
+            Some((128 * 1024 * 1024, 15))
         );
         // 16 MiB heap -> 1x16 MiB.
         assert_eq!(

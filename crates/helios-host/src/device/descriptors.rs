@@ -494,19 +494,22 @@ impl VmVkDevice {
         req: UpdateDescriptorSetsReq,
         wants_reply: bool,
     ) -> DispatchOutcome {
-        // Pre-resolve backing arrays so references inside `vk::WriteDescriptorSet` stay live.
-        let mut image_vecs: Vec<Vec<vk::DescriptorImageInfo>> =
-            Vec::with_capacity(req.writes.len());
-        let mut buffer_vecs: Vec<Vec<vk::DescriptorBufferInfo>> =
-            Vec::with_capacity(req.writes.len());
-        let mut view_vecs: Vec<Vec<vk::BufferView>> = Vec::with_capacity(req.writes.len());
-        let mut as_vecs: Vec<Vec<vk::AccelerationStructureKHR>> =
-            Vec::with_capacity(req.writes.len());
-        let mut inline_structs: Vec<Option<vk::WriteDescriptorSetInlineUniformBlock<'_>>> =
-            Vec::with_capacity(req.writes.len());
+        // Flatten all backing descriptor arrays into reusable `self.scratch` buffers (0 heap
+        // allocations per call in the common `<= 32` writes case).
+        self.scratch.desc_images.clear();
+        self.scratch.desc_buffers.clear();
+        self.scratch.desc_views.clear();
+        self.scratch.desc_as.clear();
+        self.scratch.desc_write_ranges.clear();
+        self.scratch.desc_as_ranges.clear();
+        self.scratch.desc_inline_indices.clear();
+        self.scratch.desc_copies.clear();
 
-        for wr in &req.writes {
-            let mut imgs = Vec::with_capacity(wr.image_infos.len());
+        for (idx, wr) in req.writes.iter().enumerate() {
+            let Ok(dst_entry) = self.descriptor_sets.get(wr.dst_set) else {
+                continue;
+            };
+            let img_start = self.scratch.desc_images.len();
             for ii in &wr.image_infos {
                 let sampler = if ii.sampler.is_null() {
                     vk::Sampler::null()
@@ -524,15 +527,15 @@ impl VmVkDevice {
                         .copied()
                         .unwrap_or(vk::ImageView::null())
                 };
-                imgs.push(vk::DescriptorImageInfo {
+                self.scratch.desc_images.push(vk::DescriptorImageInfo {
                     sampler,
                     image_view,
                     image_layout: vk::ImageLayout::from_raw(ii.image_layout),
                 });
             }
-            image_vecs.push(imgs);
+            let img_len = self.scratch.desc_images.len() - img_start;
 
-            let mut bufs = Vec::with_capacity(wr.buffer_infos.len());
+            let buf_start = self.scratch.desc_buffers.len();
             for bi in &wr.buffer_infos {
                 let buffer = if bi.buffer.is_null() {
                     vk::Buffer::null()
@@ -543,15 +546,15 @@ impl VmVkDevice {
                         .and_then(|b| b.vk_buffer)
                         .unwrap_or(vk::Buffer::null())
                 };
-                bufs.push(vk::DescriptorBufferInfo {
+                self.scratch.desc_buffers.push(vk::DescriptorBufferInfo {
                     buffer,
                     offset: bi.offset,
                     range: bi.range,
                 });
             }
-            buffer_vecs.push(bufs);
+            let buf_len = self.scratch.desc_buffers.len() - buf_start;
 
-            let mut views = Vec::with_capacity(wr.texel_buffer_views.len());
+            let view_start = self.scratch.desc_views.len();
             for &vh in &wr.texel_buffer_views {
                 let bv = if vh.is_null() {
                     vk::BufferView::null()
@@ -561,92 +564,57 @@ impl VmVkDevice {
                         .copied()
                         .unwrap_or(vk::BufferView::null())
                 };
-                views.push(bv);
+                self.scratch.desc_views.push(bv);
             }
-            view_vecs.push(views);
+            let view_len = self.scratch.desc_views.len() - view_start;
 
-            let mut ases = Vec::with_capacity(wr.acceleration_structures.len());
-            for &ah in &wr.acceleration_structures {
-                let vk_as = if ah.is_null() {
-                    vk::AccelerationStructureKHR::null()
-                } else {
-                    self.acceleration_structures
-                        .get(ah)
-                        .copied()
-                        .unwrap_or(vk::AccelerationStructureKHR::null())
-                };
-                ases.push(vk_as);
-            }
-            as_vecs.push(ases);
-
-            if !wr.inline_uniform_block.is_empty() {
-                inline_structs.push(Some(
-                    vk::WriteDescriptorSetInlineUniformBlock::default()
-                        .data(&wr.inline_uniform_block),
-                ));
-            } else {
-                inline_structs.push(None);
-            }
-        }
-
-        let mut as_structs: Vec<Option<vk::WriteDescriptorSetAccelerationStructureKHR<'_>>> =
-            as_vecs
-                .iter()
-                .map(|v| {
-                    if v.is_empty() {
-                        None
+            let as_struct_idx = if !wr.acceleration_structures.is_empty() {
+                let as_start = self.scratch.desc_as.len();
+                for &ah in &wr.acceleration_structures {
+                    let vk_as = if ah.is_null() {
+                        vk::AccelerationStructureKHR::null()
                     } else {
-                        Some(
-                            vk::WriteDescriptorSetAccelerationStructureKHR::default()
-                                .acceleration_structures(v),
-                        )
-                    }
-                })
-                .collect();
-
-        let mut vk_writes = Vec::with_capacity(req.writes.len());
-        for (((idx, wr), inline_opt), as_opt) in req
-            .writes
-            .iter()
-            .enumerate()
-            .zip(inline_structs.iter_mut())
-            .zip(as_structs.iter_mut())
-        {
-            let Ok(dst_entry) = self.descriptor_sets.get(wr.dst_set) else {
-                continue;
+                        self.acceleration_structures
+                            .get(ah)
+                            .copied()
+                            .unwrap_or(vk::AccelerationStructureKHR::null())
+                    };
+                    self.scratch.desc_as.push(vk_as);
+                }
+                let as_len = self.scratch.desc_as.len() - as_start;
+                let sidx = self.scratch.desc_as_ranges.len();
+                self.scratch.desc_as_ranges.push((as_start, as_len));
+                Some(sidx)
+            } else {
+                None
             };
-            let mut wds = vk::WriteDescriptorSet::default()
-                .dst_set(dst_entry.vk_set)
-                .dst_binding(wr.dst_binding)
-                .dst_array_element(wr.dst_array_element)
-                .descriptor_type(vk::DescriptorType::from_raw(wr.descriptor_type));
-            if !image_vecs[idx].is_empty() {
-                wds = wds.image_info(&image_vecs[idx]);
-            }
-            if !buffer_vecs[idx].is_empty() {
-                wds = wds.buffer_info(&buffer_vecs[idx]);
-            }
-            if !view_vecs[idx].is_empty() {
-                wds = wds.texel_buffer_view(&view_vecs[idx]);
-            }
-            if let Some(iub) = inline_opt.as_mut() {
-                wds = wds
-                    .descriptor_count(wr.inline_uniform_block.len() as u32)
-                    .push_next(iub);
-            }
-            if let Some(as_w) = as_opt.as_mut() {
-                wds = wds
-                    .descriptor_count(wr.acceleration_structures.len() as u32)
-                    .push_next(as_w);
-            }
-            // Never pass a WriteDescriptorSet with descriptor_count > 0 and all NULL info pointers!
-            if wds.descriptor_count == 0 {
-                continue;
-            }
-            vk_writes.push(wds);
+
+            let inline_struct_idx = if !wr.inline_uniform_block.is_empty() {
+                let iidx = self.scratch.desc_inline_indices.len();
+                self.scratch.desc_inline_indices.push(idx);
+                Some(iidx)
+            } else {
+                None
+            };
+
+            self.scratch.desc_write_ranges.push(DescWriteRanges {
+                dst_set: dst_entry.vk_set,
+                dst_binding: wr.dst_binding,
+                dst_array_element: wr.dst_array_element,
+                descriptor_type: vk::DescriptorType::from_raw(wr.descriptor_type),
+                img_start,
+                img_len,
+                buf_start,
+                buf_len,
+                view_start,
+                view_len,
+                as_struct_idx,
+                inline_struct_idx,
+                inline_len: wr.inline_uniform_block.len() as u32,
+                as_len: wr.acceleration_structures.len() as u32,
+            });
         }
 
-        let mut vk_copies = Vec::with_capacity(req.copies.len());
         for cp in &req.copies {
             let (Ok(src), Ok(dst)) = (
                 self.descriptor_sets.get(cp.src_set),
@@ -654,7 +622,7 @@ impl VmVkDevice {
             ) else {
                 continue;
             };
-            vk_copies.push(
+            self.scratch.desc_copies.push(
                 vk::CopyDescriptorSet::default()
                     .src_set(src.vk_set)
                     .src_binding(cp.src_binding)
@@ -666,10 +634,110 @@ impl VmVkDevice {
             );
         }
 
-        if !vk_writes.is_empty() || !vk_copies.is_empty() {
-            // SAFETY: All backing descriptor info vectors remain live across `update_descriptor_sets`.
-            unsafe {
-                self.device.update_descriptor_sets(&vk_writes, &vk_copies);
+        // Only allocate `pNext` vectors when inline uniform blocks or acceleration structures are present.
+        let mut inline_structs: Vec<vk::WriteDescriptorSetInlineUniformBlock<'_>> =
+            if self.scratch.desc_inline_indices.is_empty() {
+                Vec::new()
+            } else {
+                self.scratch
+                    .desc_inline_indices
+                    .iter()
+                    .map(|&wr_idx| {
+                        vk::WriteDescriptorSetInlineUniformBlock::default()
+                            .data(&req.writes[wr_idx].inline_uniform_block)
+                    })
+                    .collect()
+            };
+        let mut as_structs: Vec<vk::WriteDescriptorSetAccelerationStructureKHR<'_>> =
+            if self.scratch.desc_as_ranges.is_empty() {
+                Vec::new()
+            } else {
+                self.scratch
+                    .desc_as_ranges
+                    .iter()
+                    .map(|&(start, len)| {
+                        vk::WriteDescriptorSetAccelerationStructureKHR::default()
+                            .acceleration_structures(&self.scratch.desc_as[start..start + len])
+                    })
+                    .collect()
+            };
+
+        const STACK_WRITES_CAP: usize = 32;
+        let mut inline_iter = inline_structs.iter_mut();
+        let mut as_iter = as_structs.iter_mut();
+
+        macro_rules! build_wds {
+            ($r:expr) => {{
+                let mut wds = vk::WriteDescriptorSet::default()
+                    .dst_set($r.dst_set)
+                    .dst_binding($r.dst_binding)
+                    .dst_array_element($r.dst_array_element)
+                    .descriptor_type($r.descriptor_type);
+                if $r.img_len > 0 {
+                    wds = wds.image_info(
+                        &self.scratch.desc_images[$r.img_start..$r.img_start + $r.img_len],
+                    );
+                }
+                if $r.buf_len > 0 {
+                    wds = wds.buffer_info(
+                        &self.scratch.desc_buffers[$r.buf_start..$r.buf_start + $r.buf_len],
+                    );
+                }
+                if $r.view_len > 0 {
+                    wds = wds.texel_buffer_view(
+                        &self.scratch.desc_views[$r.view_start..$r.view_start + $r.view_len],
+                    );
+                }
+                if $r.inline_struct_idx.is_some() {
+                    if let Some(iub) = inline_iter.next() {
+                        wds = wds.descriptor_count($r.inline_len).push_next(iub);
+                    }
+                }
+                if $r.as_struct_idx.is_some() {
+                    if let Some(as_w) = as_iter.next() {
+                        wds = wds.descriptor_count($r.as_len).push_next(as_w);
+                    }
+                }
+                wds
+            }};
+        }
+
+        if self.scratch.desc_write_ranges.len() <= STACK_WRITES_CAP {
+            let mut stack_writes = [vk::WriteDescriptorSet::default(); STACK_WRITES_CAP];
+            let mut count = 0usize;
+            for r in &self.scratch.desc_write_ranges {
+                let wds = build_wds!(r);
+                // Never pass a WriteDescriptorSet with descriptor_count > 0 and all NULL info pointers!
+                if wds.descriptor_count == 0 {
+                    continue;
+                }
+                stack_writes[count] = wds;
+                count += 1;
+            }
+            if count > 0 || !self.scratch.desc_copies.is_empty() {
+                // SAFETY: All backing slices in `self.scratch`, `inline_structs`, and `as_structs`
+                // remain live across `update_descriptor_sets`.
+                unsafe {
+                    self.device
+                        .update_descriptor_sets(&stack_writes[..count], &self.scratch.desc_copies);
+                }
+            }
+        } else {
+            let mut vk_writes = Vec::with_capacity(self.scratch.desc_write_ranges.len());
+            for r in &self.scratch.desc_write_ranges {
+                let wds = build_wds!(r);
+                if wds.descriptor_count == 0 {
+                    continue;
+                }
+                vk_writes.push(wds);
+            }
+            if !vk_writes.is_empty() || !self.scratch.desc_copies.is_empty() {
+                // SAFETY: All backing slices in `self.scratch`, `inline_structs`, and `as_structs`
+                // remain live across `update_descriptor_sets`.
+                unsafe {
+                    self.device
+                        .update_descriptor_sets(&vk_writes, &self.scratch.desc_copies);
+                }
             }
         }
         self.ok_if_sync(wants_reply)

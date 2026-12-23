@@ -153,10 +153,12 @@ pub(crate) fn handle_chunk_request(
             let slab_id = (req.arg0 & 0xFFFF) as u16;
             let chunk_count = ((req.arg0 >> 16) & 0xFFFF) as u16;
             let base_offset = req.arg1;
-            let ok = mgr
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .release_chunk(lease_id, slab_id, base_offset, chunk_count);
+            let ok = mgr.lock().unwrap_or_else(|e| e.into_inner()).release_chunk(
+                lease_id,
+                slab_id,
+                base_offset,
+                chunk_count,
+            );
             BrokerChunkResp {
                 magic: BROKER_CHUNK_MAGIC,
                 status: if ok {

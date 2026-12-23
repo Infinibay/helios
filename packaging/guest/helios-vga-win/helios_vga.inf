@@ -1,0 +1,59 @@
+; SPDX-License-Identifier: MIT OR AGPL-3.0-or-later
+; Infinibay Helios Virtual Display WDDM 1.2 KMDOD Driver (PCI\VEN_1AF4&DEV_1050)
+; Replaces Red Hat viogpudo.sys with real EDID/60 Hz D3DKMDT_VIDEO_SIGNAL_INFO timings.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = helios_vga.cat
+DriverVer   = 12/22/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+helios_vga.sys = 1
+
+[Manufacturer]
+%ProviderName% = HeliosVga,NTamd64.10.0
+
+[HeliosVga.NTamd64.10.0]
+%DeviceDesc% = HeliosVga_Install, PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01
+%DeviceDesc% = HeliosVga_Install, PCI\VEN_1AF4&DEV_1050
+
+[HeliosVga_Install.NTamd64]
+FeatureScore = F9
+CopyFiles    = HeliosVga_CopyFiles
+
+[HeliosVga_CopyFiles]
+helios_vga.sys
+
+[HeliosVga_Install.NTamd64.Services]
+AddService = helios_vga, 0x00000002, HeliosVga_Service_Inst
+
+[HeliosVga_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 0 ; SERVICE_ERROR_IGNORE (safe BasicDisplay fallback)
+ServiceBinary  = %12%\helios_vga.sys
+
+[HeliosVga_Install.NTamd64.HW]
+AddReg = HeliosVga_HW_AddReg
+
+[HeliosVga_HW_AddReg]
+HKR, "Interrupt Management", 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 0
+
+[Strings]
+ProviderName = "Infinibay LLC"
+DiskName     = "Infinibay Helios Virtual Display Driver Disk"
+DeviceDesc   = "Infinibay Helios Virtual Display Adapter"
+ServiceDesc  = "Infinibay Helios Virtual Display Driver"

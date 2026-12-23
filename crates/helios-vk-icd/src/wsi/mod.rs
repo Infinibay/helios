@@ -21,8 +21,9 @@ use helios_proto::opcodes::{
 use helios_proto::present::{
     decompress_pixels_rle4, PresentMode, WsiAcquireSyncReq, WsiCreateSwapchainReq,
     WsiCreateSwapchainResp, WsiDestroySwapchainReq, WsiPresentReq, WsiPresentResp,
-    WsiWaitForPresentReq, PIXEL_ENCODING_RLE4, WSI_PRESENT_FLAG_ALLOW_RLE4,
-    WSI_PRESENT_FLAG_ALLOW_SHM_DELTA, WSI_PRESENT_FLAG_FULL_FRAME,
+    WsiWaitForPresentReq, PIXEL_ENCODING_RLE4, PRESENT_FLAG_DEMOTE_DESKTOP,
+    WSI_PRESENT_FLAG_ALLOW_RLE4, WSI_PRESENT_FLAG_ALLOW_SHM_DELTA, WSI_PRESENT_FLAG_ASYNC_READBACK,
+    WSI_PRESENT_FLAG_FULL_FRAME,
 };
 use helios_proto::vulkan::{
     BindMemoryBatchReq, BindMemoryEntry, CreateBufferReq, DestroyHandleReq, RegisterShmMemoryReq,
@@ -400,6 +401,7 @@ mod pacer;
 mod parallel_copy;
 mod pixels;
 mod present;
+mod readback_shm;
 mod surface;
 mod swapchain;
 #[cfg(test)]

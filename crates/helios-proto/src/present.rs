@@ -9,9 +9,9 @@ pub use helios_shm::layout::{
     HELIOS_PRESENT_MAGIC, HPRS_MSG_PRESENT_ACK, HPRS_MSG_PRESENT_SLOT,
     HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE, HPRS_MSG_UNREGISTER_SURFACE,
     PRESENT_ACK_RESERVED_CLIENT_VRR, PRESENT_ACK_STATUS_FALLBACK_STAGING, PRESENT_ACK_STATUS_OK,
-    PRESENT_ACK_STATUS_SURFACE_NOT_FOUND, PRESENT_FLAG_FORCE_IDR, PRESENT_FLAG_HAS_SYNC_FD,
-    PRESENT_FLAG_HDR10, PRESENT_FLAG_RESIZE_PENDING, REG_FLAG_HAS_TIMELINE_SEM,
-    REG_FLAG_MULTI_PLANE, REG_FLAG_OPAQUE_FD,
+    PRESENT_ACK_STATUS_SURFACE_NOT_FOUND, PRESENT_FLAG_DEMOTE_DESKTOP, PRESENT_FLAG_FORCE_IDR,
+    PRESENT_FLAG_HAS_SYNC_FD, PRESENT_FLAG_HDR10, PRESENT_FLAG_RESIZE_PENDING,
+    REG_FLAG_HAS_DEVICE_UUID, REG_FLAG_HAS_TIMELINE_SEM, REG_FLAG_MULTI_PLANE, REG_FLAG_OPAQUE_FD,
 };
 
 #[repr(u8)]
@@ -51,6 +51,9 @@ pub struct WsiCreateSwapchainReq {
     pub helios_present_mode: PresentMode,
     /// Optional `VkImageFormatListCreateInfo` view formats for `VK_KHR_swapchain_mutable_format`.
     pub view_formats: Vec<i32>,
+    /// `true` when guest policy (`Direct` or `Hybrid`) allows HPRS zero-copy export of swapchain
+    /// images so the swapchain can seamlessly promote/demote without recreation.
+    pub allow_direct_export: bool,
 }
 
 impl WsiCreateSwapchainReq {
@@ -71,6 +74,7 @@ impl WsiCreateSwapchainReq {
             w.write_i32(f);
             Ok(())
         })?;
+        w.write_bool(self.allow_direct_export);
         Ok(())
     }
 
@@ -89,6 +93,11 @@ impl WsiCreateSwapchainReq {
         } else {
             Vec::new()
         };
+        let allow_direct_export = if r.remaining() >= 1 {
+            r.read_bool()?
+        } else {
+            helios_present_mode == PresentMode::DirectZeroCopy
+        };
         Ok(Self {
             swapchain_handle,
             old_swapchain,
@@ -100,6 +109,7 @@ impl WsiCreateSwapchainReq {
             present_mode_vk,
             helios_present_mode,
             view_formats,
+            allow_direct_export,
         })
     }
 }
@@ -246,6 +256,9 @@ impl WsiPresentReq {
 pub const PIXEL_ENCODING_RAW: u8 = 0;
 /// Fast 32-bit pixel RLE encoding (`compress_pixels_rle4` / `decompress_pixels_rle4`).
 pub const PIXEL_ENCODING_RLE4: u8 = 1;
+/// `WsiPresentReq::flags` opt-in bit requesting async fire-and-forget GPU `ReadbackShm` copy
+/// retired via `RetirePoller` into `HostStatusBlock::sync_slots[timeline_sync_slot]` (2-slot pipeline).
+pub const WSI_PRESENT_FLAG_ASYNC_READBACK: u16 = 1 << 12;
 /// `WsiPresentReq::flags` opt-in bit allowing host-side dirty-row bounding and optional
 /// `PIXEL_ENCODING_RLE4` compaction inside the `COHERENT_SHM` readback buffer.
 pub const WSI_PRESENT_FLAG_ALLOW_SHM_DELTA: u16 = 1 << 13;
@@ -300,9 +313,8 @@ impl WsiPresentResp {
         w.write_u32(self.height);
         w.write_u32(self.stride);
         w.write_bytes(&self.stream_pixels)?;
-        let has_delta = self.shm_payload_len != 0
-            || self.dirty_y_start != 0
-            || self.dirty_y_end != self.height;
+        let has_delta =
+            self.shm_payload_len != 0 || self.dirty_y_start != 0 || self.dirty_y_end != self.height;
         if self.pixel_encoding != PIXEL_ENCODING_RAW || has_delta {
             w.write_u8(self.pixel_encoding);
         }

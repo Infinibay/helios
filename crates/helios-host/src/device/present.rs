@@ -19,6 +19,46 @@ impl VmVkDevice {
         self.wsi_pool.lock().free_pair(pair);
     }
 
+    /// Verifies via `vkGetPhysicalDeviceImageFormatProperties2` that the host GPU actually
+    /// supports exporting a 2D swapchain image with the given `(tiling, usage, flags, handle_type)`
+    /// (`VkExternalMemoryFeatureFlagBits::EXPORTABLE`) before creating exportable swapchain images.
+    fn is_image_format_exportable(
+        &self,
+        format: vk::Format,
+        tiling: vk::ImageTiling,
+        usage: vk::ImageUsageFlags,
+        flags: vk::ImageCreateFlags,
+        handle_type: vk::ExternalMemoryHandleTypeFlags,
+    ) -> bool {
+        let mut ext_info =
+            vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle_type);
+        let fmt_info = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(format)
+            .ty(vk::ImageType::TYPE_2D)
+            .tiling(tiling)
+            .usage(usage)
+            .flags(flags)
+            .push_next(&mut ext_info);
+        let mut ext_props = vk::ExternalImageFormatProperties::default();
+        let mut props2 = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
+        // SAFETY: `self.physical_device` belongs to `self.vk_instance` and `fmt_info`/`props2`
+        // reference valid stack structs.
+        let res = unsafe {
+            self.vk_instance
+                .instance()
+                .get_physical_device_image_format_properties2(
+                    self.caps.physical_device,
+                    &fmt_info,
+                    &mut props2,
+                )
+        };
+        res.is_ok()
+            && ext_props
+                .external_memory_properties
+                .external_memory_features
+                .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+    }
+
     pub(super) fn handle_wsi_create_swapchain(
         &mut self,
         req: WsiCreateSwapchainReq,
@@ -42,19 +82,48 @@ impl VmVkDevice {
         let (timeline_sync_slot, present_id_sync_slot) = self
             .alloc_wsi_sync_slot_pair()
             .unwrap_or((u16::MAX, u16::MAX));
-        let want_dma_buf = req.helios_present_mode == PresentMode::DirectZeroCopy
+        let vk_fmt = vk::Format::from_raw(req.vk_format);
+        // Always include TRANSFER_SRC | TRANSFER_DST | COLOR_ATTACHMENT so a Hybrid swapchain
+        // switches seamlessly between DirectZeroCopy and ReadbackShm without recreation.
+        let img_usage = vk::ImageUsageFlags::from_raw(req.image_usage)
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        let img_flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
+        let want_export = (req.helios_present_mode == PresentMode::DirectZeroCopy
+            || req.allow_direct_export)
+            && self.caps.supports_external_memory_fd
+            && self.present_ipc.is_connected();
+        let want_dma_buf = want_export
             && self.caps.vendor != crate::capabilities::GpuVendor::Nvidia
-            && self.caps.supports_external_memory_dma_buf
-            && self.caps.supports_external_memory_fd
-            && self.present_ipc.is_connected();
-        let export_mem = req.helios_present_mode == PresentMode::DirectZeroCopy
-            && self.caps.supports_external_memory_fd
-            && self.present_ipc.is_connected();
-        let mut use_dma_buf = want_dma_buf;
-        let mut export_handle_type = if use_dma_buf {
-            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT
+            && self.caps.supports_external_memory_dma_buf;
+        let (export_mem, mut use_dma_buf, mut export_handle_type) = if want_export {
+            if want_dma_buf
+                && self.is_image_format_exportable(
+                    vk_fmt,
+                    vk::ImageTiling::LINEAR,
+                    img_usage,
+                    img_flags,
+                    vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                )
+            {
+                (true, true, vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+            } else if self.is_image_format_exportable(
+                vk_fmt,
+                vk::ImageTiling::OPTIMAL,
+                img_usage,
+                img_flags,
+                vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD,
+            ) {
+                (true, false, vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
+            } else {
+                log::warn!(
+                    "helios-host: swapchain format {vk_fmt:?} not EXPORTABLE; disabling HPRS DirectZeroCopy for surface_id={surface_id}"
+                );
+                (false, false, vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
+            }
         } else {
-            vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
+            (false, false, vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
         };
 
         // Create per-swapchain timeline semaphore (optionally exportable via OPAQUE_FD).
@@ -103,6 +172,7 @@ impl VmVkDevice {
         let tight_stride = req.width.saturating_mul(bpp);
 
         let mut fail_err: Option<(i32, HeliosErrorCode, String)> = None;
+        let mut all_slots_registered = export_mem && exported_sem_fd.is_some();
         for (slot_idx, &img_handle) in req.image_handles.iter().enumerate() {
             // For non-NVIDIA DMA-BUF export, use LINEAR tiling + queried subresource row_pitch so
             // cross-vendor compositors/encoders receive an exact stride + DRM_FORMAT_MOD_LINEAR (0)
@@ -123,9 +193,9 @@ impl VmVkDevice {
             let mut ext_img_ci =
                 vk::ExternalMemoryImageCreateInfo::default().handle_types(export_handle_type);
             let mut ici = vk::ImageCreateInfo::default()
-                .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
+                .flags(img_flags)
                 .image_type(vk::ImageType::TYPE_2D)
-                .format(vk::Format::from_raw(req.vk_format))
+                .format(vk_fmt)
                 .extent(vk::Extent3D {
                     width: req.width,
                     height: req.height,
@@ -135,12 +205,7 @@ impl VmVkDevice {
                 .array_layers(1)
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .tiling(img_tiling)
-                .usage(
-                    vk::ImageUsageFlags::from_raw(req.image_usage)
-                        | vk::ImageUsageFlags::TRANSFER_SRC
-                        | vk::ImageUsageFlags::TRANSFER_DST
-                        | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-                )
+                .usage(img_usage)
                 .initial_layout(vk::ImageLayout::UNDEFINED);
             if !view_formats.is_empty() {
                 ici = ici.push_next(&mut fmt_list_ci);
@@ -299,6 +364,9 @@ impl VmVkDevice {
             };
 
             if let Some(mfd) = exported_mem_fd {
+                // Send `exported_sem_fd` ONLY on slot 0 so `infinigpu-host` imports one shared
+                // timeline semaphore per `(vm_id_hash, surface_id)` without redundant CUDA imports.
+                let slot_sem_fd = if slot_idx == 0 { exported_sem_fd } else { None };
                 let reg_msg = build_register_swapchain_msg(
                     &self.vm_id,
                     surface_id,
@@ -310,13 +378,22 @@ impl VmVkDevice {
                     mr.size,
                     mem_type,
                     self.caps.gpu_index,
-                    exported_sem_fd.is_some(),
+                    self.caps.device_uuid,
+                    slot_sem_fd.is_some(),
                     0, // DRM_FORMAT_MOD_LINEAR when use_dma_buf is true
                     use_dma_buf,
                 );
-                let _ = self
-                    .present_ipc
-                    .register_swapchain_image(&reg_msg, mfd, exported_sem_fd);
+                if let Err(e) =
+                    self.present_ipc
+                        .register_swapchain_image(&reg_msg, mfd, slot_sem_fd)
+                {
+                    log::warn!(
+                        "helios-host: HPRS register_swapchain_image failed surface_id={surface_id} slot={slot_idx}: {e}"
+                    );
+                    all_slots_registered = false;
+                }
+            } else if export_mem {
+                all_slots_registered = false;
             }
 
             if let Err(e) = self.images.insert(
@@ -380,6 +457,8 @@ impl VmVkDevice {
                 readback_fence: vk::Fence::null(),
                 prev_readback_frame: Vec::new(),
                 rle_skip_countdown: 0,
+                consecutive_full_dirty: 0,
+                dirty_diff_bypass_countdown: 0,
             };
             self.destroy_swapchain_entry(partial, status_block);
             return DispatchOutcome::err_reply(vk_res, code, msg);
@@ -395,8 +474,15 @@ impl VmVkDevice {
         }
 
         let image_count = images.len() as u32;
-        let direct_present_capable =
-            export_mem && !images.is_empty() && images.iter().all(|i| i.exported_mem_fd.is_some());
+        let direct_present_capable = export_mem
+            && all_slots_registered
+            && !images.is_empty()
+            && images.iter().all(|i| i.exported_mem_fd.is_some());
+        if export_mem && !direct_present_capable {
+            // Release any partially registered slots on `infinigpu-host`.
+            self.present_ipc
+                .unregister_surface(crate::present::hash_vm_id(&self.vm_id), surface_id);
+        }
         let sc = HostSwapchainEntry {
             surface_id,
             width: req.width,
@@ -419,6 +505,8 @@ impl VmVkDevice {
             readback_fence: vk::Fence::null(),
             prev_readback_frame: Vec::new(),
             rle_skip_countdown: 0,
+            consecutive_full_dirty: 0,
+            dirty_diff_bypass_countdown: 0,
         };
         if let Err((e, sc)) = self.swapchains.try_insert(req.swapchain_handle, sc) {
             self.destroy_swapchain_entry(sc, status_block);
@@ -459,6 +547,18 @@ impl VmVkDevice {
         status_block: Option<StatusBlockRef<'_>>,
     ) {
         self.free_wsi_sync_slot_pair((sc.timeline_sync_slot, sc.present_id_sync_slot));
+        // Crash/OOM-proof timeline teardown: signal `sc.timeline_sem` up to the highest issued
+        // value (`2 * timeline_counter`) BEFORE `RetirePoller::drain_semaphore` and
+        // `unregister_surface` so in-flight CUDA external waits and `RetirePoller` always unblock.
+        self.signal_timeline_semaphore_to_at_least(
+            sc.timeline_sem,
+            sc.timeline_counter.saturating_mul(2),
+        );
+        // Drain any in-flight `RetirePoller` waits on `sc.timeline_sem` BEFORE destroying the
+        // semaphore handle (100% UAF-free teardown for HPRS & pipelined `ReadbackShm`).
+        if let Some(ref poller) = self.retire_poller {
+            poller.drain_semaphore(sc.timeline_sem);
+        }
         self.present_ipc
             .unregister_surface(crate::present::hash_vm_id(&self.vm_id), sc.surface_id);
         if !sc.stream_staging_ptr.is_null() && sc.stream_staging_mem != vk::DeviceMemory::null() {

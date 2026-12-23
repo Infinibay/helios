@@ -24,7 +24,7 @@ fn print_usage() {
          \x20 --worker-vm <ID>              Run as an isolated process-per-vm worker for a single VM\n\
          \x20 --sandbox-mode <MODE>         'in-process' (default) or 'process-per-vm'\n\
          \x20 --multi-tenant                Enforce strict multi-tenant BDA isolation policy\n\
-         \x20 --gpu-index <IDX>             Host GPU index (default 0, discrete GPUs sorted first)\n\
+         \x20 --gpu-index <IDX|auto>        Host GPU index (default 'auto': most free VRAM, PCI tie-break)\n\
          \x20 --vram-soft-mib <MIB>         Per-VM soft VRAM limit in MiB (default 4096)\n\
          \x20 --vram-hard-mib <MIB>         Per-VM hard VRAM limit in MiB (default 8192)\n\
          \x20 --present-sock <PATH>         Zero-copy HPRS socket (default /run/helios/present.sock)\n\
@@ -97,6 +97,15 @@ fn parse_config() -> Result<Option<HostConfig>, String> {
             cfg.auth_secret = Some(v.into_bytes());
         }
     }
+    if let Ok(v) = std::env::var("HELIOS_GPU_INDEX") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+            cfg.gpu_index = trimmed
+                .parse()
+                .map_err(|_| format!("bad HELIOS_GPU_INDEX '{v}'"))?;
+            cfg.gpu_index_explicit = true;
+        }
+    }
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -161,11 +170,13 @@ fn parse_config() -> Result<Option<HostConfig>, String> {
             }
             "--multi-tenant" => cfg.multi_tenant = true,
             "--gpu-index" => {
-                cfg.gpu_index = args
-                    .next()
-                    .ok_or("--gpu-index requires a value")?
-                    .parse()
-                    .map_err(|_| "invalid --gpu-index")?;
+                let v = args.next().ok_or("--gpu-index requires a value")?;
+                if v.eq_ignore_ascii_case("auto") {
+                    cfg.gpu_index_explicit = false;
+                } else {
+                    cfg.gpu_index = v.parse().map_err(|_| "invalid --gpu-index")?;
+                    cfg.gpu_index_explicit = true;
+                }
             }
             "--vram-soft-mib" => {
                 let mib: u64 = args
@@ -232,11 +243,44 @@ fn main() {
         }
     };
 
-    let gpu = services.vk_instance.select_gpu(cfg.gpu_index);
+    for g in services.vk_instance.gpus() {
+        let pci = g
+            .pci_bus_info
+            .map(|(dom, bus, dev, func)| format!("{dom:04x}:{bus:02x}:{dev:02x}.{func}"))
+            .unwrap_or_else(|| "none".to_string());
+        let free_mib = services.vk_instance.query_gpu_free_vram_bytes(g) / (1024 * 1024);
+        let total_mib = g.device_local_vram_bytes / (1024 * 1024);
+        log::info!(
+            "helios-host enumerated GPU[{}]: {} (pci={}, vendor={:?}, vram_free={}/{} MiB)",
+            g.gpu_index,
+            g.device_name,
+            pci,
+            g.vendor,
+            free_mib,
+            total_mib
+        );
+    }
+
+    let gpu = services.vk_instance.select_gpu(services.cfg.gpu_index);
+    let selected_pci = gpu
+        .pci_bus_info
+        .map(|(dom, bus, dev, func)| format!("{dom:04x}:{bus:02x}:{dev:02x}.{func}"))
+        .unwrap_or_else(|| "none".to_string());
+    let selected_free_mib = services.vk_instance.query_gpu_free_vram_bytes(gpu) / (1024 * 1024);
+    let selected_total_mib = gpu.device_local_vram_bytes / (1024 * 1024);
+    let sel_mode = if services.cfg.gpu_index_explicit {
+        "explicit"
+    } else {
+        "auto-vram"
+    };
     log::info!(
-        "helios-host initialized on GPU[{}]: {} (vendor={:?}, ext_mem_host={}, robustness2={}, bda_allowed={}, worker_vm={:?})",
+        "helios-host initialized on GPU[{}]: {} (pci={}, selection={}, vram_free={}/{} MiB, vendor={:?}, ext_mem_host={}, robustness2={}, bda_allowed={}, worker_vm={:?})",
         gpu.gpu_index,
         gpu.device_name,
+        selected_pci,
+        sel_mode,
+        selected_free_mib,
+        selected_total_mib,
         gpu.vendor,
         gpu.supports_external_memory_host,
         gpu.supports_robustness2,

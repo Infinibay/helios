@@ -245,10 +245,13 @@ pub struct RegisterSwapchainImage {
     pub allocation_size: u64,
     pub memory_type_index: u32,
     pub gpu_index: u32,
+    /// Exact Vulkan `VkPhysicalDeviceIDProperties::deviceUUID` of the physical GPU owning this
+    /// swapchain (all zeroes when omitted by legacy 152-byte clients).
+    pub device_uuid: [u8; 16],
 }
 
 const _: () = {
-    assert!(size_of::<RegisterSwapchainImage>() == 152);
+    assert!(size_of::<RegisterSwapchainImage>() == 168);
     assert!(align_of::<RegisterSwapchainImage>() == 8);
     assert!(offset_of!(RegisterSwapchainImage, magic) == 0);
     assert!(offset_of!(RegisterSwapchainImage, msg_type) == 4);
@@ -270,6 +273,7 @@ const _: () = {
     assert!(offset_of!(RegisterSwapchainImage, allocation_size) == 136);
     assert!(offset_of!(RegisterSwapchainImage, memory_type_index) == 144);
     assert!(offset_of!(RegisterSwapchainImage, gpu_index) == 148);
+    assert!(offset_of!(RegisterSwapchainImage, device_uuid) == 152);
 };
 
 #[repr(C)]

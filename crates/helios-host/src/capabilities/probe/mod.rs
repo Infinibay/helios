@@ -81,18 +81,10 @@ pub(super) fn probe_physical_device(
         &p.rt_pipe_props,
     );
 
-    // Sum DEVICE_LOCAL heaps to get host physical VRAM capacity (fallback to largest heap on UMA/CPU).
-    let mut vram_bytes = 0u64;
-    let mut max_heap = 0u64;
-    for h in &memory_properties.memory_heaps[..memory_properties.memory_heap_count as usize] {
-        max_heap = max_heap.max(h.size);
-        if h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
-            vram_bytes = vram_bytes.saturating_add(h.size);
-        }
-    }
-    if vram_bytes == 0 {
-        vram_bytes = max_heap.max(512 * 1024 * 1024);
-    }
+    // Sum DEVICE_LOCAL heaps to get host physical VRAM capacity & live free budget
+    // (VK_EXT_memory_budget when supported; fallback to total heap capacity on UMA/CPU).
+    let (vram_bytes, vram_free_bytes) =
+        probe_device_local_vram(instance, pdev, &memory_properties, supports_memory_budget);
 
     // Copy raw VkPhysicalDeviceLimits bytes for 1:1 guest reporting.
     let limits_size = core::mem::size_of::<vk::PhysicalDeviceLimits>();
@@ -126,6 +118,7 @@ pub(super) fn probe_physical_device(
     HostGpuCapabilities {
         physical_device: pdev,
         gpu_index,
+        pci_bus_info: p.pci_bus_info,
         vendor,
         api_version: base_props.api_version,
         driver_version: base_props.driver_version,
@@ -164,6 +157,7 @@ pub(super) fn probe_physical_device(
         min_uniform_buffer_offset_alignment: base_props.limits.min_uniform_buffer_offset_alignment,
         min_storage_buffer_offset_alignment: base_props.limits.min_storage_buffer_offset_alignment,
         device_local_vram_bytes: vram_bytes,
+        device_local_vram_free_bytes: vram_free_bytes,
         supports_external_memory_host,
         min_imported_host_pointer_alignment: if supports_external_memory_host {
             p.ext_mem_host_props
@@ -257,4 +251,73 @@ pub(super) fn probe_physical_device(
         sparse_image_format_properties,
         calibrateable_time_domains,
     }
+}
+
+/// Queries total and currently free device-local VRAM bytes via `VK_EXT_memory_budget`
+/// (multi-vendor; falls back to total heap capacity when `VK_EXT_memory_budget` is unavailable).
+pub(super) fn probe_device_local_vram(
+    instance: &ash::Instance,
+    pdev: vk::PhysicalDevice,
+    memory_properties: &vk::PhysicalDeviceMemoryProperties,
+    supports_memory_budget: bool,
+) -> (u64, u64) {
+    let heap_count =
+        (memory_properties.memory_heap_count as usize).min(memory_properties.memory_heaps.len());
+    let mut total_dev_local = 0u64;
+    let mut max_heap = 0u64;
+    let mut max_heap_idx = 0usize;
+    for (idx, h) in memory_properties.memory_heaps[..heap_count]
+        .iter()
+        .enumerate()
+    {
+        if h.size > max_heap {
+            max_heap = h.size;
+            max_heap_idx = idx;
+        }
+        if h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+            total_dev_local = total_dev_local.saturating_add(h.size);
+        }
+    }
+    let has_dev_local = total_dev_local > 0;
+    let total_bytes = if has_dev_local {
+        total_dev_local
+    } else {
+        max_heap.max(512 * 1024 * 1024)
+    };
+
+    if !supports_memory_budget {
+        return (total_bytes, total_bytes);
+    }
+
+    let mut budget_props = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut mem_props2 =
+        vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget_props);
+    // SAFETY: `pdev` belongs to `instance` and `VK_EXT_memory_budget` is supported.
+    unsafe {
+        instance.get_physical_device_memory_properties2(pdev, &mut mem_props2);
+    }
+    let mut budget_sum = 0u64;
+    let mut free_sum = 0u64;
+    for (idx, h) in memory_properties.memory_heaps[..heap_count]
+        .iter()
+        .enumerate()
+    {
+        let include = if has_dev_local {
+            h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        } else {
+            idx == max_heap_idx
+        };
+        if include {
+            let b = budget_props.heap_budget[idx];
+            let u = budget_props.heap_usage[idx];
+            budget_sum = budget_sum.saturating_add(b);
+            free_sum = free_sum.saturating_add(b.saturating_sub(u));
+        }
+    }
+    let free_bytes = if budget_sum > 0 {
+        free_sum.min(total_bytes)
+    } else {
+        total_bytes
+    };
+    (total_bytes, free_bytes)
 }

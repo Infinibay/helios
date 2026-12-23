@@ -100,68 +100,120 @@ impl VmVkDevice {
                 {
                     return Err("HCMD BUILD_AS slice length mismatch".to_owned());
                 }
-                let Some(ref as_ext) = self.acceleration_structure_ext else {
-                    return Ok(());
-                };
-                if infos.is_empty() {
+                if self.acceleration_structure_ext.is_none() || infos.is_empty() {
                     return Ok(());
                 }
 
-                let mut vk_geoms = Vec::with_capacity(geometries.len());
+                self.scratch.rt_geoms.clear();
+                self.scratch.rt_geoms.reserve(geometries.len());
                 for g in geometries {
-                    vk_geoms.push(cmd_as_geometry_to_vk(g)?);
+                    self.scratch.rt_geoms.push(cmd_as_geometry_to_vk(g)?);
                 }
-                let vk_ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR> = ranges
-                    .iter()
-                    .map(|r| vk::AccelerationStructureBuildRangeInfoKHR {
+                self.scratch.rt_ranges.clear();
+                self.scratch.rt_ranges.extend(ranges.iter().map(|r| {
+                    vk::AccelerationStructureBuildRangeInfoKHR {
                         primitive_count: r.primitive_count,
                         primitive_offset: r.primitive_offset,
                         first_vertex: r.first_vertex,
                         transform_offset: r.transform_offset,
-                    })
-                    .collect();
-
-                let mut vk_infos = Vec::with_capacity(infos.len());
-                let mut range_slices: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> =
-                    Vec::with_capacity(infos.len());
-
-                for info in infos {
-                    let first = info.first_geometry as usize;
-                    let count = info.geometry_count as usize;
-                    let end = first
-                        .checked_add(count)
-                        .ok_or_else(|| "HCMD BUILD_AS geometry slice overflow".to_owned())?;
-                    if end > vk_geoms.len() {
-                        return Err("HCMD BUILD_AS geometry range out of bounds".to_owned());
                     }
-                    let Ok(&dst_as) = self.acceleration_structures.get(info.dst_as) else {
-                        return Ok(());
-                    };
-                    let src_as = if info.src_as.is_null() {
-                        vk::AccelerationStructureKHR::null()
-                    } else {
-                        match self.acceleration_structures.get(info.src_as) {
-                            Ok(&s) => s,
-                            Err(_) => return Ok(()),
-                        }
-                    };
-                    let bi = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-                        .ty(vk::AccelerationStructureTypeKHR::from_raw(info.ty))
-                        .flags(vk::BuildAccelerationStructureFlagsKHR::from_raw(info.flags))
-                        .mode(vk::BuildAccelerationStructureModeKHR::from_raw(info.mode))
-                        .src_acceleration_structure(src_as)
-                        .dst_acceleration_structure(dst_as)
-                        .geometries(&vk_geoms[first..end])
-                        .scratch_data(vk::DeviceOrHostAddressKHR {
-                            device_address: info.scratch_data_addr,
-                        });
-                    vk_infos.push(bi);
-                    range_slices.push(&vk_ranges[first..end]);
-                }
+                }));
 
-                // SAFETY: All `vk_infos`, `vk_geoms`, `vk_ranges`, and AS handles are valid and live.
-                unsafe {
-                    as_ext.cmd_build_acceleration_structures(cmd_buf, &vk_infos, &range_slices);
+                let Some(ref as_ext) = self.acceleration_structure_ext else {
+                    return Ok(());
+                };
+                let vk_geoms = &self.scratch.rt_geoms;
+                let vk_ranges = &self.scratch.rt_ranges;
+
+                const STACK_AS_INFOS: usize = 8;
+                if infos.len() <= STACK_AS_INFOS {
+                    let mut vk_infos =
+                        [vk::AccelerationStructureBuildGeometryInfoKHR::default(); STACK_AS_INFOS];
+                    let mut range_slices: [&[vk::AccelerationStructureBuildRangeInfoKHR];
+                        STACK_AS_INFOS] = [&[]; STACK_AS_INFOS];
+                    for (slot, info) in infos.iter().enumerate() {
+                        let first = info.first_geometry as usize;
+                        let count = info.geometry_count as usize;
+                        let end = first
+                            .checked_add(count)
+                            .ok_or_else(|| "HCMD BUILD_AS geometry slice overflow".to_owned())?;
+                        if end > vk_geoms.len() {
+                            return Err("HCMD BUILD_AS geometry range out of bounds".to_owned());
+                        }
+                        let Ok(&dst_as) = self.acceleration_structures.get(info.dst_as) else {
+                            return Ok(());
+                        };
+                        let src_as = if info.src_as.is_null() {
+                            vk::AccelerationStructureKHR::null()
+                        } else {
+                            match self.acceleration_structures.get(info.src_as) {
+                                Ok(&s) => s,
+                                Err(_) => return Ok(()),
+                            }
+                        };
+                        vk_infos[slot] = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                            .ty(vk::AccelerationStructureTypeKHR::from_raw(info.ty))
+                            .flags(vk::BuildAccelerationStructureFlagsKHR::from_raw(info.flags))
+                            .mode(vk::BuildAccelerationStructureModeKHR::from_raw(info.mode))
+                            .src_acceleration_structure(src_as)
+                            .dst_acceleration_structure(dst_as)
+                            .geometries(&vk_geoms[first..end])
+                            .scratch_data(vk::DeviceOrHostAddressKHR {
+                                device_address: info.scratch_data_addr,
+                            });
+                        range_slices[slot] = &vk_ranges[first..end];
+                    }
+                    // SAFETY: All `vk_infos`, `vk_geoms`, `vk_ranges`, and AS handles are valid and live.
+                    unsafe {
+                        as_ext.cmd_build_acceleration_structures(
+                            cmd_buf,
+                            &vk_infos[..infos.len()],
+                            &range_slices[..infos.len()],
+                        );
+                    }
+                } else {
+                    let mut vk_infos = Vec::with_capacity(infos.len());
+                    let mut range_slices: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> =
+                        Vec::with_capacity(infos.len());
+
+                    for info in infos {
+                        let first = info.first_geometry as usize;
+                        let count = info.geometry_count as usize;
+                        let end = first
+                            .checked_add(count)
+                            .ok_or_else(|| "HCMD BUILD_AS geometry slice overflow".to_owned())?;
+                        if end > vk_geoms.len() {
+                            return Err("HCMD BUILD_AS geometry range out of bounds".to_owned());
+                        }
+                        let Ok(&dst_as) = self.acceleration_structures.get(info.dst_as) else {
+                            return Ok(());
+                        };
+                        let src_as = if info.src_as.is_null() {
+                            vk::AccelerationStructureKHR::null()
+                        } else {
+                            match self.acceleration_structures.get(info.src_as) {
+                                Ok(&s) => s,
+                                Err(_) => return Ok(()),
+                            }
+                        };
+                        let bi = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                            .ty(vk::AccelerationStructureTypeKHR::from_raw(info.ty))
+                            .flags(vk::BuildAccelerationStructureFlagsKHR::from_raw(info.flags))
+                            .mode(vk::BuildAccelerationStructureModeKHR::from_raw(info.mode))
+                            .src_acceleration_structure(src_as)
+                            .dst_acceleration_structure(dst_as)
+                            .geometries(&vk_geoms[first..end])
+                            .scratch_data(vk::DeviceOrHostAddressKHR {
+                                device_address: info.scratch_data_addr,
+                            });
+                        vk_infos.push(bi);
+                        range_slices.push(&vk_ranges[first..end]);
+                    }
+
+                    // SAFETY: All `vk_infos`, `vk_geoms`, `vk_ranges`, and AS handles are valid and live.
+                    unsafe {
+                        as_ext.cmd_build_acceleration_structures(cmd_buf, &vk_infos, &range_slices);
+                    }
                 }
             }
 
@@ -191,66 +243,120 @@ impl VmVkDevice {
                 {
                     return Err("HCMD BUILD_AS_INDIRECT slice length mismatch".to_owned());
                 }
+                if self.acceleration_structure_ext.is_none() || infos.is_empty() {
+                    return Ok(());
+                }
+
+                self.scratch.rt_geoms.clear();
+                self.scratch.rt_geoms.reserve(geometries.len());
+                for g in geometries {
+                    self.scratch.rt_geoms.push(cmd_as_geometry_to_vk(g)?);
+                }
+
                 let Some(ref as_ext) = self.acceleration_structure_ext else {
                     return Ok(());
                 };
-                if infos.is_empty() {
-                    return Ok(());
-                }
+                let vk_geoms = &self.scratch.rt_geoms;
 
-                let mut vk_geoms = Vec::with_capacity(geometries.len());
-                for g in geometries {
-                    vk_geoms.push(cmd_as_geometry_to_vk(g)?);
-                }
-
-                let mut vk_infos = Vec::with_capacity(infos.len());
-                let mut max_prim_slices: Vec<&[u32]> = Vec::with_capacity(infos.len());
-
-                for info in infos {
-                    let first = info.first_geometry as usize;
-                    let count = info.geometry_count as usize;
-                    let end = first.checked_add(count).ok_or_else(|| {
-                        "HCMD BUILD_AS_INDIRECT geometry slice overflow".to_owned()
-                    })?;
-                    if end > vk_geoms.len() {
-                        return Err(
-                            "HCMD BUILD_AS_INDIRECT geometry range out of bounds".to_owned()
+                const STACK_AS_INFOS: usize = 8;
+                if infos.len() <= STACK_AS_INFOS {
+                    let mut vk_infos =
+                        [vk::AccelerationStructureBuildGeometryInfoKHR::default(); STACK_AS_INFOS];
+                    let mut max_prim_slices: [&[u32]; STACK_AS_INFOS] = [&[]; STACK_AS_INFOS];
+                    for (slot, info) in infos.iter().enumerate() {
+                        let first = info.first_geometry as usize;
+                        let count = info.geometry_count as usize;
+                        let end = first.checked_add(count).ok_or_else(|| {
+                            "HCMD BUILD_AS_INDIRECT geometry slice overflow".to_owned()
+                        })?;
+                        if end > vk_geoms.len() {
+                            return Err(
+                                "HCMD BUILD_AS_INDIRECT geometry range out of bounds".to_owned()
+                            );
+                        }
+                        let Ok(&dst_as) = self.acceleration_structures.get(info.dst_as) else {
+                            return Ok(());
+                        };
+                        let src_as = if info.src_as.is_null() {
+                            vk::AccelerationStructureKHR::null()
+                        } else {
+                            match self.acceleration_structures.get(info.src_as) {
+                                Ok(&s) => s,
+                                Err(_) => return Ok(()),
+                            }
+                        };
+                        vk_infos[slot] = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                            .ty(vk::AccelerationStructureTypeKHR::from_raw(info.ty))
+                            .flags(vk::BuildAccelerationStructureFlagsKHR::from_raw(info.flags))
+                            .mode(vk::BuildAccelerationStructureModeKHR::from_raw(info.mode))
+                            .src_acceleration_structure(src_as)
+                            .dst_acceleration_structure(dst_as)
+                            .geometries(&vk_geoms[first..end])
+                            .scratch_data(vk::DeviceOrHostAddressKHR {
+                                device_address: info.scratch_data_addr,
+                            });
+                        max_prim_slices[slot] = &max_primitive_counts[first..end];
+                    }
+                    // SAFETY: All slices have verified lengths and belong to `self.device`.
+                    unsafe {
+                        as_ext.cmd_build_acceleration_structures_indirect(
+                            cmd_buf,
+                            &vk_infos[..infos.len()],
+                            indirect_addrs,
+                            indirect_strides,
+                            &max_prim_slices[..infos.len()],
                         );
                     }
-                    let Ok(&dst_as) = self.acceleration_structures.get(info.dst_as) else {
-                        return Ok(());
-                    };
-                    let src_as = if info.src_as.is_null() {
-                        vk::AccelerationStructureKHR::null()
-                    } else {
-                        match self.acceleration_structures.get(info.src_as) {
-                            Ok(&s) => s,
-                            Err(_) => return Ok(()),
-                        }
-                    };
-                    let bi = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-                        .ty(vk::AccelerationStructureTypeKHR::from_raw(info.ty))
-                        .flags(vk::BuildAccelerationStructureFlagsKHR::from_raw(info.flags))
-                        .mode(vk::BuildAccelerationStructureModeKHR::from_raw(info.mode))
-                        .src_acceleration_structure(src_as)
-                        .dst_acceleration_structure(dst_as)
-                        .geometries(&vk_geoms[first..end])
-                        .scratch_data(vk::DeviceOrHostAddressKHR {
-                            device_address: info.scratch_data_addr,
-                        });
-                    vk_infos.push(bi);
-                    max_prim_slices.push(&max_primitive_counts[first..end]);
-                }
+                } else {
+                    let mut vk_infos = Vec::with_capacity(infos.len());
+                    let mut max_prim_slices: Vec<&[u32]> = Vec::with_capacity(infos.len());
 
-                // SAFETY: All slices have verified lengths and belong to `self.device`.
-                unsafe {
-                    as_ext.cmd_build_acceleration_structures_indirect(
-                        cmd_buf,
-                        &vk_infos,
-                        indirect_addrs,
-                        indirect_strides,
-                        &max_prim_slices,
-                    );
+                    for info in infos {
+                        let first = info.first_geometry as usize;
+                        let count = info.geometry_count as usize;
+                        let end = first.checked_add(count).ok_or_else(|| {
+                            "HCMD BUILD_AS_INDIRECT geometry slice overflow".to_owned()
+                        })?;
+                        if end > vk_geoms.len() {
+                            return Err(
+                                "HCMD BUILD_AS_INDIRECT geometry range out of bounds".to_owned()
+                            );
+                        }
+                        let Ok(&dst_as) = self.acceleration_structures.get(info.dst_as) else {
+                            return Ok(());
+                        };
+                        let src_as = if info.src_as.is_null() {
+                            vk::AccelerationStructureKHR::null()
+                        } else {
+                            match self.acceleration_structures.get(info.src_as) {
+                                Ok(&s) => s,
+                                Err(_) => return Ok(()),
+                            }
+                        };
+                        let bi = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                            .ty(vk::AccelerationStructureTypeKHR::from_raw(info.ty))
+                            .flags(vk::BuildAccelerationStructureFlagsKHR::from_raw(info.flags))
+                            .mode(vk::BuildAccelerationStructureModeKHR::from_raw(info.mode))
+                            .src_acceleration_structure(src_as)
+                            .dst_acceleration_structure(dst_as)
+                            .geometries(&vk_geoms[first..end])
+                            .scratch_data(vk::DeviceOrHostAddressKHR {
+                                device_address: info.scratch_data_addr,
+                            });
+                        vk_infos.push(bi);
+                        max_prim_slices.push(&max_primitive_counts[first..end]);
+                    }
+
+                    // SAFETY: All slices have verified lengths and belong to `self.device`.
+                    unsafe {
+                        as_ext.cmd_build_acceleration_structures_indirect(
+                            cmd_buf,
+                            &vk_infos,
+                            indirect_addrs,
+                            indirect_strides,
+                            &max_prim_slices,
+                        );
+                    }
                 }
             }
 

@@ -373,3 +373,67 @@ fn doorbell_sleep_high_res_and_spin_poll_wait_wake() {
     producer.join().expect("producer join");
     assert_eq!(cons_state.load(Ordering::Acquire), CONS_STATE_POLLING);
 }
+
+#[test]
+fn adaptive_host_doorbell_active_vs_idle_decay() {
+    let base = DoorbellConfig {
+        mode: DoorbellMode::SpinPoll,
+        spin_budget_ns: DEFAULT_SPIN_BUDGET_NS,
+        yield_iters: 16,
+        max_poll_sleep_us: 1_000,
+    };
+
+    // Active Linux SpinPoll expands spin budget to 200 us and caps backoff sleep at 100 us.
+    let active_linux = doorbell::adaptive_host_doorbell_config(base, true, false);
+    assert_eq!(
+        active_linux.spin_budget_ns,
+        DoorbellConfig::HOST_ACTIVE_SPIN_BUDGET_NS
+    );
+    assert_eq!(
+        active_linux.max_poll_sleep_us,
+        DoorbellConfig::HOST_ACTIVE_MAX_POLL_SLEEP_US
+    );
+
+    // Idle decay restores the exact base config (50 us spin / 1 ms max poll sleep).
+    let idle_linux = doorbell::adaptive_host_doorbell_config(base, false, false);
+    assert_eq!(idle_linux.spin_budget_ns, base.spin_budget_ns);
+    assert_eq!(idle_linux.max_poll_sleep_us, base.max_poll_sleep_us);
+
+    // Windows, Futex, and spin=0 configs remain unchanged.
+    let win_cfg = doorbell::adaptive_host_doorbell_config(base, true, true);
+    assert_eq!(win_cfg.spin_budget_ns, base.spin_budget_ns);
+    assert_eq!(win_cfg.max_poll_sleep_us, base.max_poll_sleep_us);
+
+    let futex_base = DoorbellConfig {
+        mode: DoorbellMode::Futex,
+        ..base
+    };
+    let futex_active = doorbell::adaptive_host_doorbell_config(futex_base, true, false);
+    assert_eq!(futex_active.spin_budget_ns, futex_base.spin_budget_ns);
+    assert_eq!(futex_active.max_poll_sleep_us, futex_base.max_poll_sleep_us);
+
+    let zero_spin = DoorbellConfig {
+        spin_budget_ns: 0,
+        ..base
+    };
+    let zero_active = doorbell::adaptive_host_doorbell_config(zero_spin, true, false);
+    assert_eq!(zero_active.spin_budget_ns, 0);
+    assert_eq!(zero_active.max_poll_sleep_us, 1_000);
+
+    // Verify RingConsumer runtime doorbell config getter/setter.
+    let region = test_region(4 * 1024 * 1024);
+    let mut host =
+        ShmHostSession::init(region, ShmLayoutConfig::compact_for_testing(1)).expect("host init");
+    let mut hq = host.take_queue_channel(0, None).expect("host q0");
+    let initial = hq.cmd_rx.doorbell_config();
+    let adapted = DoorbellConfig::for_host_activity(initial, true);
+    hq.cmd_rx.set_doorbell_config(adapted);
+    assert_eq!(
+        hq.cmd_rx.doorbell_config().spin_budget_ns,
+        adapted.spin_budget_ns
+    );
+    assert_eq!(
+        hq.cmd_rx.doorbell_config().max_poll_sleep_us,
+        adapted.max_poll_sleep_us
+    );
+}

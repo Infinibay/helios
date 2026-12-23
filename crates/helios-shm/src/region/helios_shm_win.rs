@@ -182,8 +182,8 @@ mod win_impl {
 
     /// Opens `\\.\HeliosShm`, validates `IOCTL_HELIOS_SHM_GET_INFO`, and maps PCIe BAR2 into the
     /// calling process via `IOCTL_HELIOS_SHM_MAP`.
-    pub(in crate::region) fn try_open_helios_shm_mapping() -> Result<(*mut u8, usize, isize, u32), ShmError>
-    {
+    pub(in crate::region) fn try_open_helios_shm_mapping(
+    ) -> Result<(*mut u8, usize, isize, u32), ShmError> {
         let handle = open_device_handle()?;
         let info = match query_info(handle) {
             Ok(i) => i,

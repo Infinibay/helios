@@ -8,8 +8,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 pub const SLAB_GRANULARITY: u64 = 4096;
-pub const MIN_SUPER_SLAB_SIZE: u64 = 16 * 1024 * 1024;
-pub const MAX_SUPER_SLAB_SIZE: u64 = 32 * 1024 * 1024;
+pub const MIN_SUPER_SLAB_SIZE: u64 = helios_shm::COHERENT_MIN_SUPER_SLAB_SIZE;
+pub const MAX_SUPER_SLAB_SIZE: u64 = helios_shm::COHERENT_MAX_SUPER_SLAB_SIZE;
 pub(super) const SHADOW_PAGE_SIZE: usize = 256;
 
 /// Fast, non-cryptographic 64-bit word-mixing hash for 256-byte `HostShadow` dirty-block tracking.
@@ -176,18 +176,9 @@ fn collect_dirty_shadow_ranges(
     ranges
 }
 
-/// Computes the canonical `COHERENT_SHM` `super_slab_size` (`16..=64 MiB`, power-of-two)
-/// and count for a given `coherent_heap_size` (Spec 03 §2.1.1 & `00-SPEC-REVIEW-SIGN-OFF.md` §2.4).
-/// Returns `(0, 0)` if `coherent_heap_size < 16 MiB` (disabling `COHERENT_SHM` cleanly).
-pub fn compute_super_slab_geometry(coherent_heap_size: u64) -> (u64, u32) {
-    if coherent_heap_size < MIN_SUPER_SLAB_SIZE {
-        return (0, 0);
-    }
-    let largest_pow2 = 1u64 << (63 - coherent_heap_size.leading_zeros());
-    let slab_size = largest_pow2.clamp(MIN_SUPER_SLAB_SIZE, MAX_SUPER_SLAB_SIZE);
-    let count = (coherent_heap_size / slab_size) as u32;
-    (slab_size, count)
-}
+/// Canonical adaptive `COHERENT_SHM` `(super_slab_size, super_slab_count)` re-exported from
+/// `helios-shm` so host, guest broker, and Vulkan ICD never drift.
+pub use helios_shm::compute_super_slab_geometry;
 
 /// Computes the Tier 2 sub-page minimum slot size clamped to driver alignment constraints
 /// (preventing `VUID-vkBindBufferMemory-memoryOffset-01036`, Spec 03 §2.2).

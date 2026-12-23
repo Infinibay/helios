@@ -23,6 +23,7 @@ ZIP_OUT=""
 WITH_CUDA=0
 SKIP_X86=0
 SKIP_SHM_DRIVER=0
+SKIP_VGA_DRIVER=0
 STRICT=0
 
 usage() {
@@ -37,6 +38,7 @@ Options:
   --with-cuda           Also cross-compile helios_cuda_icd.dll (x64)
   --skip-x86            Skip building 32-bit WOW64 helios_vk_icd_x86.dll
   --skip-shm-driver     Skip cross-compiling custom Windows helios_shm.sys kernel driver
+  --skip-vga-driver     Skip cross-compiling custom Windows helios_vga.sys WDDM 1.2 display driver
   --strict              Fail if i686-pc-windows-gnu or mingw64 DDK is unavailable
   -h, --help            Show this help message
 EOF
@@ -77,6 +79,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-shm-driver)
       SKIP_SHM_DRIVER=1
+      shift
+      ;;
+    --skip-vga-driver)
+      SKIP_VGA_DRIVER=1
       shift
       ;;
     --strict)
@@ -154,6 +160,17 @@ if [[ "${SKIP_SHM_DRIVER}" -eq 0 && -x "${SCRIPT_DIR}/helios-shm-win/build.sh" ]
     exit 1
   else
     echo "[helios-win-bundle] WARN: x86_64-w64-mingw32-gcc not found; skipping custom helios_shm.sys driver."
+  fi
+fi
+
+if [[ "${SKIP_VGA_DRIVER}" -eq 0 && -x "${SCRIPT_DIR}/helios-vga-win/build.sh" ]]; then
+  if command -v "${MINGW64_CC:-x86_64-w64-mingw32-gcc}" >/dev/null 2>&1; then
+    "${SCRIPT_DIR}/helios-vga-win/build.sh" --out "${OUT_DIR}/drivers/helios_vga"
+  elif [[ "${STRICT}" -eq 1 ]]; then
+    echo "ERROR: x86_64-w64-mingw32-gcc not found for helios_vga.sys build" >&2
+    exit 1
+  else
+    echo "[helios-win-bundle] WARN: x86_64-w64-mingw32-gcc not found; skipping custom helios_vga.sys driver."
   fi
 fi
 

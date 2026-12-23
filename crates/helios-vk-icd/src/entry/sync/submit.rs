@@ -2,13 +2,47 @@
 
 use crate::*;
 
-pub(crate) fn submit_batch(
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn encode_queue_submit2_header(
+    w: &mut BinWriter,
+    qf: u32,
+    qi: u32,
+    fence_h: HeliosHandle,
+    fence_signal_epoch: u64,
+    wait_sems: &[SemaphoreSubmitDesc],
+    signal_sems: &[SemaphoreSubmitDesc],
+    cmd_stream_count: u32,
+) -> Result<(), helios_proto::codec::ProtoError> {
+    w.write_u32(qf);
+    w.write_u32(qi);
+    w.write_handle(fence_h);
+    w.write_u64(fence_signal_epoch);
+    w.write_slice_with(wait_sems, |w, s| {
+        w.write_handle(s.semaphore_handle);
+        w.write_u64(s.value);
+        w.write_u64(s.stage_mask);
+        Ok(())
+    })?;
+    w.write_slice_with(signal_sems, |w, s| {
+        w.write_handle(s.semaphore_handle);
+        w.write_u64(s.value);
+        w.write_u64(s.stage_mask);
+        Ok(())
+    })?;
+    w.write_u32(cmd_stream_count);
+    Ok(())
+}
+
+/// Submits `cbs` directly from borrowed `CmdRecorder::finalized_bytes` slices (zero intermediate
+/// `Vec<u8>` clones) while preserving `HostShadow` flush/readback ordering and >8 MiB chunk splitting.
+fn submit_cb_batch(
     dev: &Arc<IcdDeviceInner>,
     qf: u32,
     qi: u32,
     mut wait_sems: Vec<SemaphoreSubmitDesc>,
     mut signal_sems: Vec<SemaphoreSubmitDesc>,
-    cmd_streams: Vec<Vec<u8>>,
+    cbs: &[*const IcdCommandBuffer],
     fence: vk::Fence,
 ) -> vk::Result {
     if dev.transport.is_device_lost() {
@@ -24,9 +58,10 @@ pub(crate) fn submit_batch(
         }
     }
     let q = dev.transport.select_thread_queue();
+    let track_shadows = crate::memory::GuestMemoryManager::any_host_shadow_active();
     // H8 fix: flush any persistently mapped `HostShadow` fallback allocations before submitting
     // so `HOST_COHERENT` writes are visible to the host GPU even when `vkUnmapMemory` /
-    // `vkFlushMappedMemoryRanges` was not called. (`COHERENT_SHM` returns empty = 0 overhead!)
+    // `vkFlushMappedMemoryRanges` was not called. (`COHERENT_SHM` bypasses lock-free in ~1 ns!)
     // Hold `shadow_readback_lock` across BOTH dirty-block extraction AND `OP_VK_WRITE_MEMORY_RANGE`
     // enqueueing so no sibling thread can call `barrier_all_queues_on` or read back stale pre-flush
     // bytes before every dirty block is already in the SHM ring!
@@ -36,7 +71,7 @@ pub(crate) fn submit_batch(
         None
     };
     let (shadow_bytes, shadow_wire_bytes, shadow_ranges, shadow_stats, scan_ms, send_ms, lock_ms) =
-        if dev.memory.lock().has_mapped_shadows() {
+        if track_shadows && dev.memory.lock().has_mapped_shadows() {
             let _sync_guard = dev.shadow_readback_lock.lock();
             let merge_gap = if dev.transport.is_shm() { 0 } else { 4096 };
             let (shadow_flushes, stats) = {
@@ -95,30 +130,23 @@ pub(crate) fn submit_batch(
     // attaching wait semaphores to the first chunk and signal semaphores + fence to the final
     // chunk preserves exact submission ordering and synchronization semantics.
     const MAX_SUBMIT_CMD_BYTES: usize = 8 * 1024 * 1024;
-    let total_cmd_bytes: usize = cmd_streams.iter().map(Vec::len).sum();
     let mut final_origin: Option<(u16, u64)> = None;
-    let signal_sem_handles: Vec<HeliosHandle> = if signal_sems.is_empty() {
-        Vec::new()
-    } else {
-        signal_sems.iter().map(|s| s.semaphore_handle).collect()
-    };
+    let mut gpu_write_ranges: Vec<(HeliosHandle, u64, u64)> = Vec::new();
+    let mut has_compute_dispatch = false;
 
-    if cmd_streams.len() <= 1 || total_cmd_bytes <= MAX_SUBMIT_CMD_BYTES {
-        let est_cap = 64
-            + total_cmd_bytes
-            + cmd_streams.len() * 8
-            + (wait_sems.len() + signal_sems.len()) * 24;
-        let req = QueueSubmit2Req {
-            queue_family_index: qf,
-            queue_index: qi,
-            fence_handle: fence_h,
-            fence_signal_epoch,
-            wait_semaphores: wait_sems,
-            signal_semaphores: signal_sems,
-            cmd_streams,
-        };
+    if cbs.is_empty() {
+        let est_cap = 64 + (wait_sems.len() + signal_sems.len()) * 24;
         let mut w = BinWriter::with_capacity(est_cap);
-        if let Err(e) = req.encode(&mut w) {
+        if let Err(e) = encode_queue_submit2_header(
+            &mut w,
+            qf,
+            qi,
+            fence_h,
+            fence_signal_epoch,
+            &wait_sems,
+            &signal_sems,
+            0,
+        ) {
             log::error!("helios-vk-icd: QueueSubmit2Req encode failed: {e:?}");
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
@@ -135,45 +163,98 @@ pub(crate) fn submit_batch(
                 return vk::Result::ERROR_DEVICE_LOST;
             }
         }
-    } else {
-        let mut chunks: Vec<Vec<Vec<u8>>> = Vec::new();
-        let mut cur: Vec<Vec<u8>> = Vec::new();
-        let mut cur_bytes = 0usize;
-        for s in cmd_streams {
-            if !cur.is_empty() && cur_bytes.saturating_add(s.len()) > MAX_SUBMIT_CMD_BYTES {
-                chunks.push(std::mem::take(&mut cur));
-                cur_bytes = 0;
-            }
-            cur_bytes = cur_bytes.saturating_add(s.len());
-            cur.push(s);
-        }
-        if !cur.is_empty() {
-            chunks.push(cur);
-        }
-
-        let chunk_count = chunks.len();
-        let mut wait_opt = Some(wait_sems);
-        let mut sig_opt = Some(signal_sems);
-        for (ci, chunk_streams) in chunks.into_iter().enumerate() {
-            let is_last = ci + 1 == chunk_count;
-            let chunk_bytes: usize = chunk_streams.iter().map(Vec::len).sum();
-            let req = QueueSubmit2Req {
-                queue_family_index: qf,
-                queue_index: qi,
-                fence_handle: if is_last { fence_h } else { HeliosHandle::NULL },
-                fence_signal_epoch: if is_last { fence_signal_epoch } else { 0 },
-                wait_semaphores: wait_opt.take().unwrap_or_default(),
-                signal_semaphores: if is_last {
-                    sig_opt.take().unwrap_or_default()
-                } else {
-                    Vec::new()
-                },
-                cmd_streams: chunk_streams,
-            };
-            let mut w = BinWriter::with_capacity(64 + chunk_bytes + req.cmd_streams.len() * 8);
-            if let Err(e) = req.encode(&mut w) {
+    } else if cbs.len() == 1 {
+        let w = {
+            // SAFETY: Caller verified every pointer in `cbs` is a non-null `IcdCommandBuffer`.
+            let rec = unsafe { &*cbs[0] }.recorder.lock();
+            let est_cap =
+                64 + rec.finalized_bytes.len() + 8 + (wait_sems.len() + signal_sems.len()) * 24;
+            let mut w = BinWriter::with_capacity(est_cap);
+            if let Err(e) = encode_queue_submit2_header(
+                &mut w,
+                qf,
+                qi,
+                fence_h,
+                fence_signal_epoch,
+                &wait_sems,
+                &signal_sems,
+                1,
+            )
+            .and_then(|()| w.write_bytes(&rec.finalized_bytes))
+            {
                 log::error!("helios-vk-icd: QueueSubmit2Req encode failed: {e:?}");
                 return vk::Result::ERROR_INITIALIZATION_FAILED;
+            }
+            if track_shadows {
+                gpu_write_ranges.extend_from_slice(&rec.gpu_write_ranges);
+                has_compute_dispatch |= rec.has_compute_dispatch;
+            }
+            w
+        };
+        match dev.transport.send_async_on_queue(
+            q,
+            OP_VK_QUEUE_SUBMIT2,
+            0,
+            dev.context_id,
+            w.as_slice(),
+        ) {
+            Ok((q_used, seq)) => final_origin = Some((q_used, seq)),
+            Err(e) => {
+                log::error!("helios-vk-icd: OP_VK_QUEUE_SUBMIT2 send failed: {e:?}");
+                return vk::Result::ERROR_DEVICE_LOST;
+            }
+        }
+    } else {
+        // Compute chunk boundaries `(start, end, byte_len)` locking one CB at a time.
+        let mut chunks: Vec<(usize, usize, usize)> = Vec::new();
+        let mut chunk_start = 0usize;
+        let mut chunk_bytes = 0usize;
+        for (i, &raw_cb) in cbs.iter().enumerate() {
+            // SAFETY: Caller verified every pointer in `cbs` is a non-null `IcdCommandBuffer`.
+            let len = unsafe { &*raw_cb }.recorder.lock().finalized_bytes.len();
+            if i > chunk_start && chunk_bytes.saturating_add(len) > MAX_SUBMIT_CMD_BYTES {
+                chunks.push((chunk_start, i, chunk_bytes));
+                chunk_start = i;
+                chunk_bytes = 0;
+            }
+            chunk_bytes = chunk_bytes.saturating_add(len);
+        }
+        chunks.push((chunk_start, cbs.len(), chunk_bytes));
+
+        let chunk_count = chunks.len();
+        for (ci, (start, end, est_bytes)) in chunks.into_iter().enumerate() {
+            let is_first = ci == 0;
+            let is_last = ci + 1 == chunk_count;
+            let wait_slice = if is_first { wait_sems.as_slice() } else { &[] };
+            let sig_slice = if is_last { signal_sems.as_slice() } else { &[] };
+            let chunk_cb_count = (end - start) as u32;
+            let est_cap =
+                64 + est_bytes + (end - start) * 8 + (wait_slice.len() + sig_slice.len()) * 24;
+            let mut w = BinWriter::with_capacity(est_cap);
+            if let Err(e) = encode_queue_submit2_header(
+                &mut w,
+                qf,
+                qi,
+                if is_last { fence_h } else { HeliosHandle::NULL },
+                if is_last { fence_signal_epoch } else { 0 },
+                wait_slice,
+                sig_slice,
+                chunk_cb_count,
+            ) {
+                log::error!("helios-vk-icd: QueueSubmit2Req encode failed: {e:?}");
+                return vk::Result::ERROR_INITIALIZATION_FAILED;
+            }
+            for &raw_cb in &cbs[start..end] {
+                // SAFETY: Caller verified every pointer in `cbs` is a non-null `IcdCommandBuffer`.
+                let rec = unsafe { &*raw_cb }.recorder.lock();
+                if let Err(e) = w.write_bytes(&rec.finalized_bytes) {
+                    log::error!("helios-vk-icd: QueueSubmit2Req encode failed: {e:?}");
+                    return vk::Result::ERROR_INITIALIZATION_FAILED;
+                }
+                if track_shadows {
+                    gpu_write_ranges.extend_from_slice(&rec.gpu_write_ranges);
+                    has_compute_dispatch |= rec.has_compute_dispatch;
+                }
             }
             match dev.transport.send_async_on_queue(
                 q,
@@ -195,15 +276,21 @@ pub(crate) fn submit_batch(
         }
     }
     if let Some((q_used, seq)) = final_origin {
-        if !fence_h.is_null() || !signal_sem_handles.is_empty() {
+        if !fence_h.is_null() || !signal_sems.is_empty() {
             let mut h = dev.handles.lock();
             if !fence_h.is_null() {
                 h.stamp_origin(fence_h, q_used, seq);
             }
-            for sh in signal_sem_handles {
-                h.stamp_origin(sh, q_used, seq);
+            for s in &signal_sems {
+                h.stamp_origin(s.semaphore_handle, q_used, seq);
             }
         }
+    }
+    // Mark GPU-written ranges ONLY after `OP_VK_QUEUE_SUBMIT2` has been enqueued and CPU shadow
+    // writes flushed, preventing a concurrent `vkWaitForFences` on an earlier fence from pulling
+    // stale pre-flush host bytes over fresh CPU writes!
+    if track_shadows && (!gpu_write_ranges.is_empty() || has_compute_dispatch) {
+        mark_submitted_gpu_writes(dev, &gpu_write_ranges, has_compute_dispatch);
     }
     vk::Result::SUCCESS
 }
@@ -221,7 +308,7 @@ pub(crate) unsafe extern "system" fn vk_queue_submit(
         };
         if submit_count == 0 {
             if fence != vk::Fence::null() {
-                return submit_batch(&dev, qf, qi, Vec::new(), Vec::new(), Vec::new(), fence);
+                return submit_cb_batch(&dev, qf, qi, Vec::new(), Vec::new(), &[], fence);
             }
             return vk::Result::SUCCESS;
         }
@@ -308,45 +395,47 @@ pub(crate) unsafe extern "system" fn vk_queue_submit(
                     });
                 }
             }
-            let mut cmd_streams = Vec::with_capacity(si.command_buffer_count as usize);
-            let mut gpu_write_ranges = Vec::new();
-            let mut has_compute_dispatch = false;
+            const STACK_CBS: usize = 16;
+            let mut cb_stack = [core::ptr::null::<IcdCommandBuffer>(); STACK_CBS];
+            let mut cb_heap: Vec<*const IcdCommandBuffer> = Vec::new();
+            let mut cb_stack_len = 0usize;
             if si.command_buffer_count > 0 && !si.p_command_buffers.is_null() {
                 // SAFETY: Caller supplies `command_buffer_count` valid `IcdCommandBuffer` handles.
                 let cbs = unsafe {
                     slice::from_raw_parts(si.p_command_buffers, si.command_buffer_count as usize)
                 };
-                for &cb in cbs {
-                    let raw_cb = cb.as_raw() as usize as *const IcdCommandBuffer;
-                    if !raw_cb.is_null() {
-                        let rec = unsafe { &*raw_cb }.recorder.lock();
-                        cmd_streams.push(rec.finalized_bytes.clone());
-                        gpu_write_ranges.extend_from_slice(&rec.gpu_write_ranges);
-                        has_compute_dispatch |= rec.has_compute_dispatch;
+                if cbs.len() <= STACK_CBS {
+                    for &cb in cbs {
+                        let raw_cb = cb.as_raw() as usize as *const IcdCommandBuffer;
+                        if !raw_cb.is_null() {
+                            cb_stack[cb_stack_len] = raw_cb;
+                            cb_stack_len += 1;
+                        }
+                    }
+                } else {
+                    cb_heap.reserve(cbs.len());
+                    for &cb in cbs {
+                        let raw_cb = cb.as_raw() as usize as *const IcdCommandBuffer;
+                        if !raw_cb.is_null() {
+                            cb_heap.push(raw_cb);
+                        }
                     }
                 }
             }
+            let cb_ptrs = if cb_heap.is_empty() {
+                &cb_stack[..cb_stack_len]
+            } else {
+                cb_heap.as_slice()
+            };
             let batch_fence = if idx + 1 == submits.len() {
                 fence
             } else {
                 vk::Fence::null()
             };
-            let res = submit_batch(
-                &dev,
-                qf,
-                qi,
-                wait_sems,
-                signal_sems,
-                cmd_streams,
-                batch_fence,
-            );
+            let res = submit_cb_batch(&dev, qf, qi, wait_sems, signal_sems, cb_ptrs, batch_fence);
             if res != vk::Result::SUCCESS {
                 return res;
             }
-            // Mark GPU-written ranges ONLY after `submit_batch` has flushed CPU shadow writes and
-            // enqueued `OP_VK_QUEUE_SUBMIT2`, preventing a concurrent `vkWaitForFences` on an
-            // earlier fence from pulling stale pre-flush host bytes over fresh CPU writes!
-            mark_submitted_gpu_writes(&dev, &gpu_write_ranges, has_compute_dispatch);
         }
         vk::Result::SUCCESS
     })
@@ -365,7 +454,7 @@ pub(crate) unsafe extern "system" fn vk_queue_submit2(
         };
         if submit_count == 0 {
             if fence != vk::Fence::null() {
-                return submit_batch(&dev, qf, qi, Vec::new(), Vec::new(), Vec::new(), fence);
+                return submit_cb_batch(&dev, qf, qi, Vec::new(), Vec::new(), &[], fence);
             }
             return vk::Result::SUCCESS;
         }
@@ -413,9 +502,10 @@ pub(crate) unsafe extern "system" fn vk_queue_submit2(
                 } else {
                     Vec::new()
                 };
-            let mut cmd_streams = Vec::with_capacity(si.command_buffer_info_count as usize);
-            let mut gpu_write_ranges = Vec::new();
-            let mut has_compute_dispatch = false;
+            const STACK_CBS: usize = 16;
+            let mut cb_stack = [core::ptr::null::<IcdCommandBuffer>(); STACK_CBS];
+            let mut cb_heap: Vec<*const IcdCommandBuffer> = Vec::new();
+            let mut cb_stack_len = 0usize;
             if si.command_buffer_info_count > 0 && !si.p_command_buffer_infos.is_null() {
                 // SAFETY: Caller supplies `command_buffer_info_count` entries.
                 let infos = unsafe {
@@ -424,34 +514,40 @@ pub(crate) unsafe extern "system" fn vk_queue_submit2(
                         si.command_buffer_info_count as usize,
                     )
                 };
-                for cbi in infos {
-                    let raw_cb = cbi.command_buffer.as_raw() as usize as *const IcdCommandBuffer;
-                    if !raw_cb.is_null() {
-                        let rec = unsafe { &*raw_cb }.recorder.lock();
-                        cmd_streams.push(rec.finalized_bytes.clone());
-                        gpu_write_ranges.extend_from_slice(&rec.gpu_write_ranges);
-                        has_compute_dispatch |= rec.has_compute_dispatch;
+                if infos.len() <= STACK_CBS {
+                    for cbi in infos {
+                        let raw_cb =
+                            cbi.command_buffer.as_raw() as usize as *const IcdCommandBuffer;
+                        if !raw_cb.is_null() {
+                            cb_stack[cb_stack_len] = raw_cb;
+                            cb_stack_len += 1;
+                        }
+                    }
+                } else {
+                    cb_heap.reserve(infos.len());
+                    for cbi in infos {
+                        let raw_cb =
+                            cbi.command_buffer.as_raw() as usize as *const IcdCommandBuffer;
+                        if !raw_cb.is_null() {
+                            cb_heap.push(raw_cb);
+                        }
                     }
                 }
             }
+            let cb_ptrs = if cb_heap.is_empty() {
+                &cb_stack[..cb_stack_len]
+            } else {
+                cb_heap.as_slice()
+            };
             let batch_fence = if idx + 1 == submits.len() {
                 fence
             } else {
                 vk::Fence::null()
             };
-            let res = submit_batch(
-                &dev,
-                qf,
-                qi,
-                wait_sems,
-                signal_sems,
-                cmd_streams,
-                batch_fence,
-            );
+            let res = submit_cb_batch(&dev, qf, qi, wait_sems, signal_sems, cb_ptrs, batch_fence);
             if res != vk::Result::SUCCESS {
                 return res;
             }
-            mark_submitted_gpu_writes(&dev, &gpu_write_ranges, has_compute_dispatch);
         }
         vk::Result::SUCCESS
     })
@@ -480,7 +576,10 @@ pub(crate) unsafe extern "system" fn vk_queue_wait_idle(queue: vk::Queue) -> vk:
                 let vr = VkResultResp::decode(&mut r)
                     .map(|vr| vk::Result::from_raw(vr.vk_result))
                     .unwrap_or(vk::Result::SUCCESS);
-                if vr == vk::Result::SUCCESS {
+                if vr == vk::Result::SUCCESS
+                    && crate::memory::GuestMemoryManager::any_host_shadow_active()
+                    && dev.memory.lock().has_pending_gpu_readbacks()
+                {
                     sync_mapped_shadows_from_host(&dev, 0);
                 }
                 vr
@@ -510,7 +609,10 @@ pub(crate) unsafe extern "system" fn vk_device_wait_idle(device: vk::Device) -> 
                 let vr = VkResultResp::decode(&mut r)
                     .map(|vr| vk::Result::from_raw(vr.vk_result))
                     .unwrap_or(vk::Result::SUCCESS);
-                if vr == vk::Result::SUCCESS {
+                if vr == vk::Result::SUCCESS
+                    && crate::memory::GuestMemoryManager::any_host_shadow_active()
+                    && dev.memory.lock().has_pending_gpu_readbacks()
+                {
                     sync_mapped_shadows_from_host(&dev, 0);
                 }
                 vr
@@ -518,4 +620,70 @@ pub(crate) unsafe extern "system" fn vk_device_wait_idle(device: vk::Device) -> 
             Err(_) => vk::Result::ERROR_DEVICE_LOST,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helios_proto::handle::HandleType;
+    use helios_proto::vulkan::QueueSubmit2Req;
+
+    #[test]
+    fn zero_clone_submit_encoding_matches_queue_submit2_req_wire_format() {
+        let fence_h = HeliosHandle::pack(HandleType::Fence, 0, 1, 7);
+        let wait_sems = vec![SemaphoreSubmitDesc {
+            semaphore_handle: HeliosHandle::pack(HandleType::Semaphore, 0, 1, 1),
+            value: 11,
+            stage_mask: 0x0000_0400,
+        }];
+        let signal_sems = vec![
+            SemaphoreSubmitDesc {
+                semaphore_handle: HeliosHandle::pack(HandleType::Semaphore, 0, 1, 2),
+                value: 12,
+                stage_mask: 0x0001_0000,
+            },
+            SemaphoreSubmitDesc {
+                semaphore_handle: HeliosHandle::pack(HandleType::Semaphore, 0, 1, 3),
+                value: 0,
+                stage_mask: 0x0000_FFFF,
+            },
+        ];
+        let streams: Vec<Vec<u8>> = vec![
+            vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+            vec![0xAA; 16],
+        ];
+
+        let expected_req = QueueSubmit2Req {
+            queue_family_index: 2,
+            queue_index: 1,
+            fence_handle: fence_h,
+            fence_signal_epoch: 55,
+            wait_semaphores: wait_sems.clone(),
+            signal_semaphores: signal_sems.clone(),
+            cmd_streams: streams.clone(),
+        };
+        let mut expected_w = BinWriter::new();
+        expected_req.encode(&mut expected_w).unwrap();
+
+        let mut borrowed_w = BinWriter::new();
+        encode_queue_submit2_header(
+            &mut borrowed_w,
+            2,
+            1,
+            fence_h,
+            55,
+            &wait_sems,
+            &signal_sems,
+            streams.len() as u32,
+        )
+        .unwrap();
+        for s in &streams {
+            borrowed_w.write_bytes(s).unwrap();
+        }
+
+        assert_eq!(borrowed_w.as_slice(), expected_w.as_slice());
+        let mut reader = BinReader::new(borrowed_w.as_slice());
+        let decoded = QueueSubmit2Req::decode(&mut reader).unwrap();
+        assert_eq!(decoded, expected_req);
+    }
 }

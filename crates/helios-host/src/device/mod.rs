@@ -76,6 +76,7 @@ mod memory;
 mod pipeline_compile;
 mod pipelines;
 mod present;
+mod present_readback;
 mod present_submit;
 mod probe;
 mod queries;

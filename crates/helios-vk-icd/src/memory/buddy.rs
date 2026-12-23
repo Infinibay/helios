@@ -223,11 +223,13 @@ impl SharedShmPool {
         for block in ready {
             self.release_block_now(block);
         }
-        // Release excess completely-coalesced dynamic chunks back to the broker, keeping at most
-        // one warm chunk per active process so steady-state frame allocations stay zero-syscall.
+        // Release excess completely-coalesced dynamic chunks back to the broker while keeping up
+        // to 2 warm chunks per active process so transient per-frame DX12/Vulkan staging bursts
+        // do not churn synchronous broker IPC round-trips.
+        const WARM_DYNAMIC_CHUNKS_TO_KEEP: usize = 2;
         if let Some(ref releaser) = self.chunk_releaser {
             let mut idx = 0;
-            while idx < self.buddies.len() && self.buddies.len() > 1 {
+            while idx < self.buddies.len() && self.buddies.len() > WARM_DYNAMIC_CHUNKS_TO_KEEP {
                 if self.buddies[idx].is_fully_coalesced() {
                     let b = self.buddies.swap_remove(idx);
                     releaser(b.slab_id, b.base_offset, b.slab_size);

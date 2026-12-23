@@ -112,12 +112,31 @@ fn run_shm_queue_worker(
     const SHRINK_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
     const SHRINK_TARGET_BYTES: usize = 4 * 1024 * 1024;
 
+    let idle_doorbell_cfg = ch.cmd_rx.doorbell_config();
+    let active_doorbell_cfg =
+        helios_shm::DoorbellConfig::for_host_activity(idle_doorbell_cfg, true);
+    let mut last_packet_at: Option<Instant> = None;
+    let mut is_active_poll = false;
+
     while !stop.load(Ordering::Acquire) {
+        if is_active_poll
+            && last_packet_at
+                .is_none_or(|t| t.elapsed() >= helios_shm::DoorbellConfig::HOST_ACTIVE_IDLE_DECAY)
+        {
+            ch.cmd_rx.set_doorbell_config(idle_doorbell_cfg);
+            is_active_poll = false;
+        }
         let mut next_hdr = match ch
             .cmd_rx
             .pop_blocking(&mut payload_buf, Some(Duration::from_millis(20)))
         {
-            Ok(Some(h)) => h,
+            Ok(Some(h)) => {
+                if !is_active_poll {
+                    ch.cmd_rx.set_doorbell_config(active_doorbell_cfg);
+                    is_active_poll = true;
+                }
+                h
+            }
             Ok(None) => continue,
             Err(e) => {
                 g2h_assembled.clear();
@@ -192,20 +211,30 @@ fn run_shm_queue_worker(
                     } else if (wait_req.target_queue as u32) < queue_count {
                         let deadline = Instant::now() + Duration::from_secs(5);
                         let mut iters = 0u32;
+                        let mut sleep_us = 25u64;
                         while read_queue_consumed_seq(
                             &region,
                             queue_table_offset,
                             wait_req.target_queue,
                         ) < wait_req.target_seq
                             && !stop.load(Ordering::Acquire)
-                            && Instant::now() < deadline
                         {
                             if iters < 64 {
+                                if (iters & 15) == 15 && Instant::now() >= deadline {
+                                    break;
+                                }
                                 core::hint::spin_loop();
                             } else if iters < 96 {
+                                if Instant::now() >= deadline {
+                                    break;
+                                }
                                 thread::yield_now();
                             } else {
-                                thread::sleep(Duration::from_micros(100));
+                                if Instant::now() >= deadline {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_micros(sleep_us));
+                                sleep_us = (sleep_us * 2).min(100);
                             }
                             iters = iters.saturating_add(1);
                         }
@@ -459,6 +488,7 @@ fn run_shm_queue_worker(
                 break;
             }
         }
+        last_packet_at = Some(Instant::now());
         if fatal_fault {
             break;
         }

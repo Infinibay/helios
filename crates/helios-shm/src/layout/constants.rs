@@ -132,11 +132,15 @@ pub const HPRS_MSG_UNREGISTER_SURFACE: u16 = 4;
 pub const REG_FLAG_OPAQUE_FD: u16 = 1 << 0;
 pub const REG_FLAG_HAS_TIMELINE_SEM: u16 = 1 << 1;
 pub const REG_FLAG_MULTI_PLANE: u16 = 1 << 2;
+/// `RegisterSwapchainImage` carries a 16-byte `VkPhysicalDeviceIDProperties::deviceUUID` at offset 152 (total 168 B).
+pub const REG_FLAG_HAS_DEVICE_UUID: u16 = 1 << 3;
 
 pub const PRESENT_FLAG_FORCE_IDR: u16 = 1 << 0;
 pub const PRESENT_FLAG_RESIZE_PENDING: u16 = 1 << 1;
 pub const PRESENT_FLAG_HAS_SYNC_FD: u16 = 1 << 2;
 pub const PRESENT_FLAG_HDR10: u16 = 1 << 3;
+/// Signals `infinigpu-host` to release HPRS desktop override immediately (e.g. `Hybrid` demotion).
+pub const PRESENT_FLAG_DEMOTE_DESKTOP: u16 = 1 << 4;
 
 pub const PRESENT_ACK_STATUS_OK: u16 = 0;
 pub const PRESENT_ACK_STATUS_FALLBACK_STAGING: u16 = 1;

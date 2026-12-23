@@ -4,7 +4,7 @@
 //! - Creates offscreen (optionally `OPAQUE_FD` exportable) swapchain `VkImage`s + backing
 //!   `VkDeviceMemory` + a per-swapchain timeline semaphore.
 //! - Supports `DirectZeroCopy` (Unix `SOCK_SEQPACKET` `/run/helios/present.sock` with `SCM_RIGHTS`
-//!   FD handoff using exact 152 B `RegisterSwapchainImage` / 64 B `PresentSlot` / 48 B `PresentAck`
+//!   FD handoff using exact 168 B `RegisterSwapchainImage` / 64 B `PresentSlot` / 48 B `PresentAck`
 //!   / 24 B `UnregisterSurface`), **`ReadbackShm`** (direct `vkCmdCopyImageToBuffer(rowLen=0)` into
 //!   guest's `COHERENT_SHM` `VkBuffer` with 0 host `memcpy`), and **`ReadbackStream`** fallback.
 //! - Updates per-swapchain `present_id_sync_slot` & `timeline_sync_slot` in `HostStatusBlock`!
@@ -15,7 +15,8 @@ use helios_proto::present::{
     compress_pixels_rle4_with_ratio, PresentAck, PresentMode, PresentSlot, RegisterSwapchainImage,
     UnregisterSurface, HELIOS_PRESENT_MAGIC, HPRS_MSG_PRESENT_ACK, HPRS_MSG_PRESENT_SLOT,
     HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE, HPRS_MSG_UNREGISTER_SURFACE, PIXEL_ENCODING_RAW,
-    PIXEL_ENCODING_RLE4, REG_FLAG_HAS_TIMELINE_SEM, REG_FLAG_OPAQUE_FD,
+    PIXEL_ENCODING_RLE4, PRESENT_FLAG_DEMOTE_DESKTOP, REG_FLAG_HAS_DEVICE_UUID,
+    REG_FLAG_HAS_TIMELINE_SEM, REG_FLAG_OPAQUE_FD,
 };
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
@@ -66,6 +67,10 @@ pub struct HostSwapchainEntry {
     pub prev_readback_frame: Vec<u8>,
     /// Adaptive backoff counter skipping `RLE4` attempts on incompressible 3D gameplay frames.
     pub rle_skip_countdown: u8,
+    /// Consecutive frames with >80% dirty rows triggering full-motion dirty-diff bypass.
+    pub consecutive_full_dirty: u8,
+    /// Countdown of frames bypassing host dirty-row diff/copy during full-motion 3D gameplay.
+    pub dirty_diff_bypass_countdown: u8,
 }
 
 /// Host-side `ReadbackShm` delta/compaction metadata returned to the guest in `WsiPresentResp`.
@@ -126,48 +131,81 @@ impl HostSwapchainEntry {
             };
         }
 
-        let (dirty_y_start, dirty_y_end) =
-            if full_frame || self.prev_readback_frame.len() != frame_bytes {
-                self.prev_readback_frame.clear();
-                self.prev_readback_frame
-                    .extend_from_slice(&shm_slice[..frame_bytes]);
-                self.rle_skip_countdown = 0;
-                (0usize, h)
-            } else {
-                let mut y0 = h;
-                for y in 0..h {
-                    let off = y * row_bytes;
-                    if shm_slice[off..off + row_bytes]
-                        != self.prev_readback_frame[off..off + row_bytes]
-                    {
-                        y0 = y;
-                        break;
-                    }
+        let (dirty_y_start, dirty_y_end) = if full_frame {
+            self.consecutive_full_dirty = 0;
+            self.dirty_diff_bypass_countdown = 0;
+            self.rle_skip_countdown = 0;
+            self.prev_readback_frame.clear();
+            self.prev_readback_frame
+                .extend_from_slice(&shm_slice[..frame_bytes]);
+            (0usize, h)
+        } else if self.dirty_diff_bypass_countdown > 0 {
+            // Full-motion 3D gameplay bypass: skip 14.7 MiB diff + memcpy completely (0.0 ms host
+            // CPU) and re-probe every 60 frames so static menus/UIs re-engage 0 ms static skip.
+            self.dirty_diff_bypass_countdown -= 1;
+            return ReadbackShmDelta {
+                pixel_encoding: PIXEL_ENCODING_RAW,
+                dirty_y_start: 0,
+                dirty_y_end: height,
+                shm_payload_len: 0,
+            };
+        } else if self.prev_readback_frame.len() != frame_bytes {
+            self.prev_readback_frame.clear();
+            self.prev_readback_frame
+                .extend_from_slice(&shm_slice[..frame_bytes]);
+            self.rle_skip_countdown = 0;
+            (0usize, h)
+        } else {
+            let mut y0 = h;
+            for y in 0..h {
+                let off = y * row_bytes;
+                if shm_slice[off..off + row_bytes] != self.prev_readback_frame[off..off + row_bytes]
+                {
+                    y0 = y;
+                    break;
                 }
-                if y0 == h {
-                    // Frame is 100% byte-identical to previous frame -> 0 BAR2 reads on guest!
+            }
+            if y0 == h {
+                // Frame is 100% byte-identical to previous frame -> 0 BAR2 reads on guest!
+                self.consecutive_full_dirty = 0;
+                return ReadbackShmDelta {
+                    pixel_encoding: PIXEL_ENCODING_RAW,
+                    dirty_y_start: 0,
+                    dirty_y_end: 0,
+                    shm_payload_len: 0,
+                };
+            }
+            let mut y1 = y0 + 1;
+            for y in (y0 + 1..h).rev() {
+                let off = y * row_bytes;
+                if shm_slice[off..off + row_bytes] != self.prev_readback_frame[off..off + row_bytes]
+                {
+                    y1 = y + 1;
+                    break;
+                }
+            }
+            let dirty_rows = y1 - y0;
+            if dirty_rows.saturating_mul(5) > h.saturating_mul(4) {
+                self.consecutive_full_dirty = self.consecutive_full_dirty.saturating_add(1);
+                if self.consecutive_full_dirty >= 3 {
+                    self.consecutive_full_dirty = 0;
+                    self.dirty_diff_bypass_countdown = 60;
+                    self.prev_readback_frame.clear();
                     return ReadbackShmDelta {
                         pixel_encoding: PIXEL_ENCODING_RAW,
                         dirty_y_start: 0,
-                        dirty_y_end: 0,
+                        dirty_y_end: height,
                         shm_payload_len: 0,
                     };
                 }
-                let mut y1 = y0 + 1;
-                for y in (y0 + 1..h).rev() {
-                    let off = y * row_bytes;
-                    if shm_slice[off..off + row_bytes]
-                        != self.prev_readback_frame[off..off + row_bytes]
-                    {
-                        y1 = y + 1;
-                        break;
-                    }
-                }
-                let bs = y0 * row_bytes;
-                let be = y1 * row_bytes;
-                self.prev_readback_frame[bs..be].copy_from_slice(&shm_slice[bs..be]);
-                (y0, y1)
-            };
+            } else {
+                self.consecutive_full_dirty = 0;
+            }
+            let bs = y0 * row_bytes;
+            let be = y1 * row_bytes;
+            self.prev_readback_frame[bs..be].copy_from_slice(&shm_slice[bs..be]);
+            (y0, y1)
+        };
 
         let dirty_bs = dirty_y_start * row_bytes;
         let dirty_be = dirty_y_end * row_bytes;
@@ -292,7 +330,10 @@ impl PresentIpcClient {
         {
             let mut g = self.sock.lock();
             if g.is_none() && !self.try_reconnect_locked(&mut g) {
-                return Ok(());
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "present IPC socket not connected",
+                ));
             }
             let mut fds = Vec::with_capacity(2);
             fds.push(image_fd);
@@ -390,6 +431,22 @@ impl PresentIpcClient {
         }
     }
 
+    /// Notifies `infinigpu-host` that a `Hybrid` swapchain demoted from `DirectZeroCopy` back
+    /// to windowed `ReadbackShm`, releasing the HPRS desktop override immediately (`#118`).
+    pub fn notify_demote_desktop(&self, vm_id_hash: u64, surface_id: u64, present_id: u64) {
+        let msg = build_present_slot_msg(
+            vm_id_hash,
+            surface_id,
+            present_id,
+            0,
+            PRESENT_FLAG_DEMOTE_DESKTOP,
+            0,
+            0,
+            monotonic_ns(),
+        );
+        let _ = self.send_present_slot(&msg);
+    }
+
     pub fn unregister_surface(&self, vm_id_hash: u64, surface_id: u64) {
         let msg = UnregisterSurface {
             magic: HELIOS_PRESENT_MAGIC,
@@ -433,7 +490,7 @@ pub fn hash_vm_id(vm_id: &str) -> u64 {
     u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
 }
 
-/// Helper building a canonical 152-byte `RegisterSwapchainImage` `HPRS` payload.
+/// Helper building a canonical 168-byte `RegisterSwapchainImage` `HPRS` payload.
 #[allow(clippy::too_many_arguments)]
 pub fn build_register_swapchain_msg(
     vm_id_str: &str,
@@ -446,6 +503,7 @@ pub fn build_register_swapchain_msg(
     allocation_size: u64,
     memory_type_index: u32,
     gpu_index: u32,
+    device_uuid: [u8; 16],
     has_timeline_sem: bool,
     drm_modifier: u64,
     is_dma_buf: bool,
@@ -457,6 +515,9 @@ pub fn build_register_swapchain_msg(
     let mut flags = if is_dma_buf { 0 } else { REG_FLAG_OPAQUE_FD };
     if has_timeline_sem {
         flags |= REG_FLAG_HAS_TIMELINE_SEM;
+    }
+    if device_uuid != [0u8; 16] {
+        flags |= REG_FLAG_HAS_DEVICE_UUID;
     }
     RegisterSwapchainImage {
         magic: HELIOS_PRESENT_MAGIC,
@@ -479,6 +540,7 @@ pub fn build_register_swapchain_msg(
         allocation_size,
         memory_type_index,
         gpu_index,
+        device_uuid,
     }
 }
 
@@ -650,110 +712,5 @@ fn send_seqpacket_with_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> std::i
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn effective_present_mode_honors_explicit_hprs_downgrade_only() {
-        let mut sc = HostSwapchainEntry {
-            surface_id: 1,
-            width: 1920,
-            height: 1080,
-            vk_format: vk::Format::B8G8R8A8_UNORM.as_raw(),
-            mode: PresentMode::ReadbackShm,
-            direct_present_capable: false,
-            hprs_downgraded: false,
-            timeline_sync_slot: 384,
-            present_id_sync_slot: 385,
-            timeline_sem: vk::Semaphore::null(),
-            exported_sem_fd: None,
-            timeline_counter: 0,
-            last_completed_present_id: 0,
-            images: Vec::new(),
-            stream_staging_buf: vk::Buffer::null(),
-            stream_staging_mem: vk::DeviceMemory::null(),
-            stream_staging_size: 0,
-            stream_staging_ptr: std::ptr::null_mut(),
-            readback_fence: vk::Fence::null(),
-            prev_readback_frame: Vec::new(),
-            rle_skip_countdown: 0,
-        };
-        // Normal ReadbackShm swapchain does not falsely hijack DirectZeroCopy requests.
-        assert_eq!(
-            sc.effective_present_mode(PresentMode::ReadbackShm),
-            PresentMode::ReadbackShm
-        );
-        assert_eq!(
-            sc.effective_present_mode(PresentMode::DirectZeroCopy),
-            PresentMode::DirectZeroCopy
-        );
-        // Once HPRS explicitly requests fallback staging, DirectZeroCopy downgrades to `sc.mode`.
-        sc.hprs_downgraded = true;
-        assert_eq!(
-            sc.effective_present_mode(PresentMode::DirectZeroCopy),
-            PresentMode::ReadbackShm
-        );
-    }
-
-    #[test]
-    fn compute_readback_shm_delta_detects_identical_partial_and_rle4_frames() {
-        let w = 256u32;
-        let h = 128u32;
-        let stride = w * 4;
-        let mut sc = HostSwapchainEntry {
-            surface_id: 1,
-            width: w,
-            height: h,
-            vk_format: vk::Format::B8G8R8A8_UNORM.as_raw(),
-            mode: PresentMode::ReadbackShm,
-            direct_present_capable: false,
-            hprs_downgraded: false,
-            timeline_sync_slot: 384,
-            present_id_sync_slot: 385,
-            timeline_sem: vk::Semaphore::null(),
-            exported_sem_fd: None,
-            timeline_counter: 0,
-            last_completed_present_id: 0,
-            images: Vec::new(),
-            stream_staging_buf: vk::Buffer::null(),
-            stream_staging_mem: vk::DeviceMemory::null(),
-            stream_staging_size: 0,
-            stream_staging_ptr: std::ptr::null_mut(),
-            readback_fence: vk::Fence::null(),
-            prev_readback_frame: Vec::new(),
-            rle_skip_countdown: 0,
-        };
-
-        // 1. Frame 1 (flat splash screen): full dirty (0..128) + compacts via RLE4 into SHM!
-        let mut shm = vec![0u8; (stride * h) as usize];
-        for px in shm.as_chunks_mut::<4>().0 {
-            *px = [0x10, 0x20, 0x30, 0xFF];
-        }
-        let d1 = sc.compute_readback_shm_delta(&mut shm, stride, h, 4, true, true);
-        assert_eq!(d1.pixel_encoding, PIXEL_ENCODING_RLE4);
-        assert_eq!((d1.dirty_y_start, d1.dirty_y_end), (0, h));
-        assert!(d1.shm_payload_len > 0 && (d1.shm_payload_len as usize) < 1024);
-
-        // 2. Frame 2 identical raw pixels -> dirty_y_start == dirty_y_end == 0 (0 BAR2 reads!).
-        for px in shm.as_chunks_mut::<4>().0 {
-            *px = [0x10, 0x20, 0x30, 0xFF];
-        }
-        let d2 = sc.compute_readback_shm_delta(&mut shm, stride, h, 4, true, false);
-        assert_eq!(d2.pixel_encoding, PIXEL_ENCODING_RAW);
-        assert_eq!((d2.dirty_y_start, d2.dirty_y_end, d2.shm_payload_len), (0, 0, 0));
-
-        // 3. Frame 3 changes ONLY rows 40..45 (noise) -> tight dirty band 40..45!
-        for y in 40..45usize {
-            for x in 0..w as usize {
-                let o = y * stride as usize + x * 4;
-                shm[o] = (x ^ y) as u8;
-                shm[o + 1] = ((x * 7 + y) & 0xFF) as u8;
-                shm[o + 2] = ((x * 13) & 0xFF) as u8;
-                shm[o + 3] = 0xFF;
-            }
-        }
-        let d3 = sc.compute_readback_shm_delta(&mut shm, stride, h, 4, false, false);
-        assert_eq!(d3.pixel_encoding, PIXEL_ENCODING_RAW);
-        assert_eq!((d3.dirty_y_start, d3.dirty_y_end, d3.shm_payload_len), (40, 45, 0));
-    }
-}
+#[path = "present_tests.rs"]
+mod tests;

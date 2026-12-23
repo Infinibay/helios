@@ -10,6 +10,7 @@ pub(super) struct ProbedProperties {
     pub rob2_props: vk::PhysicalDeviceRobustness2PropertiesEXT<'static>,
     pub as_props: vk::PhysicalDeviceAccelerationStructurePropertiesKHR<'static>,
     pub rt_pipe_props: vk::PhysicalDeviceRayTracingPipelinePropertiesKHR<'static>,
+    pub pci_bus_info: Option<(u32, u32, u32, u32)>,
     pub descriptor_indexing_limits: DescriptorIndexingLimitsSnapshot,
     pub sparse_properties: SparsePropertiesSnapshot,
     pub subgroup_properties: SubgroupPropertiesSnapshot,
@@ -44,6 +45,7 @@ pub(super) fn probe_device_properties(
     let has_rt_pipeline = has_accel_struct
         && has_pipeline_library
         && host_extensions.contains("VK_KHR_ray_tracing_pipeline");
+    let has_pci_bus_info = host_extensions.contains("VK_EXT_pci_bus_info");
 
     // Query extended properties2 chain.
     let mut id_props = vk::PhysicalDeviceIDProperties::default();
@@ -59,6 +61,7 @@ pub(super) fn probe_device_properties(
     let mut mesh_props = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
     let mut as_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
     let mut rt_pipe_props = vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default();
+    let mut pci_bus_props = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
 
     let mut props2 = vk::PhysicalDeviceProperties2::default()
         .push_next(&mut id_props)
@@ -97,10 +100,23 @@ pub(super) fn probe_device_properties(
     if has_rt_pipeline {
         props2 = props2.push_next(&mut rt_pipe_props);
     }
+    if has_pci_bus_info {
+        props2 = props2.push_next(&mut pci_bus_props);
+    }
     // SAFETY: All structs in the `p_next` chain live on the stack for the duration of the call.
     unsafe {
         instance.get_physical_device_properties2(pdev, &mut props2);
     }
+    let pci_bus_info = if has_pci_bus_info {
+        Some((
+            pci_bus_props.pci_domain,
+            pci_bus_props.pci_bus,
+            pci_bus_props.pci_device,
+            pci_bus_props.pci_function,
+        ))
+    } else {
+        None
+    };
 
     // Query supported fragment shading rate table once at probe time for Class A zero-RTT guest queries.
     let mut fsr_supported_rates = Vec::new();
@@ -382,6 +398,7 @@ pub(super) fn probe_device_properties(
         rob2_props,
         as_props,
         rt_pipe_props,
+        pci_bus_info,
         descriptor_indexing_limits,
         sparse_properties,
         subgroup_properties,

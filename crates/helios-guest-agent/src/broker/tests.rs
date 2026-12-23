@@ -435,3 +435,124 @@ fn shared_chunk_request_dispatcher_handles_acquire_release_and_exhaustion() {
     assert_eq!(full.status, BROKER_CHUNK_STATUS_GRANTED);
     assert_eq!(full.chunk_count, 2);
 }
+
+#[test]
+fn lease_manager_best_fit_preserves_pristine_slabs_and_supports_16_and_32_chunk_slabs() {
+    const MIB: u64 = 1024 * 1024;
+    // 1. 128 MiB super-slabs (chunks_per_slab = 16, 2048 MiB BAR2 scale).
+    let mgr128 = Arc::new(Mutex::new(LeaseManager::new_with_slab_size(
+        12,
+        3,
+        128 * MIB,
+        2048 * MIB,
+    )));
+    let (g1, _) = LeaseGuard::acquire_ondemand(mgr128.clone());
+    let g1 = g1.unwrap();
+    let (g2, _) = LeaseGuard::acquire_ondemand(mgr128.clone());
+    let g2 = g2.unwrap();
+
+    // Acquire 1 × 8 MiB (opens slab 0), then a full 128 MiB (lands on pristine slab 1),
+    // then another 8 MiB (packs into partial slab 0, leaving slab 2 pristine!).
+    let a0 = mgr128
+        .lock()
+        .unwrap()
+        .acquire_chunk(g1.lease_id(), 8 * MIB)
+        .unwrap();
+    assert_eq!(a0, (0, 0, 1));
+    let full128 = mgr128
+        .lock()
+        .unwrap()
+        .acquire_chunk(g2.lease_id(), 128 * MIB)
+        .unwrap();
+    assert_eq!(full128, (1, 0, 16));
+    let a1 = mgr128
+        .lock()
+        .unwrap()
+        .acquire_chunk(g1.lease_id(), 8 * MIB)
+        .unwrap();
+    assert_eq!(a1, (0, 8 * MIB as u32, 1));
+
+    // Now make slab 0 pristine again while slab 1 becomes partial (8 MiB taken on slab 1),
+    // and verify the next 8 MiB request packs into partial slab 1 INSTEAD of breaking pristine slab 0!
+    assert!(mgr128.lock().unwrap().release_chunk(g1.lease_id(), 0, 0, 1));
+    assert!(mgr128
+        .lock()
+        .unwrap()
+        .release_chunk(g1.lease_id(), 0, 8 * MIB as u32, 1));
+    assert!(mgr128
+        .lock()
+        .unwrap()
+        .release_chunk(g2.lease_id(), 1, 0, 16));
+    // Re-open slab 0 with a full 128 MiB, then 8 MiB lands in slab 1, then release slab 0 ->
+    // now slab 0 is pristine and slab 1 is partial.
+    let s0_full = mgr128
+        .lock()
+        .unwrap()
+        .acquire_chunk(g2.lease_id(), 128 * MIB)
+        .unwrap();
+    assert_eq!(s0_full, (0, 0, 16));
+    let s1_c0 = mgr128
+        .lock()
+        .unwrap()
+        .acquire_chunk(g1.lease_id(), 8 * MIB)
+        .unwrap();
+    assert_eq!(s1_c0, (1, 0, 1));
+    assert!(mgr128
+        .lock()
+        .unwrap()
+        .release_chunk(g2.lease_id(), 0, 0, 16));
+
+    // Slab 0 is pristine; slab 1 is partial -> next 8 MiB MUST pick slab 1!
+    let s1_c1 = mgr128
+        .lock()
+        .unwrap()
+        .acquire_chunk(g1.lease_id(), 8 * MIB)
+        .unwrap();
+    assert_eq!(s1_c1, (1, 8 * MIB as u32, 1));
+    // And a full 128 MiB request still succeeds on pristine slab 0!
+    let s0_full2 = mgr128
+        .lock()
+        .unwrap()
+        .acquire_chunk(g2.lease_id(), 128 * MIB)
+        .unwrap();
+    assert_eq!(s0_full2, (0, 0, 16));
+    drop(g1);
+    drop(g2);
+
+    // 2. 256 MiB super-slab (chunks_per_slab = 32): verify zero shift overflow across full u32 mask!
+    let mgr256 = Arc::new(Mutex::new(LeaseManager::new_with_slab_size(
+        4,
+        1,
+        256 * MIB,
+        4096 * MIB,
+    )));
+    let (g3, _) = LeaseGuard::acquire_ondemand(mgr256.clone());
+    let g3 = g3.unwrap();
+    let full256 = mgr256
+        .lock()
+        .unwrap()
+        .acquire_chunk(g3.lease_id(), 256 * MIB)
+        .unwrap();
+    assert_eq!(full256, (0, 0, 32));
+    assert!(mgr256
+        .lock()
+        .unwrap()
+        .release_chunk(g3.lease_id(), 0, 0, 32));
+    // Re-acquire after full 32-bit mask release + drop reclaim
+    let full256_again = mgr256
+        .lock()
+        .unwrap()
+        .acquire_chunk(g3.lease_id(), 256 * MIB)
+        .unwrap();
+    assert_eq!(full256_again, (0, 0, 32));
+    drop(g3);
+    let (g4, _) = LeaseGuard::acquire_ondemand(mgr256.clone());
+    let g4 = g4.unwrap();
+    assert_eq!(
+        mgr256
+            .lock()
+            .unwrap()
+            .acquire_chunk(g4.lease_id(), 256 * MIB),
+        Some((0, 0, 32))
+    );
+}

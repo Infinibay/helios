@@ -66,6 +66,10 @@ pub use stream_runner::{
 #[derive(Clone, Debug)]
 pub struct HostConfig {
     pub gpu_index: u32,
+    /// When `false` (default), `HostServices::new` auto-selects the discrete GPU with the most
+    /// free device-local VRAM via `VK_EXT_memory_budget` (tie-breaking within 1 GiB by PCI order).
+    /// Set to `true` when `HELIOS_GPU_INDEX` or `--gpu-index <IDX>` is explicitly provided.
+    pub gpu_index_explicit: bool,
     pub shm_path: Option<PathBuf>,
     pub shm_size_bytes: u64,
     pub shm_queues: u32,
@@ -90,6 +94,7 @@ impl Default for HostConfig {
     fn default() -> Self {
         Self {
             gpu_index: 0,
+            gpu_index_explicit: false,
             shm_path: None,
             shm_size_bytes: 256 * 1024 * 1024, // Canonical 256 MiB default
             shm_queues: 12,
@@ -235,8 +240,11 @@ pub struct HostServices {
 }
 
 impl HostServices {
-    pub fn new(cfg: HostConfig) -> Result<Arc<Self>, String> {
+    pub fn new(mut cfg: HostConfig) -> Result<Arc<Self>, String> {
         let vk_instance = Arc::new(HostVulkanInstance::new()?);
+        if !cfg.gpu_index_explicit {
+            cfg.gpu_index = vk_instance.select_best_gpu_index();
+        }
         let caps = vk_instance.select_gpu(cfg.gpu_index);
         let vram_ledger = Arc::new(HeliosVramLedger::new(caps.device_local_vram_bytes));
         let scheduler = Arc::new(DrrScheduler::new(DEFAULT_QUANTUM_NS));

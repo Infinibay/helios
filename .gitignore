@@ -5,6 +5,8 @@
 # Windows driver & guest bundle build/signing artifacts
 packaging/guest/helios-shm-win/out/
 packaging/guest/helios-shm-win/build/
+packaging/guest/helios-vga-win/out/
+packaging/guest/helios-vga-win/build/
 *.sys
 *.cat
 *.cer

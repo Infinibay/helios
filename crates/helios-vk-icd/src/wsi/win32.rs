@@ -192,6 +192,13 @@ impl Win32Presenter {
         !self.has_presented || self.dib == 0 || self.dib_bits.is_null()
     }
 
+    /// Forces the next `ReadbackShm` present to upload a full `0..height` frame (e.g. after
+    /// `Hybrid` demotion `DirectZeroCopy -> ReadbackShm` on Alt-Tab / un-fullscreen).
+    #[inline]
+    pub fn invalidate_for_full_frame(&mut self) {
+        self.has_presented = false;
+    }
+
     fn release_dib(&mut self) {
         // SAFETY: Releasing GDI resources created by `ensure_dib`.
         unsafe {
@@ -364,7 +371,11 @@ impl Win32Presenter {
         }
         let y0 = y0.min(height);
         let y1 = y1.min(height);
-        if y0 >= y1 && self.has_presented && self.dib != 0 && self.dib_w == width && self.dib_h == height
+        if y0 >= y1
+            && self.has_presented
+            && self.dib != 0
+            && self.dib_w == width
+            && self.dib_h == height
         {
             return (vk::Result::SUCCESS, PresentTiming::default());
         }
@@ -383,7 +394,10 @@ impl Win32Presenter {
             }
             if !self.ensure_dib(hdc, width, height) {
                 ReleaseDC(self.hwnd, hdc);
-                return (vk::Result::ERROR_OUT_OF_HOST_MEMORY, PresentTiming::default());
+                return (
+                    vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+                    PresentTiming::default(),
+                );
             }
             let band_h = y1.saturating_sub(y0);
             if band_h == 0 {

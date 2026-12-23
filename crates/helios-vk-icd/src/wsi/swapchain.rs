@@ -1,17 +1,12 @@
 //! Swapchain lifecycle, `ReadbackShm` `COHERENT_SHM` backing, and queue presentation.
 
+use super::readback_shm::*;
 use super::surface::*;
 use super::*;
 
 // ---------------------------------------------------------------------------
-// Swapchain lifecycle, ReadbackShm COHERENT_SHM backing & Presentation
+// Swapchain lifecycle & PlatformPresenter
 // ---------------------------------------------------------------------------
-
-pub(super) struct ReadbackShmBuffer {
-    pub(super) buffer_handle: HeliosHandle,
-    pub(super) memory_handle: HeliosHandle,
-    pub(super) byte_len: usize,
-}
 
 pub(super) struct IcdSwapchain {
     pub(super) dev: Arc<IcdDeviceInner>,
@@ -25,7 +20,9 @@ pub(super) struct IcdSwapchain {
     pub(super) policy: PresentPolicy,
     pub(super) direct_present_capable: bool,
     pub(super) target: SurfaceTarget,
-    pub(super) readback_shm: Option<ReadbackShmBuffer>,
+    /// Up to 2 `COHERENT_SHM` readback buffers enabling 2-slot pipelined async `ReadbackShm`.
+    pub(super) readback_shm_slots: Vec<ReadbackShmBuffer>,
+    pub(super) readback_pipeline: Mutex<ReadbackPipelineState>,
     pub(super) readback_staging: Mutex<Vec<u8>>,
     pub(super) pacer: Mutex<FramePacer>,
     pub(super) hybrid: Mutex<HybridPromoteState>,
@@ -70,6 +67,15 @@ impl PlatformPresenter {
             Self::Win32(p) => p.needs_full_frame(),
             #[cfg(not(target_os = "windows"))]
             _ => true,
+        }
+    }
+
+    /// Forces the next `ReadbackShm` present to upload a full `0..height` frame (e.g. after
+    /// `Hybrid` demotion `DirectZeroCopy -> ReadbackShm` on Alt-Tab / un-fullscreen).
+    pub(super) fn invalidate_for_full_frame(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Self::Win32(p) = self {
+            p.invalidate_for_full_frame();
         }
     }
 
@@ -180,194 +186,6 @@ impl PlatformPresenter {
     }
 }
 
-impl IcdSwapchain {
-    /// Executes local `ReadbackShm` presentation (identical-frame skip, RLE4-compacted SHM
-    /// readback, or parallel striped BAR2 read + partial-rect `BitBlt`).
-    pub(super) fn present_readback_shm(
-        &self,
-        dev: &Arc<IcdDeviceInner>,
-        resp: &helios_proto::present::WsiPresentRespBorrowed<'_>,
-        stride: u32,
-        needs_full: bool,
-        profile_local: bool,
-    ) -> (vk::Result, PresentTiming, usize) {
-        let y0 = resp.dirty_y_start.min(self.height);
-        let y1 = resp.dirty_y_end.min(self.height);
-        let pixel_encoding = resp.pixel_encoding;
-        let shm_payload_len = resp.shm_payload_len;
-        let Some(ref rb) = self.readback_shm else {
-            return (vk::Result::SUCCESS, PresentTiming::default(), 0);
-        };
-        if y0 >= y1 && !needs_full {
-            return (vk::Result::SUCCESS, PresentTiming::default(), 0);
-        }
-        let cached_wb = dev.transport.is_shm_cached_wb();
-        // Validate & obtain raw SHM pointer under `dev.memory.lock()`,
-        // then DROP `dev.memory.lock()` BEFORE calling into Wayland/Win32 IPC!
-        let raw_ptr_opt = {
-            let mem = dev.memory.lock();
-            // SAFETY: Sync `OP_WSI_PRESENT` reply guarantees host finished writing `rb`.
-            unsafe { mem.coherent_shm_read_ptr(rb.memory_handle, 0, rb.byte_len) }
-        };
-        if pixel_encoding == PIXEL_ENCODING_RLE4
-            && shm_payload_len > 0
-            && (shm_payload_len as usize) <= rb.byte_len
-        {
-            let shm_len = shm_payload_len as usize;
-            let mut staging = self.readback_staging.lock();
-            if staging.len() < shm_len {
-                staging.resize(shm_len, 0);
-            }
-            let t_bar = profile_local.then(Instant::now);
-            let (copied_ok, bar_thr) = if let Some(src_ptr) = raw_ptr_opt {
-                // SAFETY: `shm_len <= rb.byte_len` verified above.
-                let thr = unsafe {
-                    parallel_copy_bytes_from_shm(src_ptr, &mut staging[..shm_len], cached_wb)
-                };
-                (true, thr)
-            } else {
-                let mem = dev.memory.lock();
-                let ok = unsafe {
-                    mem.copy_from_coherent_shm(rb.memory_handle, 0, &mut staging[..shm_len])
-                };
-                (ok, 1)
-            };
-            let bar_ms = t_bar.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
-            if !copied_ok {
-                return (
-                    vk::Result::ERROR_SURFACE_LOST_KHR,
-                    PresentTiming::default(),
-                    shm_len,
-                );
-            }
-            if let Some((res, mut tm)) = self.presenter.lock().present_rle4_rect(
-                self.width,
-                self.height,
-                y0,
-                y1,
-                self.vk_format,
-                &staging[..shm_len],
-            ) {
-                tm.copy_ms += bar_ms;
-                tm.threads = bar_thr;
-                return (res, tm, shm_len);
-            }
-            let expected = (self.width as usize)
-                .saturating_mul(self.height as usize)
-                .saturating_mul(4);
-            let mut raw_full = vec![0u8; expected];
-            if decompress_pixels_rle4(&staging[..shm_len], &mut raw_full, false) {
-                let (res, mut tm) = self.presenter.lock().present(
-                    self.width,
-                    self.height,
-                    stride,
-                    self.vk_format,
-                    &raw_full,
-                );
-                tm.copy_ms += bar_ms;
-                tm.threads = bar_thr;
-                return (res, tm, shm_len);
-            }
-            return (
-                vk::Result::ERROR_SURFACE_LOST_KHR,
-                PresentTiming::default(),
-                shm_len,
-            );
-        }
-
-        let band_bytes = (y1.saturating_sub(y0) as usize).saturating_mul(stride as usize);
-        if let Some((res, tm)) = raw_ptr_opt.and_then(|src_ptr| {
-            // SAFETY: `self` owns `rb.memory_handle` for this call and SHM BAR2 stays mapped.
-            unsafe {
-                self.presenter.lock().present_from_raw_ptr_rect(
-                    self.width,
-                    self.height,
-                    y0,
-                    y1,
-                    stride,
-                    self.vk_format,
-                    src_ptr,
-                    rb.byte_len,
-                    cached_wb,
-                )
-            }
-        }) {
-            return (res, tm, band_bytes);
-        }
-
-        let mut staging = self.readback_staging.lock();
-        if staging.len() != rb.byte_len {
-            staging.resize(rb.byte_len, 0);
-        }
-        let copied = {
-            let mem = dev.memory.lock();
-            // SAFETY: Sync `OP_WSI_PRESENT` reply guarantees host finished writing `rb`.
-            unsafe { mem.copy_from_coherent_shm(rb.memory_handle, 0, &mut staging) }
-        };
-        if copied {
-            let (res, tm) = self.presenter.lock().present(
-                self.width,
-                self.height,
-                stride,
-                self.vk_format,
-                &staging,
-            );
-            (res, tm, rb.byte_len)
-        } else {
-            (
-                vk::Result::ERROR_SURFACE_LOST_KHR,
-                PresentTiming::default(),
-                rb.byte_len,
-            )
-        }
-    }
-
-    /// Executes local `ReadbackStream` presentation (`PIXEL_ENCODING_RLE4` direct into DIB or raw).
-    pub(super) fn present_readback_stream(
-        &self,
-        width: u32,
-        height: u32,
-        stride: u32,
-        pixel_encoding: u8,
-        stream_pixels: &[u8],
-    ) -> (vk::Result, PresentTiming, usize) {
-        let wbytes = stream_pixels.len();
-        if pixel_encoding == PIXEL_ENCODING_RLE4 {
-            if let Some((res, tm)) =
-                self.presenter
-                    .lock()
-                    .present_rle4(width, height, self.vk_format, stream_pixels)
-            {
-                return (res, tm, wbytes);
-            }
-            let expected = (width as usize)
-                .saturating_mul(height as usize)
-                .saturating_mul(4);
-            let mut staging = self.readback_staging.lock();
-            if staging.len() != expected {
-                staging.resize(expected, 0);
-            }
-            if decompress_pixels_rle4(stream_pixels, &mut staging, false) {
-                let (res, tm) =
-                    self.presenter
-                        .lock()
-                        .present(width, height, stride, self.vk_format, &staging);
-                return (res, tm, wbytes);
-            }
-            return (
-                vk::Result::ERROR_SURFACE_LOST_KHR,
-                PresentTiming::default(),
-                wbytes,
-            );
-        }
-        let (res, tm) =
-            self.presenter
-                .lock()
-                .present(width, height, stride, self.vk_format, stream_pixels);
-        (res, tm, wbytes)
-    }
-}
-
 fn swapchain_map() -> &'static Mutex<HashMap<u64, Arc<IcdSwapchain>>> {
     static MAP: OnceLock<Mutex<HashMap<u64, Arc<IcdSwapchain>>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
@@ -375,152 +193,6 @@ fn swapchain_map() -> &'static Mutex<HashMap<u64, Arc<IcdSwapchain>>> {
 
 pub(super) fn get_swapchain(sc: vk::SwapchainKHR) -> Option<Arc<IcdSwapchain>> {
     swapchain_map().lock().get(&sc.as_raw()).cloned()
-}
-
-/// Allocates a guest `COHERENT_SHM` `VkBuffer` for `ReadbackShm` (0 host `memcpy`, fits 1080p/4K).
-fn try_alloc_readback_shm_buffer(
-    dev: &Arc<IcdDeviceInner>,
-    width: u32,
-    height: u32,
-    vk_format: i32,
-) -> Option<ReadbackShmBuffer> {
-    let bpp = super::pixels::format_bytes_per_pixel(vk_format);
-    let byte_len = (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(bpp)?;
-    if byte_len == 0 {
-        return None;
-    }
-    let (buf_h, mem_h, slab_id, slab_off) = {
-        let mut mem = dev.memory.lock();
-        if !mem.is_coherent_shm_active() {
-            return None;
-        }
-        let mut handles = dev.handles.lock();
-        let mem_h = handles.alloc(HandleType::DeviceMemory, |q| {
-            dev.transport.consumed_cmd_seq(q)
-        })?;
-        let Some((slab_id, slab_off)) = mem.try_alloc_shm(mem_h, byte_len as u64, |q| {
-            dev.transport.consumed_cmd_seq(q)
-        }) else {
-            handles.free_quarantined(HandleType::DeviceMemory, mem_h, 0, 0);
-            return None;
-        };
-        let Some(buf_h) = handles.alloc(HandleType::Buffer, |q| dev.transport.consumed_cmd_seq(q))
-        else {
-            mem.free_memory(mem_h, 0, 0);
-            handles.free_quarantined(HandleType::DeviceMemory, mem_h, 0, 0);
-            return None;
-        };
-        (buf_h, mem_h, slab_id, slab_off)
-    };
-
-    // Register the SHM memory slice, create transfer-dst buffer, and bind on Queue 0.
-    // Verify all 3 sends succeed and stamp `(origin_queue, origin_seq)` on both handles so
-    // cross-queue `vkQueuePresentKHR` calls strictly synchronize before host readback!
-    let mut w1 = BinWriter::with_capacity(64);
-    RegisterShmMemoryReq {
-        memory_handle: mem_h,
-        super_slab_id: slab_id,
-        slab_offset: slab_off,
-        size: byte_len as u64,
-    }
-    .encode(&mut w1);
-    let Ok((q_mem, seq_mem)) = dev.transport.send_async_on_queue(
-        0,
-        OP_VK_REGISTER_SHM_MEMORY,
-        0,
-        dev.context_id,
-        w1.as_slice(),
-    ) else {
-        dev.memory.lock().free_memory(mem_h, 0, 0);
-        let mut h = dev.handles.lock();
-        h.free_quarantined(HandleType::Buffer, buf_h, 0, 0);
-        h.free_quarantined(HandleType::DeviceMemory, mem_h, 0, 0);
-        return None;
-    };
-
-    let mut w2 = BinWriter::with_capacity(64);
-    CreateBufferReq {
-        buffer_handle: buf_h,
-        flags: 0,
-        size: byte_len as u64,
-        usage: vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
-        usage2: 0,
-        sharing_mode: vk::SharingMode::EXCLUSIVE.as_raw() as u32,
-        queue_family_indices: Vec::new(),
-    }
-    .encode(&mut w2);
-    let Ok(_) =
-        dev.transport
-            .send_async_on_queue(0, OP_VK_CREATE_BUFFER, 0, dev.context_id, w2.as_slice())
-    else {
-        let mut wm = BinWriter::with_capacity(16);
-        DestroyHandleReq { handle: mem_h }.encode(&mut wm);
-        let (fq, fseq) = dev
-            .transport
-            .send_async_on_queue(0, OP_VK_FREE_MEMORY, 0, dev.context_id, wm.as_slice())
-            .unwrap_or((q_mem, seq_mem));
-        dev.memory.lock().free_memory(mem_h, fq, fseq);
-        let mut h = dev.handles.lock();
-        h.free_quarantined(HandleType::Buffer, buf_h, fq, fseq);
-        h.free_quarantined(HandleType::DeviceMemory, mem_h, fq, fseq);
-        return None;
-    };
-
-    let mut w3 = BinWriter::with_capacity(64);
-    let bind_req = BindMemoryBatchReq {
-        binds: vec![BindMemoryEntry {
-            resource_handle: buf_h,
-            memory_handle: mem_h,
-            memory_offset: 0,
-        }],
-    };
-    let bind_res = bind_req.encode(&mut w3).ok().and_then(|()| {
-        dev.transport
-            .send_async_on_queue(
-                0,
-                OP_VK_BIND_BUFFER_MEMORY2,
-                0,
-                dev.context_id,
-                w3.as_slice(),
-            )
-            .ok()
-    });
-    let Some((q_bind, seq_bind)) = bind_res else {
-        let mut wb = BinWriter::with_capacity(16);
-        DestroyHandleReq { handle: buf_h }.encode(&mut wb);
-        let _ = dev.transport.send_async_on_queue(
-            0,
-            OP_VK_DESTROY_BUFFER,
-            0,
-            dev.context_id,
-            wb.as_slice(),
-        );
-        let mut wm = BinWriter::with_capacity(16);
-        DestroyHandleReq { handle: mem_h }.encode(&mut wm);
-        let (fq, fseq) = dev
-            .transport
-            .send_async_on_queue(0, OP_VK_FREE_MEMORY, 0, dev.context_id, wm.as_slice())
-            .unwrap_or((q_mem, seq_mem));
-        dev.memory.lock().free_memory(mem_h, fq, fseq);
-        let mut h = dev.handles.lock();
-        h.free_quarantined(HandleType::Buffer, buf_h, fq, fseq);
-        h.free_quarantined(HandleType::DeviceMemory, mem_h, fq, fseq);
-        return None;
-    };
-
-    {
-        let mut h = dev.handles.lock();
-        h.stamp_origin(mem_h, q_mem, seq_mem);
-        h.stamp_origin(buf_h, q_bind, seq_bind);
-    }
-
-    Some(ReadbackShmBuffer {
-        buffer_handle: buf_h,
-        memory_handle: mem_h,
-        byte_len,
-    })
 }
 
 pub(super) fn choose_initial_present_mode(
@@ -545,35 +217,9 @@ fn cleanup_swapchain_allocations(
     dev: &Arc<IcdDeviceInner>,
     sc_handle: HeliosHandle,
     image_handles: &[HeliosHandle],
-    readback_shm: Option<&ReadbackShmBuffer>,
+    readback_shm_slots: &[ReadbackShmBuffer],
 ) {
-    if let Some(rb) = readback_shm {
-        let mut wb = BinWriter::with_capacity(16);
-        DestroyHandleReq {
-            handle: rb.buffer_handle,
-        }
-        .encode(&mut wb);
-        let _ = dev.transport.send_async_on_queue(
-            0,
-            OP_VK_DESTROY_BUFFER,
-            0,
-            dev.context_id,
-            wb.as_slice(),
-        );
-        let mut wm = BinWriter::with_capacity(16);
-        DestroyHandleReq {
-            handle: rb.memory_handle,
-        }
-        .encode(&mut wm);
-        let (mq, mseq) = dev
-            .transport
-            .send_async_on_queue(0, OP_VK_FREE_MEMORY, 0, dev.context_id, wm.as_slice())
-            .unwrap_or((0, 0));
-        dev.memory.lock().free_memory(rb.memory_handle, mq, mseq);
-        let mut h = dev.handles.lock();
-        h.free_quarantined(HandleType::Buffer, rb.buffer_handle, mq, mseq);
-        h.free_quarantined(HandleType::DeviceMemory, rb.memory_handle, mq, mseq);
-    }
+    destroy_readback_shm_slots(dev, 0, 0, readback_shm_slots);
     let mut h = dev.handles.lock();
     for &img in image_handles {
         h.free_quarantined(HandleType::Image, img, 0, 0);
@@ -629,15 +275,22 @@ pub(crate) unsafe extern "system" fn vk_create_swapchain_khr(
             (sc_h, imgs)
         };
 
-        let readback_shm = if !matches!(target, SurfaceTarget::Headless)
+        let readback_shm_slots = if !matches!(target, SurfaceTarget::Headless)
             && policy != PresentPolicy::Direct
             && policy != PresentPolicy::Tcp
         {
-            try_alloc_readback_shm_buffer(&dev, width, height, ci.image_format.as_raw())
+            let desired = if dev.transport.is_shm_cached_wb() {
+                2
+            } else {
+                1
+            };
+            try_alloc_readback_shm_slots(&dev, width, height, ci.image_format.as_raw(), desired)
         } else {
-            None
+            Vec::new()
         };
-        let initial_mode = choose_initial_present_mode(target, policy, readback_shm.is_some());
+        let initial_mode =
+            choose_initial_present_mode(target, policy, !readback_shm_slots.is_empty());
+        let allow_direct_export = matches!(policy, PresentPolicy::Direct | PresentPolicy::Hybrid);
 
         let view_formats: Vec<i32> = unsafe {
             find_pnext_const::<vk::ImageFormatListCreateInfo<'_>>(
@@ -668,10 +321,11 @@ pub(crate) unsafe extern "system" fn vk_create_swapchain_khr(
             present_mode_vk: ci.present_mode.as_raw(),
             helios_present_mode: initial_mode,
             view_formats,
+            allow_direct_export,
         };
         let mut w = BinWriter::with_capacity(128);
         if req.encode(&mut w).is_err() {
-            cleanup_swapchain_allocations(&dev, sc_handle, &image_handles, readback_shm.as_ref());
+            cleanup_swapchain_allocations(&dev, sc_handle, &image_handles, &readback_shm_slots);
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
         let Ok((_, resp_bytes)) = dev.transport.call_sync_on_queue(
@@ -681,17 +335,17 @@ pub(crate) unsafe extern "system" fn vk_create_swapchain_khr(
             dev.context_id,
             w.as_slice(),
         ) else {
-            cleanup_swapchain_allocations(&dev, sc_handle, &image_handles, readback_shm.as_ref());
+            cleanup_swapchain_allocations(&dev, sc_handle, &image_handles, &readback_shm_slots);
             return vk::Result::ERROR_DEVICE_LOST;
         };
         let mut r = BinReader::new(&resp_bytes);
         let Ok(resp) = WsiCreateSwapchainResp::decode(&mut r) else {
-            cleanup_swapchain_allocations(&dev, sc_handle, &image_handles, readback_shm.as_ref());
+            cleanup_swapchain_allocations(&dev, sc_handle, &image_handles, &readback_shm_slots);
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         };
         let vk_res = vk::Result::from_raw(resp.vk_result);
         if vk_res != vk::Result::SUCCESS {
-            cleanup_swapchain_allocations(&dev, sc_handle, &image_handles, readback_shm.as_ref());
+            cleanup_swapchain_allocations(&dev, sc_handle, &image_handles, &readback_shm_slots);
             return vk_res;
         }
 
@@ -708,7 +362,8 @@ pub(crate) unsafe extern "system" fn vk_create_swapchain_khr(
             policy,
             direct_present_capable: resp.direct_present_capable,
             target,
-            readback_shm,
+            readback_shm_slots,
+            readback_pipeline: Mutex::new(ReadbackPipelineState::default()),
             readback_staging: Mutex::new(Vec::new()),
             pacer: Mutex::new(FramePacer::new(
                 image_count,
@@ -745,8 +400,11 @@ pub(crate) unsafe extern "system" fn vk_destroy_swapchain_khr(
         };
         // SAFETY: `device` is valid or we fall back to `sc.dev`.
         let dev = unsafe { device_inner_from_vk(device) }.unwrap_or_else(|| sc.dev.clone());
+        // Wait for any in-flight 2-slot pipelined async GPU readback copy to complete before
+        // destroying its backing `VkBuffer` / `VkDeviceMemory` (prevents host UAF on resize/exit).
+        sc.drain_pending_readback(&dev, false, Duration::from_millis(500));
         let mut deps = vec![sc.swapchain_handle];
-        if let Some(ref rb) = sc.readback_shm {
+        for rb in &sc.readback_shm_slots {
             deps.push(rb.buffer_handle);
             deps.push(rb.memory_handle);
         }
@@ -761,33 +419,7 @@ pub(crate) unsafe extern "system" fn vk_destroy_swapchain_khr(
             .send_async_on_queue(0, OP_WSI_DESTROY_SWAPCHAIN, 0, dev.context_id, w.as_slice())
             .unwrap_or((0, 0));
 
-        if let Some(ref rb) = sc.readback_shm {
-            let mut wb = BinWriter::with_capacity(16);
-            DestroyHandleReq {
-                handle: rb.buffer_handle,
-            }
-            .encode(&mut wb);
-            let _ = dev.transport.send_async_on_queue(
-                q,
-                OP_VK_DESTROY_BUFFER,
-                0,
-                dev.context_id,
-                wb.as_slice(),
-            );
-            let mut wm = BinWriter::with_capacity(16);
-            DestroyHandleReq {
-                handle: rb.memory_handle,
-            }
-            .encode(&mut wm);
-            let (mq, mseq) = dev
-                .transport
-                .send_async_on_queue(q, OP_VK_FREE_MEMORY, 0, dev.context_id, wm.as_slice())
-                .unwrap_or((q, seq));
-            dev.memory.lock().free_memory(rb.memory_handle, mq, mseq);
-            let mut h = dev.handles.lock();
-            h.free_quarantined(HandleType::Buffer, rb.buffer_handle, mq, mseq);
-            h.free_quarantined(HandleType::DeviceMemory, rb.memory_handle, mq, mseq);
-        }
+        destroy_readback_shm_slots(&dev, q, seq, &sc.readback_shm_slots);
 
         let mut h = dev.handles.lock();
         for &img in &sc.image_handles {

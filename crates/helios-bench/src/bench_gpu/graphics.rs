@@ -95,6 +95,7 @@ pub(super) fn run_graphics_readback_bench(
         present_mode_vk: VK_PRESENT_MODE_FIFO_KHR,
         helios_present_mode: PresentMode::ReadbackShm,
         view_formats: Vec::new(),
+        allow_direct_export: false,
     }
     .encode(&mut w)
     .map_err(|e| format!("encode WsiCreateSwapchainReq: {e}"))?;

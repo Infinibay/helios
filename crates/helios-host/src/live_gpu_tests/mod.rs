@@ -3,6 +3,7 @@
 mod compute_shm;
 mod control_wave1;
 mod graphics;
+mod hprs_present;
 mod session_bulk;
 
 use super::*;

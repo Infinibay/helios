@@ -20,6 +20,16 @@ fn super_slab_geometry_handles_64m_and_256m_shm() {
         compute_super_slab_geometry(228 * 1024 * 1024),
         (32 * 1024 * 1024, 7)
     );
+    // 946 MiB heap inside a 1024 MiB SHM -> 7 x 128 MiB slabs
+    assert_eq!(
+        compute_super_slab_geometry(946 * 1024 * 1024),
+        (128 * 1024 * 1024, 7)
+    );
+    // 1970 MiB heap inside a 2048 MiB SHM -> 15 x 128 MiB slabs
+    assert_eq!(
+        compute_super_slab_geometry(1970 * 1024 * 1024),
+        (128 * 1024 * 1024, 15)
+    );
     // < 16 MiB disables COHERENT_SHM cleanly
     assert_eq!(compute_super_slab_geometry(8 * 1024 * 1024), (0, 0));
 }
@@ -281,18 +291,26 @@ fn shared_shm_pool_dynamic_chunk_growth_and_reclaim() {
     // Idle device acquired 0 chunks so far!
     assert_eq!(*next_off.lock(), 0);
 
-    // Two 8 MiB allocations grow dynamically to two 8 MiB chunks!
+    // Three 8 MiB allocations grow dynamically to three 8 MiB chunks!
     let h1 = HeliosHandle::pack(HandleType::DeviceMemory, 1, 1, 0);
     let h2 = HeliosHandle::pack(HandleType::DeviceMemory, 2, 1, 0);
+    let h3 = HeliosHandle::pack(HandleType::DeviceMemory, 3, 1, 0);
     let (s1, o1) = dev.try_alloc_shm(h1, 8 * 1024 * 1024, |_| 0).unwrap();
     let (s2, o2) = dev.try_alloc_shm(h2, 8 * 1024 * 1024, |_| 0).unwrap();
+    let (s3, o3) = dev.try_alloc_shm(h3, 8 * 1024 * 1024, |_| 0).unwrap();
     assert_eq!((s1, o1), (0, 0));
     assert_eq!((s2, o2), (0, 8 * 1024 * 1024));
+    assert_eq!((s3, o3), (0, 16 * 1024 * 1024));
 
-    // Free both and drain quarantine -> excess 2nd chunk released back to broker, 1 warm kept!
+    // Free 2 of 3 chunks and drain -> 1 excess coalesced chunk released, leaving 2 buddies (1 busy + 1 warm).
     dev.free_memory(h1, 0, 1);
     dev.free_memory(h2, 0, 1);
     dev.drain_quarantine(|_| 1);
+    assert_eq!(released.lock().len(), 1);
+
+    // Free the 3rd chunk -> 2 warm chunks are retained (0 additional broker releases, zero thrash!).
+    dev.free_memory(h3, 0, 2);
+    dev.drain_quarantine(|_| 2);
     assert_eq!(released.lock().len(), 1);
     assert!(pool.lock().is_fully_coalesced());
 }
@@ -546,4 +564,47 @@ fn coalesced_shadow_flush_bridges_small_gaps_only_without_pending_readback() {
     assert_eq!(exact[0].2, vec![0x33u8; 256]);
     assert_eq!(exact[1].1, 2304);
     assert_eq!(exact[1].2, vec![0x44u8; 256]);
+}
+
+#[test]
+fn any_host_shadow_active_tracks_register_free_and_drop() {
+    let mut backing = vec![0u8; 16 * 1024 * 1024];
+    let h_shm = HeliosHandle::pack(HandleType::DeviceMemory, 0, 1, 100);
+    let h_vram = HeliosHandle::pack(HandleType::DeviceMemory, 0, 1, 101);
+    let h_shadow1 = HeliosHandle::pack(HandleType::DeviceMemory, 0, 1, 102);
+    let h_shadow2 = HeliosHandle::pack(HandleType::DeviceMemory, 0, 1, 103);
+
+    {
+        let mut mgr = GuestMemoryManager::new(
+            Some((backing.as_mut_ptr(), backing.len())),
+            true,
+            1,
+            16 * 1024 * 1024,
+            1,
+            256,
+            64,
+        );
+        // Pure COHERENT_SHM + device-local VRAM allocations keep the lock-free bypass active.
+        assert!(!GuestMemoryManager::any_host_shadow_active());
+        assert!(mgr.try_alloc_shm(h_shm, 4096, |_| 0).is_some());
+        mgr.register_host_alloc(h_vram, 64 * 1024, 0, false);
+        assert!(!GuestMemoryManager::any_host_shadow_active());
+
+        // First host-visible HostShadow activates tracking.
+        mgr.register_host_alloc(h_shadow1, 4096, 1, true);
+        assert!(GuestMemoryManager::any_host_shadow_active());
+
+        // Re-registering the same handle must not leak a count.
+        mgr.register_host_alloc(h_shadow1, 8192, 1, true);
+        assert!(GuestMemoryManager::any_host_shadow_active());
+
+        // Freeing h_shadow1 returns count to 0.
+        assert!(mgr.free_memory(h_shadow1, 0, 1));
+        assert!(!GuestMemoryManager::any_host_shadow_active());
+
+        // Leaving h_shadow2 live until Drop must also decrement back to 0.
+        mgr.register_host_alloc(h_shadow2, 4096, 1, true);
+        assert!(GuestMemoryManager::any_host_shadow_active());
+    }
+    assert!(!GuestMemoryManager::any_host_shadow_active());
 }

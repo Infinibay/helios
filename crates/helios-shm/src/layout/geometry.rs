@@ -275,3 +275,59 @@ impl ComputedShmGeometry {
         })
     }
 }
+
+// ---------------------------------------------------------------------------
+// 8. Canonical COHERENT_SHM Super-Slab Geometry (Shared Host/Broker/ICD)
+// ---------------------------------------------------------------------------
+
+pub const COHERENT_MIN_SUPER_SLAB_SIZE: u64 = 16 * 1024 * 1024;
+pub const COHERENT_MAX_SUPER_SLAB_SIZE: u64 = 128 * 1024 * 1024;
+
+/// Adaptive `COHERENT_SHM` super-slab ceiling scaled by total `coherent_heap_size`:
+/// - `< 512 MiB`  -> `32 MiB` (keeps 256 MiB BAR2 at `5 × 32 MiB = 160 MiB`, zero regression)
+/// - `>= 512 MiB` -> `128 MiB` (`1024 MiB` BAR2 -> `7 × 128 MiB = 896 MiB`, `2048 MiB` BAR2 ->
+///   `15 × 128 MiB = 1920 MiB`; absorbs `vkd3d-proton`'s `64–85+ MiB` DX12 upload heaps with 0 spill
+///   while small processes still lease `8 MiB` sub-chunks!)
+#[inline]
+pub const fn adaptive_max_super_slab_size(coherent_heap_size: u64) -> u64 {
+    const FIVE_TWELVE_MIB: u64 = 512 * 1024 * 1024;
+    if coherent_heap_size >= FIVE_TWELVE_MIB {
+        128 * 1024 * 1024
+    } else {
+        32 * 1024 * 1024
+    }
+}
+
+/// Canonical `COHERENT_SHM` `(super_slab_size, super_slab_count)` calculation shared by
+/// `helios-host`, `helios-guest-agent`, and `helios-vk-icd` (respecting `min_host_align`).
+/// Returns `(0, 0)` when `coherent_heap_size < 16 MiB` or `min_host_align` exceeds the adaptive cap.
+pub fn compute_super_slab_geometry_aligned(
+    coherent_heap_size: u64,
+    min_host_align: u64,
+) -> (u64, u32) {
+    let max_slab = adaptive_max_super_slab_size(coherent_heap_size);
+    let align = (HUGE_PAGE_SIZE as u64).max(min_host_align.max(1).next_power_of_two());
+    if coherent_heap_size < COHERENT_MIN_SUPER_SLAB_SIZE || align > max_slab {
+        return (0, 0);
+    }
+    let largest_pow2 = 1u64 << (63 - coherent_heap_size.leading_zeros());
+    let mut slab_size = largest_pow2.clamp(COHERENT_MIN_SUPER_SLAB_SIZE, max_slab);
+    if slab_size < align {
+        slab_size = align;
+    }
+    if slab_size > coherent_heap_size {
+        return (0, 0);
+    }
+    let count = (coherent_heap_size / slab_size) as u32;
+    if count == 0 {
+        (0, 0)
+    } else {
+        (slab_size, count)
+    }
+}
+
+/// Canonical `COHERENT_SHM` `(super_slab_size, super_slab_count)` calculation assuming standard
+/// host pointer alignment (`<= 2 MiB`).
+pub fn compute_super_slab_geometry(coherent_heap_size: u64) -> (u64, u32) {
+    compute_super_slab_geometry_aligned(coherent_heap_size, PAGE_SIZE as u64)
+}

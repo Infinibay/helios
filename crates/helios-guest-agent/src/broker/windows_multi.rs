@@ -21,9 +21,7 @@ use helios_shm::layout::{
     FEAT_BULK_ARENA, FEAT_COHERENT_SHM, FEAT_MULTI_QUEUE, FEAT_TIMELINE_SLOTS, FEAT_VRAM_PRESSURE,
     HOST_STATE_ACTIVE, HOST_STATE_READY,
 };
-use helios_shm::region::{
-    ShmGuestSession, ShmRegion, HELIOS_SHM_CACHE_WB, HELIOS_SHM_CACHE_WC,
-};
+use helios_shm::region::{ShmGuestSession, ShmRegion, HELIOS_SHM_CACHE_WB, HELIOS_SHM_CACHE_WC};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -118,22 +116,23 @@ pub(super) fn run_multiprocess(
     let region =
         ShmRegion::try_open_helios_shm().map_err(|e| MultiStartError::OpenFailed(e.to_string()))?;
 
-    let (total_queues, mut total_slabs, eff_slab_sz, mut current_epoch) =
-        match attach_shm_session(&region, Duration::from_secs(3)) {
-            Ok(sess) => {
-                let q = sess.geometry().queue_count;
-                let (slab_sz, slabs) =
-                    compute_super_slab_geometry(sess.geometry().coherent_heap_size);
-                let ep = sess.attached_session_epoch();
-                (q, slabs, slab_sz.max(SUB_SLAB_CHUNK_SIZE), ep)
-            }
-            Err(e) => {
-                log::warn!(
+    let (total_queues, mut total_slabs, eff_slab_sz, mut current_epoch) = match attach_shm_session(
+        &region,
+        Duration::from_secs(3),
+    ) {
+        Ok(sess) => {
+            let q = sess.geometry().queue_count;
+            let (slab_sz, slabs) = compute_super_slab_geometry(sess.geometry().coherent_heap_size);
+            let ep = sess.attached_session_epoch();
+            (q, slabs, slab_sz.max(SUB_SLAB_CHUNK_SIZE), ep)
+        }
+        Err(e) => {
+            log::warn!(
                     "helios_shm.sys superblock not ready at startup ({e}); will attach lazily on client connect"
                 );
-                (0, 0, SUB_SLAB_CHUNK_SIZE, 0)
-            }
-        };
+            (0, 0, SUB_SLAB_CHUNK_SIZE, 0)
+        }
+    };
 
     let mgr = Arc::new(Mutex::new(LeaseManager::new_with_slab_size(
         total_queues,
@@ -155,8 +154,8 @@ pub(super) fn run_multiprocess(
     spawn_windows_steam_watcher(&SERVICE_STOP_REQUESTED);
 
     while !SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
-        let pipe =
-            create_broker_pipe_instance(&wide_name, pipe_sa, 4096).map_err(MultiStartError::Fatal)?;
+        let pipe = create_broker_pipe_instance(&wide_name, pipe_sa, 4096)
+            .map_err(MultiStartError::Fatal)?;
         let connected = connect_broker_pipe(pipe);
         if !connected || SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
             close_pipe_handle(pipe);
