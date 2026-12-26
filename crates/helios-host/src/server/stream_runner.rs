@@ -215,7 +215,7 @@ fn run_stream_connection_with_trust<S: Read + Write>(
     let mut decomp_buf = Vec::new();
     let mut auth_hook_fired = false;
 
-    if !requires_auth {
+    if !requires_auth || hypervisor_bound {
         on_authenticated(stream.inner_mut());
         auth_hook_fired = true;
     }
@@ -227,7 +227,7 @@ fn run_stream_connection_with_trust<S: Read + Write>(
         {
             break;
         }
-        let authenticated = sess.is_authenticated() || !requires_auth;
+        let authenticated = sess.is_authenticated() || !requires_auth || hypervisor_bound;
         let limit = if authenticated {
             DEFAULT_POST_AUTH_LIMIT
         } else {
