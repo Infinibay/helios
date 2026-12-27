@@ -209,11 +209,20 @@ fn run_stream_connection_with_trust<S: Read + Write>(
 ) {
     let mut stream = HostBufferedStream::new(stream);
     let requires_auth = services.auth.requires_auth();
+    let vm_id_log = vm_id.clone();
     let sess = VmSession::new(vm_id, services, None);
     sess.set_shm_hypervisor_bound(hypervisor_bound);
     let mut payload = Vec::with_capacity(4096);
     let mut decomp_buf = Vec::new();
     let mut auth_hook_fired = false;
+    let mut pkt_count: u64 = 0;
+    let mut last_op: u16 = 0;
+    log::info!(
+        "stream_runner: connected vm_id={} hypervisor_bound={} requires_auth={}",
+        vm_id_log,
+        hypervisor_bound,
+        requires_auth
+    );
 
     if !requires_auth || hypervisor_bound {
         on_authenticated(stream.inner_mut());
@@ -221,11 +230,11 @@ fn run_stream_connection_with_trust<S: Read + Write>(
     }
 
     loop {
-        if stream.has_buffered_tx()
-            && stream.peek_next_rx_opcode().is_none()
-            && stream.flush().is_err()
-        {
-            break;
+        if stream.has_buffered_tx() && stream.peek_next_rx_opcode().is_none() {
+            if let Err(e) = stream.flush() {
+                log::warn!("stream_runner: vm_id={} tx flush err after {} pkts (last_op={:#06x}): {}", vm_id_log, pkt_count, last_op, e);
+                break;
+            }
         }
         let authenticated = sess.is_authenticated() || !requires_auth || hypervisor_bound;
         let limit = if authenticated {
@@ -234,8 +243,15 @@ fn run_stream_connection_with_trust<S: Read + Write>(
             DEFAULT_PRE_AUTH_LIMIT
         };
         let hdr = match read_stream_packet(&mut stream, limit, false, &mut payload) {
-            Ok(h) => h,
-            Err(_) => break,
+            Ok(h) => {
+                pkt_count += 1;
+                last_op = h.opcode;
+                h
+            }
+            Err(e) => {
+                log::info!("stream_runner: vm_id={} read closed/err after {} pkts (last_op={:#06x}): {}", vm_id_log, pkt_count, last_op, e);
+                break;
+            }
         };
         let (eff_flags, dispatch_payload): (u16, &[u8]) =
             if (hdr.flags & helios_shm::layout::FLAG_COMPRESSED) != 0 {

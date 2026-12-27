@@ -198,7 +198,7 @@ impl PendingRetire {
 
 pub(super) struct RetirePollerState {
     pub(super) stop: bool,
-    pub(super) pending: VecDeque<PendingRetire>,
+    pub(super) pending: VecDeque<(PendingRetire, Option<String>)>,
     /// Semaphores being synchronously drained by `drain_semaphore()` prior to `vkDestroySemaphore`.
     pub(super) draining_sems: Vec<vk::Semaphore>,
     /// Monotonic epoch incremented whenever the poller purges `draining_sems` outside `vkWaitSemaphores`.
@@ -209,10 +209,21 @@ pub(super) struct RetirePollerState {
     pub(super) watched_sems: Vec<(vk::Semaphore, u64)>,
     /// Highest value signaled on `wakeup_sem` so far (strictly monotonic under `lock`).
     pub(super) wakeup_next_val: u64,
+    /// Number of currently tracked in-flight retire jobs (for non-blocking `/shm-diag`).
+    pub(super) in_flight_count: usize,
+    /// Last 24 semaphore-touching sync ops (`ACQUIRE`/`SUBMIT`/`SIGNAL`/`PRESENT`) for watchdog dump.
+    pub(super) recent_sync_ops: VecDeque<String>,
 }
 
-fn purge_draining_jobs(in_flight: &mut Vec<PendingRetire>, g: &mut RetirePollerState) {
-    g.pending.retain(|job| {
+struct TrackedRetire {
+    job: PendingRetire,
+    enqueued_ns: u64,
+    last_warn_ns: u64,
+    diag_label: Option<String>,
+}
+
+fn purge_draining_jobs(in_flight: &mut Vec<TrackedRetire>, g: &mut RetirePollerState) {
+    g.pending.retain(|(job, _)| {
         if g.draining_sems.contains(&job.recycle_sem) {
             job.release_ts_slot();
             false
@@ -222,13 +233,14 @@ fn purge_draining_jobs(in_flight: &mut Vec<PendingRetire>, g: &mut RetirePollerS
     });
     let mut i = 0;
     while i < in_flight.len() {
-        if g.draining_sems.contains(&in_flight[i].recycle_sem) {
-            let job = in_flight.swap_remove(i);
-            job.release_ts_slot();
+        if g.draining_sems.contains(&in_flight[i].job.recycle_sem) {
+            let entry = in_flight.swap_remove(i);
+            entry.job.release_ts_slot();
         } else {
             i += 1;
         }
     }
+    g.in_flight_count = in_flight.len();
     g.drain_ack_epoch = g.drain_ack_epoch.saturating_add(1);
 }
 
@@ -270,6 +282,8 @@ impl RetirePoller {
                 waiting_in_vk: false,
                 watched_sems: Vec::new(),
                 wakeup_next_val: 0,
+                in_flight_count: 0,
+                recent_sync_ops: VecDeque::with_capacity(24),
             }),
             Condvar::new(),
         ));
@@ -279,7 +293,7 @@ impl RetirePoller {
             .name(format!("helios-retire-{vm_id}"))
             .spawn(move || {
                 let (lock, cvar) = &*shared_bg;
-                let mut in_flight: Vec<PendingRetire> = Vec::new();
+                let mut in_flight: Vec<TrackedRetire> = Vec::new();
                 let mut wait_sems: Vec<vk::Semaphore> = Vec::new();
                 let mut wait_vals: Vec<u64> = Vec::new();
                 let wait_timeout_ns = if wakeup_sem.is_some() {
@@ -296,22 +310,32 @@ impl RetirePoller {
                                 cvar.notify_all();
                             }
                             if g.stop {
-                                for job in in_flight.drain(..) {
+                                for entry in in_flight.drain(..) {
+                                    entry.job.release_ts_slot();
+                                }
+                                for (job, _) in g.pending.drain(..) {
                                     job.release_ts_slot();
                                 }
-                                for job in g.pending.drain(..) {
-                                    job.release_ts_slot();
-                                }
+                                g.in_flight_count = 0;
                                 cvar.notify_all();
                                 return;
                             }
                             if !g.pending.is_empty() {
-                                in_flight.extend(g.pending.drain(..));
+                                let now_enq = crate::present::monotonic_ns();
+                                for (job, diag_label) in g.pending.drain(..) {
+                                    in_flight.push(TrackedRetire {
+                                        job,
+                                        enqueued_ns: now_enq,
+                                        last_warn_ns: 0,
+                                        diag_label,
+                                    });
+                                }
                                 if !g.draining_sems.is_empty() {
                                     purge_draining_jobs(&mut in_flight, &mut g);
                                     cvar.notify_all();
                                 }
                             }
+                            g.in_flight_count = in_flight.len();
                             if !in_flight.is_empty() {
                                 break;
                             }
@@ -324,7 +348,8 @@ impl RetirePoller {
                         // `vkWaitSemaphores` in `< 5 µs`.
                         wait_sems.clear();
                         wait_vals.clear();
-                        for job in &in_flight {
+                        for entry in &in_flight {
+                            let job = &entry.job;
                             if let Some(pos) = wait_sems.iter().position(|&s| s == job.recycle_sem)
                             {
                                 if job.retire_val < wait_vals[pos] {
@@ -362,9 +387,10 @@ impl RetirePoller {
                                 let mut g = lock.lock();
                                 g.waiting_in_vk = false;
                                 g.watched_sems.clear();
-                                for job in in_flight.drain(..) {
-                                    job.release_ts_slot();
+                                for entry in in_flight.drain(..) {
+                                    entry.job.release_ts_slot();
                                 }
+                                g.in_flight_count = 0;
                                 if !g.draining_sems.is_empty() {
                                     purge_draining_jobs(&mut in_flight, &mut g);
                                     cvar.notify_all();
@@ -383,32 +409,60 @@ impl RetirePoller {
                             cvar.notify_all();
                         }
                         if g.stop {
-                            for job in in_flight.drain(..) {
+                            for entry in in_flight.drain(..) {
+                                entry.job.release_ts_slot();
+                            }
+                            for (job, _) in g.pending.drain(..) {
                                 job.release_ts_slot();
                             }
-                            for job in g.pending.drain(..) {
-                                job.release_ts_slot();
-                            }
+                            g.in_flight_count = 0;
                             cvar.notify_all();
                             return;
                         }
                     }
 
-                    // Drain every job whose timeline semaphore has reached `retire_val`.
+                    // Drain every job whose timeline semaphore has reached `retire_val`, and
+                    // emit a 3-second `[RETIRE-WATCHDOG]` log if any job stalls so timeline
+                    // semaphore deadlocks can never fail silently.
+                    let now_check_ns = crate::present::monotonic_ns();
                     let mut i = 0;
                     while i < in_flight.len() {
                         let completed = unsafe {
-                            bg_device.get_semaphore_counter_value(in_flight[i].recycle_sem)
+                            bg_device.get_semaphore_counter_value(in_flight[i].job.recycle_sem)
                         };
                         let done = match completed {
-                            Ok(cur) => cur >= in_flight[i].retire_val,
+                            Ok(cur) => cur >= in_flight[i].job.retire_val,
                             Err(_) => true,
                         };
                         if !done {
+                            let elapsed_ns = now_check_ns.saturating_sub(in_flight[i].enqueued_ns);
+                            if elapsed_ns >= 3_000_000_000
+                                && (in_flight[i].last_warn_ns == 0
+                                    || now_check_ns.saturating_sub(in_flight[i].last_warn_ns)
+                                        >= 10_000_000_000)
+                            {
+                                in_flight[i].last_warn_ns = now_check_ns;
+                                let trace: Vec<String> = {
+                                    let g = lock.lock();
+                                    g.recent_sync_ops.iter().cloned().collect()
+                                };
+                                log::error!(
+                                    "[RETIRE-WATCHDOG] vm={} STALLED {}ms sem={:?} cur={:?} target={} fence_slot={:?} timeline_updates={:?} info={:?}\n  recent_sync_ops:\n    {}",
+                                    vm_id,
+                                    elapsed_ns / 1_000_000,
+                                    in_flight[i].job.recycle_sem,
+                                    completed,
+                                    in_flight[i].job.retire_val,
+                                    in_flight[i].job.fence_slot,
+                                    in_flight[i].job.timeline_updates,
+                                    in_flight[i].diag_label.as_deref().unwrap_or("-"),
+                                    trace.join("\n    ")
+                                );
+                            }
                             i += 1;
                             continue;
                         }
-                        let job = in_flight.swap_remove(i);
+                        let job = in_flight.swap_remove(i).job;
                         if let Some(ref region) = shm {
                             let sb = region.status_block();
                             if let Some((slot, epoch)) = job.fence_slot {
@@ -464,7 +518,27 @@ impl RetirePoller {
         }
     }
 
+    pub(super) fn record_sync_op(&self, line: String) {
+        let (lock, _) = &*self.shared;
+        let mut g = lock.lock();
+        if g.recent_sync_ops.len() >= 24 {
+            g.recent_sync_ops.pop_front();
+        }
+        g.recent_sync_ops.push_back(line);
+    }
+
+    pub(super) fn in_flight_count(&self) -> usize {
+        self.shared
+            .0
+            .try_lock()
+            .map_or(0, |g| g.in_flight_count + g.pending.len())
+    }
+
     pub(super) fn enqueue(&self, job: PendingRetire) {
+        self.enqueue_with_label(job, None);
+    }
+
+    pub(super) fn enqueue_with_label(&self, job: PendingRetire, diag_label: Option<String>) {
         let (lock, cvar) = &*self.shared;
         let mut g = lock.lock();
         if !g.stop {
@@ -476,7 +550,7 @@ impl RetirePoller {
                     .watched_sems
                     .iter()
                     .any(|&(s, v)| s == job.recycle_sem && v <= job.retire_val);
-            g.pending.push_back(job);
+            g.pending.push_back((job, diag_label));
             if needs_vk_wake {
                 self.signal_wakeup_locked(&mut g);
             }
@@ -495,14 +569,28 @@ impl RetirePoller {
         target_val: u64,
         timeline_updates: Vec<(u16, u64)>,
     ) {
-        self.enqueue(PendingRetire {
-            recycle_sem: sem,
-            retire_val: target_val,
-            fence_slot: None,
-            timeline_updates,
-            ts_query: None,
-            provisional_ns: 0,
-        });
+        self.enqueue_timeline_slots_with_label(sem, target_val, timeline_updates, None);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn enqueue_timeline_slots_with_label(
+        &self,
+        sem: vk::Semaphore,
+        target_val: u64,
+        timeline_updates: Vec<(u16, u64)>,
+        diag_label: Option<String>,
+    ) {
+        self.enqueue_with_label(
+            PendingRetire {
+                recycle_sem: sem,
+                retire_val: target_val,
+                fence_slot: None,
+                timeline_updates,
+                ts_query: None,
+                provisional_ns: 0,
+            },
+            diag_label,
+        );
     }
 
     /// Synchronously purges all pending/in-flight jobs referencing `sem` and blocks until the
@@ -515,7 +603,7 @@ impl RetirePoller {
         }
         let (lock, cvar) = &*self.shared;
         let mut g = lock.lock();
-        g.pending.retain(|job| {
+        g.pending.retain(|(job, _)| {
             if job.recycle_sem == sem {
                 job.release_ts_slot();
                 false
@@ -545,7 +633,7 @@ impl RetirePoller {
             let (lock, cvar) = &*self.shared;
             let mut g = lock.lock();
             g.stop = true;
-            for job in g.pending.drain(..) {
+            for (job, _) in g.pending.drain(..) {
                 job.release_ts_slot();
             }
             if g.waiting_in_vk {

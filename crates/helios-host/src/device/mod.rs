@@ -237,6 +237,28 @@ impl VmVkDevice {
         self.coherent_shm.as_ref().is_some_and(|c| c.is_host_cached)
     }
 
+    pub fn diag_shm_and_fences(&self) -> (usize, Vec<u16>, u32, u64, usize) {
+        let (active_slabs, slab_cap, slab_size_mib) = match &self.coherent_shm {
+            Some(c) => (
+                c.imported_slab_ids(),
+                c.super_slab_count(),
+                c.super_slab_size / (1024 * 1024),
+            ),
+            None => (Vec::new(), 0, 0),
+        };
+        let retire_in_flight = self
+            .retire_poller
+            .as_ref()
+            .map_or(0, |p| p.in_flight_count());
+        (
+            self.fences.live_count(),
+            active_slabs,
+            slab_cap,
+            slab_size_mib,
+            retire_in_flight,
+        )
+    }
+
     pub fn bda_active(&self) -> bool {
         self.bda_active
     }

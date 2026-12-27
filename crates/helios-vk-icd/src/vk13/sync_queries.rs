@@ -409,12 +409,27 @@ pub(crate) unsafe extern "system" fn vk_wait_semaphores(
         // queue worker thread, eliminating Vulkan 1.2 wait-before-signal & multithreaded
         // submission deadlocks (e.g. Blender EEVEE background shader compilation).
         let wait_any = wi.flags.contains(vk::SemaphoreWaitFlags::ANY);
+        let _sem_fg = crate::transport::flight_recorder::InFlightGuard::enter(
+            crate::transport::flight_recorder::KIND_SEMAPHORE_WAIT,
+            crate::transport::flight_recorder::STAGE_SEM_SPIN,
+            0,
+            OP_VK_WAIT_SEMAPHORES,
+            count as u64,
+            0,
+        );
         if dev.transport.is_shm() && slot_states.iter().all(|opt| opt.is_some()) {
             let mut slots: Vec<(u16, crate::handles::OriginStamp, bool)> = slot_states
                 .into_iter()
                 .flatten()
                 .map(|(slot, origin)| (slot, origin, false))
                 .collect();
+            if let (Some(&(first_slot, _, _)), Some(&first_target)) =
+                (slots.first(), values.first())
+            {
+                _sem_fg.set_extra(
+                    ((first_slot as u64) << 48) | (first_target & 0x0000_FFFF_FFFF_FFFF),
+                );
+            }
             let mut satisfied = || -> bool {
                 let mut any_ok = false;
                 let mut all_ok = true;

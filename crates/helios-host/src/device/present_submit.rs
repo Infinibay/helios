@@ -21,6 +21,8 @@ pub(super) struct DirectPresentMeta {
     /// Host `monotonic_ns()` timestamp captured immediately before sending `PresentSlot` over HPRS
     /// so `last_encode_us` is measured on a single host monotonic clock (never cross-VM).
     pub(super) host_submit_ns: u64,
+    /// Diagnostic label for `[RETIRE-WATCHDOG]` if this present stalls > 3s.
+    pub(super) diag_label: String,
 }
 
 /// Computes host-side present/encode roundtrip duration in microseconds from two timestamps on the
@@ -168,14 +170,25 @@ impl VmVkDevice {
 
         match active_mode {
             PresentMode::DirectZeroCopy => {
-                // Signal render_done_val on swapchain timeline semaphore AFTER waiting on `wait_semaphores`!
+                // Signal render_done_val on swapchain timeline semaphore AFTER waiting on `wait_semaphores`
+                // AND the previous frame's `encode_done_val` (`render_done_val - 1 = 2*(k-1)`) so Vulkan's
+                // `2k-1` signal can NEVER overtake CUDA's `2*(k-1)` signal (VUID-vkQueueSubmit-pSignalSemaphores-03264).
                 if self.supports_sync2 && self.supports_timeline_sem {
+                    let mut all_waits = wait_sem_infos2.clone();
+                    if render_done_val > 1 {
+                        all_waits.push(
+                            vk::SemaphoreSubmitInfo::default()
+                                .semaphore(timeline_sem)
+                                .value(render_done_val - 1)
+                                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+                        );
+                    }
                     let sig = vk::SemaphoreSubmitInfo::default()
                         .semaphore(timeline_sem)
                         .value(render_done_val)
                         .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
                     let si = vk::SubmitInfo2::default()
-                        .wait_semaphore_infos(&wait_sem_infos2)
+                        .wait_semaphore_infos(&all_waits)
                         .signal_semaphore_infos(std::slice::from_ref(&sig));
                     // SAFETY: `q_handle`, `wait_sem_infos2`, and `timeline_sem` belong to `self.device`.
                     if let Err(e) = unsafe {
@@ -533,13 +546,26 @@ impl VmVkDevice {
         let (wait_sems, wait_stages, wait_sem_infos2) =
             self.resolve_present_wait_sems(&req.wait_semaphores);
 
+        // Enforce strict GPU-side timeline monotonicity (`2*(k-1) < 2k-1 < 2k`): wait on the
+        // previous frame's `encode_done_val` (`render_done_val - 1`) before signaling `render_done_val`
+        // so pipelined Vulkan `2k-1` signals can NEVER overtake `infinigpu-host` CUDA `2*(k-1)` signals
+        // and get clobbered backwards on NVIDIA (VUID-vkQueueSubmit-pSignalSemaphores-03264).
         if self.supports_sync2 && self.supports_timeline_sem {
+            let mut all_waits = wait_sem_infos2.clone();
+            if render_done_val > 1 {
+                all_waits.push(
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(timeline_sem)
+                        .value(render_done_val - 1)
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+                );
+            }
             let sig = vk::SemaphoreSubmitInfo::default()
                 .semaphore(timeline_sem)
                 .value(render_done_val)
                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
             let si = vk::SubmitInfo2::default()
-                .wait_semaphore_infos(&wait_sem_infos2)
+                .wait_semaphore_infos(&all_waits)
                 .signal_semaphore_infos(std::slice::from_ref(&sig));
             // SAFETY: `q_handle`, `wait_sem_infos2`, and `timeline_sem` belong to `self.device`.
             if let Err(e) = unsafe {
@@ -568,6 +594,28 @@ impl VmVkDevice {
             let _ = unsafe { self.device.queue_submit(q_handle, &[si], vk::Fence::null()) };
         }
 
+        let cur_before = if self.supports_timeline_sem {
+            // SAFETY: `timeline_sem` is a valid timeline semaphore on `self.device`.
+            unsafe { self.device.get_semaphore_counter_value(timeline_sem) }.ok()
+        } else {
+            None
+        };
+        let diag_label = format!(
+            "direct surf={} pid={} q={:?} cur_before={:?} rd={} ed={} wsems={:?}(resolved={})",
+            surface_id,
+            req.present_id,
+            qkey,
+            cur_before,
+            render_done_val,
+            encode_done_val,
+            req.wait_semaphores,
+            wait_sem_infos2.len()
+        );
+
+        if let Some(ref poller) = self.retire_poller {
+            poller.record_sync_op(format!("PRESENT {}", diag_label));
+        }
+
         let msg = build_present_slot_msg(
             crate::present::hash_vm_id(&self.vm_id),
             surface_id,
@@ -590,6 +638,7 @@ impl VmVkDevice {
                 encode_done_val,
                 timeline_sem,
                 host_submit_ns: monotonic_ns(),
+                diag_label,
             },
         ))
     }
@@ -664,7 +713,12 @@ impl VmVkDevice {
                     meta.present_id_sync_slot,
                     req.present_id,
                 );
-                poller.enqueue_timeline_slots(meta.timeline_sem, meta.encode_done_val, slot_writes);
+                poller.enqueue_timeline_slots_with_label(
+                    meta.timeline_sem,
+                    meta.encode_done_val,
+                    slot_writes,
+                    Some(meta.diag_label),
+                );
                 true
             } else {
                 false

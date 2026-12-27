@@ -69,11 +69,17 @@ impl TransportClient {
             let mut hdr = match read_stream_packet(io, DEFAULT_POST_AUTH_LIMIT, false, scratch) {
                 Ok(h) => h,
                 Err(helios_proto::stream::StreamReadError::Io(ioe)) => {
+                    crate::helios_profile_log(format_args!(
+                        "[HELIOS_STREAM] read_stream_reply_for_seq(expected_seq={expected_seq}) IO err: {ioe}"
+                    ));
                     st.broken.store(true, Ordering::Release);
                     self.local_device_lost.store(true, Ordering::Release);
                     return Err(TransportError::Io(ioe));
                 }
                 Err(helios_proto::stream::StreamReadError::Proto(pe)) => {
+                    crate::helios_profile_log(format_args!(
+                        "[HELIOS_STREAM] read_stream_reply_for_seq(expected_seq={expected_seq}) Proto err: {pe}"
+                    ));
                     st.broken.store(true, Ordering::Release);
                     self.local_device_lost.store(true, Ordering::Release);
                     return Err(TransportError::Proto(pe));
@@ -102,6 +108,10 @@ impl TransportClient {
             let final_body = match decode_stream_reply_body(&mut hdr, raw_body) {
                 Ok(b) => b,
                 Err(e) => {
+                    crate::helios_profile_log(format_args!(
+                        "[HELIOS_STREAM] decode_stream_reply_body(op={:#06x}, seq={expected_seq}) err: {e}",
+                        hdr.opcode
+                    ));
                     st.broken.store(true, Ordering::Release);
                     self.local_device_lost.store(true, Ordering::Release);
                     return Err(e);
@@ -127,7 +137,16 @@ impl TransportClient {
         }
         let (wire_flags, wire_payload) = prepare_stream_payload(opcode, flags, payload);
         let seq = st.next_seq.fetch_add(1, Ordering::Relaxed);
+        let fg = flight_recorder::InFlightGuard::enter(
+            flight_recorder::KIND_STREAM,
+            flight_recorder::STAGE_LOCK,
+            0,
+            opcode,
+            seq,
+            wire_payload.as_slice().len() as u64,
+        );
         let mut io = st.stream.lock();
+        fg.set_stage(flight_recorder::STAGE_SEND);
         let write_res = write_stream_packet(
             &mut *io,
             opcode,
@@ -145,6 +164,11 @@ impl TransportClient {
             }
         });
         if let Err(e) = write_res {
+            crate::helios_profile_log(format_args!(
+                "[HELIOS_STREAM] stream_send_async(op={opcode:#06x}, seq={seq}, len={}, wire_len={}) write err: {e}",
+                payload.len(),
+                wire_payload.as_slice().len()
+            ));
             st.broken.store(true, Ordering::Release);
             self.local_device_lost.store(true, Ordering::Release);
             return Err(TransportError::Io(e));
@@ -173,7 +197,17 @@ impl TransportClient {
             prepared.push((opcode, wire_flags, context_id, wire_payload));
         }
         let t_lock = std::time::Instant::now();
+        let first_op = prepared.first().map_or(0, |p| p.0);
+        let fg = flight_recorder::InFlightGuard::enter(
+            flight_recorder::KIND_STREAM,
+            flight_recorder::STAGE_LOCK,
+            0,
+            first_op,
+            0,
+            total_wire_bytes as u64,
+        );
         let mut io = st.stream.lock();
+        fg.set_stage(flight_recorder::STAGE_SEND);
         let lock_wait_ns = t_lock.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let mut last_seq = 0u64;
         let mut write_res = Ok(());
@@ -197,6 +231,10 @@ impl TransportClient {
             write_res = io.flush();
         }
         if let Err(e) = write_res {
+            crate::helios_profile_log(format_args!(
+                "[HELIOS_STREAM] stream_send_async_batch(count={}, last_seq={last_seq}, total_wire={total_wire_bytes}) write err: {e}",
+                prepared.len()
+            ));
             st.broken.store(true, Ordering::Release);
             self.local_device_lost.store(true, Ordering::Release);
             return Err(TransportError::Io(e));
@@ -221,7 +259,16 @@ impl TransportClient {
         }
         let (wire_flags, wire_payload) = prepare_stream_payload(opcode, flags, payload);
         let seq = st.next_seq.fetch_add(1, Ordering::Relaxed);
+        let fg = flight_recorder::InFlightGuard::enter(
+            flight_recorder::KIND_STREAM,
+            flight_recorder::STAGE_LOCK,
+            0,
+            opcode,
+            seq,
+            wire_payload.as_slice().len() as u64,
+        );
         let mut io = st.stream.lock();
+        fg.set_stage(flight_recorder::STAGE_SEND);
         io.set_read_timeout_cached(timeout);
         let write_res = write_stream_packet(
             &mut *io,
@@ -234,10 +281,16 @@ impl TransportClient {
         )
         .and_then(|()| io.flush());
         if let Err(e) = write_res {
+            crate::helios_profile_log(format_args!(
+                "[HELIOS_STREAM] stream_call_sync(op={opcode:#06x}, seq={seq}, len={}, wire_len={}) write err: {e}",
+                payload.len(),
+                wire_payload.as_slice().len()
+            ));
             st.broken.store(true, Ordering::Release);
             self.local_device_lost.store(true, Ordering::Release);
             return Err(TransportError::Io(e));
         }
+        fg.set_stage(flight_recorder::STAGE_WAIT_REPLY);
         let mut scratch = Vec::new();
         let (hdr, final_body) = self.read_stream_reply_for_seq(st, &mut io, seq, &mut scratch)?;
         if (hdr.flags & FLAG_ERROR) != 0 {
@@ -293,6 +346,10 @@ impl TransportClient {
             write_res = io.flush();
         }
         if let Err(e) = write_res {
+            crate::helios_profile_log(format_args!(
+                "[HELIOS_STREAM] stream_call_sync_batch(count={}) write err: {e}",
+                prepared.len()
+            ));
             st.broken.store(true, Ordering::Release);
             self.local_device_lost.store(true, Ordering::Release);
             return Err(TransportError::Io(e));

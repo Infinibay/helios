@@ -232,6 +232,14 @@ impl CoherentShmImporter {
         self.slabs.len() as u32
     }
 
+    pub fn imported_slab_ids(&self) -> Vec<u16> {
+        self.slabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().map(|_| i as u16))
+            .collect()
+    }
+
     #[inline]
     pub fn get_slab(&self, super_slab_id: u16) -> Option<&ImportedSuperSlab> {
         self.slabs.get(super_slab_id as usize)?.as_ref()

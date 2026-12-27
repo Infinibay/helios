@@ -1,6 +1,10 @@
 //! Lock-free SHM multi-queue session runner and per-queue worker threads.
 
 use super::session::encode_error;
+use super::shm_diag::{
+    VmShmDiagHandle, STAGE_BULK_RX, STAGE_HANDLE_PACKET, STAGE_REPLY_BULK_TX, STAGE_REPLY_COMP_TX,
+    STAGE_WAIT_QUEUE_SEQ,
+};
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -26,6 +30,17 @@ pub fn run_shm_session(
     let session = Arc::new(vm_sess);
     let shutdown_flag = session.shutdown_flag();
 
+    let diag = VmShmDiagHandle::new(
+        vm_id.clone(),
+        region.clone(),
+        geom.clone(),
+        Arc::clone(&session),
+    );
+    services
+        .shm_diags
+        .write()
+        .insert(vm_id.clone(), Arc::clone(&diag));
+
     // Wait for guest handshake (or stop signal).
     while !stop.load(Ordering::Acquire) {
         if shm_host.poll_guest_handshake().is_some() {
@@ -34,6 +49,7 @@ pub fn run_shm_session(
         thread::sleep(Duration::from_micros(200));
     }
     if stop.load(Ordering::Acquire) {
+        services.shm_diags.write().remove(&vm_id);
         shm_host.mark_shutdown();
         session.teardown(Some(region.status_block()));
         return Ok(());
@@ -52,18 +68,20 @@ pub fn run_shm_session(
         let stop_flag = Arc::clone(&stop);
         let q_table_off = geom.queue_table_offset;
         let q_count = geom.queue_count;
+        let diag_bg = Arc::clone(&diag);
         handles.push(thread::spawn(move || {
-            run_shm_queue_worker(ch, sess, svc, id, reg, q_table_off, q_count, stop_flag);
+            run_shm_queue_worker(ch, sess, svc, id, reg, q_table_off, q_count, stop_flag, diag_bg);
         }));
     }
 
-    // Heartbeat loop (refreshes `HostStatusBlock.host_heartbeat_ns` every 50 ms).
+    // Heartbeat + 3-second stall watchdog loop (refreshes `HostStatusBlock.host_heartbeat_ns` every 50 ms).
     // Lock-free: NEVER touches any session or device mutex so heavy GPU waits cannot stall heartbeat!
     while !stop.load(Ordering::Acquire) {
         region
             .status_block()
             .host_heartbeat_ns()
             .store(monotonic_ns(), Ordering::Release);
+        diag.check_watchdog();
         if shutdown_flag.load(Ordering::Acquire) {
             stop.store(true, Ordering::Release);
             break;
@@ -75,6 +93,7 @@ pub fn run_shm_session(
     for h in handles {
         let _ = h.join();
     }
+    services.shm_diags.write().remove(&vm_id);
     session.teardown(Some(region.status_block()));
     Ok(())
 }
@@ -100,6 +119,7 @@ fn run_shm_queue_worker(
     queue_table_offset: u64,
     queue_count: u32,
     stop: Arc<AtomicBool>,
+    diag: Arc<VmShmDiagHandle>,
 ) {
     let mut payload_buf = Vec::with_capacity(4096);
     let mut bulk_buf = Vec::new();
@@ -202,6 +222,7 @@ fn run_shm_queue_worker(
             // Reject self-wait (`target_queue == qid`) to prevent self-deadlock, decode via
             // `pod_read_unaligned`, and use adaptive spin -> yield -> short sleep instead of 5s busy-spin.
             if hdr.opcode == op::OP_CTRL_WAIT_QUEUE_SEQ {
+                let pkt_start_ns = diag.mark_begin(qid, STAGE_WAIT_QUEUE_SEQ, hdr.opcode, hdr.seq_id);
                 if pkt_payload.len() == core::mem::size_of::<WaitQueueSeqPayload>() {
                     let wait_req: WaitQueueSeqPayload = bytemuck::pod_read_unaligned(pkt_payload);
                     if wait_req.target_queue == qid {
@@ -241,8 +262,11 @@ fn run_shm_queue_worker(
                     }
                 }
                 ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+                diag.mark_end(qid, hdr.opcode, hdr.seq_id, hdr.flags, pkt_start_ns, 0);
                 continue;
             }
+
+            let pkt_start_ns = diag.mark_begin(qid, STAGE_BULK_RX, hdr.opcode, hdr.seq_id);
 
             // Canonical C2 Bulk Arena contract (G2H): when `FLAG_BULK_REF` is set, the ring packet
             // payload is strictly the 16-byte `BulkArenaRef` and the FULL serialized RPC payload
@@ -251,10 +275,12 @@ fn run_shm_queue_worker(
                 let Ok(bref) = decode_bulk_ref(pkt_payload) else {
                     log::warn!("SHM queue {qid} invalid FLAG_BULK_REF packet length");
                     ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+                    diag.mark_end(qid, hdr.opcode, hdr.seq_id, hdr.flags, pkt_start_ns, 0);
                     continue;
                 };
                 let Some(ref mut bulk_rx) = ch.bulk_rx else {
                     ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+                    diag.mark_end(qid, hdr.opcode, hdr.seq_id, hdr.flags, pkt_start_ns, 0);
                     continue;
                 };
                 if let Err(e) = bulk_rx.read_copy_out(&bref, &mut bulk_buf) {
@@ -262,6 +288,7 @@ fn run_shm_queue_worker(
                     if queue_count <= 1 {
                         log::warn!("SHM queue {qid} forged BulkArenaRef rejected: {e}");
                         region.status_block().set_device_lost();
+                        diag.mark_end(qid, hdr.opcode, hdr.seq_id, hdr.flags, pkt_start_ns, 0);
                         fatal_fault = true;
                         break;
                     }
@@ -271,6 +298,7 @@ fn run_shm_queue_worker(
                     session.reclaim_devices_for_queue(qid, Some(region.status_block()));
                     bulk_rx.resync_drop_pending();
                     ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+                    diag.mark_end(qid, hdr.opcode, hdr.seq_id, hdr.flags, pkt_start_ns, 0);
                     continue;
                 }
                 bulk_buf.as_slice()
@@ -290,9 +318,11 @@ fn run_shm_queue_worker(
                 );
                     g2h_assembled.clear();
                     ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+                    diag.mark_end(qid, hdr.opcode, hdr.seq_id, hdr.flags, pkt_start_ns, 0);
                     continue;
                 }
                 g2h_assembled.extend_from_slice(eff_payload);
+                diag.mark_end(qid, hdr.opcode, hdr.seq_id, hdr.flags, pkt_start_ns, 0);
                 continue;
             }
             let final_payload: &[u8] = if g2h_assembled.is_empty() {
@@ -304,11 +334,14 @@ fn run_shm_queue_worker(
                 );
                     g2h_assembled.clear();
                     ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+                    diag.mark_end(qid, hdr.opcode, hdr.seq_id, hdr.flags, pkt_start_ns, 0);
                     continue;
                 }
                 g2h_assembled.extend_from_slice(eff_payload);
                 g2h_assembled.as_slice()
             };
+
+            diag.set_stage(qid, STAGE_HANDLE_PACKET);
 
             // H5: Perform work-conserving DRR admission & throttle sleep outside any device lock!
             // When only a single VM is active, skip the scheduler mutex completely (work-conserving).
@@ -362,13 +395,16 @@ fn run_shm_queue_worker(
                 );
             }
 
+            let mut reply_len_for_diag = 0usize;
             if let Some((reply_flags, reply_bytes)) = outcome.reply {
+                reply_len_for_diag = reply_bytes.len();
                 // Canonical C2 H2G Bulk Arena spillover: replies exceeding inline ring limit spill
                 // into `ch.bulk_tx` and push ONLY the 16-byte `BulkArenaRef` with `FLAG_BULK_REF`.
                 // Replies larger than `bulk_tx.max_slice_len()` (e.g. 1080p/4K readback frames or
                 // multi-MiB blobs) stream seamlessly as `FLAG_MORE_FRAGMENTS` chunks on the same
                 // `seq_id`, so arbitrary reply sizes NEVER fail with `PacketTooLarge`!
                 if reply_bytes.len() > max_inline_reply_payload {
+                    diag.set_stage(qid, STAGE_REPLY_BULK_TX);
                     if let Some(ref mut bulk_tx) = ch.bulk_tx {
                         let max_slice = (bulk_tx.max_slice_len() as usize).max(4096);
                         if reply_bytes.len() <= max_slice {
@@ -472,6 +508,7 @@ fn run_shm_queue_worker(
                         );
                     }
                 } else {
+                    diag.set_stage(qid, STAGE_REPLY_COMP_TX);
                     let _ = ch.comp_tx.push_blocking(
                         hdr.opcode,
                         reply_flags,
@@ -482,6 +519,15 @@ fn run_shm_queue_worker(
                     );
                 }
             }
+
+            diag.mark_end(
+                qid,
+                hdr.opcode,
+                hdr.seq_id,
+                hdr.flags,
+                pkt_start_ns,
+                reply_len_for_diag,
+            );
 
             if session.shutdown_requested() {
                 stop.store(true, Ordering::Release);

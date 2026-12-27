@@ -60,6 +60,14 @@ pub(super) fn acquire_next_image_impl(
         Instant::now().checked_add(Duration::from_nanos(timeout))
     };
     let timeout_is_zero = timeout == 0;
+    let _acq_fg = crate::transport::flight_recorder::InFlightGuard::enter(
+        crate::transport::flight_recorder::KIND_ACQUIRE_IMAGE,
+        crate::transport::flight_recorder::STAGE_ACQUIRE_SPIN,
+        0,
+        helios_proto::opcodes::OP_WSI_ACQUIRE_SYNC,
+        0,
+        (sc.timeline_sync_slot as u64) << 48,
+    );
 
     let image_index = if dev.transport.is_shm() {
         loop {
@@ -356,6 +364,14 @@ pub(crate) unsafe extern "system" fn vk_queue_present_khr(
 
         let mut overall = vk::Result::SUCCESS;
         let q = dev.transport.select_thread_queue();
+        let _present_fg = crate::transport::flight_recorder::InFlightGuard::enter(
+            crate::transport::flight_recorder::KIND_PRESENT,
+            crate::transport::flight_recorder::STAGE_PRESENT,
+            q,
+            helios_proto::opcodes::OP_WSI_PRESENT,
+            count as u64,
+            0,
+        );
         let now_ns = dev.elapsed_ns();
 
         // Enforce cross-queue causal ordering for any wait semaphore created/signaled on another queue
@@ -664,6 +680,14 @@ pub(crate) unsafe extern "system" fn vk_wait_for_present_khr(
             } else {
                 start.checked_add(Duration::from_nanos(timeout))
             };
+            let _wp_fg = crate::transport::flight_recorder::InFlightGuard::enter(
+                crate::transport::flight_recorder::KIND_WAIT_PRESENT,
+                crate::transport::flight_recorder::STAGE_WAIT_PRESENT_SPIN,
+                0,
+                helios_proto::opcodes::OP_WSI_WAIT_FOR_PRESENT,
+                present_id,
+                ((sc.present_id_sync_slot as u64) << 48) | (present_id & 0x0000_FFFF_FFFF_FFFF),
+            );
             loop {
                 if dev.transport.is_device_lost() {
                     return vk::Result::ERROR_DEVICE_LOST;

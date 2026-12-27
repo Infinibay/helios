@@ -116,8 +116,18 @@ impl TransportClient {
                     return Err(TransportError::DeviceLost);
                 }
                 let idx = (queue_id as usize) % shm.queues.len();
+                let fg = flight_recorder::InFlightGuard::enter(
+                    flight_recorder::KIND_SHM,
+                    flight_recorder::STAGE_LOCK,
+                    idx as u16,
+                    opcode,
+                    0,
+                    payload.len() as u64,
+                );
                 let mut ch = shm.queues[idx].lock();
                 let seq = ch.cmd_tx.alloc_seq();
+                fg.set_seq(seq);
+                fg.set_stage(flight_recorder::STAGE_SEND);
                 push_shm_packet(
                     &shm.session,
                     &mut ch,
@@ -215,8 +225,18 @@ impl TransportClient {
                     return Err(TransportError::DeviceLost);
                 }
                 let idx = (queue_id as usize) % shm.queues.len();
+                let fg = flight_recorder::InFlightGuard::enter(
+                    flight_recorder::KIND_SHM,
+                    flight_recorder::STAGE_LOCK,
+                    idx as u16,
+                    opcode,
+                    0,
+                    payload.len() as u64,
+                );
                 let mut ch = shm.queues[idx].lock();
                 let seq = ch.cmd_tx.alloc_seq();
+                fg.set_seq(seq);
+                fg.set_stage(flight_recorder::STAGE_SEND);
                 push_shm_packet(
                     &shm.session,
                     &mut ch,
@@ -227,6 +247,7 @@ impl TransportClient {
                     payload,
                 )?;
                 shm.last_sent_seq[idx].fetch_max(seq, Ordering::Release);
+                fg.set_stage(flight_recorder::STAGE_WAIT_REPLY);
 
                 let deadline = timeout.and_then(|t| std::time::Instant::now().checked_add(t));
                 let mut last_hb = shm

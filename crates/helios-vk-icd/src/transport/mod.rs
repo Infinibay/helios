@@ -295,6 +295,7 @@ fn build_sync_slot_pool(
 
 mod buffered;
 mod connect;
+pub mod flight_recorder;
 mod rpc;
 mod stream_rpc;
 #[cfg(all(test, target_os = "linux"))]

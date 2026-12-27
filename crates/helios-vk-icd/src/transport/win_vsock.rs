@@ -225,30 +225,95 @@ impl WinVsockStream {
     }
 }
 
+/// Maximum per-call `send()`/`recv()` chunk size for Windows `viosock.sys` (virtio-vsock
+/// limits single packet buffers to 64 KiB; larger Winsock `send()` calls can fail with
+/// `WSAEMSGSIZE` / `WSAENOBUFS` on `viosock.sys`).
+const WIN_VSOCK_MAX_IO_CHUNK: usize = 32 * 1024;
+const WIN_VSOCK_MIN_IO_CHUNK: usize = 4 * 1024;
+const WSAEINTR: i32 = 10004;
+const WSAEWOULDBLOCK: i32 = 10035;
+const WSAENOBUFS: i32 = 10055;
+// `viosock.sys` / `viosocklib.dll` leaks raw NTSTATUS codes directly through `WSAGetLastError()`
+// when the TX virtqueue (128 descs) or peer credit window is temporarily full during multi-MiB bursts.
+const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32; // -1073741789
+const STATUS_INSUFFICIENT_RESOURCES: i32 = 0xC000_009Au32 as i32; // -1073741670
+const STATUS_RETRY: i32 = 0xC000_022Du32 as i32;
+
+#[inline]
+fn is_transient_viosock_send_err(code: i32) -> bool {
+    matches!(
+        code,
+        WSAENOBUFS
+            | WSAEWOULDBLOCK
+            | STATUS_BUFFER_TOO_SMALL
+            | STATUS_INSUFFICIENT_RESOURCES
+            | STATUS_RETRY
+    )
+}
+
 impl Read for WinVsockStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let cap = buf.len().min(i32::MAX as usize) as i32;
-        // SAFETY: `buf` is valid for `cap` writable bytes.
-        let n = unsafe { recv(self.sock, buf.as_mut_ptr(), cap, 0) };
-        if n < 0 {
-            let code = unsafe { WSAGetLastError() };
-            Err(std::io::Error::from_raw_os_error(code))
-        } else {
-            Ok(n as usize)
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let cap = buf.len().min(WIN_VSOCK_MAX_IO_CHUNK) as i32;
+        loop {
+            // SAFETY: `buf` is valid for `cap` writable bytes.
+            let n = unsafe { recv(self.sock, buf.as_mut_ptr(), cap, 0) };
+            if n < 0 {
+                let code = unsafe { WSAGetLastError() };
+                if code == WSAEINTR {
+                    continue;
+                }
+                log::warn!("WinVsockStream::recv(cap={cap}) failed: WSA error {code}");
+                crate::helios_profile_log(format_args!(
+                    "[HELIOS_VSOCK] recv(cap={cap}, buf_len={}) failed: WSA error {code}",
+                    buf.len()
+                ));
+                return Err(std::io::Error::from_raw_os_error(code));
+            }
+            return Ok(n as usize);
         }
     }
 }
 
 impl Write for WinVsockStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let cap = buf.len().min(i32::MAX as usize) as i32;
-        // SAFETY: `buf` is valid for `cap` readable bytes.
-        let n = unsafe { send(self.sock, buf.as_ptr(), cap, 0) };
-        if n < 0 {
-            let code = unsafe { WSAGetLastError() };
-            Err(std::io::Error::from_raw_os_error(code))
-        } else {
-            Ok(n as usize)
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut cap = buf.len().min(WIN_VSOCK_MAX_IO_CHUNK);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut retries = 0u32;
+        loop {
+            // SAFETY: `buf` is valid for `cap` readable bytes.
+            let n = unsafe { send(self.sock, buf.as_ptr(), cap as i32, 0) };
+            if n < 0 {
+                let code = unsafe { WSAGetLastError() };
+                if code == WSAEINTR {
+                    continue;
+                }
+                if is_transient_viosock_send_err(code) && std::time::Instant::now() < deadline {
+                    retries += 1;
+                    // On `STATUS_BUFFER_TOO_SMALL`, halve the chunk down to 4 KiB so partial
+                    // peer credit windows make immediate forward progress without stalling.
+                    if code == STATUS_BUFFER_TOO_SMALL && cap > WIN_VSOCK_MIN_IO_CHUNK {
+                        cap = (cap / 2).max(WIN_VSOCK_MIN_IO_CHUNK);
+                    }
+                    let sleep_ms = if retries <= 20 { 1 } else { 4 };
+                    std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                    continue;
+                }
+                log::warn!(
+                    "WinVsockStream::send(cap={cap}) failed after {retries} retries: WSA error {code}"
+                );
+                crate::helios_profile_log(format_args!(
+                    "[HELIOS_VSOCK] send(cap={cap}, buf_len={}) failed after {retries} retries: WSA error {code}",
+                    buf.len()
+                ));
+                return Err(std::io::Error::from_raw_os_error(code));
+            }
+            return Ok(n as usize);
         }
     }
 

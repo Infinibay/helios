@@ -4,6 +4,7 @@ use super::*;
 
 impl TransportClient {
     pub(super) fn from_backend(backend: TransportBackend) -> Self {
+        flight_recorder::ensure_watchdog_started();
         let q_range = match &backend {
             TransportBackend::Shm(shm) => shm.leased_queue_range,
             TransportBackend::Stream(_) => None,

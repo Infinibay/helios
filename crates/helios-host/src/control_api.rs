@@ -467,6 +467,32 @@ fn handle_http_conn(mut stream: TcpStream, services: Arc<HostServices>, registry
         return;
     }
 
+    if method == "GET" {
+        if let Some(vm_id) = path_clean
+            .strip_prefix("/v1/vms/")
+            .and_then(|rest| rest.strip_suffix("/shm-diag"))
+        {
+            let diag_opt = services.shm_diags.read().get(vm_id).cloned();
+            match diag_opt {
+                Some(diag) => {
+                    let snap = diag.snapshot();
+                    write_json(&mut stream, 200, &snap);
+                }
+                None => {
+                    write_json(
+                        &mut stream,
+                        404,
+                        &serde_json::json!({
+                            "error": "no active SHM session for vm_id",
+                            "vm_id": vm_id
+                        }),
+                    );
+                }
+            }
+            return;
+        }
+    }
+
     // Mutating endpoints require `X-Helios-Secret` whenever `auth_secret` is configured (BUG #2).
     if let Some(ref expected_secret) = services.cfg.auth_secret {
         let authorized = secret_hdr

@@ -254,6 +254,14 @@ pub(crate) unsafe extern "system" fn vk_wait_for_fences(
         // SAFETY: Caller supplies `fence_count` fences.
         let raw_fences = unsafe { slice::from_raw_parts(p_fences, fence_count as usize) };
         let all = wait_all != vk::FALSE;
+        let _fence_fg = crate::transport::flight_recorder::InFlightGuard::enter(
+            crate::transport::flight_recorder::KIND_FENCE_WAIT,
+            crate::transport::flight_recorder::STAGE_FENCE_SPIN,
+            0,
+            OP_VK_WAIT_FOR_FENCES,
+            fence_count as u64,
+            timeout,
+        );
 
         // Zero-RTT local wait via `HostStatusBlock::sync_slots`: snapshots each fence's
         // `(sync_slot, expected_epoch, signaled_at_create)` ONCE under `dev.handles.lock()`
@@ -311,6 +319,12 @@ pub(crate) unsafe extern "system" fn vk_wait_for_fences(
                 } else {
                     &heap_slots
                 };
+                if let Some(first) = targets.first() {
+                    _fence_fg.set_extra(
+                        ((first.sync_slot as u64) << 48)
+                            | (first.expected_epoch & 0x0000_FFFF_FFFF_FFFF),
+                    );
+                }
                 let check_all = || -> Option<bool> {
                     let mut any_sig = false;
                     let mut all_sig = true;

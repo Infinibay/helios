@@ -395,6 +395,31 @@ impl VmVkDevice {
             }
         };
 
+        if !req.wait_semaphores.is_empty() || !req.signal_semaphores.is_empty() {
+            if let Some(ref poller) = self.retire_poller {
+                let ws: Vec<(u64, u64)> = req
+                    .wait_semaphores
+                    .iter()
+                    .map(|w| (w.semaphore_handle.raw(), w.value))
+                    .collect();
+                let ss: Vec<(u64, u64)> = req
+                    .signal_semaphores
+                    .iter()
+                    .map(|s| (s.semaphore_handle.raw(), s.value))
+                    .collect();
+                poller.record_sync_op(format!(
+                    "SUBMIT seq={} q={:?} cbs={} w={:?} s={:?} fence={:?} res={:?}",
+                    seq_id,
+                    qkey,
+                    req.cmd_streams.len(),
+                    ws,
+                    ss,
+                    req.fence_handle,
+                    submit_res
+                ));
+            }
+        }
+
         if let Err(e) = submit_res {
             log::warn!(
                 "helios-host queue_submit2 failed vm={} seq={}: {e:?}",

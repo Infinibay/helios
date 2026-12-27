@@ -145,6 +145,48 @@ impl VmSession {
         self.devices.read().len()
     }
 
+    /// Non-blocking snapshot of active Vulkan devices (uses `try_lock` so diagnostics never
+    /// deadlock even if a worker thread is stuck holding a device mutex).
+    pub fn diag_devices(&self) -> Vec<super::shm_diag::DeviceDiagSnapshot> {
+        let Some(devs) = self.devices.try_read() else {
+            return Vec::new();
+        };
+        devs.iter()
+            .map(|(&(ctx_id, slot), owned)| {
+                let alive = owned.alive.try_read().is_none_or(|g| *g);
+                if let Some(dev) = owned.dev.try_lock() {
+                    let (fence_count, active_slabs, slab_cap, slab_size_mib, retire_in_flight) =
+                        dev.diag_shm_and_fences();
+                    super::shm_diag::DeviceDiagSnapshot {
+                        context_id: ctx_id,
+                        device_slot: slot,
+                        owner_group_id: owned.owner_group_id,
+                        alive,
+                        mutex_locked: false,
+                        fence_count,
+                        retire_in_flight,
+                        active_super_slabs: active_slabs,
+                        super_slab_capacity: slab_cap,
+                        super_slab_size_mib: slab_size_mib,
+                    }
+                } else {
+                    super::shm_diag::DeviceDiagSnapshot {
+                        context_id: ctx_id,
+                        device_slot: slot,
+                        owner_group_id: owned.owner_group_id,
+                        alive,
+                        mutex_locked: true,
+                        fence_count: 0,
+                        retire_in_flight: 0,
+                        active_super_slabs: Vec::new(),
+                        super_slab_capacity: 0,
+                        super_slab_size_mib: 0,
+                    }
+                }
+            })
+            .collect()
+    }
+
     #[inline]
     fn owner_group_for_queue(&self, queue_id: u16) -> u64 {
         self.queue_groups

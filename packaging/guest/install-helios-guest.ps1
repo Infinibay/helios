@@ -1,4 +1,4 @@
-#Requires -RunAsAdministrator
+﻿#Requires -RunAsAdministrator
 <#
 .SYNOPSIS
   Unattended Windows 10/11 guest installer for the Helios Vulkan 1.3 ICD,
@@ -163,13 +163,60 @@ foreach ($sub in $Dirs) {
     New-Item -Path (Join-Path $InstallDir $sub) -ItemType Directory -Force | Out-Null
 }
 
-function Test-WindowsTestSigningEnabled {
+$script:HeliosRebootRequiredForTestSigning = $false
+
+function Test-WindowsLiveTestSigningEnabled {
     try {
-        $bcdOut = (& bcdedit.exe /enum "{current}" 2>$null | Out-String)
-        return ($bcdOut -match "testsigning\s+Yes")
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class HeliosCodeIntegrity {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SYSTEM_CODEINTEGRITY_INFORMATION {
+        public uint Length;
+        public uint CodeIntegrityOptions;
+    }
+    [DllImport("ntdll.dll")]
+    public static extern int NtQuerySystemInformation(
+        int SystemInformationClass,
+        ref SYSTEM_CODEINTEGRITY_INFORMATION SystemInformation,
+        int SystemInformationLength,
+        out int ReturnLength);
+}
+"@ -ErrorAction SilentlyContinue
+        $info = New-Object HeliosCodeIntegrity+SYSTEM_CODEINTEGRITY_INFORMATION
+        $info.Length = 8
+        $info.CodeIntegrityOptions = 0
+        $retLen = 0
+        # SystemCodeIntegrityInformation = 103; CODEINTEGRITY_OPTION_TESTSIGN = 0x02
+        $status = [HeliosCodeIntegrity]::NtQuerySystemInformation(103, [ref]$info, 8, [ref]$retLen)
+        return ($status -eq 0 -and (($info.CodeIntegrityOptions -band 0x02) -ne 0))
     } catch {
         return $false
     }
+}
+
+function Test-WindowsBcdTestSigningEnabled {
+    try {
+        $bcdOut = (& bcdedit.exe /enum "{current}" 2>$null | Out-String)
+        # Match localized bcdedit boolean strings (EN Yes, ES Sí/Si, FR Oui, DE Ja, PT Sim, IT Sì, PL Tak, CS Ano, TR Evet, RU Да, etc.)
+        return ($bcdOut -match "(?mi)^\s*testsigning\s+(Yes|S[ií]|Oui|Ja|Sim|S[iì]|Tak|Ano|Evet|Да|是|はい|예|1|True)\b")
+    } catch {
+        return $false
+    }
+}
+
+function Test-WindowsSecureBootEnabled {
+    try {
+        return [bool](Confirm-SecureBootUEFI -ErrorAction Stop)
+    } catch {
+        # Legacy BIOS or unsupported firmware -> Secure Boot is not enabled.
+        return $false
+    }
+}
+
+function Test-WindowsTestSigningEnabled {
+    return ((Test-WindowsLiveTestSigningEnabled) -or (Test-WindowsBcdTestSigningEnabled))
 }
 
 function Invoke-HeliosForceBindPci {
@@ -339,7 +386,21 @@ function Install-HeliosCustomKernelDriver {
         }
     }
 
-    $testSignOn = Test-WindowsTestSigningEnabled
+    $liveTestSign = Test-WindowsLiveTestSigningEnabled
+    $bcdTestSign = Test-WindowsBcdTestSigningEnabled
+    $secureBootOn = Test-WindowsSecureBootEnabled
+    if (-not $isTrustedSig -and -not $liveTestSign -and -not $bcdTestSign -and -not $secureBootOn) {
+        Write-Host "[helios] Secure Boot is OFF; enabling Windows test-signing in BCD for ${DriverName}.sys..."
+        & bcdedit.exe /set "{current}" testsigning on | Out-Host
+        if ($LASTEXITCODE -eq 0) {
+            $bcdTestSign = $true
+            $script:HeliosRebootRequiredForTestSigning = $true
+        } else {
+            Write-Warning "[helios] bcdedit /set {current} testsigning on exited with code $LASTEXITCODE"
+        }
+    }
+
+    $testSignOn = ($liveTestSign -or $bcdTestSign)
     # INF declares CatalogFile = <DriverName>.cat; pnputil fails with 0xE000022F if the catalog is
     # missing or unsigned. When testsigning is enabled and no valid signed catalog was bundled,
     # generate and test-sign <DriverName>.sys + <DriverName>.cat via built-in PowerShell cmdlets.
@@ -353,7 +414,13 @@ function Install-HeliosCustomKernelDriver {
         Write-Host "[helios] Installing custom ${Description}: ${DriverName}.sys ($dstInf)"
         & pnputil.exe /add-driver $dstInf /install | Out-Host
         if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 259 -or $LASTEXITCODE -eq 3010) {
-            return (Invoke-HeliosForceBindPci -HardwareId $HardwareId -InfPath $dstInf -Label "${DriverName}.sys")
+            $bound = Invoke-HeliosForceBindPci -HardwareId $HardwareId -InfPath $dstInf -Label "${DriverName}.sys"
+            if (-not $isTrustedSig -and -not $liveTestSign) {
+                $script:HeliosRebootRequiredForTestSigning = $true
+                Write-Warning "[helios] ${DriverName}.sys is staged and test-signing is enabled in BCD, but the running kernel has not yet booted with test-signing. Reboot Windows once to activate ${DriverName}.sys."
+                return $true
+            }
+            return $bound
         } else {
             Write-Warning "[helios] pnputil returned exit code $LASTEXITCODE for ${DriverName}.inf; will fall back to $FallbackDescription"
             return $false
@@ -612,9 +679,16 @@ if (-not (Test-Path $AgentBin)) {
 if (Test-Path $AgentBin) {
     $AgentDst = Join-Path $BinDir "helios-guest-agent.exe"
     $svc = Get-Service -Name "HeliosGuestAgent" -ErrorAction SilentlyContinue
-    if ($svc -and $svc.Status -eq "Running") {
+    if ($svc -and $svc.Status -ne "Stopped") {
         Stop-Service -Name "HeliosGuestAgent" -Force -ErrorAction SilentlyContinue
+        try {
+            $svc.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(10))
+        } catch {
+            Write-Warning "[helios] HeliosGuestAgent did not stop within 10s; forcing process exit..."
+        }
     }
+    Get-Process -Name "helios-guest-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 300
     Copy-Item -Path $AgentBin -Destination $AgentDst -Force
     if (-not $svc) {
         & sc.exe create HeliosGuestAgent binPath= "`"$AgentDst`"" start= auto | Out-Null
@@ -659,3 +733,6 @@ Write-Host "  DXVK config         : $DxvkConfPath (DXVK_LOG_LEVEL=$DxvkLogLevel)
 Write-Host "  VKD3D shader cache  : $Vkd3dCacheDir (VKD3D_DEBUG=$Vkd3dDebug)"
 Write-Host "  VKD3D feature level : $(if ([string]::IsNullOrWhiteSpace($Vkd3dFeatureLevel)) { 'auto (up to 12_2)' } else { $Vkd3dFeatureLevel })"
 Write-Host "  Transport / Present : $Transport / $PresentMode"
+if ($script:HeliosRebootRequiredForTestSigning) {
+    Write-Warning "[helios] REBOOT REQUIRED: Windows test-signing was enabled in BCD; reboot once so helios_shm.sys starts."
+}

@@ -20,6 +20,21 @@ impl VmVkDevice {
         }
         self.retire_poller = None;
 
+        // Stage 0.5: Signal every swapchain's external timeline semaphore up to its highest
+        // issued value BEFORE `device_wait_idle()` so that if `infinigpu-host` restarted or
+        // disconnected while a GPU submit was waiting on `(sc.timeline_sem, render_done - 1)`,
+        // `device_wait_idle()` cannot deadlock the SHM queue forever.
+        if !self.device_lost {
+            let sems: Vec<(vk::Semaphore, u64)> = self
+                .swapchains
+                .values()
+                .map(|sc| (sc.timeline_sem, sc.timeline_counter.saturating_mul(2)))
+                .collect();
+            for (sem, target) in sems {
+                self.signal_timeline_semaphore_to_at_least(sem, target);
+            }
+        }
+
         // Stage 1: Wait for host GPU idle ONLY if device is not already lost.
         if !self.device_lost {
             // SAFETY: `self.device` is healthy and valid.

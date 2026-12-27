@@ -276,6 +276,18 @@ impl<T> GenSlab<T> {
         }
     }
 
+    /// Iterates over all live values in slot order without removing them.
+    pub fn values(&self) -> impl Iterator<Item = &T> {
+        self.chunks
+            .iter()
+            .flatten()
+            .flat_map(|chunk| chunk.iter())
+            .filter_map(|slot| match &slot.state {
+                SlotState::Live(v) => Some(v),
+                _ => None,
+            })
+    }
+
     /// Drains all live values in deterministic slot order (used by 22-stage teardown).
     pub fn drain_live(&mut self) -> Vec<T> {
         let mut out = Vec::with_capacity(self.live_count);

@@ -642,7 +642,13 @@ impl VmVkDevice {
             let sems: Vec<vk::Semaphore> = vk_sem.into_iter().collect();
             let si = vk::SubmitInfo::default().signal_semaphores(&sems);
             // SAFETY: `q`, `sems`, and `vk_fence` belong to `self.device`.
-            let _ = unsafe { self.device.queue_submit(q, &[si], vk_fence) };
+            let acq_res = unsafe { self.device.queue_submit(q, &[si], vk_fence) };
+            if let Some(ref poller) = self.retire_poller {
+                poller.record_sync_op(format!(
+                    "ACQUIRE img={} sig_sem={:?}({:?}) fence={:?} res={:?}",
+                    req.image_index, req.semaphore_handle, vk_sem, req.fence_handle, acq_res
+                ));
+            }
             if vk_fence != vk::Fence::null() {
                 // SAFETY: `vk_fence` belongs to `self.device`.
                 if unsafe {

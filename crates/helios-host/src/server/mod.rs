@@ -50,12 +50,14 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod session;
+pub mod shm_diag;
 mod shm_runner;
 mod stream_runner;
 #[cfg(test)]
 mod tests;
 
 pub use session::VmSession;
+pub use shm_diag::{ShmDiagSnapshot, VmShmDiagHandle};
 pub use shm_runner::run_shm_session;
 pub use stream_runner::{
     apply_process_sandbox_hardening, create_shm_host_session, load_tls_server_config,
@@ -237,6 +239,8 @@ pub struct HostServices {
     pub vsock_cid_map: Mutex<HashMap<u32, String>>,
     /// Active stream connection counter capped at `MAX_STREAM_CONNS` (H6).
     pub active_stream_conns: Arc<AtomicUsize>,
+    /// Active per-VM SHM diagnostic flight recorders (`GET /v1/vms/:id/shm-diag`).
+    pub shm_diags: RwLock<HashMap<String, Arc<VmShmDiagHandle>>>,
 }
 
 impl HostServices {
@@ -266,6 +270,7 @@ impl HostServices {
             cfg,
             vsock_cid_map: Mutex::new(HashMap::new()),
             active_stream_conns: Arc::new(AtomicUsize::new(0)),
+            shm_diags: RwLock::new(HashMap::new()),
         }))
     }
 }
