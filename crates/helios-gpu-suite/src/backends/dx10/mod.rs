@@ -1,10 +1,14 @@
 //! DirectX 10 deep GPU test suite (runs through DXVK `d3d10core.dll` + `d3d11.dll` + `dxgi.dll`
 //! behind Windows `d3d10.dll`).
 //!
-//! Executes 104 rigorous GPU tests (sync, ordering, DXGI formats, depth/stencil, MRT, mipmaps,
-//! 2D arrays, cubemaps, 3D textures, MSAA resolve, buffer matrix, SM4 VS/GS/PS, stream output,
-//! blend/rasterizer/sampler states, WSI swapchain/resize, and stress) on a shared `Dx10Fixture`.
+//! Executes 144 rigorous GPU tests (sync, ordering, DXGI formats, BC1-BC5 compression, shadow maps,
+//! depth/stencil, MRT, mipmaps, 2D arrays, cubemaps, 3D textures, MSAA resolve & AlphaToCoverage,
+//! buffer matrix, SM4 VS/GS/PS, stream output + DrawAuto, pipeline/SO/predicate queries,
+//! blend/rasterizer/sampler states, deferred G-buffer, WSI swapchain/resize, and stress) on a
+//! shared `Dx10Fixture`.
 
+#[cfg(windows)]
+mod advanced_game;
 #[cfg(windows)]
 mod fixture;
 #[cfg(windows)]
@@ -20,7 +24,7 @@ use crate::watchdog::WatchdogHandle;
 
 const API: &str = "dx10";
 
-/// Complete list of all 104 DirectX 10 test names (used on non-Windows stubs and unit tests).
+/// Complete list of all 144 DirectX 10 test names (used on non-Windows stubs and unit tests).
 #[cfg_attr(windows, allow(dead_code))]
 const ALL_DX10_TEST_NAMES: &[&str] = &[
     // Sync & Ordering (24)
@@ -132,6 +136,47 @@ const ALL_DX10_TEST_NAMES: &[&str] = &[
     "dx10_stress_150_draw_burst",
     "dx10_stress_sustained_present",
     "dx10_stress_multi_pass_pipeline_chain",
+    // Wave 2 Advanced Real-Game Coverage (40)
+    "dx10_fmt_bc1_unorm",
+    "dx10_fmt_bc1_unorm_srgb",
+    "dx10_fmt_bc2_unorm",
+    "dx10_fmt_bc3_unorm",
+    "dx10_fmt_bc3_unorm_srgb",
+    "dx10_fmt_bc4_unorm",
+    "dx10_fmt_bc5_unorm",
+    "dx10_pipe_shadow_r32_typeless_pcf",
+    "dx10_pipe_shadow_r24g8_typeless_pcf",
+    "dx10_pipe_shadow_reverse_z",
+    "dx10_pipe_so_vs_draw_auto",
+    "dx10_pipe_so_gs_expand_draw_auto",
+    "dx10_sync_query_pipeline_stats",
+    "dx10_sync_query_so_stats",
+    "dx10_sync_query_occlusion_predicate",
+    "dx10_sync_predication_skip_draw",
+    "dx10_fmt_r8_snorm",
+    "dx10_fmt_r8g8b8a8_snorm",
+    "dx10_fmt_r16_unorm",
+    "dx10_fmt_r16g16_unorm",
+    "dx10_fmt_r16g16b16a16_unorm",
+    "dx10_fmt_r16_uint",
+    "dx10_fmt_r16g16b16a16_uint",
+    "dx10_fmt_r32_sint",
+    "dx10_fmt_r32g32b32a32_sint",
+    "dx10_fmt_r11g11b10_float",
+    "dx10_pipe_shader_ddx_ddy",
+    "dx10_pipe_shader_sample_grad",
+    "dx10_pipe_shader_sample_bias",
+    "dx10_pipe_shader_sample_level",
+    "dx10_pipe_gs_viewport_array_4",
+    "dx10_pipe_gs_rt_array_index_4",
+    "dx10_pipe_msaa4x_alpha_to_coverage",
+    "dx10_pipe_ps_is_front_face",
+    "dx10_pipe_rs_slope_scaled_depth_bias",
+    "dx10_pipe_rs_multi_scissor_4",
+    "dx10_fmt_typed_buffer_srv",
+    "dx10_pipe_deferred_gbuffer_lighting",
+    "dx10_pipe_shader_discard_clip",
+    "dx10_stress_mixed_resource_state_100x",
 ];
 
 pub fn run_tests(cfg: &SuiteConfig, wd: &WatchdogHandle) -> Vec<TestResult> {
@@ -159,9 +204,13 @@ fn run_tests_win(cfg: &SuiteConfig, wd: &WatchdogHandle) -> Vec<TestResult> {
     let mut results = Vec::new();
     let sf_cases = sync_formats::test_list();
     let ps_cases = pipeline_stress::test_list();
+    let adv_cases = advanced_game::test_list();
+    let adv_outcome_cases = advanced_game::outcome_test_list();
 
     let any_matching = sf_cases.iter().any(|(n, _)| cfg.matches_test(n))
-        || ps_cases.iter().any(|(n, _)| cfg.matches_test(n));
+        || ps_cases.iter().any(|(n, _)| cfg.matches_test(n))
+        || adv_cases.iter().any(|(n, _)| cfg.matches_test(n))
+        || adv_outcome_cases.iter().any(|(n, _)| cfg.matches_test(n));
     if !any_matching {
         return results;
     }
@@ -183,6 +232,20 @@ fn run_tests_win(cfg: &SuiteConfig, wd: &WatchdogHandle) -> Vec<TestResult> {
                     results.push(r);
                 }
             }
+            for (name, _) in adv_cases.iter() {
+                if let Some(r) = run_case(API, name, cfg, wd, |_, _| {
+                    CaseOutcome::Skip(skip_reason.clone())
+                }) {
+                    results.push(r);
+                }
+            }
+            for (name, _) in adv_outcome_cases.iter() {
+                if let Some(r) = run_case(API, name, cfg, wd, |_, _| {
+                    CaseOutcome::Skip(skip_reason.clone())
+                }) {
+                    results.push(r);
+                }
+            }
             return results;
         }
         Ok(_) => match fixture::Dx10Fixture::new() {
@@ -197,6 +260,22 @@ fn run_tests_win(cfg: &SuiteConfig, wd: &WatchdogHandle) -> Vec<TestResult> {
                     }
                 }
                 for (name, _) in ps_cases.iter() {
+                    if let Some(r) = run_case(API, name, cfg, wd, |_, _| CaseOutcome::Fail {
+                        error: format!("Dx10Fixture init failed: {err}"),
+                        metrics: TestMetrics::default(),
+                    }) {
+                        results.push(r);
+                    }
+                }
+                for (name, _) in adv_cases.iter() {
+                    if let Some(r) = run_case(API, name, cfg, wd, |_, _| CaseOutcome::Fail {
+                        error: format!("Dx10Fixture init failed: {err}"),
+                        metrics: TestMetrics::default(),
+                    }) {
+                        results.push(r);
+                    }
+                }
+                for (name, _) in adv_outcome_cases.iter() {
                     if let Some(r) = run_case(API, name, cfg, wd, |_, _| CaseOutcome::Fail {
                         error: format!("Dx10Fixture init failed: {err}"),
                         metrics: TestMetrics::default(),
@@ -233,6 +312,24 @@ fn run_tests_win(cfg: &SuiteConfig, wd: &WatchdogHandle) -> Vec<TestResult> {
         }
     }
 
+    for &(name, func) in &adv_cases {
+        if let Some(r) = run_case(API, name, cfg, wd, |_cfg, wd| match func(&fx, wd) {
+            Ok(m) => CaseOutcome::Pass(m),
+            Err(e) => CaseOutcome::Fail {
+                error: e,
+                metrics: TestMetrics::default(),
+            },
+        }) {
+            results.push(r);
+        }
+    }
+
+    for &(name, func) in &adv_outcome_cases {
+        if let Some(r) = run_case(API, name, cfg, wd, |_cfg, wd| func(&fx, wd)) {
+            results.push(r);
+        }
+    }
+
     results
 }
 
@@ -242,11 +339,13 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn dx10_catalog_has_104_unique_tests() {
-        assert_eq!(ALL_DX10_TEST_NAMES.len(), 104);
+    fn dx10_catalog_has_144_unique_tests() {
+        assert_eq!(ALL_DX10_TEST_NAMES.len(), 144);
         let uniq: HashSet<&str> = ALL_DX10_TEST_NAMES.iter().copied().collect();
         assert_eq!(uniq.len(), ALL_DX10_TEST_NAMES.len());
         assert!(uniq.contains("dx10_device_and_rt"));
         assert!(uniq.contains("dx10_swapchain_present"));
+        assert!(uniq.contains("dx10_fmt_bc1_unorm"));
+        assert!(uniq.contains("dx10_pipe_so_vs_draw_auto"));
     }
 }

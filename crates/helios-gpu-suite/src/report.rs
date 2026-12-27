@@ -82,6 +82,8 @@ pub fn infer_category(test_name: &str) -> &'static str {
         .or_else(|| lower.strip_prefix("dx10_"))
         .or_else(|| lower.strip_prefix("gl_"))
         .or_else(|| lower.strip_prefix("opengl_"))
+        .or_else(|| lower.strip_prefix("mp_"))
+        .or_else(|| lower.strip_prefix("multiproc_"))
         .unwrap_or(&lower);
 
     // Primary category token right after `<api>_` takes precedence.
@@ -154,6 +156,7 @@ pub enum ApiFilter {
     Dx11,
     Dx10,
     Gl,
+    Mp,
 }
 
 impl ApiFilter {
@@ -165,8 +168,9 @@ impl ApiFilter {
             "dx11" | "d3d11" => Ok(Self::Dx11),
             "dx10" | "d3d10" => Ok(Self::Dx10),
             "gl" | "opengl" => Ok(Self::Gl),
+            "mp" | "multiproc" | "multi" => Ok(Self::Mp),
             other => Err(format!(
-                "unknown --api '{other}' (expected: all|vk|dx12|dx11|dx10|gl)"
+                "unknown --api '{other}' (expected: all|vk|dx12|dx11|dx10|gl|mp)"
             )),
         }
     }
@@ -179,6 +183,7 @@ impl ApiFilter {
             Self::Dx11 => api.eq_ignore_ascii_case("dx11"),
             Self::Dx10 => api.eq_ignore_ascii_case("dx10"),
             Self::Gl => api.eq_ignore_ascii_case("gl") || api.eq_ignore_ascii_case("opengl"),
+            Self::Mp => api.eq_ignore_ascii_case("mp") || api.eq_ignore_ascii_case("multiproc"),
         }
     }
 }
@@ -670,7 +675,7 @@ fn format_category_matrix(results: &[TestResult]) -> String {
     }
 
     // Order known APIs canonically, followed by any extra API keys alphabetically.
-    let preferred = ["VK", "DX11", "DX10", "DX12", "GL"];
+    let preferred = ["VK", "DX11", "DX10", "DX12", "GL", "MP"];
     let mut apis: Vec<String> = Vec::new();
     for &p in &preferred {
         if api_map.contains_key(p) {
@@ -917,7 +922,14 @@ mod tests {
         assert_eq!(infer_category("gl_swap_buffers_present"), "wsi");
         assert_eq!(infer_category("vk_stress_sync_burst"), "stress");
         assert_eq!(infer_category("gl_resize_stress"), "stress");
+        assert_eq!(infer_category("mp_sync_concurrent_2x_vk_compute"), "sync");
+        assert_eq!(infer_category("mp_stress_kill_vk_mid_present"), "stress");
         assert_eq!(infer_category("vk_device_info"), "general");
+        assert_eq!(ApiFilter::parse("mp").unwrap(), ApiFilter::Mp);
+        assert_eq!(ApiFilter::parse("multiproc").unwrap(), ApiFilter::Mp);
+        assert!(ApiFilter::All.includes("mp"));
+        assert!(ApiFilter::Mp.includes("mp"));
+        assert!(!ApiFilter::Vk.includes("mp"));
 
         let cfg = SuiteConfig {
             category: CategoryFilter::Sync,

@@ -143,6 +143,26 @@ pub struct PhysicalDeviceInfo {
     pub timeline_semaphore: bool,
     pub buffer_device_address: bool,
     pub multi_draw_indirect: bool,
+    pub geometry_shader: bool,
+    pub tessellation_shader: bool,
+    pub multi_viewport: bool,
+    pub pipeline_statistics_query: bool,
+    pub texture_compression_bc: bool,
+    pub image_cube_array: bool,
+    pub shader_sampled_image_array_dynamic_indexing: bool,
+    pub shader_storage_buffer_array_dynamic_indexing: bool,
+    pub draw_indirect_count: bool,
+    pub descriptor_indexing: bool,
+    pub desc_partially_bound: bool,
+    pub desc_ssbo_update_after_bind: bool,
+    pub desc_sampled_img_update_after_bind: bool,
+    pub desc_update_unused_while_pending: bool,
+    pub runtime_descriptor_array: bool,
+    pub shader_sampled_img_nonuniform: bool,
+    pub shader_ssbo_nonuniform: bool,
+    pub subgroup_size: u32,
+    pub subgroup_ops: vk::SubgroupFeatureFlags,
+    pub subgroup_stages: vk::ShaderStageFlags,
     pub timestamp_valid_bits: u32,
     pub limits: vk::PhysicalDeviceLimits,
 }
@@ -199,6 +219,19 @@ pub fn load_entry_and_instance(
         }
     }
 
+    // Prefer Vulkan 1.3 when loader exposes >= 1.3 so core 1.3 features (sync2, dynamic rendering,
+    // extended dynamic state) work seamlessly; fall back cleanly to 1.2 otherwise.
+    // SAFETY: Valid `ash::Entry`.
+    let loader_ver = unsafe { entry.try_enumerate_instance_version() }
+        .ok()
+        .flatten()
+        .unwrap_or(vk::API_VERSION_1_2);
+    let req_api_version = if loader_ver >= vk::API_VERSION_1_3 {
+        vk::API_VERSION_1_3
+    } else {
+        vk::API_VERSION_1_2
+    };
+
     let app_name = CString::new("helios-gpu-suite").map_err(|e| e.to_string())?;
     let engine_name = CString::new("InfinibayHelios").map_err(|e| e.to_string())?;
     let app_info = vk::ApplicationInfo::default()
@@ -206,7 +239,7 @@ pub fn load_entry_and_instance(
         .application_version(vk::make_api_version(0, 1, 0, 0))
         .engine_name(&engine_name)
         .engine_version(vk::make_api_version(0, 1, 0, 0))
-        .api_version(vk::API_VERSION_1_2);
+        .api_version(req_api_version);
 
     let create_info = vk::InstanceCreateInfo::default()
         .application_info(&app_info)
@@ -244,9 +277,39 @@ pub fn pick_physical_device(
         // SAFETY: `f2` and chained `f12` are properly initialized structs.
         unsafe { instance.get_physical_device_features2(phys, &mut f2) };
         let multi_draw_indirect = f2.features.multi_draw_indirect == vk::TRUE;
+        let geometry_shader = f2.features.geometry_shader == vk::TRUE;
+        let tessellation_shader = f2.features.tessellation_shader == vk::TRUE;
+        let multi_viewport = f2.features.multi_viewport == vk::TRUE;
+        let pipeline_statistics_query = f2.features.pipeline_statistics_query == vk::TRUE;
+        let texture_compression_bc = f2.features.texture_compression_bc == vk::TRUE;
+        let image_cube_array = f2.features.image_cube_array == vk::TRUE;
+        let shader_sampled_image_array_dynamic_indexing =
+            f2.features.shader_sampled_image_array_dynamic_indexing == vk::TRUE;
+        let shader_storage_buffer_array_dynamic_indexing =
+            f2.features.shader_storage_buffer_array_dynamic_indexing == vk::TRUE;
         let _ = f2;
         let timeline_semaphore = f12.timeline_semaphore == vk::TRUE;
         let buffer_device_address = f12.buffer_device_address == vk::TRUE;
+        let draw_indirect_count = f12.draw_indirect_count == vk::TRUE;
+        let descriptor_indexing = f12.descriptor_indexing == vk::TRUE;
+        let desc_partially_bound = f12.descriptor_binding_partially_bound == vk::TRUE;
+        let desc_ssbo_update_after_bind =
+            f12.descriptor_binding_storage_buffer_update_after_bind == vk::TRUE;
+        let desc_sampled_img_update_after_bind =
+            f12.descriptor_binding_sampled_image_update_after_bind == vk::TRUE;
+        let desc_update_unused_while_pending =
+            f12.descriptor_binding_update_unused_while_pending == vk::TRUE;
+        let runtime_descriptor_array = f12.runtime_descriptor_array == vk::TRUE;
+        let shader_sampled_img_nonuniform =
+            f12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE;
+        let shader_ssbo_nonuniform =
+            f12.shader_storage_buffer_array_non_uniform_indexing == vk::TRUE;
+
+        let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup_props);
+        // SAFETY: `p2` and chained `subgroup_props` are properly initialized structs.
+        unsafe { instance.get_physical_device_properties2(phys, &mut p2) };
+        let _ = p2;
 
         let Some(qfi) = qf_props.iter().position(|qf| {
             qf.queue_count > 0
@@ -294,6 +357,26 @@ pub fn pick_physical_device(
             timeline_semaphore,
             buffer_device_address,
             multi_draw_indirect,
+            geometry_shader,
+            tessellation_shader,
+            multi_viewport,
+            pipeline_statistics_query,
+            texture_compression_bc,
+            image_cube_array,
+            shader_sampled_image_array_dynamic_indexing,
+            shader_storage_buffer_array_dynamic_indexing,
+            draw_indirect_count,
+            descriptor_indexing,
+            desc_partially_bound,
+            desc_ssbo_update_after_bind,
+            desc_sampled_img_update_after_bind,
+            desc_update_unused_while_pending,
+            runtime_descriptor_array,
+            shader_sampled_img_nonuniform,
+            shader_ssbo_nonuniform,
+            subgroup_size: subgroup_props.subgroup_size,
+            subgroup_ops: subgroup_props.supported_operations,
+            subgroup_stages: subgroup_props.supported_stages,
             timestamp_valid_bits: qf_props[qfi].timestamp_valid_bits,
             limits: props.limits,
         };
@@ -362,6 +445,15 @@ pub struct VkContext {
     pub enabled_device_exts: Vec<String>,
     pub present_wait_enabled: bool,
     pub conditional_rendering_enabled: bool,
+    pub api_version_1_3: bool,
+    pub sync2_enabled: bool,
+    pub dynamic_rendering_enabled: bool,
+    pub extended_dynamic_state_enabled: bool,
+    pub push_descriptor_enabled: bool,
+    pub transform_feedback_enabled: bool,
+    pub robustness2_null_descriptor_enabled: bool,
+    pub push_descriptor_fn: Option<ash::khr::push_descriptor::Device>,
+    pub transform_feedback_fn: Option<ash::ext::transform_feedback::Device>,
 }
 
 impl VkContext {
@@ -420,11 +512,97 @@ impl VkContext {
         let mut present_wait_enabled = false;
 
         let enabled_core_features = vk::PhysicalDeviceFeatures::default()
-            .multi_draw_indirect(info.multi_draw_indirect);
+            .multi_draw_indirect(info.multi_draw_indirect)
+            .geometry_shader(info.geometry_shader)
+            .tessellation_shader(info.tessellation_shader)
+            .multi_viewport(info.multi_viewport)
+            .pipeline_statistics_query(info.pipeline_statistics_query)
+            .texture_compression_bc(info.texture_compression_bc)
+            .image_cube_array(info.image_cube_array)
+            .shader_sampled_image_array_dynamic_indexing(
+                info.shader_sampled_image_array_dynamic_indexing,
+            )
+            .shader_storage_buffer_array_dynamic_indexing(
+                info.shader_storage_buffer_array_dynamic_indexing,
+            );
 
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(info.timeline_semaphore)
-            .buffer_device_address(info.buffer_device_address);
+            .buffer_device_address(info.buffer_device_address)
+            .draw_indirect_count(info.draw_indirect_count)
+            .descriptor_indexing(info.descriptor_indexing)
+            .descriptor_binding_partially_bound(info.desc_partially_bound)
+            .descriptor_binding_storage_buffer_update_after_bind(info.desc_ssbo_update_after_bind)
+            .descriptor_binding_sampled_image_update_after_bind(
+                info.desc_sampled_img_update_after_bind,
+            )
+            .descriptor_binding_update_unused_while_pending(info.desc_update_unused_while_pending)
+            .runtime_descriptor_array(info.runtime_descriptor_array)
+            .shader_sampled_image_array_non_uniform_indexing(info.shader_sampled_img_nonuniform)
+            .shader_storage_buffer_array_non_uniform_indexing(info.shader_ssbo_nonuniform);
+
+        // SAFETY: Valid `ash::Entry`.
+        let loader_ver = unsafe { entry.try_enumerate_instance_version() }
+            .ok()
+            .flatten()
+            .unwrap_or(vk::API_VERSION_1_2);
+        let api_version_1_3 =
+            loader_ver >= vk::API_VERSION_1_3 && info.api_version >= vk::API_VERSION_1_3;
+
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut sync2_enabled = false;
+        let mut dynamic_rendering_enabled = false;
+        if api_version_1_3 {
+            let mut q_f13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut q_f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q_f13);
+            // SAFETY: Properly initialized feature query chain.
+            unsafe { instance.get_physical_device_features2(info.phys, &mut q_f2) };
+            let _ = q_f2;
+            sync2_enabled = q_f13.synchronization2 == vk::TRUE;
+            dynamic_rendering_enabled = q_f13.dynamic_rendering == vk::TRUE;
+            f13 = f13
+                .synchronization2(sync2_enabled)
+                .dynamic_rendering(dynamic_rendering_enabled);
+        }
+        let extended_dynamic_state_enabled = api_version_1_3;
+
+        let has_push_desc = enabled_device_exts
+            .iter()
+            .any(|s| s == "VK_KHR_push_descriptor");
+
+        let has_xfb = enabled_device_exts
+            .iter()
+            .any(|s| s == "VK_EXT_transform_feedback");
+        let mut transform_feedback_enabled = false;
+        let mut xfb_feat = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default();
+        if has_xfb {
+            let mut q_xfb = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default();
+            let mut q_f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q_xfb);
+            // SAFETY: Properly initialized feature query chain.
+            unsafe { instance.get_physical_device_features2(info.phys, &mut q_f2) };
+            let _ = q_f2;
+            if q_xfb.transform_feedback == vk::TRUE {
+                xfb_feat = xfb_feat.transform_feedback(true);
+                transform_feedback_enabled = true;
+            }
+        }
+
+        let has_robust2 = enabled_device_exts
+            .iter()
+            .any(|s| s == "VK_EXT_robustness2");
+        let mut robustness2_null_descriptor_enabled = false;
+        let mut robust2_feat = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        if has_robust2 {
+            let mut q_r2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+            let mut q_f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q_r2);
+            // SAFETY: Properly initialized feature query chain.
+            unsafe { instance.get_physical_device_features2(info.phys, &mut q_f2) };
+            let _ = q_f2;
+            if q_r2.null_descriptor == vk::TRUE {
+                robust2_feat = robust2_feat.null_descriptor(true);
+                robustness2_null_descriptor_enabled = true;
+            }
+        }
 
         let mut pid_feat = vk::PhysicalDevicePresentIdFeaturesKHR::default();
         let mut pwait_feat = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
@@ -471,11 +649,20 @@ impl VkContext {
             .enabled_extension_names(&ext_ptrs)
             .enabled_features(&enabled_core_features)
             .push_next(&mut f12);
+        if api_version_1_3 {
+            dev_ci = dev_ci.push_next(&mut f13);
+        }
         if present_wait_enabled {
             dev_ci = dev_ci.push_next(&mut pid_feat).push_next(&mut pwait_feat);
         }
         if conditional_rendering_enabled {
             dev_ci = dev_ci.push_next(&mut cond_render_feat);
+        }
+        if transform_feedback_enabled {
+            dev_ci = dev_ci.push_next(&mut xfb_feat);
+        }
+        if robustness2_null_descriptor_enabled {
+            dev_ci = dev_ci.push_next(&mut robust2_feat);
         }
 
         wd.beat("create_device", 0);
@@ -513,6 +700,19 @@ impl VkContext {
             }
         };
 
+        let push_descriptor_fn = if has_push_desc {
+            Some(ash::khr::push_descriptor::Device::new(&instance, &device))
+        } else {
+            None
+        };
+        let transform_feedback_fn = if transform_feedback_enabled {
+            Some(ash::ext::transform_feedback::Device::new(
+                &instance, &device,
+            ))
+        } else {
+            None
+        };
+
         Ok((
             Self {
                 entry,
@@ -526,6 +726,15 @@ impl VkContext {
                 enabled_device_exts,
                 present_wait_enabled,
                 conditional_rendering_enabled,
+                api_version_1_3,
+                sync2_enabled,
+                dynamic_rendering_enabled,
+                extended_dynamic_state_enabled,
+                push_descriptor_enabled: has_push_desc,
+                transform_feedback_enabled,
+                robustness2_null_descriptor_enabled,
+                push_descriptor_fn,
+                transform_feedback_fn,
             },
             enabled_inst_exts,
         ))
@@ -853,7 +1062,12 @@ impl VkFixture {
         let (ctx, _) = VkContext::new(
             &[],
             &[],
-            &[ash::ext::conditional_rendering::NAME],
+            &[
+                ash::ext::conditional_rendering::NAME,
+                ash::khr::push_descriptor::NAME,
+                ash::ext::transform_feedback::NAME,
+                ash::ext::robustness2::NAME,
+            ],
             false,
             wd,
         )?;

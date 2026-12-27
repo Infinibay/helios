@@ -66,6 +66,7 @@ pub const GL_POINTS: GLenum = 0x0000;
 pub const GL_LINES: GLenum = 0x0001;
 pub const GL_TRIANGLES: GLenum = 0x0004;
 pub const GL_TRIANGLE_STRIP: GLenum = 0x0005;
+pub const GL_PATCHES: GLenum = 0x000E;
 
 pub const GL_DEPTH_BUFFER_BIT: GLbitfield = 0x0000_0100;
 pub const GL_STENCIL_BUFFER_BIT: GLbitfield = 0x0000_0400;
@@ -84,6 +85,8 @@ pub const GL_ZERO: GLenum = 0;
 pub const GL_ONE: GLenum = 1;
 pub const GL_SRC_ALPHA: GLenum = 0x0302;
 pub const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
+pub const GL_SRC1_COLOR: GLenum = 0x88F9;
+pub const GL_ONE_MINUS_SRC1_COLOR: GLenum = 0x88FA;
 pub const GL_FUNC_ADD: GLenum = 0x8006;
 pub const GL_MIN: GLenum = 0x8007;
 pub const GL_MAX: GLenum = 0x8008;
@@ -102,9 +105,25 @@ pub const GL_CULL_FACE: GLenum = 0x0B44;
 pub const GL_DEPTH_TEST: GLenum = 0x0B71;
 pub const GL_STENCIL_TEST: GLenum = 0x0B90;
 pub const GL_BLEND: GLenum = 0x0BE2;
+pub const GL_COLOR_LOGIC_OP: GLenum = 0x0BF2;
 pub const GL_SCISSOR_TEST: GLenum = 0x0C11;
+pub const GL_CLIP_DISTANCE0: GLenum = 0x3000;
+pub const GL_POLYGON_OFFSET_FILL: GLenum = 0x8037;
+pub const GL_MULTISAMPLE: GLenum = 0x809D;
+pub const GL_SAMPLE_ALPHA_TO_COVERAGE: GLenum = 0x809E;
+pub const GL_DEPTH_CLAMP: GLenum = 0x864F;
 pub const GL_FRAMEBUFFER_SRGB: GLenum = 0x8DB9;
 pub const GL_RASTERIZER_DISCARD: GLenum = 0x8C89;
+
+pub const GL_COPY: GLenum = 0x1503;
+pub const GL_XOR: GLenum = 0x1506;
+pub const GL_FIRST_VERTEX_CONVENTION: GLenum = 0x8E4D;
+pub const GL_LAST_VERTEX_CONVENTION: GLenum = 0x8E4E;
+pub const GL_LOWER_LEFT: GLenum = 0x8CA1;
+pub const GL_UPPER_LEFT: GLenum = 0x8CA2;
+pub const GL_NEGATIVE_ONE_TO_ONE: GLenum = 0x935E;
+pub const GL_ZERO_TO_ONE: GLenum = 0x935F;
+pub const GL_PATCH_VERTICES: GLenum = 0x8E72;
 
 pub const GL_UNPACK_ROW_LENGTH: GLenum = 0x0CF2;
 pub const GL_UNPACK_SKIP_ROWS: GLenum = 0x0CF3;
@@ -122,13 +141,16 @@ pub const GL_MAX_SAMPLES: GLenum = 0x8D57;
 pub const GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT: GLenum = 0x8A34;
 pub const GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS: GLenum = 0x90EB;
 
+pub const GL_BYTE: GLenum = 0x1400;
 pub const GL_UNSIGNED_BYTE: GLenum = 0x1401;
+pub const GL_SHORT: GLenum = 0x1402;
 pub const GL_UNSIGNED_SHORT: GLenum = 0x1403;
 pub const GL_INT: GLenum = 0x1404;
 pub const GL_UNSIGNED_INT: GLenum = 0x1405;
 pub const GL_FLOAT: GLenum = 0x1406;
 pub const GL_UNSIGNED_INT_2_10_10_10_REV: GLenum = 0x8368;
 pub const GL_UNSIGNED_INT_24_8: GLenum = 0x84FA;
+pub const GL_FLOAT_32_UNSIGNED_INT_24_8_REV: GLenum = 0x8DAD;
 
 pub const GL_INVERT: GLenum = 0x150A;
 pub const GL_KEEP: GLenum = 0x1E00;
@@ -149,24 +171,50 @@ pub const GL_RGBA_INTEGER: GLenum = 0x8D99;
 pub const GL_COLOR: GLenum = 0x1800;
 
 pub const GL_R8: GLint = 0x8229;
+pub const GL_R16: GLint = 0x822A;
 pub const GL_RG8: GLint = 0x822B;
 pub const GL_R16F: GLint = 0x822D;
 pub const GL_R32F: GLint = 0x822E;
 pub const GL_RG16F: GLint = 0x822F;
+pub const GL_R16UI: GLint = 0x8234;
+pub const GL_R32I: GLint = 0x8235;
 pub const GL_R32UI: GLint = 0x8236;
 pub const GL_RGBA8: GLint = 0x8058;
 pub const GL_RGB10_A2: GLint = 0x8059;
+pub const GL_RGBA16: GLint = 0x805B;
 pub const GL_SRGB8_ALPHA8: GLint = 0x8C43;
 pub const GL_R11F_G11F_B10F: GLint = 0x8C3A;
 pub const GL_RGBA32F: GLint = 0x8814;
 pub const GL_RGBA16F: GLint = 0x881A;
 pub const GL_RGBA32UI: GLint = 0x8D70;
+pub const GL_RGBA16UI: GLint = 0x8D76;
+pub const GL_RGBA32I: GLint = 0x8D82;
+pub const GL_R8_SNORM: GLint = 0x8F94;
+pub const GL_RGBA8_SNORM: GLint = 0x8F97;
+pub const GL_R16_SNORM: GLint = 0x8F98;
+pub const GL_RGBA16_SNORM: GLint = 0x8F9B;
 pub const GL_DEPTH24_STENCIL8: GLint = 0x88F0;
 pub const GL_DEPTH_COMPONENT32F: GLint = 0x8CAC;
+pub const GL_DEPTH32F_STENCIL8: GLint = 0x8CAD;
+
+// Compressed texture internal formats (S3TC, RGTC, BPTC)
+pub const GL_COMPRESSED_RGBA_S3TC_DXT1_EXT: GLenum = 0x83F1;
+pub const GL_COMPRESSED_RGBA_S3TC_DXT3_EXT: GLenum = 0x83F2;
+pub const GL_COMPRESSED_RGBA_S3TC_DXT5_EXT: GLenum = 0x83F3;
+pub const GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: GLenum = 0x8C4D;
+pub const GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: GLenum = 0x8C4F;
+pub const GL_COMPRESSED_RED_RGTC1: GLenum = 0x8DBB;
+pub const GL_COMPRESSED_SIGNED_RED_RGTC1: GLenum = 0x8DBC;
+pub const GL_COMPRESSED_RG_RGTC2: GLenum = 0x8DBD;
+pub const GL_COMPRESSED_RGBA_BPTC_UNORM: GLenum = 0x8E8C;
+pub const GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM: GLenum = 0x8E8D;
+pub const GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT: GLenum = 0x8E8F;
 
 pub const GL_VENDOR: GLenum = 0x1F00;
 pub const GL_RENDERER: GLenum = 0x1F01;
 pub const GL_VERSION: GLenum = 0x1F02;
+pub const GL_EXTENSIONS: GLenum = 0x1F03;
+pub const GL_NUM_EXTENSIONS: GLenum = 0x821D;
 pub const GL_SHADING_LANGUAGE_VERSION: GLenum = 0x8B8C;
 
 pub const GL_TEXTURE_2D: GLenum = 0x0DE1;
@@ -174,6 +222,7 @@ pub const GL_TEXTURE_3D: GLenum = 0x806F;
 pub const GL_TEXTURE_CUBE_MAP: GLenum = 0x8513;
 pub const GL_TEXTURE_CUBE_MAP_POSITIVE_X: GLenum = 0x8515;
 pub const GL_TEXTURE_2D_ARRAY: GLenum = 0x8C1A;
+pub const GL_TEXTURE_CUBE_MAP_ARRAY: GLenum = 0x9009;
 pub const GL_TEXTURE0: GLenum = 0x84C0;
 
 pub const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
@@ -184,6 +233,8 @@ pub const GL_TEXTURE_WRAP_R: GLenum = 0x8072;
 pub const GL_TEXTURE_BASE_LEVEL: GLenum = 0x813C;
 pub const GL_TEXTURE_MAX_LEVEL: GLenum = 0x813D;
 pub const GL_TEXTURE_COMPARE_MODE: GLenum = 0x884C;
+pub const GL_TEXTURE_COMPARE_FUNC: GLenum = 0x884D;
+pub const GL_COMPARE_REF_TO_TEXTURE: GLint = 0x884E;
 
 pub const GL_NEAREST: GLint = 0x2600;
 pub const GL_LINEAR: GLint = 0x2601;
@@ -193,6 +244,7 @@ pub const GL_REPEAT: GLint = 0x2901;
 pub const GL_CLAMP_TO_EDGE: GLint = 0x812F;
 pub const GL_MIRRORED_REPEAT: GLint = 0x8370;
 
+pub const GL_PARAMETER_BUFFER: GLenum = 0x80EE;
 pub const GL_ARRAY_BUFFER: GLenum = 0x8892;
 pub const GL_ELEMENT_ARRAY_BUFFER: GLenum = 0x8893;
 pub const GL_PIXEL_PACK_BUFFER: GLenum = 0x88EB;
@@ -230,7 +282,11 @@ pub const GL_READ_WRITE: GLenum = 0x88BA;
 pub const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
 pub const GL_VERTEX_SHADER: GLenum = 0x8B31;
 pub const GL_GEOMETRY_SHADER: GLenum = 0x8DD9;
+pub const GL_TESS_EVALUATION_SHADER: GLenum = 0x8E87;
+pub const GL_TESS_CONTROL_SHADER: GLenum = 0x8E88;
 pub const GL_COMPUTE_SHADER: GLenum = 0x91B9;
+pub const GL_VERTEX_SHADER_BIT: GLbitfield = 0x0000_0001;
+pub const GL_FRAGMENT_SHADER_BIT: GLbitfield = 0x0000_0002;
 pub const GL_COMPILE_STATUS: GLenum = 0x8B81;
 pub const GL_LINK_STATUS: GLenum = 0x8B82;
 pub const GL_INFO_LOG_LENGTH: GLenum = 0x8B84;
@@ -275,6 +331,8 @@ pub const GL_QUERY_RESULT_AVAILABLE: GLenum = 0x8867;
 pub const GL_TIME_ELAPSED: GLenum = 0x88BF;
 pub const GL_SAMPLES_PASSED: GLenum = 0x8914;
 pub const GL_ANY_SAMPLES_PASSED: GLenum = 0x8C2F;
+pub const GL_PRIMITIVES_GENERATED: GLenum = 0x8C87;
+pub const GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN: GLenum = 0x8C88;
 pub const GL_TIMESTAMP: GLenum = 0x8E28;
 
 // ---------------------------------------------------------------------------
@@ -429,6 +487,9 @@ pub type FnGlTexSubImage2D = unsafe extern "system" fn(
 pub type FnGlTexParameteri = unsafe extern "system" fn(GLenum, GLenum, GLint);
 pub type FnGlReadBuffer = unsafe extern "system" fn(GLenum);
 pub type FnGlDrawBuffer = unsafe extern "system" fn(GLenum);
+pub type FnGlDepthRange = unsafe extern "system" fn(GLdouble, GLdouble);
+pub type FnGlPolygonOffset = unsafe extern "system" fn(GLfloat, GLfloat);
+pub type FnGlLogicOp = unsafe extern "system" fn(GLenum);
 pub type FnGlBegin = unsafe extern "system" fn(GLenum);
 pub type FnGlEnd = unsafe extern "system" fn();
 pub type FnGlColor3f = unsafe extern "system" fn(GLfloat, GLfloat, GLfloat);
@@ -616,6 +677,132 @@ pub type FnGlBufferStorage =
 pub type FnGlClearTexImage =
     unsafe extern "system" fn(GLuint, GLint, GLenum, GLenum, *const c_void);
 
+// GL 4.0 - 4.6 / DSA / SSO / Compressed / Shadow / IndirectCount optional procs
+pub type FnGlGetStringi = unsafe extern "system" fn(GLenum, GLuint) -> *const u8;
+pub type FnGlCompressedTexImage2D = unsafe extern "system" fn(
+    GLenum,
+    GLint,
+    GLenum,
+    GLsizei,
+    GLsizei,
+    GLint,
+    GLsizei,
+    *const c_void,
+);
+pub type FnGlCompressedTexSubImage2D = unsafe extern "system" fn(
+    GLenum,
+    GLint,
+    GLint,
+    GLint,
+    GLsizei,
+    GLsizei,
+    GLenum,
+    GLsizei,
+    *const c_void,
+);
+pub type FnGlPatchParameteri = unsafe extern "system" fn(GLenum, GLint);
+pub type FnGlClipControl = unsafe extern "system" fn(GLenum, GLenum);
+pub type FnGlProvokingVertex = unsafe extern "system" fn(GLenum);
+pub type FnGlFramebufferTexture = unsafe extern "system" fn(GLenum, GLenum, GLuint, GLint);
+pub type FnGlFramebufferTextureLayer =
+    unsafe extern "system" fn(GLenum, GLenum, GLuint, GLint, GLint);
+pub type FnGlViewportIndexedf = unsafe extern "system" fn(GLuint, GLfloat, GLfloat, GLfloat, GLfloat);
+pub type FnGlEnablei = unsafe extern "system" fn(GLenum, GLuint);
+pub type FnGlDisablei = unsafe extern "system" fn(GLenum, GLuint);
+pub type FnGlBlendFunci = unsafe extern "system" fn(GLuint, GLenum, GLenum);
+
+pub type FnGlCreateShaderProgramv =
+    unsafe extern "system" fn(GLenum, GLsizei, *const *const c_char) -> GLuint;
+pub type FnGlGenProgramPipelines = unsafe extern "system" fn(GLsizei, *mut GLuint);
+pub type FnGlCreateProgramPipelines = unsafe extern "system" fn(GLsizei, *mut GLuint);
+pub type FnGlDeleteProgramPipelines = unsafe extern "system" fn(GLsizei, *const GLuint);
+pub type FnGlBindProgramPipeline = unsafe extern "system" fn(GLuint);
+pub type FnGlUseProgramStages = unsafe extern "system" fn(GLuint, GLbitfield, GLuint);
+pub type FnGlProgramUniform4f =
+    unsafe extern "system" fn(GLuint, GLint, GLfloat, GLfloat, GLfloat, GLfloat);
+pub type FnGlProgramUniform1f = unsafe extern "system" fn(GLuint, GLint, GLfloat);
+
+pub type FnGlTextureView = unsafe extern "system" fn(
+    GLuint,
+    GLenum,
+    GLuint,
+    GLenum,
+    GLuint,
+    GLuint,
+    GLuint,
+    GLuint,
+);
+pub type FnGlMultiDrawElementsIndirectCount =
+    unsafe extern "system" fn(GLenum, GLenum, *const c_void, GLintptr, GLsizei, GLsizei);
+
+// GL 4.5 Direct State Access (DSA)
+pub type FnGlCreateBuffers = unsafe extern "system" fn(GLsizei, *mut GLuint);
+pub type FnGlNamedBufferStorage =
+    unsafe extern "system" fn(GLuint, GLsizeiptr, *const c_void, GLbitfield);
+pub type FnGlNamedBufferSubData =
+    unsafe extern "system" fn(GLuint, GLintptr, GLsizeiptr, *const c_void);
+pub type FnGlCopyNamedBufferSubData =
+    unsafe extern "system" fn(GLuint, GLuint, GLintptr, GLintptr, GLsizeiptr);
+pub type FnGlGetNamedBufferSubData =
+    unsafe extern "system" fn(GLuint, GLintptr, GLsizeiptr, *mut c_void);
+pub type FnGlClearNamedBufferData =
+    unsafe extern "system" fn(GLuint, GLenum, GLenum, GLenum, *const c_void);
+pub type FnGlClearNamedBufferSubData =
+    unsafe extern "system" fn(GLuint, GLenum, GLintptr, GLsizeiptr, GLenum, GLenum, *const c_void);
+pub type FnGlMapNamedBufferRange =
+    unsafe extern "system" fn(GLuint, GLintptr, GLsizeiptr, GLbitfield) -> *mut c_void;
+pub type FnGlUnmapNamedBuffer = unsafe extern "system" fn(GLuint) -> GLboolean;
+
+pub type FnGlCreateTextures = unsafe extern "system" fn(GLenum, GLsizei, *mut GLuint);
+pub type FnGlTextureStorage2D =
+    unsafe extern "system" fn(GLuint, GLsizei, GLenum, GLsizei, GLsizei);
+pub type FnGlTextureSubImage2D = unsafe extern "system" fn(
+    GLuint,
+    GLint,
+    GLint,
+    GLint,
+    GLsizei,
+    GLsizei,
+    GLenum,
+    GLenum,
+    *const c_void,
+);
+pub type FnGlTextureParameteri = unsafe extern "system" fn(GLuint, GLenum, GLint);
+pub type FnGlGenerateTextureMipmap = unsafe extern "system" fn(GLuint);
+pub type FnGlBindTextureUnit = unsafe extern "system" fn(GLuint, GLuint);
+
+pub type FnGlCreateFramebuffers = unsafe extern "system" fn(GLsizei, *mut GLuint);
+pub type FnGlNamedFramebufferTexture = unsafe extern "system" fn(GLuint, GLenum, GLuint, GLint);
+pub type FnGlNamedFramebufferDrawBuffer = unsafe extern "system" fn(GLuint, GLenum);
+pub type FnGlNamedFramebufferReadBuffer = unsafe extern "system" fn(GLuint, GLenum);
+pub type FnGlCheckNamedFramebufferStatus = unsafe extern "system" fn(GLuint, GLenum) -> GLenum;
+pub type FnGlClearNamedFramebufferfv =
+    unsafe extern "system" fn(GLuint, GLenum, GLint, *const GLfloat);
+pub type FnGlBlitNamedFramebuffer = unsafe extern "system" fn(
+    GLuint,
+    GLuint,
+    GLint,
+    GLint,
+    GLint,
+    GLint,
+    GLint,
+    GLint,
+    GLint,
+    GLint,
+    GLbitfield,
+    GLenum,
+);
+
+pub type FnGlCreateVertexArrays = unsafe extern "system" fn(GLsizei, *mut GLuint);
+pub type FnGlVertexArrayVertexBuffer =
+    unsafe extern "system" fn(GLuint, GLuint, GLuint, GLintptr, GLsizei);
+pub type FnGlVertexArrayElementBuffer = unsafe extern "system" fn(GLuint, GLuint);
+pub type FnGlEnableVertexArrayAttrib = unsafe extern "system" fn(GLuint, GLuint);
+pub type FnGlVertexArrayAttribFormat =
+    unsafe extern "system" fn(GLuint, GLuint, GLint, GLenum, GLboolean, GLuint);
+pub type FnGlVertexArrayAttribBinding = unsafe extern "system" fn(GLuint, GLuint, GLuint);
+pub type FnGlVertexArrayBindingDivisor = unsafe extern "system" fn(GLuint, GLuint, GLuint);
+
 /// Process-wide loaded `gdi32.dll` + `opengl32.dll` WGL handles (intentionally kept loaded
 /// for the process lifetime to avoid Mesa DLL unload/reload hazards).
 pub struct WglLib {
@@ -664,6 +851,9 @@ pub struct WglLib {
     pub gl_tex_parameteri: FnGlTexParameteri,
     pub gl_read_buffer: Option<FnGlReadBuffer>,
     pub gl_draw_buffer: Option<FnGlDrawBuffer>,
+    pub gl_depth_range: Option<FnGlDepthRange>,
+    pub gl_polygon_offset: Option<FnGlPolygonOffset>,
+    pub gl_logic_op: Option<FnGlLogicOp>,
     pub gl_begin: Option<FnGlBegin>,
     pub gl_end: Option<FnGlEnd>,
     pub gl_color3f: Option<FnGlColor3f>,
@@ -843,6 +1033,9 @@ impl WglLib {
             gl_tex_parameteri: unsafe { load_sym(opengl32, "glTexParameteri")? },
             gl_read_buffer: unsafe { try_load_sym(opengl32, "glReadBuffer") },
             gl_draw_buffer: unsafe { try_load_sym(opengl32, "glDrawBuffer") },
+            gl_depth_range: unsafe { try_load_sym(opengl32, "glDepthRange") },
+            gl_polygon_offset: unsafe { try_load_sym(opengl32, "glPolygonOffset") },
+            gl_logic_op: unsafe { try_load_sym(opengl32, "glLogicOp") },
             gl_begin: unsafe { try_load_sym(opengl32, "glBegin") },
             gl_end: unsafe { try_load_sym(opengl32, "glEnd") },
             gl_color3f: unsafe { try_load_sym(opengl32, "glColor3f") },
@@ -904,6 +1097,68 @@ impl WglLib {
         }
         first
     }
+
+    pub fn make_current_raw(&self, hdc: Hdc, hglrc: Hglrc) -> Result<(), String> {
+        if unsafe { (self.wgl_make_current)(hdc, hglrc) } == 0 {
+            let err = unsafe { GetLastError() };
+            Err(format!("wglMakeCurrent failed (err={err})"))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn unbind_current(&self) {
+        unsafe {
+            (self.wgl_make_current)(ptr::null_mut(), ptr::null_mut());
+        }
+    }
+
+    pub fn setup_window_pixel_format(&self, hdc: Hdc) -> Result<(), String> {
+        let pfd = PixelFormatDescriptor::rgba32_double_buffered();
+        let pf = unsafe { (self.choose_pixel_format)(hdc, &pfd) };
+        if pf == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format!("ChoosePixelFormat failed (err={err})"));
+        }
+        if unsafe { (self.set_pixel_format)(hdc, pf, &pfd) } == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format!("SetPixelFormat(pf={pf}) failed (err={err})"));
+        }
+        Ok(())
+    }
+}
+
+/// Secondary WGL context sharing object namespace (textures, buffers, syncs, shaders)
+/// with the primary `GlContext`. Deletes only its own `HGLRC` on drop.
+pub struct SharedWglContext {
+    wgl: &'static WglLib,
+    hglrc: Hglrc,
+    default_hdc: Hdc,
+}
+
+impl SharedWglContext {
+    pub fn make_current(&self) -> Result<(), String> {
+        self.wgl.make_current_raw(self.default_hdc, self.hglrc)
+    }
+
+    pub fn make_current_on(&self, hdc: Hdc) -> Result<(), String> {
+        self.wgl.make_current_raw(hdc, self.hglrc)
+    }
+
+    pub fn hglrc_addr(&self) -> usize {
+        self.hglrc as usize
+    }
+}
+
+impl Drop for SharedWglContext {
+    fn drop(&mut self) {
+        if !self.hglrc.is_null() {
+            unsafe {
+                (self.wgl.wgl_delete_context)(self.hglrc);
+            }
+            self.hglrc = ptr::null_mut();
+        }
+    }
 }
 
 /// Active WGL context bound to a `TestWindow` HDC, with automatic cleanup on `Drop`.
@@ -911,6 +1166,8 @@ pub struct GlContext {
     pub wgl: &'static WglLib,
     pub win: TestWindow,
     hglrc: Hglrc,
+    create_attribs: Option<FnWglCreateContextAttribsArb>,
+    ctx_attribs: Option<(i32, i32, i32)>,
     pub vendor: String,
     pub renderer: String,
     pub version_str: String,
@@ -975,9 +1232,12 @@ impl GlContext {
         wd.beat("upgrade_core_context", 0);
         let mut active_ctx = legacy_ctx;
         let mut profile = "legacy";
+        let mut saved_create_attribs: Option<FnWglCreateContextAttribsArb> = None;
+        let mut saved_ctx_attribs: Option<(i32, i32, i32)> = None;
 
         if let Some(raw_fn) = wgl.get_proc_raw("wglCreateContextAttribsARB") {
             let create_attribs: FnWglCreateContextAttribsArb = unsafe { transmute(raw_fn) };
+            saved_create_attribs = Some(create_attribs);
             let candidates: &[(i32, i32, i32, &str)] = &[
                 (4, 6, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, "core-4.6"),
                 (4, 5, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, "core-4.5"),
@@ -1004,6 +1264,7 @@ impl GlContext {
                         }
                         active_ctx = upgraded;
                         profile = label;
+                        saved_ctx_attribs = Some((maj, min, mask));
                         break;
                     } else {
                         unsafe {
@@ -1034,6 +1295,8 @@ impl GlContext {
             wgl,
             win,
             hglrc: active_ctx,
+            create_attribs: saved_create_attribs,
+            ctx_attribs: saved_ctx_attribs,
             vendor,
             renderer,
             version_str,
@@ -1041,6 +1304,38 @@ impl GlContext {
             version,
             profile,
             swap_interval_ext,
+        })
+    }
+
+    /// Create a secondary WGL context sharing buffers, textures, sync objects, shaders, and programs
+    /// with this primary context (using `wglCreateContextAttribsARB` with `hShareContext`).
+    pub fn create_shared_context(&self) -> Result<SharedWglContext, String> {
+        let create_attribs = self
+            .create_attribs
+            .ok_or_else(|| "wglCreateContextAttribsARB unavailable".to_string())?;
+        let (maj, min, mask) = self
+            .ctx_attribs
+            .unwrap_or((self.version.major as i32, self.version.minor as i32, WGL_CONTEXT_CORE_PROFILE_BIT_ARB));
+        let attribs = [
+            WGL_CONTEXT_MAJOR_VERSION_ARB,
+            maj,
+            WGL_CONTEXT_MINOR_VERSION_ARB,
+            min,
+            WGL_CONTEXT_PROFILE_MASK_ARB,
+            mask,
+            0,
+        ];
+        let shared = unsafe { create_attribs(self.win.hdc(), self.hglrc, attribs.as_ptr()) };
+        if shared.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format!(
+                "wglCreateContextAttribsARB(shared GL {maj}.{min}) failed (err={err})"
+            ));
+        }
+        Ok(SharedWglContext {
+            wgl: self.wgl,
+            hglrc: shared,
+            default_hdc: self.win.hdc(),
         })
     }
 
@@ -1187,6 +1482,66 @@ pub struct GlProcs {
     pub clear_buffer_sub_data: Option<FnGlClearBufferSubData>,
     pub buffer_storage: Option<FnGlBufferStorage>,
     pub clear_tex_image: Option<FnGlClearTexImage>,
+
+    // GL 4.0 - 4.6 / DSA / SSO / Compressed / Shadow / IndirectCount optional procs
+    pub get_stringi: Option<FnGlGetStringi>,
+    pub compressed_tex_image_2d: Option<FnGlCompressedTexImage2D>,
+    pub compressed_tex_sub_image_2d: Option<FnGlCompressedTexSubImage2D>,
+    pub patch_parameteri: Option<FnGlPatchParameteri>,
+    pub clip_control: Option<FnGlClipControl>,
+    pub provoking_vertex: Option<FnGlProvokingVertex>,
+    pub framebuffer_texture: Option<FnGlFramebufferTexture>,
+    pub framebuffer_texture_layer: Option<FnGlFramebufferTextureLayer>,
+    pub viewport_indexedf: Option<FnGlViewportIndexedf>,
+    pub enablei: Option<FnGlEnablei>,
+    pub disablei: Option<FnGlDisablei>,
+    pub blend_funci: Option<FnGlBlendFunci>,
+
+    pub create_shader_programv: Option<FnGlCreateShaderProgramv>,
+    pub gen_program_pipelines: Option<FnGlGenProgramPipelines>,
+    pub create_program_pipelines: Option<FnGlCreateProgramPipelines>,
+    pub delete_program_pipelines: Option<FnGlDeleteProgramPipelines>,
+    pub bind_program_pipeline: Option<FnGlBindProgramPipeline>,
+    pub use_program_stages: Option<FnGlUseProgramStages>,
+    pub program_uniform4f: Option<FnGlProgramUniform4f>,
+    pub program_uniform1f: Option<FnGlProgramUniform1f>,
+
+    pub texture_view: Option<FnGlTextureView>,
+    pub multi_draw_elements_indirect_count: Option<FnGlMultiDrawElementsIndirectCount>,
+
+    // GL 4.5 Direct State Access (DSA)
+    pub create_buffers: Option<FnGlCreateBuffers>,
+    pub named_buffer_storage: Option<FnGlNamedBufferStorage>,
+    pub named_buffer_sub_data: Option<FnGlNamedBufferSubData>,
+    pub copy_named_buffer_sub_data: Option<FnGlCopyNamedBufferSubData>,
+    pub get_named_buffer_sub_data: Option<FnGlGetNamedBufferSubData>,
+    pub clear_named_buffer_data: Option<FnGlClearNamedBufferData>,
+    pub clear_named_buffer_sub_data: Option<FnGlClearNamedBufferSubData>,
+    pub map_named_buffer_range: Option<FnGlMapNamedBufferRange>,
+    pub unmap_named_buffer: Option<FnGlUnmapNamedBuffer>,
+
+    pub create_textures: Option<FnGlCreateTextures>,
+    pub texture_storage_2d: Option<FnGlTextureStorage2D>,
+    pub texture_sub_image_2d: Option<FnGlTextureSubImage2D>,
+    pub texture_parameteri: Option<FnGlTextureParameteri>,
+    pub generate_texture_mipmap: Option<FnGlGenerateTextureMipmap>,
+    pub bind_texture_unit: Option<FnGlBindTextureUnit>,
+
+    pub create_framebuffers: Option<FnGlCreateFramebuffers>,
+    pub named_framebuffer_texture: Option<FnGlNamedFramebufferTexture>,
+    pub named_framebuffer_draw_buffer: Option<FnGlNamedFramebufferDrawBuffer>,
+    pub named_framebuffer_read_buffer: Option<FnGlNamedFramebufferReadBuffer>,
+    pub check_named_framebuffer_status: Option<FnGlCheckNamedFramebufferStatus>,
+    pub clear_named_framebufferfv: Option<FnGlClearNamedFramebufferfv>,
+    pub blit_named_framebuffer: Option<FnGlBlitNamedFramebuffer>,
+
+    pub create_vertex_arrays: Option<FnGlCreateVertexArrays>,
+    pub vertex_array_vertex_buffer: Option<FnGlVertexArrayVertexBuffer>,
+    pub vertex_array_element_buffer: Option<FnGlVertexArrayElementBuffer>,
+    pub enable_vertex_array_attrib: Option<FnGlEnableVertexArrayAttrib>,
+    pub vertex_array_attrib_format: Option<FnGlVertexArrayAttribFormat>,
+    pub vertex_array_attrib_binding: Option<FnGlVertexArrayAttribBinding>,
+    pub vertex_array_binding_divisor: Option<FnGlVertexArrayBindingDivisor>,
 }
 
 impl GlProcs {
@@ -1302,6 +1657,66 @@ impl GlProcs {
                 clear_buffer_sub_data: wgl.try_get_proc("glClearBufferSubData"),
                 buffer_storage: wgl.try_get_proc("glBufferStorage"),
                 clear_tex_image: wgl.try_get_proc("glClearTexImage"),
+
+                get_stringi: wgl.try_get_proc("glGetStringi"),
+                compressed_tex_image_2d: wgl.try_get_proc("glCompressedTexImage2D"),
+                compressed_tex_sub_image_2d: wgl.try_get_proc("glCompressedTexSubImage2D"),
+                patch_parameteri: wgl.try_get_proc("glPatchParameteri"),
+                clip_control: wgl.try_get_proc("glClipControl"),
+                provoking_vertex: wgl.try_get_proc("glProvokingVertex"),
+                framebuffer_texture: wgl.try_get_proc("glFramebufferTexture"),
+                framebuffer_texture_layer: wgl.try_get_proc("glFramebufferTextureLayer"),
+                viewport_indexedf: wgl.try_get_proc("glViewportIndexedf"),
+                enablei: wgl.try_get_proc("glEnablei"),
+                disablei: wgl.try_get_proc("glDisablei"),
+                blend_funci: wgl.try_get_proc("glBlendFunci"),
+
+                create_shader_programv: wgl.try_get_proc("glCreateShaderProgramv"),
+                gen_program_pipelines: wgl.try_get_proc("glGenProgramPipelines"),
+                create_program_pipelines: wgl.try_get_proc("glCreateProgramPipelines"),
+                delete_program_pipelines: wgl.try_get_proc("glDeleteProgramPipelines"),
+                bind_program_pipeline: wgl.try_get_proc("glBindProgramPipeline"),
+                use_program_stages: wgl.try_get_proc("glUseProgramStages"),
+                program_uniform4f: wgl.try_get_proc("glProgramUniform4f"),
+                program_uniform1f: wgl.try_get_proc("glProgramUniform1f"),
+
+                texture_view: wgl.try_get_proc("glTextureView"),
+                multi_draw_elements_indirect_count: wgl
+                    .try_get_proc("glMultiDrawElementsIndirectCount")
+                    .or_else(|| wgl.try_get_proc("glMultiDrawElementsIndirectCountARB")),
+
+                create_buffers: wgl.try_get_proc("glCreateBuffers"),
+                named_buffer_storage: wgl.try_get_proc("glNamedBufferStorage"),
+                named_buffer_sub_data: wgl.try_get_proc("glNamedBufferSubData"),
+                copy_named_buffer_sub_data: wgl.try_get_proc("glCopyNamedBufferSubData"),
+                get_named_buffer_sub_data: wgl.try_get_proc("glGetNamedBufferSubData"),
+                clear_named_buffer_data: wgl.try_get_proc("glClearNamedBufferData"),
+                clear_named_buffer_sub_data: wgl.try_get_proc("glClearNamedBufferSubData"),
+                map_named_buffer_range: wgl.try_get_proc("glMapNamedBufferRange"),
+                unmap_named_buffer: wgl.try_get_proc("glUnmapNamedBuffer"),
+
+                create_textures: wgl.try_get_proc("glCreateTextures"),
+                texture_storage_2d: wgl.try_get_proc("glTextureStorage2D"),
+                texture_sub_image_2d: wgl.try_get_proc("glTextureSubImage2D"),
+                texture_parameteri: wgl.try_get_proc("glTextureParameteri"),
+                generate_texture_mipmap: wgl.try_get_proc("glGenerateTextureMipmap"),
+                bind_texture_unit: wgl.try_get_proc("glBindTextureUnit"),
+
+                create_framebuffers: wgl.try_get_proc("glCreateFramebuffers"),
+                named_framebuffer_texture: wgl.try_get_proc("glNamedFramebufferTexture"),
+                named_framebuffer_draw_buffer: wgl.try_get_proc("glNamedFramebufferDrawBuffer"),
+                named_framebuffer_read_buffer: wgl.try_get_proc("glNamedFramebufferReadBuffer"),
+                check_named_framebuffer_status: wgl.try_get_proc("glCheckNamedFramebufferStatus"),
+                clear_named_framebufferfv: wgl.try_get_proc("glClearNamedFramebufferfv"),
+                blit_named_framebuffer: wgl.try_get_proc("glBlitNamedFramebuffer"),
+
+                create_vertex_arrays: wgl.try_get_proc("glCreateVertexArrays"),
+                vertex_array_vertex_buffer: wgl.try_get_proc("glVertexArrayVertexBuffer"),
+                vertex_array_element_buffer: wgl.try_get_proc("glVertexArrayElementBuffer"),
+                enable_vertex_array_attrib: wgl.try_get_proc("glEnableVertexArrayAttrib"),
+                vertex_array_attrib_format: wgl.try_get_proc("glVertexArrayAttribFormat"),
+                vertex_array_attrib_binding: wgl.try_get_proc("glVertexArrayAttribBinding"),
+                vertex_array_binding_divisor: wgl.try_get_proc("glVertexArrayBindingDivisor"),
             })
         }
     }
@@ -1442,6 +1857,112 @@ impl GlProcs {
         let res = self.link_program(&[cs]);
         unsafe {
             (self.delete_shader)(cs);
+        }
+        res
+    }
+
+    pub fn build_tess_program(
+        &self,
+        vs_src: &str,
+        tcs_src: &str,
+        tes_src: &str,
+        fs_src: &str,
+    ) -> Result<GLuint, String> {
+        let vs = self.compile_shader(GL_VERTEX_SHADER, vs_src)?;
+        let tcs = match self.compile_shader(GL_TESS_CONTROL_SHADER, tcs_src) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe { (self.delete_shader)(vs) };
+                return Err(format!("tcs {e}"));
+            }
+        };
+        let tes = match self.compile_shader(GL_TESS_EVALUATION_SHADER, tes_src) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe {
+                    (self.delete_shader)(vs);
+                    (self.delete_shader)(tcs);
+                }
+                return Err(format!("tes {e}"));
+            }
+        };
+        let fs = match self.compile_shader(GL_FRAGMENT_SHADER, fs_src) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe {
+                    (self.delete_shader)(vs);
+                    (self.delete_shader)(tcs);
+                    (self.delete_shader)(tes);
+                }
+                return Err(format!("fragment {e}"));
+            }
+        };
+        let res = self.link_program(&[vs, tcs, tes, fs]);
+        unsafe {
+            (self.delete_shader)(vs);
+            (self.delete_shader)(tcs);
+            (self.delete_shader)(tes);
+            (self.delete_shader)(fs);
+        }
+        res
+    }
+
+    pub fn build_tess_gs_program(
+        &self,
+        vs_src: &str,
+        tcs_src: &str,
+        tes_src: &str,
+        gs_src: &str,
+        fs_src: &str,
+    ) -> Result<GLuint, String> {
+        let vs = self.compile_shader(GL_VERTEX_SHADER, vs_src)?;
+        let tcs = match self.compile_shader(GL_TESS_CONTROL_SHADER, tcs_src) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe { (self.delete_shader)(vs) };
+                return Err(format!("tcs {e}"));
+            }
+        };
+        let tes = match self.compile_shader(GL_TESS_EVALUATION_SHADER, tes_src) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe {
+                    (self.delete_shader)(vs);
+                    (self.delete_shader)(tcs);
+                }
+                return Err(format!("tes {e}"));
+            }
+        };
+        let gs = match self.compile_shader(GL_GEOMETRY_SHADER, gs_src) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe {
+                    (self.delete_shader)(vs);
+                    (self.delete_shader)(tcs);
+                    (self.delete_shader)(tes);
+                }
+                return Err(format!("geometry {e}"));
+            }
+        };
+        let fs = match self.compile_shader(GL_FRAGMENT_SHADER, fs_src) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe {
+                    (self.delete_shader)(vs);
+                    (self.delete_shader)(tcs);
+                    (self.delete_shader)(tes);
+                    (self.delete_shader)(gs);
+                }
+                return Err(format!("fragment {e}"));
+            }
+        };
+        let res = self.link_program(&[vs, tcs, tes, gs, fs]);
+        unsafe {
+            (self.delete_shader)(vs);
+            (self.delete_shader)(tcs);
+            (self.delete_shader)(tes);
+            (self.delete_shader)(gs);
+            (self.delete_shader)(fs);
         }
         res
     }
@@ -1702,6 +2223,28 @@ impl GlFixture {
         val
     }
 
+    /// Core-profile-safe OpenGL extension check using `glGetStringi(GL_EXTENSIONS, i)`.
+    pub fn has_extension(&self, name: &str) -> bool {
+        let Some(gl) = self.gl.as_ref() else {
+            return false;
+        };
+        let Some(get_stringi) = gl.get_stringi else {
+            return false;
+        };
+        let count = self.get_int(GL_NUM_EXTENSIONS).max(0) as GLuint;
+        for i in 0..count {
+            let ptr = unsafe { get_stringi(GL_EXTENSIONS, i) };
+            if !ptr.is_null() {
+                if let Ok(ext) = unsafe { CStr::from_ptr(ptr as *const c_char) }.to_str() {
+                    if ext == name {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Reset all OpenGL pipeline state, bindings, pixel store modes, and drain errors
     /// so no test can leak state into the next test.
     pub fn reset_state(&self) {
@@ -1726,7 +2269,22 @@ impl GlFixture {
             (w.gl_color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             (w.gl_disable)(GL_FRAMEBUFFER_SRGB);
             (w.gl_disable)(GL_RASTERIZER_DISCARD);
+            (w.gl_disable)(GL_DEPTH_CLAMP);
+            (w.gl_disable)(GL_SAMPLE_ALPHA_TO_COVERAGE);
+            (w.gl_disable)(GL_POLYGON_OFFSET_FILL);
+            (w.gl_disable)(GL_CLIP_DISTANCE0);
+            (w.gl_disable)(GL_COLOR_LOGIC_OP);
+            if let Some(dr) = w.gl_depth_range {
+                dr(0.0, 1.0);
+            }
+            if let Some(po) = w.gl_polygon_offset {
+                po(0.0, 0.0);
+            }
+            if let Some(lo) = w.gl_logic_op {
+                lo(GL_COPY);
+            }
             (w.gl_clear_color)(0.0, 0.0, 0.0, 1.0);
+            (w.gl_viewport)(0, 0, 256, 256);
 
             (w.gl_pixel_storei)(GL_PACK_ALIGNMENT, 1);
             (w.gl_pixel_storei)(GL_PACK_ROW_LENGTH, 0);
@@ -1762,6 +2320,21 @@ impl GlFixture {
                     (gl.bind_buffer)(GL_DRAW_INDIRECT_BUFFER, 0);
                     (gl.bind_buffer)(GL_DISPATCH_INDIRECT_BUFFER, 0);
                     (gl.bind_buffer)(GL_ATOMIC_COUNTER_BUFFER, 0);
+                }
+                if self.ctx.version.at_least(4, 6) {
+                    (gl.bind_buffer)(GL_PARAMETER_BUFFER, 0);
+                }
+                if let Some(cc) = gl.clip_control {
+                    cc(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+                }
+                if let Some(pv) = gl.provoking_vertex {
+                    pv(GL_LAST_VERTEX_CONVENTION);
+                }
+                if let Some(bpp) = gl.bind_program_pipeline {
+                    bpp(0);
+                }
+                if let Some(pp) = gl.patch_parameteri {
+                    pp(GL_PATCH_VERTICES, 3);
                 }
                 for unit in 0..4u32 {
                     (gl.active_texture)(GL_TEXTURE0 + unit);

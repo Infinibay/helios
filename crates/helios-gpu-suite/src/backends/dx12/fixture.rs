@@ -202,6 +202,72 @@ pub fn desc_range(range_type: u32, num_descriptors: u32, base_register: u32) -> 
     }
 }
 
+pub fn desc_range1(
+    range_type: u32,
+    num_descriptors: u32,
+    base_register: u32,
+    flags: u32,
+) -> D3d12DescriptorRange1 {
+    D3d12DescriptorRange1 {
+        range_type,
+        num_descriptors,
+        base_shader_register: base_register,
+        register_space: 0,
+        flags,
+        offset_in_descriptors_from_table_start: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+    }
+}
+
+pub fn root_param1_table(ranges: &[D3d12DescriptorRange1], visibility: u32) -> D3d12RootParameter1 {
+    D3d12RootParameter1 {
+        parameter_type: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        u: D3d12RootParameter1Union {
+            descriptor_table: D3d12RootDescriptorTable1 {
+                num_descriptor_ranges: ranges.len() as u32,
+                descriptor_ranges: ranges.as_ptr(),
+            },
+        },
+        shader_visibility: visibility,
+    }
+}
+
+pub fn root_param1_constants(
+    shader_register: u32,
+    num_32bit_values: u32,
+    visibility: u32,
+) -> D3d12RootParameter1 {
+    D3d12RootParameter1 {
+        parameter_type: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        u: D3d12RootParameter1Union {
+            constants: D3d12RootConstants {
+                shader_register,
+                register_space: 0,
+                num_32bit_values,
+            },
+        },
+        shader_visibility: visibility,
+    }
+}
+
+pub fn root_param1_inline(
+    param_type: u32,
+    shader_register: u32,
+    flags: u32,
+    visibility: u32,
+) -> D3d12RootParameter1 {
+    D3d12RootParameter1 {
+        parameter_type: param_type,
+        u: D3d12RootParameter1Union {
+            descriptor: D3d12RootDescriptor1 {
+                shader_register,
+                register_space: 0,
+                flags,
+            },
+        },
+        shader_visibility: visibility,
+    }
+}
+
 pub fn decode_utf16_z(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len]).trim().to_string()
@@ -1100,6 +1166,78 @@ impl Dx12Fixture {
         self.device
             .create_graphics_pipeline_state(desc)
             .map_err(|hr| format!("CreateGraphicsPipelineState failed: {}", format_hresult(hr)))
+    }
+
+    pub fn create_root_signature_v1_1(
+        &self,
+        params: &[D3d12RootParameter1],
+        static_samplers: &[D3d12StaticSamplerDesc],
+        flags: u32,
+    ) -> Result<ComPtr<TagD3d12RootSignature>, String> {
+        let ser_fn = self
+            .libs
+            .d3d12_serialize_versioned_root_signature
+            .ok_or_else(|| {
+                "d3d12.dll does not export D3D12SerializeVersionedRootSignature".to_string()
+            })?;
+        let desc = D3d12VersionedRootSignatureDesc {
+            version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            u: D3d12VersionedRootSignatureUnion {
+                desc_1_1: D3d12RootSignatureDesc1 {
+                    num_parameters: params.len() as u32,
+                    parameters: if params.is_empty() {
+                        ptr::null()
+                    } else {
+                        params.as_ptr()
+                    },
+                    num_static_samplers: static_samplers.len() as u32,
+                    static_samplers: if static_samplers.is_empty() {
+                        ptr::null()
+                    } else {
+                        static_samplers.as_ptr()
+                    },
+                    flags,
+                },
+            },
+        };
+        let mut blob_raw: *mut c_void = ptr::null_mut();
+        let mut err_raw: *mut c_void = ptr::null_mut();
+        // SAFETY: Valid D3D12SerializeVersionedRootSignature export and valid desc pointer.
+        let hr = unsafe { ser_fn(&desc, &mut blob_raw, &mut err_raw) };
+        // SAFETY: Optional COM error blob.
+        let err_blob = unsafe { ComPtr::<TagD3dBlob>::from_raw(err_raw) };
+        if hr < 0 {
+            let msg = err_blob
+                .as_ref()
+                .map(|b| String::from_utf8_lossy(b.as_bytes()).trim().to_string())
+                .unwrap_or_default();
+            return Err(format!(
+                "D3D12SerializeVersionedRootSignature(v1.1) failed: {} {msg}",
+                format_hresult(hr)
+            ));
+        }
+        // SAFETY: S_OK guarantees valid serialized blob.
+        let blob = unsafe { ComPtr::<TagD3dBlob>::from_raw(blob_raw) }
+            .ok_or_else(|| "D3D12SerializeVersionedRootSignature returned null blob".to_string())?;
+        self.device
+            .create_root_signature(0, blob.as_bytes())
+            .map_err(|hr| format!("CreateRootSignature(v1.1) failed: {}", format_hresult(hr)))
+    }
+
+    pub fn check_format_srv_support(&self, format: u32) -> bool {
+        let mut data = D3d12FeatureDataFormatSupport {
+            format,
+            support1: 0,
+            support2: 0,
+        };
+        if self
+            .device
+            .check_feature_support(D3D12_FEATURE_FORMAT_SUPPORT, &mut data)
+            < 0
+        {
+            return false;
+        }
+        (data.support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) != 0
     }
 
     pub fn check_format_rtv_support(&self, format: u32) -> bool {

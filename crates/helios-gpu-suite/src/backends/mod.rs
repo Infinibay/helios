@@ -3,6 +3,7 @@
 pub mod dx10;
 pub mod dx11;
 pub mod dx12;
+pub mod multiproc;
 pub mod opengl;
 pub mod vulkan;
 
@@ -122,6 +123,7 @@ pub fn run_selected_backends(cfg: &SuiteConfig, wd: &WatchdogHandle) -> Vec<Test
         ("dx11", dx11::run_tests),
         ("dx12", dx12::run_tests),
         ("gl", opengl::run_tests),
+        ("mp", multiproc::run_tests),
     ];
 
     let repeats = cfg.repeat.max(1);

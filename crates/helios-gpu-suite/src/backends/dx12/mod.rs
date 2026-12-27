@@ -3,13 +3,16 @@
 //!
 //! Designed to cross-compile cleanly for `x86_64-pc-windows-gnu` with zero heavy Win32 crates,
 //! and return `Skip` on non-Windows hosts. Exercises VKD3D-Proton (or native D3D12) across
-//! 138 deterministic GPU tests sharing a single `Dx12Fixture` (device, `DIRECT` + `COMPUTE` +
-//! `COPY` queues, descriptor heaps, and HLSL SM5 shader cache):
+//! 211 deterministic GPU tests sharing a single `Dx12Fixture` (device, `DIRECT` + `COMPUTE` +
+//! `COPY` queues, descriptor heaps, and HLSL SM5/5.1 shader cache):
 //! - `sync_queues`: Fences, CPU-signal->GPU-wait, multi-cmdlist ordering, transition/UAV/aliasing/subresource barriers, cross-queue sync, 3-queue ping-pong, and 4-thread parallel recording (38 tests).
 //! - `heaps_formats`: Buffer size matrix (256B..32MB), offset copies, placed resources, 12 DXGI color formats, D32F/D24S8 depth/stencil, MRT 2/4, mipchains, Texture2DArray, Texture3D, and MSAA 2x/4x resolve (40 tests).
 //! - `pso_compute`: Root constants/CBV/SRV/UAV/tables/samplers, `CopyDescriptorsSimple`, blend/rasterizer/depth/indexed/instanced/strip/multi-VBO PSOs, compute/atomics/groupshared/UAV-tex/`ExecuteIndirect`, and occlusion/timestamp queries (40 tests).
 //! - `wsi_stress`: Device/queue verification, `FLIP_DISCARD` BufferCount 2/3, 6-resolution `ResizeBuffers`, frame latency waitable object, swapchain recreate 5x, sustained present stress, and resource/PSO/cmdlist/queue churn (20 tests).
+//! - `advanced_game`: BC1..BC7 compressed textures + mipchains + sub-rect copies, typeless depth-as-SRV shadow maps + read-only DSV+SRV + Reverse-Z, HS+DS tessellation + GS layered/multi-viewport, Bundles, Split Barriers, Predication, ExecuteIndirect w/ GPU CountBuffer, 512-entry SM5.1 bindless tables, Root Signature v1.1, Pipeline Statistics queries, CopyDescriptors scatter/gather, multi-rect ClearRTV, ClearUAVFloat, extra SNORM/UNORM16/UINT16/SINT32/B5G6R5 + Cube/CubeArray formats, RWTexture3D, Interlocked Max/Min/Xor/CAS, typed RWBuffer, UAV counter, ddx/ddy/SampleGrad/GatherRed, MSAA4x AlphaToCoverage, SV_IsFrontFace, 4x VP+Scissor, DepthClip, Dual-Source Blend, BlendFactor, 3-pass Deferred Rendering & 20x multi-queue split-barrier bundle soak (73 tests).
 
+#[cfg(windows)]
+mod advanced_game;
 #[cfg(windows)]
 mod ffi;
 #[cfg(windows)]
@@ -31,7 +34,7 @@ use crate::watchdog::WatchdogHandle;
 
 const API: &str = "dx12";
 
-/// Complete ordered catalog of all 138 DirectX 12 test cases.
+/// Complete ordered catalog of all 211 DirectX 12 test cases.
 pub const ALL_TEST_NAMES: &[&str] = &[
     // --- Sync, Barriers, Multi-Queue & Multi-Threaded Recording (38) ---
     "dx12_sync_fence_single_signal_wait",
@@ -175,6 +178,80 @@ pub const ALL_TEST_NAMES: &[&str] = &[
     "dx12_stress_multi_queue_sustained_40x",
     "dx12_stress_texture_churn_100x",
     "dx12_stress_fence_storm_200x",
+    // --- Wave 2: AAA Game-Engine & Modern D3D12 Coverage (73) ---
+    "dx12_fmt_bc1_unorm",
+    "dx12_fmt_bc1_unorm_srgb",
+    "dx12_fmt_bc2_unorm",
+    "dx12_fmt_bc3_unorm",
+    "dx12_fmt_bc3_unorm_srgb",
+    "dx12_fmt_bc4_unorm",
+    "dx12_fmt_bc5_unorm",
+    "dx12_fmt_bc6h_uf16",
+    "dx12_fmt_bc7_unorm",
+    "dx12_fmt_bc7_unorm_srgb",
+    "dx12_fmt_bc3_mipchain_4_levels",
+    "dx12_fmt_bc7_subrect_copy",
+    "dx12_pipe_shadow_r32_typeless_pcf",
+    "dx12_pipe_shadow_r24g8_typeless_srv",
+    "dx12_pipe_shadow_readonly_dsv_plus_srv",
+    "dx12_pipe_shadow_reverse_z_greater_equal",
+    "dx12_pipe_tess_triangle_patch",
+    "dx12_pipe_tess_quad_patch",
+    "dx12_pipe_gs_point_to_quad",
+    "dx12_pipe_gs_layered_rt_array",
+    "dx12_pipe_gs_multi_viewport",
+    "dx12_pipe_tess_with_gs_pipeline",
+    "dx12_order_bundle_execute_4_quadrants",
+    "dx12_order_bundle_two_psos",
+    "dx12_order_split_barrier_copy_dest_to_src",
+    "dx12_order_split_barrier_rtv_to_srv",
+    "dx12_pipe_predication_equal_zero_skip",
+    "dx12_pipe_predication_equal_zero_exec",
+    "dx12_pipe_predication_not_equal_zero_exec",
+    "dx12_pipe_predication_not_equal_zero_skip",
+    "dx12_pipe_predication_compute_dispatch",
+    "dx12_compute_execute_indirect_draw_count_buf",
+    "dx12_compute_execute_indirect_dispatch_count_buf",
+    "dx12_pipe_execute_indirect_draw_indexed_count_buf",
+    "dx12_pipe_bindless_512_srv_buffers",
+    "dx12_pipe_bindless_512_textures",
+    "dx12_pipe_root_sig_v1_1_data_volatile",
+    "dx12_pipe_root_sig_v1_1_data_static_at_exec",
+    "dx12_pipe_query_pipeline_statistics_graphics",
+    "dx12_pipe_query_pipeline_statistics_compute",
+    "dx12_pipe_copy_descriptors_scatter_gather_16",
+    "dx12_pipe_clear_rtv_4_partial_rects",
+    "dx12_compute_clear_uav_float",
+    "dx12_fmt_color_r8_snorm",
+    "dx12_fmt_color_r8g8b8a8_snorm",
+    "dx12_fmt_color_r16_unorm",
+    "dx12_fmt_color_r16g16_unorm",
+    "dx12_fmt_color_r16g16b16a16_unorm",
+    "dx12_fmt_color_r16_uint",
+    "dx12_fmt_color_r16g16b16a16_uint",
+    "dx12_fmt_color_r32_sint",
+    "dx12_fmt_color_r32g32b32a32_sint",
+    "dx12_fmt_color_b5g6r5_unorm",
+    "dx12_fmt_texture_cube_6_faces",
+    "dx12_fmt_texture_cube_array_12_faces",
+    "dx12_compute_rwtexture3d_write_readback",
+    "dx12_compute_interlocked_max",
+    "dx12_compute_interlocked_min",
+    "dx12_compute_interlocked_xor",
+    "dx12_compute_interlocked_compare_exchange",
+    "dx12_compute_typed_rwbuffer_float4",
+    "dx12_compute_uav_counter_increment",
+    "dx12_pipe_ps_ddx_ddy_derivatives",
+    "dx12_pipe_ps_sample_grad_mips",
+    "dx12_pipe_ps_gather_red",
+    "dx12_pipe_msaa_4x_alpha_to_coverage",
+    "dx12_pipe_ps_sv_is_front_face",
+    "dx12_pipe_4_viewports_4_scissors",
+    "dx12_pipe_depth_clip_disabled",
+    "dx12_pipe_dual_source_blend",
+    "dx12_pipe_blend_factor_constant",
+    "dx12_pipe_deferred_gbuffer_lighting_tonemap",
+    "dx12_stress_multiqueue_split_barrier_bundle_soak_20x",
 ];
 
 /// Generate deterministic non-trivial `u32` payload bytes for upload/readback verification.
@@ -302,6 +379,7 @@ pub fn run_tests(cfg: &SuiteConfig, wd: &WatchdogHandle) -> Vec<TestResult> {
         heaps_formats::run_all(&fx, cfg, wd, &mut results);
         pso_compute::run_all(&fx, cfg, wd, &mut results);
         wsi_stress::run_all(&fx, cfg, wd, &mut results);
+        advanced_game::run_all(&fx, cfg, wd, &mut results);
 
         // Compile-time / runtime sanity check that ALL_TEST_NAMES matches submodules.
         debug_assert_eq!(
@@ -310,6 +388,7 @@ pub fn run_tests(cfg: &SuiteConfig, wd: &WatchdogHandle) -> Vec<TestResult> {
                 + heaps_formats::TEST_NAMES.len()
                 + pso_compute::TEST_NAMES.len()
                 + wsi_stress::TEST_NAMES.len()
+                + advanced_game::TEST_NAMES.len()
         );
     }
 
@@ -355,8 +434,8 @@ mod tests {
     }
 
     #[test]
-    fn dx12_catalog_has_138_unique_tests_and_required_categories() {
-        assert_eq!(ALL_TEST_NAMES.len(), 138);
+    fn dx12_catalog_has_211_unique_tests_and_required_categories() {
+        assert_eq!(ALL_TEST_NAMES.len(), 211);
         let set: HashSet<&str> = ALL_TEST_NAMES.iter().copied().collect();
         assert_eq!(set.len(), ALL_TEST_NAMES.len(), "duplicate DX12 test name detected");
 

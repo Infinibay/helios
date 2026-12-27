@@ -25,24 +25,46 @@ pub const DXGI_MWA_NO_ALT_ENTER: u32 = 2;
 // ---- DXGI Formats ----
 pub const DXGI_FORMAT_UNKNOWN: u32 = 0;
 pub const DXGI_FORMAT_R32G32B32A32_FLOAT: u32 = 2;
+pub const DXGI_FORMAT_R32G32B32A32_SINT: u32 = 4;
 pub const DXGI_FORMAT_R16G16B16A16_FLOAT: u32 = 10;
+pub const DXGI_FORMAT_R16G16B16A16_UNORM: u32 = 11;
+pub const DXGI_FORMAT_R16G16B16A16_UINT: u32 = 12;
 pub const DXGI_FORMAT_R32G32_FLOAT: u32 = 16;
 pub const DXGI_FORMAT_R10G10B10A2_UNORM: u32 = 24;
+pub const DXGI_FORMAT_R11G11B10_FLOAT: u32 = 26;
 pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
 pub const DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: u32 = 29;
+pub const DXGI_FORMAT_R8G8B8A8_SNORM: u32 = 31;
 pub const DXGI_FORMAT_R16G16_FLOAT: u32 = 34;
+pub const DXGI_FORMAT_R16G16_UNORM: u32 = 35;
 pub const DXGI_FORMAT_R32_TYPELESS: u32 = 39;
 pub const DXGI_FORMAT_D32_FLOAT: u32 = 40;
 pub const DXGI_FORMAT_R32_FLOAT: u32 = 41;
 pub const DXGI_FORMAT_R32_UINT: u32 = 42;
+pub const DXGI_FORMAT_R32_SINT: u32 = 43;
+pub const DXGI_FORMAT_R24G8_TYPELESS: u32 = 44;
 pub const DXGI_FORMAT_D24_UNORM_S8_UINT: u32 = 45;
+pub const DXGI_FORMAT_R24_UNORM_X8_TYPELESS: u32 = 46;
 pub const DXGI_FORMAT_R8G8_UNORM: u32 = 49;
 pub const DXGI_FORMAT_R16_FLOAT: u32 = 54;
 pub const DXGI_FORMAT_D16_UNORM: u32 = 55;
+pub const DXGI_FORMAT_R16_UNORM: u32 = 56;
 pub const DXGI_FORMAT_R16_UINT: u32 = 57;
 pub const DXGI_FORMAT_R8_UNORM: u32 = 61;
+pub const DXGI_FORMAT_R8_SNORM: u32 = 63;
+pub const DXGI_FORMAT_BC1_UNORM: u32 = 71;
+pub const DXGI_FORMAT_BC1_UNORM_SRGB: u32 = 72;
+pub const DXGI_FORMAT_BC2_UNORM: u32 = 74;
+pub const DXGI_FORMAT_BC3_UNORM: u32 = 77;
+pub const DXGI_FORMAT_BC3_UNORM_SRGB: u32 = 78;
+pub const DXGI_FORMAT_BC4_UNORM: u32 = 80;
+pub const DXGI_FORMAT_BC5_UNORM: u32 = 83;
+pub const DXGI_FORMAT_B5G6R5_UNORM: u32 = 85;
 pub const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
 pub const DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: u32 = 91;
+pub const DXGI_FORMAT_BC6H_UF16: u32 = 95;
+pub const DXGI_FORMAT_BC7_UNORM: u32 = 98;
+pub const DXGI_FORMAT_BC7_UNORM_SRGB: u32 = 99;
 
 // ---- DXGI SwapChain ----
 pub const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32 = 0x20;
@@ -69,9 +91,16 @@ pub const D3D11_BIND_VERTEX_BUFFER: u32 = 0x1;
 pub const D3D11_BIND_INDEX_BUFFER: u32 = 0x2;
 pub const D3D11_BIND_CONSTANT_BUFFER: u32 = 0x4;
 pub const D3D11_BIND_SHADER_RESOURCE: u32 = 0x8;
+pub const D3D11_BIND_STREAM_OUTPUT: u32 = 0x10;
 pub const D3D11_BIND_RENDER_TARGET: u32 = 0x20;
 pub const D3D11_BIND_DEPTH_STENCIL: u32 = 0x40;
 pub const D3D11_BIND_UNORDERED_ACCESS: u32 = 0x80;
+
+pub const D3D11_SO_NO_RASTERIZED_STREAM: u32 = 0xFFFF_FFFF;
+pub const D3D11_DSV_READ_ONLY_DEPTH: u32 = 0x1;
+
+pub const D3D11_FORMAT_SUPPORT_TEXTURE2D: u32 = 0x20;
+pub const D3D11_FORMAT_SUPPORT_SHADER_SAMPLE: u32 = 0x200;
 
 pub const D3D11_CPU_ACCESS_WRITE: u32 = 0x10000;
 pub const D3D11_CPU_ACCESS_READ: u32 = 0x20000;
@@ -99,20 +128,27 @@ pub const D3D11_QUERY_EVENT: u32 = 0;
 pub const D3D11_QUERY_OCCLUSION: u32 = 1;
 pub const D3D11_QUERY_TIMESTAMP: u32 = 2;
 pub const D3D11_QUERY_TIMESTAMP_DISJOINT: u32 = 3;
+pub const D3D11_QUERY_PIPELINE_STATISTICS: u32 = 4;
 pub const D3D11_QUERY_OCCLUSION_PREDICATE: u32 = 5;
+pub const D3D11_QUERY_SO_STATISTICS: u32 = 6;
 
 // ---- Topologies ----
 pub const D3D_PRIMITIVE_TOPOLOGY_POINTLIST: u32 = 1;
 pub const D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST: u32 = 4;
+pub const D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST: u32 = 35;
+pub const D3D_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST: u32 = 36;
 
 // ---- View Dimensions ----
 pub const D3D11_SRV_DIMENSION_BUFFER: u32 = 1;
 pub const D3D11_SRV_DIMENSION_TEXTURE2D: u32 = 4;
 pub const D3D11_SRV_DIMENSION_TEXTURE2DARRAY: u32 = 5;
+pub const D3D11_SRV_DIMENSION_TEXTURE2DMS: u32 = 6;
 pub const D3D11_SRV_DIMENSION_TEXTURE3D: u32 = 8;
 pub const D3D11_SRV_DIMENSION_TEXTURECUBE: u32 = 9;
+pub const D3D11_SRV_DIMENSION_TEXTURECUBEARRAY: u32 = 10;
 
 pub const D3D11_UAV_DIMENSION_BUFFER: u32 = 1;
+pub const D3D11_UAV_DIMENSION_TEXTURE2D: u32 = 4;
 pub const D3D11_UAV_DIMENSION_TEXTURE3D: u32 = 8;
 
 pub const D3D11_RTV_DIMENSION_TEXTURE2D: u32 = 4;
@@ -127,6 +163,8 @@ pub const D3D11_BLEND_ZERO: u32 = 1;
 pub const D3D11_BLEND_ONE: u32 = 2;
 pub const D3D11_BLEND_SRC_ALPHA: u32 = 5;
 pub const D3D11_BLEND_INV_SRC_ALPHA: u32 = 6;
+pub const D3D11_BLEND_BLEND_FACTOR: u32 = 14;
+pub const D3D11_BLEND_INV_BLEND_FACTOR: u32 = 15;
 
 pub const D3D11_BLEND_OP_ADD: u32 = 1;
 pub const D3D11_BLEND_OP_REV_SUBTRACT: u32 = 3;
@@ -141,7 +179,9 @@ pub const D3D11_DEPTH_WRITE_MASK_ALL: u32 = 1;
 
 pub const D3D11_COMPARISON_LESS: u32 = 2;
 pub const D3D11_COMPARISON_EQUAL: u32 = 3;
+pub const D3D11_COMPARISON_LESS_EQUAL: u32 = 4;
 pub const D3D11_COMPARISON_GREATER: u32 = 5;
+pub const D3D11_COMPARISON_GREATER_EQUAL: u32 = 7;
 pub const D3D11_COMPARISON_ALWAYS: u32 = 8;
 
 pub const D3D11_STENCIL_OP_KEEP: u32 = 1;
@@ -157,6 +197,8 @@ pub const D3D11_CULL_BACK: u32 = 3;
 
 pub const D3D11_FILTER_MIN_MAG_MIP_POINT: u32 = 0;
 pub const D3D11_FILTER_MIN_MAG_MIP_LINEAR: u32 = 21;
+pub const D3D11_FILTER_ANISOTROPIC: u32 = 0x55;
+pub const D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT: u32 = 0x94;
 
 pub const D3D11_TEXTURE_ADDRESS_WRAP: u32 = 1;
 pub const D3D11_TEXTURE_ADDRESS_MIRROR: u32 = 2;
@@ -188,6 +230,13 @@ pub const IID_ID3D11TEXTURE2D: Guid = Guid {
     data2: 0xd208,
     data3: 0x4e89,
     data4: [0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c],
+};
+
+pub const IID_ID3D11DEVICECONTEXT1: Guid = Guid {
+    data1: 0xbb2c_6faa,
+    data2: 0xb5fb,
+    data3: 0x4082,
+    data4: [0x8e, 0x6b, 0x38, 0x8b, 0x8c, 0xfa, 0x90, 0xe1],
 };
 
 // ---- ABI Structs ----
@@ -543,6 +592,40 @@ pub struct D3D11QueryDataTimestampDisjoint {
     pub disjoint: i32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3D11SoDeclarationEntry {
+    pub stream: u32,
+    pub semantic_name: *const c_char,
+    pub semantic_index: u32,
+    pub start_component: u8,
+    pub component_count: u8,
+    pub output_slot: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct D3D11QueryDataPipelineStatistics {
+    pub ia_vertices: u64,
+    pub ia_primitives: u64,
+    pub vs_invocations: u64,
+    pub gs_invocations: u64,
+    pub gs_primitives: u64,
+    pub c_invocations: u64,
+    pub c_primitives: u64,
+    pub ps_invocations: u64,
+    pub hs_invocations: u64,
+    pub ds_invocations: u64,
+    pub cs_invocations: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct D3D11QueryDataSoStatistics {
+    pub num_primitives_written: u64,
+    pub primitives_storage_needed: u64,
+}
+
 const _: () = {
     assert!(size_of::<DxgiAdapterDesc1>() == 312);
     assert!(size_of::<DxgiSwapChainDesc>() == 72);
@@ -567,6 +650,9 @@ const _: () = {
     assert!(size_of::<D3D11SamplerDesc>() == 52);
     assert!(size_of::<D3D11QueryDesc>() == 8);
     assert!(size_of::<D3D11QueryDataTimestampDisjoint>() == 16);
+    assert!(size_of::<D3D11SoDeclarationEntry>() == 24);
+    assert!(size_of::<D3D11QueryDataPipelineStatistics>() == 88);
+    assert!(size_of::<D3D11QueryDataSoStatistics>() == 16);
 };
 
 // ---- Kernel32 + Export Function Pointers ----
@@ -625,6 +711,20 @@ impl ComPtr {
     #[inline]
     pub fn as_ptr(&self) -> *mut c_void {
         self.ptr
+    }
+
+    /// Call `IUnknown::QueryInterface` (slot 0) to obtain another COM interface.
+    pub fn query_interface(&self, iid: &Guid) -> Result<ComPtr, Hresult> {
+        // SAFETY: `self.ptr` is a valid COM object; slot 0 is `IUnknown::QueryInterface`.
+        let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> Hresult =
+            unsafe { vtbl_fn(self.ptr, 0) };
+        let mut out: *mut c_void = ptr::null_mut();
+        // SAFETY: Valid COM pointer, IID, and output pointer.
+        let hr = unsafe { qi(self.ptr, iid, &mut out) };
+        if hr < 0 {
+            return Err(hr);
+        }
+        ComPtr::new(out).ok_or(-1)
     }
 }
 
@@ -1190,6 +1290,51 @@ pub fn d3d11_create_gs(dev: &ComPtr, bytecode: &[u8]) -> Result<ComPtr, String> 
     ComPtr::new(out).ok_or_else(|| "CreateGeometryShader returned null".to_string())
 }
 
+pub fn d3d11_create_gs_with_so(
+    dev: &ComPtr,
+    bytecode: &[u8],
+    decls: &[D3D11SoDeclarationEntry],
+    strides: &[u32],
+    rasterized_stream: u32,
+) -> Result<ComPtr, String> {
+    // slot 14: CreateGeometryShaderWithStreamOutput
+    let f: unsafe extern "system" fn(
+        *mut c_void,
+        *const c_void,
+        usize,
+        *const D3D11SoDeclarationEntry,
+        u32,
+        *const u32,
+        u32,
+        u32,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> Hresult = unsafe { vtbl_fn(dev.as_ptr(), 14) };
+    let mut out: *mut c_void = ptr::null_mut();
+    let hr = unsafe {
+        f(
+            dev.as_ptr(),
+            bytecode.as_ptr().cast(),
+            bytecode.len(),
+            decls.as_ptr(),
+            decls.len() as u32,
+            strides.as_ptr(),
+            strides.len() as u32,
+            rasterized_stream,
+            ptr::null_mut(),
+            &mut out,
+        )
+    };
+    if hr < 0 {
+        return Err(format!(
+            "CreateGeometryShaderWithStreamOutput failed: hr={}",
+            fmt_hr(hr)
+        ));
+    }
+    ComPtr::new(out)
+        .ok_or_else(|| "CreateGeometryShaderWithStreamOutput returned null".to_string())
+}
+
 pub fn d3d11_create_ps(dev: &ComPtr, bytecode: &[u8]) -> Result<ComPtr, String> {
     // slot 15: CreatePixelShader
     let f: unsafe extern "system" fn(
@@ -1213,6 +1358,56 @@ pub fn d3d11_create_ps(dev: &ComPtr, bytecode: &[u8]) -> Result<ComPtr, String> 
         return Err(format!("CreatePixelShader failed: hr={}", fmt_hr(hr)));
     }
     ComPtr::new(out).ok_or_else(|| "CreatePixelShader returned null".to_string())
+}
+
+pub fn d3d11_create_hs(dev: &ComPtr, bytecode: &[u8]) -> Result<ComPtr, String> {
+    // slot 16: CreateHullShader
+    let f: unsafe extern "system" fn(
+        *mut c_void,
+        *const c_void,
+        usize,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> Hresult = unsafe { vtbl_fn(dev.as_ptr(), 16) };
+    let mut out: *mut c_void = ptr::null_mut();
+    let hr = unsafe {
+        f(
+            dev.as_ptr(),
+            bytecode.as_ptr().cast(),
+            bytecode.len(),
+            ptr::null_mut(),
+            &mut out,
+        )
+    };
+    if hr < 0 {
+        return Err(format!("CreateHullShader failed: hr={}", fmt_hr(hr)));
+    }
+    ComPtr::new(out).ok_or_else(|| "CreateHullShader returned null".to_string())
+}
+
+pub fn d3d11_create_ds(dev: &ComPtr, bytecode: &[u8]) -> Result<ComPtr, String> {
+    // slot 17: CreateDomainShader
+    let f: unsafe extern "system" fn(
+        *mut c_void,
+        *const c_void,
+        usize,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> Hresult = unsafe { vtbl_fn(dev.as_ptr(), 17) };
+    let mut out: *mut c_void = ptr::null_mut();
+    let hr = unsafe {
+        f(
+            dev.as_ptr(),
+            bytecode.as_ptr().cast(),
+            bytecode.len(),
+            ptr::null_mut(),
+            &mut out,
+        )
+    };
+    if hr < 0 {
+        return Err(format!("CreateDomainShader failed: hr={}", fmt_hr(hr)));
+    }
+    ComPtr::new(out).ok_or_else(|| "CreateDomainShader returned null".to_string())
 }
 
 pub fn d3d11_create_cs(dev: &ComPtr, bytecode: &[u8]) -> Result<ComPtr, String> {
@@ -1357,6 +1552,18 @@ pub fn d3d11_create_deferred_context(dev: &ComPtr) -> Result<ComPtr, String> {
         return Err(format!("CreateDeferredContext failed: hr={}", fmt_hr(hr)));
     }
     ComPtr::new(out).ok_or_else(|| "CreateDeferredContext returned null".to_string())
+}
+
+pub fn d3d11_check_format_support(dev: &ComPtr, format: u32) -> Result<u32, String> {
+    // slot 29: CheckFormatSupport
+    let f: unsafe extern "system" fn(*mut c_void, u32, *mut u32) -> Hresult =
+        unsafe { vtbl_fn(dev.as_ptr(), 29) };
+    let mut support = 0u32;
+    let hr = unsafe { f(dev.as_ptr(), format, &mut support) };
+    if hr < 0 {
+        return Err(format!("CheckFormatSupport({format}) failed: hr={}", fmt_hr(hr)));
+    }
+    Ok(support)
 }
 
 pub fn d3d11_check_multisample_quality_levels(
@@ -1627,6 +1834,17 @@ pub fn ctx_ia_set_topology(ctx: &ComPtr, topology: u32) {
     unsafe { f(ctx.as_ptr(), topology) };
 }
 
+pub fn ctx_vs_set_srvs(ctx: &ComPtr, start_slot: u32, srvs: &[Option<&ComPtr>]) {
+    // slot 25: VSSetShaderResources
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) =
+        unsafe { vtbl_fn(ctx.as_ptr(), 25) };
+    let ptrs: Vec<*mut c_void> = srvs
+        .iter()
+        .map(|s| s.map_or(ptr::null_mut(), ComPtr::as_ptr))
+        .collect();
+    unsafe { f(ctx.as_ptr(), start_slot, ptrs.len() as u32, ptrs.as_ptr()) };
+}
+
 pub fn ctx_begin(ctx: &ComPtr, query: &ComPtr) {
     // slot 27: Begin
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void) =
@@ -1680,6 +1898,55 @@ pub fn ctx_om_set_rtvs(ctx: &ComPtr, rtvs: &[&ComPtr], dsv: Option<&ComPtr>) {
     }
 }
 
+pub fn ctx_om_set_rtvs_and_uavs(
+    ctx: &ComPtr,
+    rtvs: &[&ComPtr],
+    dsv: Option<&ComPtr>,
+    uav_start_slot: u32,
+    uavs: &[Option<&ComPtr>],
+    initial_counts: Option<&[u32]>,
+) {
+    // slot 34: OMSetRenderTargetsAndUnorderedAccessViews
+    let f: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *const *mut c_void,
+        *mut c_void,
+        u32,
+        u32,
+        *const *mut c_void,
+        *const u32,
+    ) = unsafe { vtbl_fn(ctx.as_ptr(), 34) };
+    let rtv_ptrs: Vec<*mut c_void> = rtvs.iter().map(|r| r.as_ptr()).collect();
+    let rtv_ptr = if rtv_ptrs.is_empty() {
+        ptr::null()
+    } else {
+        rtv_ptrs.as_ptr()
+    };
+    let uav_ptrs: Vec<*mut c_void> = uavs
+        .iter()
+        .map(|u| u.map_or(ptr::null_mut(), ComPtr::as_ptr))
+        .collect();
+    let uav_ptr = if uav_ptrs.is_empty() {
+        ptr::null()
+    } else {
+        uav_ptrs.as_ptr()
+    };
+    let counts_ptr = initial_counts.map_or(ptr::null(), |c| c.as_ptr());
+    unsafe {
+        f(
+            ctx.as_ptr(),
+            rtv_ptrs.len() as u32,
+            rtv_ptr,
+            dsv.map_or(ptr::null_mut(), ComPtr::as_ptr),
+            uav_start_slot,
+            uav_ptrs.len() as u32,
+            uav_ptr,
+            counts_ptr,
+        )
+    };
+}
+
 pub fn ctx_om_set_blend_state(
     ctx: &ComPtr,
     state: Option<&ComPtr>,
@@ -1710,6 +1977,38 @@ pub fn ctx_om_set_depth_stencil_state(ctx: &ComPtr, state: Option<&ComPtr>, sten
             stencil_ref,
         )
     };
+}
+
+pub fn ctx_so_set_targets(ctx: &ComPtr, targets: &[Option<&ComPtr>], offsets: &[u32]) {
+    // slot 37: SOSetTargets
+    let f: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *const u32) =
+        unsafe { vtbl_fn(ctx.as_ptr(), 37) };
+    if targets.is_empty() {
+        unsafe { f(ctx.as_ptr(), 0, ptr::null(), ptr::null()) };
+    } else {
+        let ptrs: Vec<*mut c_void> = targets
+            .iter()
+            .map(|t| t.map_or(ptr::null_mut(), ComPtr::as_ptr))
+            .collect();
+        unsafe { f(ctx.as_ptr(), ptrs.len() as u32, ptrs.as_ptr(), offsets.as_ptr()) };
+    }
+}
+
+pub fn ctx_draw_auto(ctx: &ComPtr) {
+    // slot 38: DrawAuto
+    let f: unsafe extern "system" fn(*mut c_void) = unsafe { vtbl_fn(ctx.as_ptr(), 38) };
+    unsafe { f(ctx.as_ptr()) };
+}
+
+pub fn ctx_draw_indexed_instanced_indirect(
+    ctx: &ComPtr,
+    args_buf: &ComPtr,
+    aligned_byte_offset: u32,
+) {
+    // slot 39: DrawIndexedInstancedIndirect
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
+        unsafe { vtbl_fn(ctx.as_ptr(), 39) };
+    unsafe { f(ctx.as_ptr(), args_buf.as_ptr(), aligned_byte_offset) };
 }
 
 pub fn ctx_draw_instanced_indirect(ctx: &ComPtr, args_buf: &ComPtr, aligned_byte_offset: u32) {
@@ -1745,6 +2044,13 @@ pub fn ctx_rs_set_viewport(ctx: &ComPtr, vp: &D3D11Viewport) {
     let f: unsafe extern "system" fn(*mut c_void, u32, *const D3D11Viewport) =
         unsafe { vtbl_fn(ctx.as_ptr(), 44) };
     unsafe { f(ctx.as_ptr(), 1, vp) };
+}
+
+pub fn ctx_rs_set_viewports(ctx: &ComPtr, vps: &[D3D11Viewport]) {
+    // slot 44: RSSetViewports
+    let f: unsafe extern "system" fn(*mut c_void, u32, *const D3D11Viewport) =
+        unsafe { vtbl_fn(ctx.as_ptr(), 44) };
+    unsafe { f(ctx.as_ptr(), vps.len() as u32, vps.as_ptr()) };
 }
 
 pub fn ctx_rs_set_scissor_rects(ctx: &ComPtr, rects: &[D3D11Rect]) {
@@ -1867,6 +2173,13 @@ pub fn ctx_clear_uav_uint(ctx: &ComPtr, uav: &ComPtr, values: &[u32; 4]) {
     unsafe { f(ctx.as_ptr(), uav.as_ptr(), values.as_ptr()) };
 }
 
+pub fn ctx_clear_uav_float(ctx: &ComPtr, uav: &ComPtr, values: &[f32; 4]) {
+    // slot 52: ClearUnorderedAccessViewFloat
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const f32) =
+        unsafe { vtbl_fn(ctx.as_ptr(), 52) };
+    unsafe { f(ctx.as_ptr(), uav.as_ptr(), values.as_ptr()) };
+}
+
 pub fn ctx_clear_dsv(ctx: &ComPtr, dsv: &ComPtr, flags: u32, depth: f32, stencil: u8) {
     // slot 53: ClearDepthStencilView
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, f32, u8) =
@@ -1915,6 +2228,56 @@ pub fn ctx_execute_command_list(ctx: &ComPtr, cmd_list: &ComPtr, restore_context
             i32::from(restore_context_state),
         )
     };
+}
+
+pub fn ctx_hs_set_shader(ctx: &ComPtr, hs: Option<&ComPtr>) {
+    // slot 60: HSSetShader
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
+        unsafe { vtbl_fn(ctx.as_ptr(), 60) };
+    unsafe {
+        f(
+            ctx.as_ptr(),
+            hs.map_or(ptr::null_mut(), ComPtr::as_ptr),
+            ptr::null(),
+            0,
+        )
+    };
+}
+
+pub fn ctx_ds_set_srvs(ctx: &ComPtr, start_slot: u32, srvs: &[Option<&ComPtr>]) {
+    // slot 63: DSSetShaderResources
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) =
+        unsafe { vtbl_fn(ctx.as_ptr(), 63) };
+    let ptrs: Vec<*mut c_void> = srvs
+        .iter()
+        .map(|s| s.map_or(ptr::null_mut(), ComPtr::as_ptr))
+        .collect();
+    unsafe { f(ctx.as_ptr(), start_slot, ptrs.len() as u32, ptrs.as_ptr()) };
+}
+
+pub fn ctx_ds_set_shader(ctx: &ComPtr, ds: Option<&ComPtr>) {
+    // slot 64: DSSetShader
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
+        unsafe { vtbl_fn(ctx.as_ptr(), 64) };
+    unsafe {
+        f(
+            ctx.as_ptr(),
+            ds.map_or(ptr::null_mut(), ComPtr::as_ptr),
+            ptr::null(),
+            0,
+        )
+    };
+}
+
+pub fn ctx_ds_set_samplers(ctx: &ComPtr, start_slot: u32, samps: &[Option<&ComPtr>]) {
+    // slot 65: DSSetSamplers
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) =
+        unsafe { vtbl_fn(ctx.as_ptr(), 65) };
+    let ptrs: Vec<*mut c_void> = samps
+        .iter()
+        .map(|s| s.map_or(ptr::null_mut(), ComPtr::as_ptr))
+        .collect();
+    unsafe { f(ctx.as_ptr(), start_slot, ptrs.len() as u32, ptrs.as_ptr()) };
 }
 
 pub fn ctx_cs_set_srvs(ctx: &ComPtr, start_slot: u32, srvs: &[Option<&ComPtr>]) {
@@ -2006,6 +2369,74 @@ pub fn ctx_finish_command_list(
 }
 
 // =============================================================================
+// ID3D11DeviceContext1 wrappers (verified against MinGW d3d11_1.h)
+// =============================================================================
+
+pub fn ctx1_vs_set_cbs1(
+    ctx1: &ComPtr,
+    start_slot: u32,
+    bufs: &[Option<&ComPtr>],
+    first_constants: &[u32],
+    num_constants: &[u32],
+) {
+    // slot 119: VSSetConstantBuffers1
+    let f: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        u32,
+        *const *mut c_void,
+        *const u32,
+        *const u32,
+    ) = unsafe { vtbl_fn(ctx1.as_ptr(), 119) };
+    let ptrs: Vec<*mut c_void> = bufs
+        .iter()
+        .map(|b| b.map_or(ptr::null_mut(), ComPtr::as_ptr))
+        .collect();
+    unsafe {
+        f(
+            ctx1.as_ptr(),
+            start_slot,
+            ptrs.len() as u32,
+            ptrs.as_ptr(),
+            first_constants.as_ptr(),
+            num_constants.as_ptr(),
+        )
+    };
+}
+
+pub fn ctx1_ps_set_cbs1(
+    ctx1: &ComPtr,
+    start_slot: u32,
+    bufs: &[Option<&ComPtr>],
+    first_constants: &[u32],
+    num_constants: &[u32],
+) {
+    // slot 123: PSSetConstantBuffers1
+    let f: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        u32,
+        *const *mut c_void,
+        *const u32,
+        *const u32,
+    ) = unsafe { vtbl_fn(ctx1.as_ptr(), 123) };
+    let ptrs: Vec<*mut c_void> = bufs
+        .iter()
+        .map(|b| b.map_or(ptr::null_mut(), ComPtr::as_ptr))
+        .collect();
+    unsafe {
+        f(
+            ctx1.as_ptr(),
+            start_slot,
+            ptrs.len() as u32,
+            ptrs.as_ptr(),
+            first_constants.as_ptr(),
+            num_constants.as_ptr(),
+        )
+    };
+}
+
+// =============================================================================
 // Shared Fixture (created ONCE per `run_tests` for high-speed execution)
 // =============================================================================
 
@@ -2022,6 +2453,8 @@ pub struct Dx11Fixture {
     vs_cache: HashMap<&'static str, ComPtr>,
     ps_cache: HashMap<&'static str, ComPtr>,
     gs_cache: HashMap<&'static str, ComPtr>,
+    hs_cache: HashMap<&'static str, ComPtr>,
+    ds_cache: HashMap<&'static str, ComPtr>,
     cs_cache: HashMap<&'static str, ComPtr>,
 }
 
@@ -2045,6 +2478,8 @@ impl Dx11Fixture {
             vs_cache: HashMap::new(),
             ps_cache: HashMap::new(),
             gs_cache: HashMap::new(),
+            hs_cache: HashMap::new(),
+            ds_cache: HashMap::new(),
             cs_cache: HashMap::new(),
         })
     }
@@ -2112,6 +2547,36 @@ impl Dx11Fixture {
         let gs = d3d11_create_gs(&self.dev, blob_bytes(&blob))?;
         self.gs_cache.insert(key, gs.clone());
         Ok(gs)
+    }
+
+    pub fn get_hs(
+        &mut self,
+        key: &'static str,
+        source: &str,
+        entry_nul: &[u8],
+    ) -> Result<ComPtr, String> {
+        if let Some(s) = self.hs_cache.get(key) {
+            return Ok(s.clone());
+        }
+        let blob = self.get_blob(key, "hs_5_0", source, entry_nul, b"hs_5_0\0")?;
+        let hs = d3d11_create_hs(&self.dev, blob_bytes(&blob))?;
+        self.hs_cache.insert(key, hs.clone());
+        Ok(hs)
+    }
+
+    pub fn get_ds(
+        &mut self,
+        key: &'static str,
+        source: &str,
+        entry_nul: &[u8],
+    ) -> Result<ComPtr, String> {
+        if let Some(s) = self.ds_cache.get(key) {
+            return Ok(s.clone());
+        }
+        let blob = self.get_blob(key, "ds_5_0", source, entry_nul, b"ds_5_0\0")?;
+        let ds = d3d11_create_ds(&self.dev, blob_bytes(&blob))?;
+        self.ds_cache.insert(key, ds.clone());
+        Ok(ds)
     }
 
     pub fn get_cs(

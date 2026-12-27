@@ -1,6 +1,6 @@
-//! Vulkan 1.2+ deep test suite backend for Helios (`vulkan-1.dll` / `libvulkan.so.1` via `ash`).
+//! Vulkan 1.2/1.3+ deep test suite backend for Helios (`vulkan-1.dll` / `libvulkan.so.1` via `ash`).
 //!
-//! 173 real, deterministic GPU tests organized into 5 submodules:
+//! 255 real, deterministic GPU tests organized into 7 submodules:
 //! - `sync_ordering` (40 tests: `vk_sync_*`, `vk_order_*`) — fences, binary & timeline semaphores,
 //!   out-of-order submits, VkEvent, RAW/WAR/WAW hazards, Compute<->Graphics, COHERENT_SHM torture,
 //!   4-thread parallel recording & serialized submits.
@@ -11,14 +11,23 @@
 //! - `pipelines_compute` (45 tests: `vk_pipe_*`, `vk_compute_*`) — blend modes, rasterizer states,
 //!   indexed/instanced/indirect draws, 128B push constants, UBO/dynamic UBO/SSBO/storage images,
 //!   samplers, descriptor churn, shared-memory reduction, atomicAdd, 2D/3D compute, occlusion &
-//!   timestamp queries, pipeline cache, specialization constants.
+//!   timestamp queries, pipeline cache, specialization constants, conditional rendering.
+//! - `modern_ext` (44 tests) — Vulkan 1.3 `synchronization2`, `dynamic_rendering` (MRT, MSAA resolve,
+//!   LOAD_OP_LOAD, secondary CBs), `VK_EXT_extended_dynamic_state`, bindless `descriptor_indexing`
+//!   (`PARTIALLY_BOUND`, `UPDATE_AFTER_BIND`, 256-texture array), `VK_KHR_push_descriptor`,
+//!   `VK_EXT_robustness2` null descriptors, `VK_EXT_transform_feedback`, HostShadow 64x rapid cycles.
+//! - `compressed_tess` (38 tests) — BC1/BC2/BC3/BC4/BC5/BC6H/BC7 (+ sRGB & mipchains), TCS+TES
+//!   triangle/quad tessellation, layered & multi-viewport GS, shadow-map D32 PCF, Reverse-Z,
+//!   subgroups, `vkCmdDrawIndexedIndirectCount`, pipeline statistics, SNORM/UNORM16/SINT/UINT16/CUBE_ARRAY.
 //! - `wsi_stress` (16 tests: `vk_device_info`, `vk_wsi_*`, `vk_stress_*`) — device enumeration,
 //!   surface caps, animated swapchain present + CRC verification, 5-step resize matrix, present modes,
 //!   swapchain recreation, present_wait pacing, device lifecycle, rapid bursts & VRAM pressure.
 
+pub mod compressed_tess;
 pub mod fixture;
 pub mod formats_images;
 pub mod memory_shm;
+pub mod modern_ext;
 pub mod pipelines_compute;
 pub mod spirv;
 pub mod sync_ordering;
@@ -37,6 +46,8 @@ fn all_fixture_cases() -> impl Iterator<Item = (&'static str, FixtureCaseFn)> {
         .chain(memory_shm::CASES.iter().copied())
         .chain(formats_images::CASES.iter().copied())
         .chain(pipelines_compute::CASES.iter().copied())
+        .chain(modern_ext::CASES.iter().copied())
+        .chain(compressed_tess::CASES.iter().copied())
         .chain(wsi_stress::FIXTURE_STRESS_CASES.iter().copied())
 }
 
@@ -99,7 +110,7 @@ mod tests {
 
     #[test]
     fn spirv_modules_have_valid_headers() {
-        assert_eq!(spirv::ALL_SHADERS.len(), 29);
+        assert_eq!(spirv::ALL_SHADERS.len(), 48);
         for &(name, words) in spirv::ALL_SHADERS {
             assert!(
                 words.len() >= 5,
@@ -124,11 +135,11 @@ mod tests {
             assert!(names.insert(n), "duplicate test name: {n}");
         }
         assert!(
-            names.len() >= 150,
-            "expected >= 150 Vulkan tests, got {}",
+            names.len() >= 245,
+            "expected >= 245 Vulkan tests, got {}",
             names.len()
         );
-        assert_eq!(names.len(), 173);
+        assert_eq!(names.len(), 255);
     }
 
     #[test]

@@ -18,7 +18,7 @@ fn print_usage() {
         "Usage: helios-gpu-suite [OPTIONS]\n\
          \n\
          Options:\n\
-           --api <all|vk|dx12|dx11|dx10|gl>   GPU API backend filter (default: all)\n\
+           --api <all|vk|dx12|dx11|dx10|gl|mp> GPU API backend filter (default: all)\n\
            --category <all|sync|ordering|mem|fmt|pipe|compute|wsi|stress>\n\
                                               Filter tests by inferred category (default: all)\n\
            --test <substring>                 Run only tests whose name contains substring\n\
@@ -53,13 +53,21 @@ fn parse_res(s: &str) -> Result<(u32, u32), String> {
     Ok((w, h))
 }
 
-fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<SuiteConfig>, String> {
+#[derive(Debug)]
+enum CliAction {
+    Help,
+    RunSuite(SuiteConfig),
+    InternalWorker { mode: String, cfg: SuiteConfig },
+}
+
+fn parse_cli<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction, String> {
     let mut cfg = SuiteConfig::default();
+    let mut internal_worker: Option<String> = None;
     let mut iter = args.into_iter().skip(1);
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "-h" | "--help" => return Ok(None),
+            "-h" | "--help" => return Ok(CliAction::Help),
             "--api" => {
                 let v = iter.next().ok_or("--api requires a value")?;
                 cfg.api = ApiFilter::parse(&v)?;
@@ -122,13 +130,28 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<SuiteCon
                 let v = iter.next().ok_or("--host-diag requires an HTTP URL")?;
                 cfg.host_diag_url = Some(v);
             }
+            "--internal-worker" => {
+                let v = iter.next().ok_or("--internal-worker requires a mode")?;
+                internal_worker = Some(v);
+            }
             other => {
                 return Err(format!("unknown argument '{other}' (use --help)"));
             }
         }
     }
 
-    Ok(Some(cfg))
+    match internal_worker {
+        Some(mode) => Ok(CliAction::InternalWorker { mode, cfg }),
+        None => Ok(CliAction::RunSuite(cfg)),
+    }
+}
+
+#[cfg(test)]
+fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<SuiteConfig>, String> {
+    match parse_cli(args)? {
+        CliAction::Help => Ok(None),
+        CliAction::RunSuite(cfg) | CliAction::InternalWorker { cfg, .. } => Ok(Some(cfg)),
+    }
 }
 
 /// Lightweight dependency-free HTTP/1.1 GET for `--host-diag http://host:port/path`.
@@ -251,20 +274,91 @@ fn preload_local_dx_dlls(cfg: &SuiteConfig) {
     }
 }
 
-fn main() -> ExitCode {
-    let cfg = match parse_args(std::env::args()) {
-        Ok(Some(c)) => c,
-        Ok(None) => {
-            print_usage();
-            return ExitCode::SUCCESS;
+/// Hidden child worker entrypoint invoked by `backends::multiproc`.
+fn run_internal_worker(mode: &str, mut cfg: SuiteConfig) -> ExitCode {
+    match mode {
+        "noop_ready" => {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "READY");
+            let _ = out.flush();
+            drop(out);
+            std::thread::sleep(Duration::from_millis(u64::from(cfg.frames.min(10_000))));
+            ExitCode::SUCCESS
         }
-        Err(e) => {
-            eprintln!("error: {e}");
-            print_usage();
-            return ExitCode::from(2);
+        "hang_forever" => {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "READY");
+            let _ = out.flush();
+            drop(out);
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
         }
-    };
+        "vk_mem_ordering_survivor" => {
+            cfg.api = ApiFilter::Vk;
+            let repeats = cfg.repeat.max(1);
+            let wd = WatchdogHandle::new(cfg.clone(), true);
+            let mut results = Vec::new();
+            for _ in 0..repeats {
+                let mut mem_cfg = cfg.clone();
+                mem_cfg.category = CategoryFilter::Mem;
+                mem_cfg.repeat = 1;
+                results.extend(backends::vulkan::run_tests(&mem_cfg, &wd));
+                wd.record_completed(&results);
 
+                let mut ord_cfg = cfg.clone();
+                ord_cfg.category = CategoryFilter::Ordering;
+                ord_cfg.repeat = 1;
+                results.extend(backends::vulkan::run_tests(&ord_cfg, &wd));
+                wd.record_completed(&results);
+            }
+            wd.shutdown();
+            let report = SuiteReport::from_results(cfg, results, None);
+            println!("{}", report.format_ascii_table());
+            if report.failed > 0 || report.hung > 0 {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        "vk_compute_loop" => {
+            cfg.api = ApiFilter::Vk;
+            cfg.category = CategoryFilter::Compute;
+            cfg.repeat = cfg.repeat.max(300);
+            run_suite(cfg)
+        }
+        "vk_present_loop" => {
+            cfg.api = ApiFilter::Vk;
+            cfg.test_filter = Some("vk_wsi_swapchain_present".to_string());
+            cfg.frames = cfg.frames.max(50_000);
+            run_suite(cfg)
+        }
+        "dx11_present_loop" => {
+            cfg.api = ApiFilter::Dx11;
+            cfg.test_filter = Some("dx11_swapchain_present_stress".to_string());
+            cfg.frames = cfg.frames.max(50_000);
+            run_suite(cfg)
+        }
+        "dx12_present_loop" => {
+            cfg.api = ApiFilter::Dx12;
+            cfg.test_filter = Some("dx12_swapchain_present_stress".to_string());
+            cfg.frames = cfg.frames.max(50_000);
+            run_suite(cfg)
+        }
+        "gl_present_loop" => {
+            cfg.api = ApiFilter::Gl;
+            cfg.test_filter = Some("gl_stress_swapbuffers_sustained".to_string());
+            cfg.frames = cfg.frames.max(50_000);
+            run_suite(cfg)
+        }
+        other => {
+            eprintln!("error: unknown --internal-worker mode '{other}'");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_suite(cfg: SuiteConfig) -> ExitCode {
     #[cfg(windows)]
     preload_local_dx_dlls(&cfg);
 
@@ -289,6 +383,22 @@ fn main() -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+fn main() -> ExitCode {
+    match parse_cli(std::env::args()) {
+        Ok(CliAction::Help) => {
+            print_usage();
+            ExitCode::SUCCESS
+        }
+        Ok(CliAction::RunSuite(cfg)) => run_suite(cfg),
+        Ok(CliAction::InternalWorker { mode, cfg }) => run_internal_worker(&mode, cfg),
+        Err(e) => {
+            eprintln!("error: {e}");
+            print_usage();
+            ExitCode::from(2)
+        }
     }
 }
 
@@ -357,5 +467,36 @@ mod tests {
             .into_iter()
             .map(String::from);
         assert!(parse_args(bad_cat).is_err());
+    }
+
+    #[test]
+    fn cli_parses_mp_api_and_internal_worker() {
+        let mp_args = ["helios-gpu-suite", "--api", "mp", "--test", "kill", "--fullscreen"]
+            .into_iter()
+            .map(String::from);
+        let cfg = parse_args(mp_args).unwrap().unwrap();
+        assert_eq!(cfg.api, ApiFilter::Mp);
+        assert_eq!(cfg.test_filter.as_deref(), Some("kill"));
+        assert!(cfg.fullscreen);
+
+        let worker_args = [
+            "helios-gpu-suite",
+            "--internal-worker",
+            "vk_mem_ordering_survivor",
+            "--repeat",
+            "2",
+            "--watchdog-ms",
+            "12000",
+        ]
+        .into_iter()
+        .map(String::from);
+        match parse_cli(worker_args).unwrap() {
+            CliAction::InternalWorker { mode, cfg } => {
+                assert_eq!(mode, "vk_mem_ordering_survivor");
+                assert_eq!(cfg.repeat, 2);
+                assert_eq!(cfg.watchdog_ms, 12000);
+            }
+            other => panic!("expected InternalWorker, got {other:?}"),
+        }
     }
 }

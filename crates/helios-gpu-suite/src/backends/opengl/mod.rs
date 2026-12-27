@@ -1,14 +1,19 @@
 //! OpenGL 4.6 (Mesa Zink / WGL) deep GPU test backend.
 //!
 //! Organized into modular suites sharing a single WGL 4.6 Core `GlFixture` for
-//! fast (~10-15s) execution across 136 distinct GPU-verified test cases:
+//! fast execution across 207 distinct GPU-verified test cases:
 //! - [`fixture`]: WGL loader (Mesa Zink standalone DLL support) + GL 4.6 procs + helpers
 //! - [`sync_ordering`]: `gl_sync_*`, `gl_order_*` (28 tests)
 //! - [`formats_fbo`]: `gl_fmt_*`, `gl_mem_*` (44 tests)
 //! - [`shaders_compute`]: `gl_pipe_*`, `gl_compute_*` (48 tests)
+//! - [`advanced_game`]: Wave 2 BC1-BC7, tessellation, shadow/Reverse-Z, GL 4.5 DSA,
+//!   shared WGL contexts, SSO, texture views, cubemap array, layered/multi-VP GS,
+//!   `gl_DrawID`, `MultiDrawElementsIndirectCount`, extra formats & deferred (71 tests)
 //! - [`wsi_stress`]: `gl_context_info`, `gl_fbo_shader_readback`, `gl_swap_buffers_present`,
 //!   `gl_resize_stress`, `gl_wsi_*`, `gl_stress_*` (16 tests)
 
+#[cfg(windows)]
+mod advanced_game;
 #[cfg(windows)]
 mod fixture;
 #[cfg(windows)]
@@ -74,7 +79,7 @@ pub(crate) fn classify_renderer(renderer: &str) -> RendererKind {
     }
 }
 
-/// Complete catalog of all 136 OpenGL 4.6 test names (used on non-Windows stubs and unit tests).
+/// Complete catalog of all 207 OpenGL 4.6 test names (used on non-Windows stubs and unit tests).
 #[cfg(any(not(windows), test))]
 const ALL_GL_TEST_NAMES: &[&str] = &[
     // Context & core readback (2)
@@ -203,6 +208,78 @@ const ALL_GL_TEST_NAMES: &[&str] = &[
     "gl_pipe_query_timestamp_monotonic",
     "gl_pipe_query_samples_passed",
     "gl_pipe_query_any_samples_passed",
+    // Wave 2: Compressed textures, tessellation, shadow/Reverse-Z, DSA, shared WGL, GL 4.6 (71)
+    "gl_fmt_bc1_rgba_dxt1",
+    "gl_fmt_bc1_srgb_alpha",
+    "gl_fmt_bc2_rgba_dxt3",
+    "gl_fmt_bc3_rgba_dxt5",
+    "gl_fmt_bc3_srgb_alpha",
+    "gl_fmt_bc4_r_rgtc1",
+    "gl_fmt_bc4_signed_rgtc1",
+    "gl_fmt_bc5_rg_rgtc2",
+    "gl_fmt_bc6h_rgb_ufloat",
+    "gl_fmt_bc7_rgba_unorm",
+    "gl_fmt_bc7_srgb_alpha",
+    "gl_fmt_bc3_compressed_subimage",
+    "gl_pipe_tess_triangle_patch",
+    "gl_pipe_tess_quad_patch",
+    "gl_pipe_tess_fractional_even",
+    "gl_pipe_tess_to_geometry_pipeline",
+    "gl_pipe_shadow_map_pcf",
+    "gl_pipe_shadow_reverse_z_upper_left",
+    "gl_pipe_shadow_clip_control_zero_to_one",
+    "gl_pipe_shadow_depth_clamp",
+    "gl_mem_dsa_buffer_storage_subdata",
+    "gl_mem_dsa_copy_named_buffer",
+    "gl_mem_dsa_clear_named_buffer",
+    "gl_mem_dsa_map_named_buffer_range",
+    "gl_fmt_dsa_texture_storage_subimage",
+    "gl_fmt_dsa_texture_mipmap",
+    "gl_fmt_dsa_framebuffer_clear_read",
+    "gl_fmt_dsa_framebuffer_blit",
+    "gl_pipe_dsa_vao_vertex_binding",
+    "gl_pipe_dsa_vao_multi_stream_divisor",
+    "gl_sync_shared_ctx_tex_upload_same_thread",
+    "gl_sync_shared_ctx_fbo_render_to_b",
+    "gl_sync_shared_ctx_cross_thread_tex",
+    "gl_sync_shared_ctx_compute_ssbo_pingpong",
+    "gl_pipe_separate_shader_objects",
+    "gl_pipe_sso_program_uniform_swap",
+    "gl_fmt_texture_view_rgba8_as_r32ui",
+    "gl_fmt_texture_view_2d_array_slice",
+    "gl_fmt_tex_cubemap_array_12_faces",
+    "gl_pipe_gs_layered_render_4_layers",
+    "gl_pipe_gs_multi_viewport_4",
+    "gl_pipe_draw_id_multi_indirect",
+    "gl_pipe_multi_draw_elements_indirect_count",
+    "gl_pipe_query_primitives_generated_gs",
+    "gl_pipe_query_tfb_primitives_written",
+    "gl_fmt_r8_snorm",
+    "gl_fmt_rgba8_snorm",
+    "gl_fmt_r16_unorm",
+    "gl_fmt_rgba16_unorm",
+    "gl_fmt_r16_snorm",
+    "gl_fmt_rgba16_snorm",
+    "gl_fmt_r32i",
+    "gl_fmt_rgba32i",
+    "gl_fmt_r16ui",
+    "gl_fmt_rgba16ui",
+    "gl_fmt_depth32f_stencil8",
+    "gl_pipe_shader_dfdx_dfdy",
+    "gl_pipe_shader_texture_grad",
+    "gl_pipe_shader_texture_gather",
+    "gl_pipe_shader_front_facing",
+    "gl_pipe_alpha_to_coverage_msaa4",
+    "gl_pipe_polygon_offset_depth_bias",
+    "gl_pipe_user_clip_distance",
+    "gl_pipe_provoking_vertex_first",
+    "gl_pipe_dual_source_blending",
+    "gl_pipe_logic_op_xor",
+    "gl_pipe_mrt_independent_blend",
+    "gl_compute_image3d_load_store",
+    "gl_compute_ssbo_atomics_min_max_cas",
+    "gl_pipe_deferred_gbuffer_multipass",
+    "gl_stress_dsa_compute_fbo_soak_60x",
     // Fixture stress (7)
     "gl_stress_vbo_churn_300",
     "gl_stress_fbo_tex_churn_300",
@@ -232,12 +309,13 @@ pub fn run_tests(cfg: &SuiteConfig, wd: &WatchdogHandle) -> Vec<TestResult> {
 
         type FixtureFn = fn(&GlFixture, &WatchdogHandle) -> CaseOutcome;
 
-        // Ordered fixture test plan: info/readback -> sync/order -> formats/mem -> shaders/compute -> stress
-        let mut fixture_cases: Vec<(&str, FixtureFn)> = Vec::with_capacity(130);
+        // Ordered fixture test plan: info/readback -> sync/order -> formats/mem -> shaders/compute -> wave2 -> stress
+        let mut fixture_cases: Vec<(&str, FixtureFn)> = Vec::with_capacity(210);
         fixture_cases.extend_from_slice(&wsi_stress::FIXTURE_TESTS[..2]);
         fixture_cases.extend_from_slice(sync_ordering::TESTS);
         fixture_cases.extend_from_slice(formats_fbo::TESTS);
         fixture_cases.extend_from_slice(shaders_compute::TESTS);
+        fixture_cases.extend_from_slice(advanced_game::TESTS);
         fixture_cases.extend_from_slice(&wsi_stress::FIXTURE_TESTS[2..]);
 
         let any_fixture_match = fixture_cases.iter().any(|&(name, _)| cfg.matches_test(name));
@@ -316,17 +394,27 @@ mod tests {
 
     #[test]
     fn gl_test_catalog_is_unique_and_meets_deep_target() {
-        assert_eq!(ALL_GL_TEST_NAMES.len(), 136);
+        assert_eq!(ALL_GL_TEST_NAMES.len(), 207);
         let unique: HashSet<&str> = ALL_GL_TEST_NAMES.iter().copied().collect();
         assert_eq!(unique.len(), ALL_GL_TEST_NAMES.len(), "duplicate GL test name detected");
 
-        // Verify required legacy/preserved names are present
+        // Verify required legacy/preserved & Wave 2 names are present
         for required in [
             "gl_context_info",
             "gl_fbo_shader_readback",
             "gl_swap_buffers_present",
             "gl_resize_stress",
             "gl_compute_ssbo",
+            "gl_fmt_bc1_rgba_dxt1",
+            "gl_fmt_bc6h_rgb_ufloat",
+            "gl_fmt_bc7_rgba_unorm",
+            "gl_pipe_tess_triangle_patch",
+            "gl_pipe_shadow_reverse_z_upper_left",
+            "gl_mem_dsa_buffer_storage_subdata",
+            "gl_sync_shared_ctx_cross_thread_tex",
+            "gl_pipe_separate_shader_objects",
+            "gl_pipe_multi_draw_elements_indirect_count",
+            "gl_pipe_deferred_gbuffer_multipass",
         ] {
             assert!(unique.contains(required), "missing required test {required}");
         }
@@ -336,13 +424,13 @@ mod tests {
         for &name in ALL_GL_TEST_NAMES {
             *counts.entry(infer_category(name)).or_default() += 1;
         }
-        assert!(counts.get("sync").copied().unwrap_or(0) >= 15);
+        assert!(counts.get("sync").copied().unwrap_or(0) >= 22);
         assert!(counts.get("ordering").copied().unwrap_or(0) >= 8);
-        assert!(counts.get("fmt").copied().unwrap_or(0) >= 30);
-        assert!(counts.get("mem").copied().unwrap_or(0) >= 10);
-        assert!(counts.get("pipe").copied().unwrap_or(0) >= 35);
-        assert!(counts.get("compute").copied().unwrap_or(0) >= 8);
+        assert!(counts.get("fmt").copied().unwrap_or(0) >= 60);
+        assert!(counts.get("mem").copied().unwrap_or(0) >= 14);
+        assert!(counts.get("pipe").copied().unwrap_or(0) >= 65);
+        assert!(counts.get("compute").copied().unwrap_or(0) >= 10);
         assert!(counts.get("wsi").copied().unwrap_or(0) >= 5);
-        assert!(counts.get("stress").copied().unwrap_or(0) >= 8);
+        assert!(counts.get("stress").copied().unwrap_or(0) >= 9);
     }
 }

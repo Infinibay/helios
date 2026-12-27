@@ -23,22 +23,41 @@ pub const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
 // DXGI_FORMAT values verified against MinGW dxgiformat.h
 pub const DXGI_FORMAT_UNKNOWN: u32 = 0;
 pub const DXGI_FORMAT_R32G32B32A32_FLOAT: u32 = 2;
+pub const DXGI_FORMAT_R32G32B32A32_SINT: u32 = 4;
 pub const DXGI_FORMAT_R32G32B32_FLOAT: u32 = 6;
 pub const DXGI_FORMAT_R16G16B16A16_FLOAT: u32 = 10;
+pub const DXGI_FORMAT_R16G16B16A16_UNORM: u32 = 11;
+pub const DXGI_FORMAT_R16G16B16A16_UINT: u32 = 12;
 pub const DXGI_FORMAT_R32G32_FLOAT: u32 = 16;
 pub const DXGI_FORMAT_R10G10B10A2_UNORM: u32 = 24;
+pub const DXGI_FORMAT_R11G11B10_FLOAT: u32 = 26;
 pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
 pub const DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: u32 = 29;
+pub const DXGI_FORMAT_R8G8B8A8_SNORM: u32 = 31;
 pub const DXGI_FORMAT_R16G16_FLOAT: u32 = 34;
+pub const DXGI_FORMAT_R16G16_UNORM: u32 = 35;
+pub const DXGI_FORMAT_R32_TYPELESS: u32 = 39;
 pub const DXGI_FORMAT_D32_FLOAT: u32 = 40;
 pub const DXGI_FORMAT_R32_FLOAT: u32 = 41;
 pub const DXGI_FORMAT_R32_UINT: u32 = 42;
+pub const DXGI_FORMAT_R32_SINT: u32 = 43;
+pub const DXGI_FORMAT_R24G8_TYPELESS: u32 = 44;
 pub const DXGI_FORMAT_D24_UNORM_S8_UINT: u32 = 45;
+pub const DXGI_FORMAT_R24_UNORM_X8_TYPELESS: u32 = 46;
 pub const DXGI_FORMAT_R8G8_UNORM: u32 = 49;
 pub const DXGI_FORMAT_R16_FLOAT: u32 = 54;
 pub const DXGI_FORMAT_D16_UNORM: u32 = 55;
+pub const DXGI_FORMAT_R16_UNORM: u32 = 56;
 pub const DXGI_FORMAT_R16_UINT: u32 = 57;
 pub const DXGI_FORMAT_R8_UNORM: u32 = 61;
+pub const DXGI_FORMAT_R8_SNORM: u32 = 63;
+pub const DXGI_FORMAT_BC1_UNORM: u32 = 71;
+pub const DXGI_FORMAT_BC1_UNORM_SRGB: u32 = 72;
+pub const DXGI_FORMAT_BC2_UNORM: u32 = 74;
+pub const DXGI_FORMAT_BC3_UNORM: u32 = 77;
+pub const DXGI_FORMAT_BC3_UNORM_SRGB: u32 = 78;
+pub const DXGI_FORMAT_BC4_UNORM: u32 = 80;
+pub const DXGI_FORMAT_BC5_UNORM: u32 = 83;
 pub const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
 
 pub const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32 = 0x20;
@@ -87,6 +106,9 @@ pub const D3D10_QUERY_EVENT: u32 = 0;
 pub const D3D10_QUERY_OCCLUSION: u32 = 1;
 pub const D3D10_QUERY_TIMESTAMP: u32 = 2;
 pub const D3D10_QUERY_TIMESTAMP_DISJOINT: u32 = 3;
+pub const D3D10_QUERY_PIPELINE_STATISTICS: u32 = 4;
+pub const D3D10_QUERY_OCCLUSION_PREDICATE: u32 = 5;
+pub const D3D10_QUERY_SO_STATISTICS: u32 = 6;
 
 pub const D3D10_CLEAR_DEPTH: u32 = 0x1;
 pub const D3D10_CLEAR_STENCIL: u32 = 0x2;
@@ -129,6 +151,7 @@ pub const D3D10_COLOR_WRITE_ENABLE_ALL: u8 = 0xF;
 
 pub const D3D10_FILTER_MIN_MAG_MIP_POINT: u32 = 0x0;
 pub const D3D10_FILTER_MIN_MAG_MIP_LINEAR: u32 = 0x15;
+pub const D3D10_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT: u32 = 0x94;
 
 pub const D3D10_TEXTURE_ADDRESS_WRAP: u32 = 1;
 pub const D3D10_TEXTURE_ADDRESS_MIRROR: u32 = 2;
@@ -138,6 +161,7 @@ pub const D3D10_TEXTURE_ADDRESS_BORDER: u32 = 4;
 pub const D3D10_INPUT_PER_VERTEX_DATA: u32 = 0;
 pub const D3D10_INPUT_PER_INSTANCE_DATA: u32 = 1;
 
+pub const D3D10_SRV_DIMENSION_BUFFER: u32 = 1;
 pub const D3D10_SRV_DIMENSION_TEXTURE2D: u32 = 4;
 pub const D3D10_SRV_DIMENSION_TEXTURE2DARRAY: u32 = 5;
 pub const D3D10_SRV_DIMENSION_TEXTURE3D: u32 = 8;
@@ -482,6 +506,26 @@ pub struct D3D10QueryDataTimestampDisjoint {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct D3D10QueryDataPipelineStatistics {
+    pub ia_vertices: u64,
+    pub ia_primitives: u64,
+    pub vs_invocations: u64,
+    pub gs_invocations: u64,
+    pub gs_primitives: u64,
+    pub c_invocations: u64,
+    pub c_primitives: u64,
+    pub ps_invocations: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct D3D10QueryDataSoStatistics {
+    pub num_primitives_written: u64,
+    pub primitives_storage_needed: u64,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct D3D10InputElementDesc {
     pub semantic_name: *const c_char,
@@ -546,6 +590,8 @@ const _: () = {
     assert!(size_of::<D3D10SamplerDesc>() == 52);
     assert!(size_of::<D3D10QueryDesc>() == 8);
     assert!(size_of::<D3D10QueryDataTimestampDisjoint>() == 16);
+    assert!(size_of::<D3D10QueryDataPipelineStatistics>() == 64);
+    assert!(size_of::<D3D10QueryDataSoStatistics>() == 16);
     assert!(size_of::<D3D10InputElementDesc>() == 32);
     assert!(size_of::<D3D10SoDeclarationEntry>() == 16);
     assert!(size_of::<D3D10ShaderResourceViewDesc>() == 24);
@@ -1140,6 +1186,19 @@ pub fn ia_set_topology(dev: &ComPtr, topology: u32) {
     unsafe { f(dev.as_ptr(), topology) };
 }
 
+pub fn set_predication(dev: &ComPtr, pred: Option<&ComPtr>, pred_value: bool) {
+    // slot 21: SetPredication
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, i32) =
+        unsafe { vtbl_fn(dev.as_ptr(), 21) };
+    unsafe {
+        f(
+            dev.as_ptr(),
+            pred.map_or(ptr::null_mut(), ComPtr::as_ptr),
+            i32::from(pred_value),
+        )
+    };
+}
+
 pub fn om_set_render_targets(dev: &ComPtr, rtvs: &[&ComPtr], dsv: Option<&ComPtr>) {
     // slot 24: OMSetRenderTargets
     let f: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void) =
@@ -1207,6 +1266,12 @@ pub fn so_set_targets(dev: &ComPtr, targets: &[Option<&ComPtr>], offsets: &[u32]
     }
 }
 
+pub fn draw_auto(dev: &ComPtr) {
+    // slot 28: DrawAuto
+    let f: unsafe extern "system" fn(*mut c_void) = unsafe { vtbl_fn(dev.as_ptr(), 28) };
+    unsafe { f(dev.as_ptr()) };
+}
+
 pub fn rs_set_state(dev: &ComPtr, state: Option<&ComPtr>) {
     // slot 29: RSSetState
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void) =
@@ -1219,6 +1284,13 @@ pub fn rs_set_viewport(dev: &ComPtr, vp: &D3D10Viewport) {
     let f: unsafe extern "system" fn(*mut c_void, u32, *const D3D10Viewport) =
         unsafe { vtbl_fn(dev.as_ptr(), 30) };
     unsafe { f(dev.as_ptr(), 1, vp) };
+}
+
+pub fn rs_set_viewports(dev: &ComPtr, vps: &[D3D10Viewport]) {
+    // slot 30: RSSetViewports
+    let f: unsafe extern "system" fn(*mut c_void, u32, *const D3D10Viewport) =
+        unsafe { vtbl_fn(dev.as_ptr(), 30) };
+    unsafe { f(dev.as_ptr(), vps.len() as u32, vps.as_ptr()) };
 }
 
 pub fn rs_set_scissor_rects(dev: &ComPtr, rects: &[D3D10Rect]) {
@@ -1696,6 +1768,44 @@ pub fn create_query(dev: &ComPtr, query_type: u32) -> Result<ComPtr, String> {
         return Err(format!("CreateQuery({query_type}) failed: hr={}", fmt_hr(hr)));
     }
     ComPtr::new(out).ok_or_else(|| "CreateQuery returned null".to_string())
+}
+
+pub fn create_predicate(dev: &ComPtr, query_type: u32) -> Result<ComPtr, String> {
+    // slot 88: CreatePredicate
+    let f: unsafe extern "system" fn(*mut c_void, *const D3D10QueryDesc, *mut *mut c_void) -> Hresult =
+        unsafe { vtbl_fn(dev.as_ptr(), 88) };
+    let desc = D3D10QueryDesc {
+        query: query_type,
+        misc_flags: 0,
+    };
+    let mut out: *mut c_void = ptr::null_mut();
+    let hr = unsafe { f(dev.as_ptr(), &desc, &mut out) };
+    if hr < 0 {
+        return Err(format!(
+            "CreatePredicate({query_type}) failed: hr={}",
+            fmt_hr(hr)
+        ));
+    }
+    ComPtr::new(out).ok_or_else(|| "CreatePredicate returned null".to_string())
+}
+
+pub fn check_multisample_quality_levels(
+    dev: &ComPtr,
+    format: u32,
+    sample_count: u32,
+) -> Result<u32, String> {
+    // slot 91: CheckMultisampleQualityLevels
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32, *mut u32) -> Hresult =
+        unsafe { vtbl_fn(dev.as_ptr(), 91) };
+    let mut levels = 0u32;
+    let hr = unsafe { f(dev.as_ptr(), format, sample_count, &mut levels) };
+    if hr < 0 {
+        return Err(format!(
+            "CheckMultisampleQualityLevels failed: hr={}",
+            fmt_hr(hr)
+        ));
+    }
+    Ok(levels)
 }
 
 // ---- Query wrappers (ID3D10Query: Begin=7, End=8, GetData=9) ----

@@ -36,35 +36,57 @@ pub const DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT: u32 = 64;
 pub const DXGI_FORMAT_UNKNOWN: u32 = 0;
 pub const DXGI_FORMAT_R32G32B32A32_FLOAT: u32 = 2;
 pub const DXGI_FORMAT_R32G32B32A32_UINT: u32 = 3;
+pub const DXGI_FORMAT_R32G32B32A32_SINT: u32 = 4;
 pub const DXGI_FORMAT_R32G32B32_FLOAT: u32 = 6;
 pub const DXGI_FORMAT_R16G16B16A16_FLOAT: u32 = 10;
+pub const DXGI_FORMAT_R16G16B16A16_UNORM: u32 = 11;
+pub const DXGI_FORMAT_R16G16B16A16_UINT: u32 = 12;
 pub const DXGI_FORMAT_R32G32_FLOAT: u32 = 16;
 pub const DXGI_FORMAT_R10G10B10A2_UNORM: u32 = 24;
 pub const DXGI_FORMAT_R11G11B10_FLOAT: u32 = 26;
 pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
 pub const DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: u32 = 29;
+pub const DXGI_FORMAT_R8G8B8A8_SNORM: u32 = 31;
+pub const DXGI_FORMAT_R16G16_UNORM: u32 = 35;
 pub const DXGI_FORMAT_R32_TYPELESS: u32 = 39;
 pub const DXGI_FORMAT_D32_FLOAT: u32 = 40;
 pub const DXGI_FORMAT_R32_FLOAT: u32 = 41;
 pub const DXGI_FORMAT_R32_UINT: u32 = 42;
+pub const DXGI_FORMAT_R32_SINT: u32 = 43;
 pub const DXGI_FORMAT_R24G8_TYPELESS: u32 = 44;
 pub const DXGI_FORMAT_D24_UNORM_S8_UINT: u32 = 45;
 pub const DXGI_FORMAT_R24_UNORM_X8_TYPELESS: u32 = 46;
 pub const DXGI_FORMAT_R8G8_UNORM: u32 = 49;
 pub const DXGI_FORMAT_R16_FLOAT: u32 = 54;
+pub const DXGI_FORMAT_R16_UNORM: u32 = 56;
 pub const DXGI_FORMAT_R16_UINT: u32 = 57;
 pub const DXGI_FORMAT_R8_UNORM: u32 = 61;
+pub const DXGI_FORMAT_R8_SNORM: u32 = 63;
+pub const DXGI_FORMAT_BC1_UNORM: u32 = 71;
+pub const DXGI_FORMAT_BC1_UNORM_SRGB: u32 = 72;
+pub const DXGI_FORMAT_BC2_UNORM: u32 = 74;
+pub const DXGI_FORMAT_BC3_UNORM: u32 = 77;
+pub const DXGI_FORMAT_BC3_UNORM_SRGB: u32 = 78;
+pub const DXGI_FORMAT_BC4_UNORM: u32 = 80;
+pub const DXGI_FORMAT_BC5_UNORM: u32 = 83;
+pub const DXGI_FORMAT_B5G6R5_UNORM: u32 = 85;
 pub const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
+pub const DXGI_FORMAT_BC6H_UF16: u32 = 95;
+pub const DXGI_FORMAT_BC7_UNORM: u32 = 98;
+pub const DXGI_FORMAT_BC7_UNORM_SRGB: u32 = 99;
 
 pub const D3D_FEATURE_LEVEL_11_0: u32 = 0xB000;
 pub const D3D_FEATURE_LEVEL_12_0: u32 = 0xC000;
 
 // Command list / queue
 pub const D3D12_COMMAND_LIST_TYPE_DIRECT: u32 = 0;
+pub const D3D12_COMMAND_LIST_TYPE_BUNDLE: u32 = 1;
 pub const D3D12_COMMAND_LIST_TYPE_COMPUTE: u32 = 2;
 pub const D3D12_COMMAND_LIST_TYPE_COPY: u32 = 3;
 pub const D3D12_COMMAND_QUEUE_PRIORITY_NORMAL: i32 = 0;
 pub const D3D12_COMMAND_QUEUE_FLAG_NONE: u32 = 0;
+pub const D3D12_TEXTURE_DATA_PITCH_ALIGNMENT: u32 = 256;
+pub const D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT: u32 = 512;
 
 // Descriptor heaps
 pub const D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV: u32 = 0;
@@ -108,18 +130,23 @@ pub const D3D12_RESOURCE_STATE_DEPTH_READ: u32 = 32;
 pub const D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE: u32 = 64;
 pub const D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE: u32 = 128;
 pub const D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT: u32 = 512;
+pub const D3D12_RESOURCE_STATE_PREDICATION: u32 = 512;
 pub const D3D12_RESOURCE_STATE_COPY_DEST: u32 = 1024;
 pub const D3D12_RESOURCE_STATE_COPY_SOURCE: u32 = 2048;
 pub const D3D12_RESOURCE_STATE_GENERIC_READ: u32 = 2755;
 pub const D3D12_RESOURCE_STATE_RESOLVE_DEST: u32 = 4096;
 pub const D3D12_RESOURCE_STATE_RESOLVE_SOURCE: u32 = 8192;
 
-// Barriers
+// Barriers & Predication
 pub const D3D12_RESOURCE_BARRIER_TYPE_TRANSITION: u32 = 0;
 pub const D3D12_RESOURCE_BARRIER_TYPE_ALIASING: u32 = 1;
 pub const D3D12_RESOURCE_BARRIER_TYPE_UAV: u32 = 2;
 pub const D3D12_RESOURCE_BARRIER_FLAG_NONE: u32 = 0;
+pub const D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY: u32 = 1;
+pub const D3D12_RESOURCE_BARRIER_FLAG_END_ONLY: u32 = 2;
 pub const D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES: u32 = 0xFFFF_FFFF;
+pub const D3D12_PREDICATION_OP_EQUAL_ZERO: u32 = 0;
+pub const D3D12_PREDICATION_OP_NOT_EQUAL_ZERO: u32 = 1;
 
 pub const D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX: u32 = 0;
 pub const D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT: u32 = 1;
@@ -127,6 +154,8 @@ pub const D3D12_FENCE_FLAG_NONE: u32 = 0;
 
 // Root signatures
 pub const D3D_ROOT_SIGNATURE_VERSION_1: u32 = 1;
+pub const D3D_ROOT_SIGNATURE_VERSION_1_0: u32 = 1;
+pub const D3D_ROOT_SIGNATURE_VERSION_1_1: u32 = 2;
 pub const D3D12_ROOT_SIGNATURE_FLAG_NONE: u32 = 0;
 pub const D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT: u32 = 1;
 pub const D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: u32 = 0;
@@ -138,9 +167,21 @@ pub const D3D12_DESCRIPTOR_RANGE_TYPE_SRV: u32 = 0;
 pub const D3D12_DESCRIPTOR_RANGE_TYPE_UAV: u32 = 1;
 pub const D3D12_DESCRIPTOR_RANGE_TYPE_CBV: u32 = 2;
 pub const D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER: u32 = 3;
+pub const D3D12_DESCRIPTOR_RANGE_FLAG_NONE: u32 = 0;
+pub const D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE: u32 = 1;
+pub const D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE: u32 = 2;
+pub const D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE: u32 = 4;
+pub const D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC: u32 = 8;
+pub const D3D12_ROOT_DESCRIPTOR_FLAG_NONE: u32 = 0;
+pub const D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE: u32 = 2;
+pub const D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE: u32 = 4;
+pub const D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC: u32 = 8;
 pub const D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND: u32 = 0xFFFF_FFFF;
 pub const D3D12_SHADER_VISIBILITY_ALL: u32 = 0;
 pub const D3D12_SHADER_VISIBILITY_VERTEX: u32 = 1;
+pub const D3D12_SHADER_VISIBILITY_HULL: u32 = 2;
+pub const D3D12_SHADER_VISIBILITY_DOMAIN: u32 = 3;
+pub const D3D12_SHADER_VISIBILITY_GEOMETRY: u32 = 4;
 pub const D3D12_SHADER_VISIBILITY_PIXEL: u32 = 5;
 
 // Views
@@ -149,10 +190,13 @@ pub const D3D12_SRV_DIMENSION_BUFFER: u32 = 1;
 pub const D3D12_SRV_DIMENSION_TEXTURE2D: u32 = 4;
 pub const D3D12_SRV_DIMENSION_TEXTURE2DARRAY: u32 = 5;
 pub const D3D12_SRV_DIMENSION_TEXTURE3D: u32 = 8;
+pub const D3D12_SRV_DIMENSION_TEXTURECUBE: u32 = 9;
+pub const D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: u32 = 10;
 pub const D3D12_BUFFER_SRV_FLAG_NONE: u32 = 0;
 pub const D3D12_BUFFER_SRV_FLAG_RAW: u32 = 1;
 pub const D3D12_UAV_DIMENSION_BUFFER: u32 = 1;
 pub const D3D12_UAV_DIMENSION_TEXTURE2D: u32 = 4;
+pub const D3D12_UAV_DIMENSION_TEXTURE3D: u32 = 8;
 pub const D3D12_BUFFER_UAV_FLAG_NONE: u32 = 0;
 pub const D3D12_BUFFER_UAV_FLAG_RAW: u32 = 1;
 pub const D3D12_RTV_DIMENSION_TEXTURE2D: u32 = 4;
@@ -161,6 +205,9 @@ pub const D3D12_RTV_DIMENSION_TEXTURE2DMS: u32 = 6;
 pub const D3D12_RTV_DIMENSION_TEXTURE3D: u32 = 8;
 pub const D3D12_DSV_DIMENSION_TEXTURE2D: u32 = 3;
 pub const D3D12_DSV_DIMENSION_TEXTURE2DMS: u32 = 5;
+pub const D3D12_DSV_FLAG_NONE: u32 = 0;
+pub const D3D12_DSV_FLAG_READ_ONLY_DEPTH: u32 = 1;
+pub const D3D12_DSV_FLAG_READ_ONLY_STENCIL: u32 = 2;
 pub const D3D12_CLEAR_FLAG_DEPTH: u32 = 1;
 pub const D3D12_CLEAR_FLAG_STENCIL: u32 = 2;
 
@@ -169,6 +216,12 @@ pub const D3D12_BLEND_ZERO: u32 = 1;
 pub const D3D12_BLEND_ONE: u32 = 2;
 pub const D3D12_BLEND_SRC_ALPHA: u32 = 5;
 pub const D3D12_BLEND_INV_SRC_ALPHA: u32 = 6;
+pub const D3D12_BLEND_BLEND_FACTOR: u32 = 14;
+pub const D3D12_BLEND_INV_BLEND_FACTOR: u32 = 15;
+pub const D3D12_BLEND_SRC1_COLOR: u32 = 16;
+pub const D3D12_BLEND_INV_SRC1_COLOR: u32 = 17;
+pub const D3D12_BLEND_SRC1_ALPHA: u32 = 18;
+pub const D3D12_BLEND_INV_SRC1_ALPHA: u32 = 19;
 pub const D3D12_BLEND_OP_ADD: u32 = 1;
 pub const D3D12_BLEND_OP_SUBTRACT: u32 = 2;
 pub const D3D12_BLEND_OP_REV_SUBTRACT: u32 = 3;
@@ -194,15 +247,24 @@ pub const D3D12_STENCIL_OP_INCR_SAT: u32 = 4;
 pub const D3D12_STENCIL_OP_INVERT: u32 = 6;
 pub const D3D12_DEPTH_WRITE_MASK_ZERO: u32 = 0;
 pub const D3D12_DEPTH_WRITE_MASK_ALL: u32 = 1;
+pub const D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT: u32 = 1;
+pub const D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE: u32 = 2;
 pub const D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE: u32 = 3;
+pub const D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH: u32 = 4;
+pub const D3D_PRIMITIVE_TOPOLOGY_POINTLIST: u32 = 1;
 pub const D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST: u32 = 4;
 pub const D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP: u32 = 5;
+pub const D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST: u32 = 35;
+pub const D3D_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST: u32 = 36;
 pub const D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA: u32 = 0;
 pub const D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA: u32 = 1;
 
 // Samplers
 pub const D3D12_FILTER_MIN_MAG_MIP_POINT: u32 = 0;
 pub const D3D12_FILTER_MIN_MAG_MIP_LINEAR: u32 = 21;
+pub const D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT: u32 = 0x80;
+pub const D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT: u32 = 0x94;
+pub const D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR: u32 = 0x95;
 pub const D3D12_TEXTURE_ADDRESS_MODE_WRAP: u32 = 1;
 pub const D3D12_TEXTURE_ADDRESS_MODE_MIRROR: u32 = 2;
 pub const D3D12_TEXTURE_ADDRESS_MODE_CLAMP: u32 = 3;
@@ -213,13 +275,16 @@ pub const D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE: u32 = 2;
 // Queries, Indirect, Feature checks
 pub const D3D12_QUERY_HEAP_TYPE_OCCLUSION: u32 = 0;
 pub const D3D12_QUERY_HEAP_TYPE_TIMESTAMP: u32 = 1;
+pub const D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS: u32 = 2;
 pub const D3D12_QUERY_TYPE_OCCLUSION: u32 = 0;
 pub const D3D12_QUERY_TYPE_TIMESTAMP: u32 = 2;
+pub const D3D12_QUERY_TYPE_PIPELINE_STATISTICS: u32 = 3;
 pub const D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: u32 = 0;
 pub const D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: u32 = 1;
 pub const D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: u32 = 2;
 pub const D3D12_FEATURE_FORMAT_SUPPORT: u32 = 3;
 pub const D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS: u32 = 4;
+pub const D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE: u32 = 0x200;
 pub const D3D12_FORMAT_SUPPORT1_RENDER_TARGET: u32 = 16384;
 
 #[repr(C)]
@@ -971,6 +1036,72 @@ pub struct D3d12RootSignatureDesc {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct D3d12DescriptorRange1 {
+    pub range_type: u32,
+    pub num_descriptors: u32,
+    pub base_shader_register: u32,
+    pub register_space: u32,
+    pub flags: u32,
+    pub offset_in_descriptors_from_table_start: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3d12RootDescriptorTable1 {
+    pub num_descriptor_ranges: u32,
+    pub descriptor_ranges: *const D3d12DescriptorRange1,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3d12RootDescriptor1 {
+    pub shader_register: u32,
+    pub register_space: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union D3d12RootParameter1Union {
+    pub descriptor_table: D3d12RootDescriptorTable1,
+    pub constants: D3d12RootConstants,
+    pub descriptor: D3d12RootDescriptor1,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3d12RootParameter1 {
+    pub parameter_type: u32,
+    pub u: D3d12RootParameter1Union,
+    pub shader_visibility: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3d12RootSignatureDesc1 {
+    pub num_parameters: u32,
+    pub parameters: *const D3d12RootParameter1,
+    pub num_static_samplers: u32,
+    pub static_samplers: *const D3d12StaticSamplerDesc,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union D3d12VersionedRootSignatureUnion {
+    pub desc_1_0: D3d12RootSignatureDesc,
+    pub desc_1_1: D3d12RootSignatureDesc1,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3d12VersionedRootSignatureDesc {
+    pub version: u32,
+    pub u: D3d12VersionedRootSignatureUnion,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct D3d12ConstantBufferViewDesc {
     pub buffer_location: u64,
     pub size_in_bytes: u32,
@@ -1015,11 +1146,31 @@ pub struct D3d12Tex3dSrv {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct D3d12TexCubeSrv {
+    pub most_detailed_mip: u32,
+    pub mip_levels: u32,
+    pub resource_min_lod_clamp: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3d12TexCubeArraySrv {
+    pub most_detailed_mip: u32,
+    pub mip_levels: u32,
+    pub first_2d_array_face: u32,
+    pub num_cubes: u32,
+    pub resource_min_lod_clamp: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub union D3d12SrvUnion {
     pub buffer: D3d12BufferSrv,
     pub texture2d: D3d12Tex2dSrv,
     pub texture2d_array: D3d12Tex2dArraySrv,
     pub texture3d: D3d12Tex3dSrv,
+    pub texture_cube: D3d12TexCubeSrv,
+    pub texture_cube_array: D3d12TexCubeArraySrv,
 }
 
 #[repr(C)]
@@ -1050,9 +1201,18 @@ pub struct D3d12Tex2dUav {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct D3d12Tex3dUav {
+    pub mip_slice: u32,
+    pub first_w_slice: u32,
+    pub w_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub union D3d12UavUnion {
     pub buffer: D3d12BufferUav,
     pub texture2d: D3d12Tex2dUav,
+    pub texture3d: D3d12Tex3dUav,
 }
 
 #[repr(C)]
@@ -1191,10 +1351,36 @@ pub struct D3d12DrawArguments {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct D3d12DrawIndexedArguments {
+    pub index_count_per_instance: u32,
+    pub instance_count: u32,
+    pub start_index_location: u32,
+    pub base_vertex_location: i32,
+    pub start_instance_location: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct D3d12DispatchArguments {
     pub thread_group_count_x: u32,
     pub thread_group_count_y: u32,
     pub thread_group_count_z: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct D3d12QueryDataPipelineStatistics {
+    pub ia_vertices: u64,
+    pub ia_primitives: u64,
+    pub vs_invocations: u64,
+    pub gs_invocations: u64,
+    pub gs_primitives: u64,
+    pub c_invocations: u64,
+    pub c_primitives: u64,
+    pub ps_invocations: u64,
+    pub hs_invocations: u64,
+    pub ds_invocations: u64,
+    pub cs_invocations: u64,
 }
 
 #[repr(C)]
@@ -1315,7 +1501,30 @@ const _: () = {
     assert!(offset_of!(D3d12CommandSignatureDesc, argument_descs) == 8);
     assert!(offset_of!(D3d12CommandSignatureDesc, node_mask) == 16);
     assert!(size_of::<D3d12DrawArguments>() == 16);
+    assert!(size_of::<D3d12DrawIndexedArguments>() == 20);
     assert!(size_of::<D3d12DispatchArguments>() == 12);
+    assert!(size_of::<D3d12QueryDataPipelineStatistics>() == 88);
+    assert!(offset_of!(D3d12QueryDataPipelineStatistics, ps_invocations) == 56);
+    assert!(offset_of!(D3d12QueryDataPipelineStatistics, cs_invocations) == 80);
+    assert!(size_of::<D3d12TexCubeSrv>() == 12);
+    assert!(size_of::<D3d12TexCubeArraySrv>() == 20);
+    assert!(size_of::<D3d12Tex3dUav>() == 12);
+    assert!(size_of::<D3d12DescriptorRange1>() == 24);
+    assert!(offset_of!(D3d12DescriptorRange1, flags) == 16);
+    assert!(offset_of!(D3d12DescriptorRange1, offset_in_descriptors_from_table_start) == 20);
+    assert!(size_of::<D3d12RootDescriptorTable1>() == 16);
+    assert!(offset_of!(D3d12RootDescriptorTable1, descriptor_ranges) == 8);
+    assert!(size_of::<D3d12RootDescriptor1>() == 12);
+    assert!(size_of::<D3d12RootParameter1>() == 32);
+    assert!(offset_of!(D3d12RootParameter1, u) == 8);
+    assert!(offset_of!(D3d12RootParameter1, shader_visibility) == 24);
+    assert!(size_of::<D3d12RootSignatureDesc1>() == 40);
+    assert!(offset_of!(D3d12RootSignatureDesc1, parameters) == 8);
+    assert!(offset_of!(D3d12RootSignatureDesc1, num_static_samplers) == 16);
+    assert!(offset_of!(D3d12RootSignatureDesc1, static_samplers) == 24);
+    assert!(offset_of!(D3d12RootSignatureDesc1, flags) == 32);
+    assert!(size_of::<D3d12VersionedRootSignatureDesc>() == 48);
+    assert!(offset_of!(D3d12VersionedRootSignatureDesc, u) == 8);
     assert!(size_of::<D3d12FeatureDataFormatSupport>() == 12);
     assert!(size_of::<D3d12FeatureDataMultisampleQualityLevels>() == 16);
 };
@@ -1357,6 +1566,11 @@ pub type FnD3d12SerializeRootSignature = unsafe extern "system" fn(
     pp_blob: *mut *mut c_void,
     pp_error_blob: *mut *mut c_void,
 ) -> Hresult;
+pub type FnD3d12SerializeVersionedRootSignature = unsafe extern "system" fn(
+    p_root_signature: *const D3d12VersionedRootSignatureDesc,
+    pp_blob: *mut *mut c_void,
+    pp_error_blob: *mut *mut c_void,
+) -> Hresult;
 pub type FnD3dCompile = unsafe extern "system" fn(
     p_src_data: *const c_void,
     src_data_size: usize,
@@ -1378,6 +1592,7 @@ pub struct Dx12Libs {
     pub create_dxgi_factory2: Option<FnCreateDxgiFactory2>,
     pub d3d12_create_device: FnD3d12CreateDevice,
     pub d3d12_serialize_root_signature: FnD3d12SerializeRootSignature,
+    pub d3d12_serialize_versioned_root_signature: Option<FnD3d12SerializeVersionedRootSignature>,
     pub d3d_compile: FnD3dCompile,
     pub dxgi_path: String,
     pub d3d12_path: String,
@@ -1469,6 +1684,18 @@ pub fn load_dx12_libs() -> Result<&'static Dx12Libs, String> {
         let d3d12_serialize_root_signature =
             unsafe { transmute_copy::<*const c_void, FnD3d12SerializeRootSignature>(&p_ser_rs) };
 
+        // SAFETY: `h_d3d12` is non-null; optional v1.1 root signature export.
+        let p_ser_vrs =
+            unsafe { GetProcAddress(h_d3d12, c"D3D12SerializeVersionedRootSignature".as_ptr()) };
+        let d3d12_serialize_versioned_root_signature = if p_ser_vrs.is_null() {
+            None
+        } else {
+            // SAFETY: Verified non-null D3D12SerializeVersionedRootSignature export.
+            Some(unsafe {
+                transmute_copy::<*const c_void, FnD3d12SerializeVersionedRootSignature>(&p_ser_vrs)
+            })
+        };
+
         // SAFETY: NUL-terminated ASCII DLL name passed to Win32 LoadLibraryA.
         let h_comp = unsafe { LoadLibraryA(c"d3dcompiler_47.dll".as_ptr()) };
         if h_comp.is_null() {
@@ -1491,6 +1718,7 @@ pub fn load_dx12_libs() -> Result<&'static Dx12Libs, String> {
             create_dxgi_factory2,
             d3d12_create_device,
             d3d12_serialize_root_signature,
+            d3d12_serialize_versioned_root_signature,
             d3d_compile,
             dxgi_path,
             d3d12_path,
@@ -2159,6 +2387,43 @@ impl ComPtr<TagD3d12Device> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_descriptors(
+        &self,
+        dst_starts: &[D3d12CpuDescriptorHandle],
+        dst_sizes: Option<&[u32]>,
+        src_starts: &[D3d12CpuDescriptorHandle],
+        src_sizes: Option<&[u32]>,
+        heap_type: u32,
+    ) {
+        type FnCopyDesc = unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *const D3d12CpuDescriptorHandle,
+            *const u32,
+            u32,
+            *const D3d12CpuDescriptorHandle,
+            *const u32,
+            u32,
+        );
+        let p_dst_sz = dst_sizes.map_or(ptr::null(), |s| s.as_ptr());
+        let p_src_sz = src_sizes.map_or(ptr::null(), |s| s.as_ptr());
+        // SAFETY: ID3D12Device::CopyDescriptors is slot 23.
+        unsafe {
+            let f: FnCopyDesc = self.vtbl_fn(23);
+            f(
+                self.as_ptr(),
+                dst_starts.len() as u32,
+                dst_starts.as_ptr(),
+                p_dst_sz,
+                src_starts.len() as u32,
+                src_starts.as_ptr(),
+                p_src_sz,
+                heap_type,
+            );
+        }
+    }
+
     pub fn copy_descriptors_simple(
         &self,
         num_descriptors: u32,
@@ -2690,6 +2955,15 @@ impl ComPtr<TagD3d12GraphicsCommandList> {
         }
     }
 
+    pub fn om_set_blend_factor(&self, factor: &[f32; 4]) {
+        type FnBlendFactor = unsafe extern "system" fn(*mut c_void, *const [f32; 4]);
+        // SAFETY: ID3D12GraphicsCommandList::OMSetBlendFactor is slot 23.
+        unsafe {
+            let f: FnBlendFactor = self.vtbl_fn(23);
+            f(self.as_ptr(), factor);
+        }
+    }
+
     pub fn om_set_stencil_ref(&self, stencil_ref: u32) {
         type FnRef = unsafe extern "system" fn(*mut c_void, u32);
         // SAFETY: ID3D12GraphicsCommandList::OMSetStencilRef is slot 24.
@@ -2757,6 +3031,41 @@ impl ComPtr<TagD3d12GraphicsCommandList> {
             },
         };
         self.resource_barriers(&[barrier]);
+    }
+
+    pub fn resource_barrier_transition_flagged(
+        &self,
+        resource: &ComPtr<TagD3d12Resource>,
+        subresource: u32,
+        state_before: u32,
+        state_after: u32,
+        flags: u32,
+    ) {
+        if state_before == state_after {
+            return;
+        }
+        let barrier = D3d12ResourceBarrier {
+            barrier_type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            flags,
+            u: D3d12ResourceBarrierUnion {
+                transition: D3d12ResourceTransitionBarrier {
+                    resource: resource.as_ptr(),
+                    subresource,
+                    state_before,
+                    state_after,
+                },
+            },
+        };
+        self.resource_barriers(&[barrier]);
+    }
+
+    pub fn execute_bundle(&self, bundle: &ComPtr<TagD3d12GraphicsCommandList>) {
+        type FnExecBundle = unsafe extern "system" fn(*mut c_void, *mut c_void);
+        // SAFETY: ID3D12GraphicsCommandList::ExecuteBundle is slot 27.
+        unsafe {
+            let f: FnExecBundle = self.vtbl_fn(27);
+            f(self.as_ptr(), bundle.as_ptr());
+        }
     }
 
     pub fn resource_barrier_uav(&self, resource: Option<&ComPtr<TagD3d12Resource>>) {
@@ -3032,6 +3341,31 @@ impl ComPtr<TagD3d12GraphicsCommandList> {
         }
     }
 
+    pub fn clear_render_target_view_rects(
+        &self,
+        rtv: D3d12CpuDescriptorHandle,
+        color: &[f32; 4],
+        rects: &[D3d12Rect],
+    ) {
+        type FnClearRtv = unsafe extern "system" fn(
+            *mut c_void,
+            D3d12CpuDescriptorHandle,
+            *const [f32; 4],
+            u32,
+            *const D3d12Rect,
+        );
+        let ptr_rects = if rects.is_empty() {
+            ptr::null()
+        } else {
+            rects.as_ptr()
+        };
+        // SAFETY: ID3D12GraphicsCommandList::ClearRenderTargetView is slot 48.
+        unsafe {
+            let f: FnClearRtv = self.vtbl_fn(48);
+            f(self.as_ptr(), rtv, color, rects.len() as u32, ptr_rects);
+        }
+    }
+
     pub fn clear_uav_uint(
         &self,
         gpu_handle: D3d12GpuDescriptorHandle,
@@ -3051,6 +3385,37 @@ impl ComPtr<TagD3d12GraphicsCommandList> {
         // SAFETY: ID3D12GraphicsCommandList::ClearUnorderedAccessViewUint is slot 49.
         unsafe {
             let f: FnClearUav = self.vtbl_fn(49);
+            f(
+                self.as_ptr(),
+                gpu_handle,
+                cpu_handle,
+                resource.as_ptr(),
+                values,
+                0,
+                ptr::null(),
+            );
+        }
+    }
+
+    pub fn clear_uav_float(
+        &self,
+        gpu_handle: D3d12GpuDescriptorHandle,
+        cpu_handle: D3d12CpuDescriptorHandle,
+        resource: &ComPtr<TagD3d12Resource>,
+        values: &[f32; 4],
+    ) {
+        type FnClearUavF = unsafe extern "system" fn(
+            *mut c_void,
+            D3d12GpuDescriptorHandle,
+            D3d12CpuDescriptorHandle,
+            *mut c_void,
+            *const [f32; 4],
+            u32,
+            *const D3d12Rect,
+        );
+        // SAFETY: ID3D12GraphicsCommandList::ClearUnorderedAccessViewFloat is slot 50.
+        unsafe {
+            let f: FnClearUavF = self.vtbl_fn(50);
             f(
                 self.as_ptr(),
                 gpu_handle,
@@ -3109,6 +3474,21 @@ impl ComPtr<TagD3d12GraphicsCommandList> {
                 dst_buffer.as_ptr(),
                 aligned_dst_offset,
             );
+        }
+    }
+
+    pub fn set_predication(
+        &self,
+        buffer: Option<&ComPtr<TagD3d12Resource>>,
+        aligned_buffer_offset: u64,
+        operation: u32,
+    ) {
+        type FnPred = unsafe extern "system" fn(*mut c_void, *mut c_void, u64, u32);
+        let p_buf = buffer.map_or(ptr::null_mut(), |b| b.as_ptr());
+        // SAFETY: ID3D12GraphicsCommandList::SetPredication is slot 55.
+        unsafe {
+            let f: FnPred = self.vtbl_fn(55);
+            f(self.as_ptr(), p_buf, aligned_buffer_offset, operation);
         }
     }
 
