@@ -241,6 +241,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "helios-gpu-suite"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "bytemuck",
+ "libloading",
+ "parking_lot",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "helios-guest-agent"
 version = "0.1.0"
 dependencies = [

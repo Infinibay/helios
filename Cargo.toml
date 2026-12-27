@@ -9,6 +9,7 @@ members = [
     "crates/helios-guest-agent",
     "crates/helios-ctl",
     "crates/helios-bench",
+    "crates/helios-gpu-suite",
 ]
 
 [workspace.package]
