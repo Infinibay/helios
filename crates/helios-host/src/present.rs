@@ -13,8 +13,9 @@ use ash::vk;
 use helios_proto::handle::HeliosHandle;
 use helios_proto::present::{
     compress_pixels_rle4_with_ratio, PresentAck, PresentMode, PresentSlot, RegisterSwapchainImage,
-    UnregisterSurface, HELIOS_PRESENT_MAGIC, HPRS_MSG_PRESENT_ACK, HPRS_MSG_PRESENT_SLOT,
-    HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE, HPRS_MSG_UNREGISTER_SURFACE, PIXEL_ENCODING_RAW,
+    UnregisterSurface, CURSOR_FLAG_VISIBLE, HELIOS_PRESENT_MAGIC, HPRS_MSG_PRESENT_ACK,
+    HPRS_MSG_PRESENT_SLOT, HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE, HPRS_MSG_SET_CURSOR,
+    HPRS_MSG_UNREGISTER_SURFACE, MAX_HPRS_CURSOR_DIM, PIXEL_ENCODING_RAW, SetCursorHeader,
     PIXEL_ENCODING_RLE4, PRESENT_FLAG_DEMOTE_DESKTOP, REG_FLAG_HAS_DEVICE_UUID,
     REG_FLAG_HAS_TIMELINE_SEM, REG_FLAG_OPAQUE_FD,
 };
@@ -470,6 +471,70 @@ impl PresentIpcClient {
         }
         #[cfg(not(unix))]
         let _ = msg;
+    }
+
+    /// Sends a guest hardware cursor update (`HPRS_MSG_SET_CURSOR`) to `infinigpu-host`
+    /// for a `DirectZeroCopy` swapchain so viewers display the exact Windows/game cursor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_set_cursor(
+        &self,
+        vm_id_hash: u64,
+        surface_id: u64,
+        visible: bool,
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+        rgba: &[u8],
+    ) {
+        let (flags, w, h, hx, hy, pixels): (u16, u16, u16, u16, u16, &[u8]) = if !visible
+            || width == 0
+            || height == 0
+            || width > MAX_HPRS_CURSOR_DIM
+            || height > MAX_HPRS_CURSOR_DIM
+        {
+            (0, 0, 0, 0, 0, &[])
+        } else {
+            let expected = (width as usize) * (height as usize) * 4;
+            if rgba.len() != expected {
+                return;
+            }
+            (
+                CURSOR_FLAG_VISIBLE,
+                width,
+                height,
+                hotspot_x.min(width.saturating_sub(1)),
+                hotspot_y.min(height.saturating_sub(1)),
+                rgba,
+            )
+        };
+        let hdr = SetCursorHeader {
+            magic: HELIOS_PRESENT_MAGIC,
+            msg_type: HPRS_MSG_SET_CURSOR,
+            flags,
+            vm_id_hash,
+            surface_id,
+            width: w,
+            height: h,
+            hotspot_x: hx,
+            hotspot_y: hy,
+        };
+        #[cfg(unix)]
+        {
+            let mut pkt = Vec::with_capacity(std::mem::size_of::<SetCursorHeader>() + pixels.len());
+            pkt.extend_from_slice(bytemuck::bytes_of(&hdr));
+            pkt.extend_from_slice(pixels);
+            let mut g = self.sock.lock();
+            if let Some(sock) = g.as_ref() {
+                if let Err(e) = send_seqpacket_with_fds(sock.as_raw_fd(), &pkt, &[]) {
+                    if is_broken_pipe(&e) {
+                        *g = None;
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (hdr, pixels);
     }
 }
 

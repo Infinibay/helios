@@ -1,29 +1,36 @@
-//! Shared OpenGL 4.6 / WGL fixture, loader, constants, and GPU helper primitives.
+//! Shared OpenGL 4.6 (Windows WGL / Linux EGL + optional X11) fixture, loader,
+//! constants, and GPU helper primitives.
 //!
-//! Pure Win32 `gdi32.dll` + `opengl32.dll` WGL FFI via `LoadLibraryA`/`LoadLibraryExA`/
-//! `GetProcAddress`/`wglGetProcAddress` with zero external OpenGL crates.
-//!
-//! Preserves Mesa Zink standalone DLL loading (`LOAD_WITH_ALTERED_SEARCH_PATH`,
-//! `DrvSwapBuffers` detection, direct `wglChoosePixelFormat`/`wglSetPixelFormat`/
-//! `wglSwapBuffers` dispatch, and `GALLIUM_DRIVER=zink` env defaults).
+//! - On Windows: pure Win32 `gdi32.dll` + `opengl32.dll` WGL FFI via `LoadLibraryA`/
+//!   `LoadLibraryExA`/`GetProcAddress`/`wglGetProcAddress` with Mesa Zink standalone DLL support.
+//! - On Linux: dynamic `libEGL.so.1` (+ `libGL.so.1` fallback + optional `libX11.so.6` for
+//!   windowed WSI tests) loaded via `libloading` with zero compile-time X11/EGL link deps.
 
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 #![allow(dead_code)]
 
 use super::{GlVersion, RendererKind};
 use crate::backends::CaseOutcome;
 use crate::watchdog::WatchdogHandle;
+#[cfg(windows)]
 use crate::win32_window::TestWindow;
 use bytemuck::Pod;
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::mem::{size_of, transmute};
+use std::mem::size_of;
+#[cfg(windows)]
+use std::mem::transmute;
 use std::ptr;
 use std::sync::OnceLock;
 
+#[cfg(windows)]
 pub type Hmodule = *mut c_void;
+#[cfg(windows)]
 pub type Hdc = *mut c_void;
+#[cfg(windows)]
 pub type Hglrc = *mut c_void;
+#[cfg(windows)]
 pub type Bool = i32;
+#[cfg(windows)]
 pub type Dword = u32;
 pub type Farproc = *const c_void;
 
@@ -40,18 +47,29 @@ pub type GLintptr = isize;
 pub type GLuint64 = u64;
 pub type GLsync = *mut c_void;
 
+#[cfg(windows)]
 const LOAD_WITH_ALTERED_SEARCH_PATH: Dword = 0x0000_0008;
 
+#[cfg(windows)]
 const PFD_DOUBLEBUFFER: u32 = 0x0000_0001;
+#[cfg(windows)]
 const PFD_DRAW_TO_WINDOW: u32 = 0x0000_0004;
+#[cfg(windows)]
 const PFD_SUPPORT_OPENGL: u32 = 0x0000_0020;
+#[cfg(windows)]
 const PFD_TYPE_RGBA: u8 = 0;
+#[cfg(windows)]
 const PFD_MAIN_PLANE: u8 = 0;
 
+#[cfg(windows)]
 const WGL_CONTEXT_MAJOR_VERSION_ARB: i32 = 0x2091;
+#[cfg(windows)]
 const WGL_CONTEXT_MINOR_VERSION_ARB: i32 = 0x2092;
+#[cfg(windows)]
 const WGL_CONTEXT_PROFILE_MASK_ARB: i32 = 0x9126;
+#[cfg(windows)]
 const WGL_CONTEXT_CORE_PROFILE_BIT_ARB: i32 = 0x0000_0001;
+#[cfg(windows)]
 const WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB: i32 = 0x0000_0002;
 
 // ---------------------------------------------------------------------------
@@ -338,6 +356,7 @@ pub const GL_TIMESTAMP: GLenum = 0x8E28;
 // ---------------------------------------------------------------------------
 // Win32 / WGL FFI
 // ---------------------------------------------------------------------------
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PixelFormatDescriptor {
@@ -369,8 +388,10 @@ struct PixelFormatDescriptor {
     dw_damage_mask: u32,
 }
 
+#[cfg(windows)]
 const _: () = assert!(size_of::<PixelFormatDescriptor>() == 40);
 
+#[cfg(windows)]
 impl PixelFormatDescriptor {
     fn rgba32_double_buffered() -> Self {
         Self {
@@ -404,6 +425,7 @@ impl PixelFormatDescriptor {
     }
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryA(lp_lib_file_name: *const c_char) -> Hmodule;
@@ -419,15 +441,24 @@ extern "system" {
 }
 
 // WGL function types
+#[cfg(windows)]
 type FnChoosePixelFormat = unsafe extern "system" fn(Hdc, *const PixelFormatDescriptor) -> i32;
+#[cfg(windows)]
 type FnSetPixelFormat =
     unsafe extern "system" fn(Hdc, i32, *const PixelFormatDescriptor) -> Bool;
+#[cfg(windows)]
 type FnSwapBuffers = unsafe extern "system" fn(Hdc) -> Bool;
+#[cfg(windows)]
 type FnWglCreateContext = unsafe extern "system" fn(Hdc) -> Hglrc;
+#[cfg(windows)]
 type FnWglDeleteContext = unsafe extern "system" fn(Hglrc) -> Bool;
+#[cfg(windows)]
 type FnWglMakeCurrent = unsafe extern "system" fn(Hdc, Hglrc) -> Bool;
+#[cfg(windows)]
 type FnWglGetProcAddress = unsafe extern "system" fn(*const c_char) -> Farproc;
+#[cfg(windows)]
 type FnWglCreateContextAttribsArb = unsafe extern "system" fn(Hdc, Hglrc, *const i32) -> Hglrc;
+#[cfg(windows)]
 pub type FnWglSwapIntervalExt = unsafe extern "system" fn(i32) -> Bool;
 
 // GL 1.1 core functions exported directly from opengl32.dll
@@ -803,9 +834,13 @@ pub type FnGlVertexArrayAttribFormat =
 pub type FnGlVertexArrayAttribBinding = unsafe extern "system" fn(GLuint, GLuint, GLuint);
 pub type FnGlVertexArrayBindingDivisor = unsafe extern "system" fn(GLuint, GLuint, GLuint);
 
-/// Process-wide loaded `gdi32.dll` + `opengl32.dll` WGL handles (intentionally kept loaded
-/// for the process lifetime to avoid Mesa DLL unload/reload hazards).
-pub struct WglLib {
+#[cfg(windows)]
+mod platform {
+    use super::*;
+
+    /// Process-wide loaded `gdi32.dll` + `opengl32.dll` WGL handles (intentionally kept loaded
+    /// for the process lifetime to avoid Mesa DLL unload/reload hazards).
+    pub struct WglLib {
     opengl32_addr: usize,
     pub dll_path: String,
     pub is_mesa_standalone: bool,
@@ -1148,6 +1183,41 @@ impl SharedWglContext {
     pub fn hglrc_addr(&self) -> usize {
         self.hglrc as usize
     }
+
+    pub fn thread_token(&self) -> SharedCtxThreadToken {
+        SharedCtxThreadToken {
+            wgl: self.wgl,
+            hglrc_addr: self.hglrc as usize,
+        }
+    }
+}
+
+pub struct SharedCtxThreadToken {
+    wgl: &'static WglLib,
+    hglrc_addr: usize,
+}
+
+pub struct WorkerCtxGuard {
+    wgl: &'static WglLib,
+    _win: TestWindow,
+}
+
+impl SharedCtxThreadToken {
+    pub fn bind_current(self) -> Result<WorkerCtxGuard, String> {
+        let win2 = TestWindow::new("Helios GL Shared Thread2", 64, 64, false)?;
+        self.wgl.setup_window_pixel_format(win2.hdc())?;
+        self.wgl.make_current_raw(win2.hdc(), self.hglrc_addr as Hglrc)?;
+        Ok(WorkerCtxGuard {
+            wgl: self.wgl,
+            _win: win2,
+        })
+    }
+}
+
+impl Drop for WorkerCtxGuard {
+    fn drop(&mut self) {
+        self.wgl.unbind_current();
+    }
 }
 
 impl Drop for SharedWglContext {
@@ -1348,6 +1418,31 @@ impl GlContext {
         }
     }
 
+    pub fn create_offscreen(
+        title: &str,
+        width: u32,
+        height: u32,
+        wd: &WatchdogHandle,
+    ) -> Result<Self, String> {
+        Self::create(title, width, height, false, wd)
+    }
+
+    pub fn is_windowed(&self) -> bool {
+        true
+    }
+
+    pub fn has_default_framebuffer(&self) -> bool {
+        true
+    }
+
+    pub fn has_swap_interval(&self) -> bool {
+        self.swap_interval_ext.is_some()
+    }
+
+    pub fn set_swap_interval(&self, interval: i32) -> Option<bool> {
+        self.swap_interval_ext.map(|f| unsafe { f(interval) != 0 })
+    }
+
     pub fn swap_buffers(&self) -> Result<(), String> {
         let ok = unsafe { (self.wgl.swap_buffers)(self.win.hdc()) };
         if ok == 0 {
@@ -1370,6 +1465,1359 @@ impl Drop for GlContext {
         }
     }
 }
+} // mod platform (windows)
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    use std::ffi::{c_int, c_long, c_uint, c_ulong};
+
+    type EglDisplay = *mut c_void;
+    type EglConfig = *mut c_void;
+    type EglContext = *mut c_void;
+    type EglSurface = *mut c_void;
+    type EglNativeDisplayType = *mut c_void;
+    type EglNativeWindowType = usize;
+    type EglInt = i32;
+    type EglEnum = u32;
+    type EglBoolean = u32;
+    type EglAttrib = isize;
+
+    const EGL_FALSE: EglBoolean = 0;
+    const EGL_NONE: EglInt = 0x3038;
+    const EGL_ALPHA_SIZE: EglInt = 0x3021;
+    const EGL_BLUE_SIZE: EglInt = 0x3022;
+    const EGL_GREEN_SIZE: EglInt = 0x3023;
+    const EGL_RED_SIZE: EglInt = 0x3024;
+    const EGL_DEPTH_SIZE: EglInt = 0x3025;
+    const EGL_STENCIL_SIZE: EglInt = 0x3026;
+    const EGL_NATIVE_VISUAL_ID: EglInt = 0x302E;
+    const EGL_SURFACE_TYPE: EglInt = 0x3033;
+    const EGL_PBUFFER_BIT: EglInt = 0x0001;
+    const EGL_WINDOW_BIT: EglInt = 0x0004;
+    const EGL_RENDERABLE_TYPE: EglInt = 0x3040;
+    const EGL_OPENGL_BIT: EglInt = 0x0008;
+    const EGL_OPENGL_API: EglEnum = 0x30A2;
+    const EGL_HEIGHT: EglInt = 0x3056;
+    const EGL_WIDTH: EglInt = 0x3057;
+    const EGL_CONTEXT_MAJOR_VERSION: EglInt = 0x3098;
+    const EGL_CONTEXT_MINOR_VERSION: EglInt = 0x30FB;
+    const EGL_CONTEXT_OPENGL_PROFILE_MASK: EglInt = 0x30FD;
+    const EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT: EglInt = 0x0000_0001;
+    const EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT: EglInt = 0x0000_0002;
+    const EGL_PLATFORM_X11_KHR: EglEnum = 0x31D5;
+    const EGL_PLATFORM_SURFACELESS_MESA: EglEnum = 0x31DD;
+
+    type FnEglGetError = unsafe extern "C" fn() -> EglInt;
+    type FnEglGetDisplay = unsafe extern "C" fn(EglNativeDisplayType) -> EglDisplay;
+    type FnEglGetPlatformDisplay =
+        unsafe extern "C" fn(EglEnum, *mut c_void, *const EglAttrib) -> EglDisplay;
+    type FnEglGetPlatformDisplayExt =
+        unsafe extern "C" fn(EglEnum, *mut c_void, *const EglInt) -> EglDisplay;
+    type FnEglInitialize = unsafe extern "C" fn(EglDisplay, *mut EglInt, *mut EglInt) -> EglBoolean;
+    type FnEglTerminate = unsafe extern "C" fn(EglDisplay) -> EglBoolean;
+    type FnEglBindApi = unsafe extern "C" fn(EglEnum) -> EglBoolean;
+    type FnEglChooseConfig =
+        unsafe extern "C" fn(EglDisplay, *const EglInt, *mut EglConfig, EglInt, *mut EglInt) -> EglBoolean;
+    type FnEglGetConfigAttrib =
+        unsafe extern "C" fn(EglDisplay, EglConfig, EglInt, *mut EglInt) -> EglBoolean;
+    type FnEglCreatePbufferSurface =
+        unsafe extern "C" fn(EglDisplay, EglConfig, *const EglInt) -> EglSurface;
+    type FnEglCreateWindowSurface =
+        unsafe extern "C" fn(EglDisplay, EglConfig, EglNativeWindowType, *const EglInt) -> EglSurface;
+    type FnEglDestroySurface = unsafe extern "C" fn(EglDisplay, EglSurface) -> EglBoolean;
+    type FnEglCreateContext =
+        unsafe extern "C" fn(EglDisplay, EglConfig, EglContext, *const EglInt) -> EglContext;
+    type FnEglDestroyContext = unsafe extern "C" fn(EglDisplay, EglContext) -> EglBoolean;
+    type FnEglMakeCurrent =
+        unsafe extern "C" fn(EglDisplay, EglSurface, EglSurface, EglContext) -> EglBoolean;
+    type FnEglSwapBuffers = unsafe extern "C" fn(EglDisplay, EglSurface) -> EglBoolean;
+    type FnEglSwapInterval = unsafe extern "C" fn(EglDisplay, EglInt) -> EglBoolean;
+    type FnEglGetProcAddress = unsafe extern "C" fn(*const c_char) -> Farproc;
+    type FnEglGetCurrentDisplay = unsafe extern "C" fn() -> EglDisplay;
+
+    // Optional dynamic X11 FFI (zero compile-time link deps)
+    const CW_OVERRIDE_REDIRECT: c_ulong = 1 << 9;
+
+    #[repr(C)]
+    struct XSetWindowAttributes {
+        background_pixmap: c_ulong,
+        background_pixel: c_ulong,
+        border_pixmap: c_ulong,
+        border_pixel: c_ulong,
+        bit_gravity: c_int,
+        win_gravity: c_int,
+        backing_store: c_int,
+        backing_planes: c_ulong,
+        backing_pixel: c_ulong,
+        save_under: c_int,
+        event_mask: c_long,
+        do_not_propagate_mask: c_long,
+        override_redirect: c_int,
+        colormap: c_ulong,
+        cursor: c_ulong,
+    }
+
+    type FnXInitThreads = unsafe extern "C" fn() -> c_int;
+    type FnXOpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type FnXCloseDisplay = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type FnXDefaultScreen = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type FnXRootWindow = unsafe extern "C" fn(*mut c_void, c_int) -> c_ulong;
+    type FnXDefaultVisual = unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void;
+    type FnXVisualIdFromVisual = unsafe extern "C" fn(*mut c_void) -> c_ulong;
+    type FnXCreateSimpleWindow = unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        c_int,
+        c_int,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_ulong,
+        c_ulong,
+    ) -> c_ulong;
+    type FnXChangeWindowAttributes =
+        unsafe extern "C" fn(*mut c_void, c_ulong, c_ulong, *mut XSetWindowAttributes) -> c_int;
+    type FnXStoreName = unsafe extern "C" fn(*mut c_void, c_ulong, *const c_char) -> c_int;
+    type FnXMapWindow = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+    type FnXResizeWindow = unsafe extern "C" fn(*mut c_void, c_ulong, c_uint, c_uint) -> c_int;
+    type FnXFlush = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type FnXSync = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+    type FnXPending = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type FnXNextEvent = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+    type FnXDestroyWindow = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+
+    struct X11Lib {
+        _lib: libloading::Library,
+        x_open_display: FnXOpenDisplay,
+        x_close_display: FnXCloseDisplay,
+        x_default_screen: FnXDefaultScreen,
+        x_root_window: FnXRootWindow,
+        x_default_visual: Option<FnXDefaultVisual>,
+        x_visual_id_from_visual: Option<FnXVisualIdFromVisual>,
+        x_create_simple_window: FnXCreateSimpleWindow,
+        x_change_window_attributes: Option<FnXChangeWindowAttributes>,
+        x_store_name: Option<FnXStoreName>,
+        x_map_window: FnXMapWindow,
+        x_resize_window: FnXResizeWindow,
+        x_flush: FnXFlush,
+        x_sync: Option<FnXSync>,
+        x_pending: Option<FnXPending>,
+        x_next_event: Option<FnXNextEvent>,
+        x_destroy_window: FnXDestroyWindow,
+    }
+
+    // SAFETY: Process-wide loaded shared object and immutable C function pointers.
+    unsafe impl Send for X11Lib {}
+    unsafe impl Sync for X11Lib {}
+
+    static X11_LIB: OnceLock<Result<X11Lib, String>> = OnceLock::new();
+
+    unsafe fn load_lib_sym<T: Copy>(lib: &libloading::Library, name: &[u8]) -> Result<T, String> {
+        let sym: libloading::Symbol<'_, T> = unsafe { lib.get(name) }
+            .map_err(|e| format!("missing symbol {}: {e}", String::from_utf8_lossy(name)))?;
+        Ok(*sym)
+    }
+
+    unsafe fn try_load_lib_sym<T: Copy>(lib: &libloading::Library, name: &[u8]) -> Option<T> {
+        let sym: libloading::Symbol<'_, T> = unsafe { lib.get(name) }.ok()?;
+        Some(*sym)
+    }
+
+    impl X11Lib {
+        fn get() -> Result<&'static Self, String> {
+            match X11_LIB.get_or_init(Self::load) {
+                Ok(lib) => Ok(lib),
+                Err(e) => Err(e.clone()),
+            }
+        }
+
+        fn load() -> Result<Self, String> {
+            let lib = unsafe {
+                libloading::Library::new("libX11.so.6")
+                    .or_else(|_| libloading::Library::new("libX11.so"))
+            }
+            .map_err(|e| format!("failed to load libX11.so.6: {e}"))?;
+
+            if let Some(init_threads) = unsafe { try_load_lib_sym::<FnXInitThreads>(&lib, b"XInitThreads\0") } {
+                unsafe { init_threads(); }
+            }
+
+            Ok(Self {
+                x_open_display: unsafe { load_lib_sym(&lib, b"XOpenDisplay\0")? },
+                x_close_display: unsafe { load_lib_sym(&lib, b"XCloseDisplay\0")? },
+                x_default_screen: unsafe { load_lib_sym(&lib, b"XDefaultScreen\0")? },
+                x_root_window: unsafe { load_lib_sym(&lib, b"XRootWindow\0")? },
+                x_default_visual: unsafe { try_load_lib_sym(&lib, b"XDefaultVisual\0") },
+                x_visual_id_from_visual: unsafe { try_load_lib_sym(&lib, b"XVisualIDFromVisual\0") },
+                x_create_simple_window: unsafe { load_lib_sym(&lib, b"XCreateSimpleWindow\0")? },
+                x_change_window_attributes: unsafe {
+                    try_load_lib_sym(&lib, b"XChangeWindowAttributes\0")
+                },
+                x_store_name: unsafe { try_load_lib_sym(&lib, b"XStoreName\0") },
+                x_map_window: unsafe { load_lib_sym(&lib, b"XMapWindow\0")? },
+                x_resize_window: unsafe { load_lib_sym(&lib, b"XResizeWindow\0")? },
+                x_flush: unsafe { load_lib_sym(&lib, b"XFlush\0")? },
+                x_sync: unsafe { try_load_lib_sym(&lib, b"XSync\0") },
+                x_pending: unsafe { try_load_lib_sym(&lib, b"XPending\0") },
+                x_next_event: unsafe { try_load_lib_sym(&lib, b"XNextEvent\0") },
+                x_destroy_window: unsafe { load_lib_sym(&lib, b"XDestroyWindow\0")? },
+                _lib: lib,
+            })
+        }
+    }
+
+    /// Minimal X11 or offscreen virtual window wrapper matching `TestWindow`'s interface.
+    pub struct LinuxGlWindow {
+        x11: Option<&'static X11Lib>,
+        x_dpy: *mut c_void,
+        x_win: c_ulong,
+        default_visual_id: Option<c_ulong>,
+        width: u32,
+        height: u32,
+    }
+
+    impl LinuxGlWindow {
+        fn offscreen(width: u32, height: u32) -> Self {
+            Self {
+                x11: None,
+                x_dpy: ptr::null_mut(),
+                x_win: 0,
+                default_visual_id: None,
+                width: width.max(1),
+                height: height.max(1),
+            }
+        }
+
+        fn try_x11(title: &str, width: u32, height: u32) -> Result<Self, String> {
+            if std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty()) {
+                return Err("DISPLAY env var is unset".to_string());
+            }
+            let x11 = X11Lib::get()?;
+            let x_dpy = unsafe { (x11.x_open_display)(ptr::null()) };
+            if x_dpy.is_null() {
+                return Err("XOpenDisplay(NULL) failed".to_string());
+            }
+            let screen = unsafe { (x11.x_default_screen)(x_dpy) };
+            let root = unsafe { (x11.x_root_window)(x_dpy, screen) };
+            let default_visual_id = match (x11.x_default_visual, x11.x_visual_id_from_visual) {
+                (Some(dv), Some(vid)) => {
+                    let vis = unsafe { dv(x_dpy, screen) };
+                    if vis.is_null() { None } else { Some(unsafe { vid(vis) }) }
+                }
+                _ => None,
+            };
+            let w = width.max(1);
+            let h = height.max(1);
+            let x_win = unsafe {
+                (x11.x_create_simple_window)(x_dpy, root, 0, 0, w as c_uint, h as c_uint, 0, 0, 0)
+            };
+            if x_win == 0 {
+                unsafe { (x11.x_close_display)(x_dpy); }
+                return Err("XCreateSimpleWindow failed".to_string());
+            }
+            if let Some(change_attrs) = x11.x_change_window_attributes {
+                let mut attrs = XSetWindowAttributes {
+                    background_pixmap: 0,
+                    background_pixel: 0,
+                    border_pixmap: 0,
+                    border_pixel: 0,
+                    bit_gravity: 0,
+                    win_gravity: 0,
+                    backing_store: 0,
+                    backing_planes: 0,
+                    backing_pixel: 0,
+                    save_under: 0,
+                    event_mask: 0,
+                    do_not_propagate_mask: 0,
+                    override_redirect: 1,
+                    colormap: 0,
+                    cursor: 0,
+                };
+                unsafe { change_attrs(x_dpy, x_win, CW_OVERRIDE_REDIRECT, &mut attrs); }
+            }
+            if let (Some(store_name), Ok(ctitle)) = (x11.x_store_name, CString::new(title)) {
+                unsafe { store_name(x_dpy, x_win, ctitle.as_ptr()); }
+            }
+            unsafe {
+                (x11.x_map_window)(x_dpy, x_win);
+                if let Some(sync) = x11.x_sync {
+                    sync(x_dpy, 0);
+                } else {
+                    (x11.x_flush)(x_dpy);
+                }
+            }
+            Ok(Self {
+                x11: Some(x11),
+                x_dpy,
+                x_win,
+                default_visual_id,
+                width: w,
+                height: h,
+            })
+        }
+
+        pub fn width(&self) -> u32 {
+            self.width
+        }
+
+        pub fn height(&self) -> u32 {
+            self.height
+        }
+
+        pub fn pump_messages(&mut self) -> bool {
+            if let Some(x11) = self.x11 {
+                if !self.x_dpy.is_null() {
+                    if let (Some(pending), Some(next_ev)) = (x11.x_pending, x11.x_next_event) {
+                        let mut ev = [0 as c_long; 24];
+                        let mut drained = 0u32;
+                        while drained < 256 && unsafe { pending(self.x_dpy) } > 0 {
+                            unsafe { next_ev(self.x_dpy, ev.as_mut_ptr() as *mut c_void); }
+                            drained += 1;
+                        }
+                    }
+                }
+            }
+            true
+        }
+
+        pub fn resize(&mut self, w: u32, h: u32) -> Result<(), String> {
+            let nw = w.max(1);
+            let nh = h.max(1);
+            if let Some(x11) = self.x11 {
+                if !self.x_dpy.is_null() && self.x_win != 0 {
+                    unsafe {
+                        (x11.x_resize_window)(self.x_dpy, self.x_win, nw as c_uint, nh as c_uint);
+                        if let Some(sync) = x11.x_sync {
+                            sync(self.x_dpy, 0);
+                        } else {
+                            (x11.x_flush)(self.x_dpy);
+                        }
+                    }
+                }
+            }
+            self.width = nw;
+            self.height = nh;
+            Ok(())
+        }
+    }
+
+    impl Drop for LinuxGlWindow {
+        fn drop(&mut self) {
+            if let Some(x11) = self.x11 {
+                unsafe {
+                    if !self.x_dpy.is_null() {
+                        if self.x_win != 0 {
+                            (x11.x_destroy_window)(self.x_dpy, self.x_win);
+                            self.x_win = 0;
+                        }
+                        (x11.x_flush)(self.x_dpy);
+                        (x11.x_close_display)(self.x_dpy);
+                        self.x_dpy = ptr::null_mut();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Process-wide loaded `libEGL.so.1` (+ `libGL.so.1` fallback) handles on Linux.
+    /// Named `WglLib` to keep all 207 OpenGL test cases platform-agnostic.
+    pub struct WglLib {
+        _egl_lib: libloading::Library,
+        gl_lib: Option<libloading::Library>,
+        pub dll_path: String,
+        pub is_mesa_standalone: bool,
+        offscreen_display: OnceLock<Result<usize, String>>,
+        egl_get_error: FnEglGetError,
+        egl_get_display: FnEglGetDisplay,
+        egl_get_platform_display: Option<FnEglGetPlatformDisplay>,
+        egl_get_platform_display_ext: Option<FnEglGetPlatformDisplayExt>,
+        egl_initialize: FnEglInitialize,
+        egl_terminate: FnEglTerminate,
+        egl_bind_api: FnEglBindApi,
+        egl_choose_config: FnEglChooseConfig,
+        egl_get_config_attrib: FnEglGetConfigAttrib,
+        egl_create_pbuffer_surface: FnEglCreatePbufferSurface,
+        egl_create_window_surface: FnEglCreateWindowSurface,
+        egl_destroy_surface: FnEglDestroySurface,
+        egl_create_context: FnEglCreateContext,
+        egl_destroy_context: FnEglDestroyContext,
+        egl_make_current: FnEglMakeCurrent,
+        egl_swap_buffers: FnEglSwapBuffers,
+        egl_swap_interval: FnEglSwapInterval,
+        egl_get_proc_address: FnEglGetProcAddress,
+        egl_get_current_display: FnEglGetCurrentDisplay,
+        pub gl_get_string: FnGlGetString,
+        pub gl_get_error: FnGlGetError,
+        pub gl_get_integerv: FnGlGetIntegerv,
+        pub gl_viewport: FnGlViewport,
+        pub gl_scissor: FnGlScissor,
+        pub gl_clear_color: FnGlClearColor,
+        pub gl_clear_depth: FnGlClearDepth,
+        pub gl_clear_stencil: FnGlClearStencil,
+        pub gl_clear: FnGlClear,
+        pub gl_draw_arrays: FnGlDrawArrays,
+        pub gl_draw_elements: FnGlDrawElements,
+        pub gl_pixel_storei: FnGlPixelStorei,
+        pub gl_read_pixels: FnGlReadPixels,
+        pub gl_finish: FnGlFinish,
+        pub gl_flush: FnGlFlush,
+        pub gl_enable: FnGlEnable,
+        pub gl_disable: FnGlDisable,
+        pub gl_blend_func: FnGlBlendFunc,
+        pub gl_color_mask: FnGlColorMask,
+        pub gl_depth_func: FnGlDepthFunc,
+        pub gl_depth_mask: FnGlDepthMask,
+        pub gl_stencil_func: FnGlStencilFunc,
+        pub gl_stencil_op: FnGlStencilOp,
+        pub gl_stencil_mask: FnGlStencilMask,
+        pub gl_cull_face: FnGlCullFace,
+        pub gl_front_face: FnGlFrontFace,
+        pub gl_polygon_mode: FnGlPolygonMode,
+        pub gl_gen_textures: FnGlGenTextures,
+        pub gl_delete_textures: FnGlDeleteTextures,
+        pub gl_bind_texture: FnGlBindTexture,
+        pub gl_tex_image_2d: FnGlTexImage2D,
+        pub gl_tex_sub_image_2d: FnGlTexSubImage2D,
+        pub gl_tex_parameteri: FnGlTexParameteri,
+        pub gl_read_buffer: Option<FnGlReadBuffer>,
+        pub gl_draw_buffer: Option<FnGlDrawBuffer>,
+        pub gl_depth_range: Option<FnGlDepthRange>,
+        pub gl_polygon_offset: Option<FnGlPolygonOffset>,
+        pub gl_logic_op: Option<FnGlLogicOp>,
+        pub gl_begin: Option<FnGlBegin>,
+        pub gl_end: Option<FnGlEnd>,
+        pub gl_color3f: Option<FnGlColor3f>,
+        pub gl_vertex2f: Option<FnGlVertex2f>,
+    }
+
+    // SAFETY: Process-wide shared objects and immutable function pointers are safe across threads.
+    unsafe impl Send for WglLib {}
+    unsafe impl Sync for WglLib {}
+
+    static WGL_LIB: OnceLock<Result<WglLib, String>> = OnceLock::new();
+
+    fn lookup_gl_raw(
+        egl_get_proc_address: FnEglGetProcAddress,
+        gl_lib: Option<&libloading::Library>,
+        name: &str,
+    ) -> Option<Farproc> {
+        let cname = CString::new(name).ok()?;
+        let p = unsafe { egl_get_proc_address(cname.as_ptr()) };
+        if !p.is_null() {
+            return Some(p);
+        }
+        if let Some(lib) = gl_lib {
+            if let Ok(sym) = unsafe { lib.get::<*const c_void>(cname.as_bytes_with_nul()) } {
+                let raw = *sym as Farproc;
+                if !raw.is_null() {
+                    return Some(raw);
+                }
+            }
+        }
+        None
+    }
+
+    unsafe fn load_gl_sym<T>(
+        egl_get_proc_address: FnEglGetProcAddress,
+        gl_lib: Option<&libloading::Library>,
+        name: &str,
+    ) -> Result<T, String> {
+        let p = lookup_gl_raw(egl_get_proc_address, gl_lib, name)
+            .ok_or_else(|| format!("missing OpenGL entry point: {name}"))?;
+        Ok(unsafe { std::mem::transmute_copy::<Farproc, T>(&p) })
+    }
+
+    unsafe fn try_load_gl_sym<T>(
+        egl_get_proc_address: FnEglGetProcAddress,
+        gl_lib: Option<&libloading::Library>,
+        name: &str,
+    ) -> Option<T> {
+        let p = lookup_gl_raw(egl_get_proc_address, gl_lib, name)?;
+        Some(unsafe { std::mem::transmute_copy::<Farproc, T>(&p) })
+    }
+
+    impl WglLib {
+        pub fn get() -> Result<&'static Self, String> {
+            match WGL_LIB.get_or_init(Self::load) {
+                Ok(lib) => Ok(lib),
+                Err(e) => Err(e.clone()),
+            }
+        }
+
+        fn load() -> Result<Self, String> {
+            // Note: do NOT overwrite MESA_LOADER_DRIVER_OVERRIDE / GALLIUM_DRIVER on Linux so
+            // both native GPUs (e.g. NVIDIA RTX) and Ubuntu VM Mesa Zink work seamlessly.
+            let (egl_lib, dll_path) = match unsafe { libloading::Library::new("libEGL.so.1") } {
+                Ok(lib) => (lib, "libEGL.so.1".to_string()),
+                Err(_) => {
+                    let lib = unsafe { libloading::Library::new("libEGL.so") }
+                        .map_err(|e| format!("failed to load libEGL.so.1 / libEGL.so: {e}"))?;
+                    (lib, "libEGL.so".to_string())
+                }
+            };
+
+            let gl_lib = unsafe {
+                libloading::Library::new("libGL.so.1")
+                    .or_else(|_| libloading::Library::new("libOpenGL.so.0"))
+                    .or_else(|_| libloading::Library::new("libGL.so"))
+                    .ok()
+            };
+
+            let egl_get_proc_address: FnEglGetProcAddress =
+                unsafe { load_lib_sym(&egl_lib, b"eglGetProcAddress\0")? };
+            let egl_get_platform_display = unsafe {
+                try_load_lib_sym::<FnEglGetPlatformDisplay>(&egl_lib, b"eglGetPlatformDisplay\0")
+                    .or_else(|| {
+                        let p = egl_get_proc_address(c"eglGetPlatformDisplay".as_ptr());
+                        if p.is_null() { None } else { Some(std::mem::transmute_copy(&p)) }
+                    })
+            };
+            let egl_get_platform_display_ext = unsafe {
+                try_load_lib_sym::<FnEglGetPlatformDisplayExt>(
+                    &egl_lib,
+                    b"eglGetPlatformDisplayEXT\0",
+                )
+                .or_else(|| {
+                    let p = egl_get_proc_address(c"eglGetPlatformDisplayEXT".as_ptr());
+                    if p.is_null() { None } else { Some(std::mem::transmute_copy(&p)) }
+                })
+            };
+
+            let gl_ref = gl_lib.as_ref();
+            Ok(Self {
+                egl_get_error: unsafe { load_lib_sym(&egl_lib, b"eglGetError\0")? },
+                egl_get_display: unsafe { load_lib_sym(&egl_lib, b"eglGetDisplay\0")? },
+                egl_get_platform_display,
+                egl_get_platform_display_ext,
+                egl_initialize: unsafe { load_lib_sym(&egl_lib, b"eglInitialize\0")? },
+                egl_terminate: unsafe { load_lib_sym(&egl_lib, b"eglTerminate\0")? },
+                egl_bind_api: unsafe { load_lib_sym(&egl_lib, b"eglBindAPI\0")? },
+                egl_choose_config: unsafe { load_lib_sym(&egl_lib, b"eglChooseConfig\0")? },
+                egl_get_config_attrib: unsafe { load_lib_sym(&egl_lib, b"eglGetConfigAttrib\0")? },
+                egl_create_pbuffer_surface: unsafe {
+                    load_lib_sym(&egl_lib, b"eglCreatePbufferSurface\0")?
+                },
+                egl_create_window_surface: unsafe {
+                    load_lib_sym(&egl_lib, b"eglCreateWindowSurface\0")?
+                },
+                egl_destroy_surface: unsafe { load_lib_sym(&egl_lib, b"eglDestroySurface\0")? },
+                egl_create_context: unsafe { load_lib_sym(&egl_lib, b"eglCreateContext\0")? },
+                egl_destroy_context: unsafe { load_lib_sym(&egl_lib, b"eglDestroyContext\0")? },
+                egl_make_current: unsafe { load_lib_sym(&egl_lib, b"eglMakeCurrent\0")? },
+                egl_swap_buffers: unsafe { load_lib_sym(&egl_lib, b"eglSwapBuffers\0")? },
+                egl_swap_interval: unsafe { load_lib_sym(&egl_lib, b"eglSwapInterval\0")? },
+                egl_get_proc_address,
+                egl_get_current_display: unsafe {
+                    load_lib_sym(&egl_lib, b"eglGetCurrentDisplay\0")?
+                },
+                gl_get_string: unsafe { load_gl_sym(egl_get_proc_address, gl_ref, "glGetString")? },
+                gl_get_error: unsafe { load_gl_sym(egl_get_proc_address, gl_ref, "glGetError")? },
+                gl_get_integerv: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glGetIntegerv")?
+                },
+                gl_viewport: unsafe { load_gl_sym(egl_get_proc_address, gl_ref, "glViewport")? },
+                gl_scissor: unsafe { load_gl_sym(egl_get_proc_address, gl_ref, "glScissor")? },
+                gl_clear_color: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glClearColor")?
+                },
+                gl_clear_depth: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glClearDepth")?
+                },
+                gl_clear_stencil: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glClearStencil")?
+                },
+                gl_clear: unsafe { load_gl_sym(egl_get_proc_address, gl_ref, "glClear")? },
+                gl_draw_arrays: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glDrawArrays")?
+                },
+                gl_draw_elements: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glDrawElements")?
+                },
+                gl_pixel_storei: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glPixelStorei")?
+                },
+                gl_read_pixels: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glReadPixels")?
+                },
+                gl_finish: unsafe { load_gl_sym(egl_get_proc_address, gl_ref, "glFinish")? },
+                gl_flush: unsafe { load_gl_sym(egl_get_proc_address, gl_ref, "glFlush")? },
+                gl_enable: unsafe { load_gl_sym(egl_get_proc_address, gl_ref, "glEnable")? },
+                gl_disable: unsafe { load_gl_sym(egl_get_proc_address, gl_ref, "glDisable")? },
+                gl_blend_func: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glBlendFunc")?
+                },
+                gl_color_mask: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glColorMask")?
+                },
+                gl_depth_func: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glDepthFunc")?
+                },
+                gl_depth_mask: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glDepthMask")?
+                },
+                gl_stencil_func: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glStencilFunc")?
+                },
+                gl_stencil_op: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glStencilOp")?
+                },
+                gl_stencil_mask: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glStencilMask")?
+                },
+                gl_cull_face: unsafe { load_gl_sym(egl_get_proc_address, gl_ref, "glCullFace")? },
+                gl_front_face: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glFrontFace")?
+                },
+                gl_polygon_mode: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glPolygonMode")?
+                },
+                gl_gen_textures: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glGenTextures")?
+                },
+                gl_delete_textures: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glDeleteTextures")?
+                },
+                gl_bind_texture: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glBindTexture")?
+                },
+                gl_tex_image_2d: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glTexImage2D")?
+                },
+                gl_tex_sub_image_2d: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glTexSubImage2D")?
+                },
+                gl_tex_parameteri: unsafe {
+                    load_gl_sym(egl_get_proc_address, gl_ref, "glTexParameteri")?
+                },
+                gl_read_buffer: unsafe {
+                    try_load_gl_sym(egl_get_proc_address, gl_ref, "glReadBuffer")
+                },
+                gl_draw_buffer: unsafe {
+                    try_load_gl_sym(egl_get_proc_address, gl_ref, "glDrawBuffer")
+                },
+                gl_depth_range: unsafe {
+                    try_load_gl_sym(egl_get_proc_address, gl_ref, "glDepthRange")
+                },
+                gl_polygon_offset: unsafe {
+                    try_load_gl_sym(egl_get_proc_address, gl_ref, "glPolygonOffset")
+                },
+                gl_logic_op: unsafe { try_load_gl_sym(egl_get_proc_address, gl_ref, "glLogicOp") },
+                gl_begin: unsafe { try_load_gl_sym(egl_get_proc_address, gl_ref, "glBegin") },
+                gl_end: unsafe { try_load_gl_sym(egl_get_proc_address, gl_ref, "glEnd") },
+                gl_color3f: unsafe { try_load_gl_sym(egl_get_proc_address, gl_ref, "glColor3f") },
+                gl_vertex2f: unsafe { try_load_gl_sym(egl_get_proc_address, gl_ref, "glVertex2f") },
+                _egl_lib: egl_lib,
+                gl_lib,
+                dll_path,
+                is_mesa_standalone: false,
+                offscreen_display: OnceLock::new(),
+            })
+        }
+
+        fn egl_platform_display(&self, platform: EglEnum, native_dpy: *mut c_void) -> EglDisplay {
+            if let Some(f) = self.egl_get_platform_display {
+                let d = unsafe { f(platform, native_dpy, ptr::null()) };
+                if !d.is_null() {
+                    return d;
+                }
+            }
+            if let Some(f) = self.egl_get_platform_display_ext {
+                let d = unsafe { f(platform, native_dpy, ptr::null()) };
+                if !d.is_null() {
+                    return d;
+                }
+            }
+            ptr::null_mut()
+        }
+
+        fn get_offscreen_display(&self) -> Result<EglDisplay, String> {
+            let res = self.offscreen_display.get_or_init(|| {
+                let mut maj: EglInt = 0;
+                let mut min: EglInt = 0;
+
+                // 1. Prefer EGL_PLATFORM_SURFACELESS_MESA (works both headlessly and under desktop).
+                let surfaceless = self.egl_platform_display(
+                    EGL_PLATFORM_SURFACELESS_MESA,
+                    ptr::null_mut(),
+                );
+                if !surfaceless.is_null()
+                    && unsafe { (self.egl_initialize)(surfaceless, &mut maj, &mut min) } != EGL_FALSE
+                {
+                    return Ok(surfaceless as usize);
+                }
+
+                // 2. Fallback to EGL_DEFAULT_DISPLAY.
+                let def = unsafe { (self.egl_get_display)(ptr::null_mut()) };
+                if !def.is_null()
+                    && unsafe { (self.egl_initialize)(def, &mut maj, &mut min) } != EGL_FALSE
+                {
+                    return Ok(def as usize);
+                }
+
+                let err = unsafe { (self.egl_get_error)() };
+                Err(format!(
+                    "EGL offscreen display initialization failed (eglGetError=0x{err:04X})"
+                ))
+            });
+            match res {
+                Ok(addr) => Ok(*addr as EglDisplay),
+                Err(e) => Err(e.clone()),
+            }
+        }
+
+        pub fn get_proc_raw(&self, name: &str) -> Option<Farproc> {
+            lookup_gl_raw(self.egl_get_proc_address, self.gl_lib.as_ref(), name)
+        }
+
+        pub unsafe fn get_proc<T>(&self, name: &str) -> Result<T, String> {
+            let p = self
+                .get_proc_raw(name)
+                .ok_or_else(|| format!("missing OpenGL entry point: {name}"))?;
+            Ok(unsafe { std::mem::transmute_copy::<Farproc, T>(&p) })
+        }
+
+        pub unsafe fn try_get_proc<T>(&self, name: &str) -> Option<T> {
+            let p = self.get_proc_raw(name)?;
+            Some(unsafe { std::mem::transmute_copy::<Farproc, T>(&p) })
+        }
+
+        pub fn query_gl_string(&self, name: GLenum) -> String {
+            let ptr = unsafe { (self.gl_get_string)(name) };
+            if ptr.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(ptr as *const c_char) }
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        }
+
+        pub fn drain_gl_errors(&self) -> Option<GLenum> {
+            let mut first = None;
+            for _ in 0..32 {
+                let err = unsafe { (self.gl_get_error)() };
+                if err == GL_NO_ERROR {
+                    break;
+                }
+                if first.is_none() {
+                    first = Some(err);
+                }
+            }
+            first
+        }
+
+        pub fn unbind_current(&self) {
+            let dpy = unsafe { (self.egl_get_current_display)() };
+            if !dpy.is_null() {
+                unsafe {
+                    (self.egl_make_current)(dpy, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+                }
+            }
+        }
+    }
+
+    /// Secondary EGL context sharing object namespace with the primary `GlContext`.
+    /// Owns its own pbuffer (or surfaceless) surface so it can be bound concurrently on
+    /// another OS thread without `EGL_BAD_ACCESS`.
+    pub struct SharedWglContext {
+        wgl: &'static WglLib,
+        egl_display: EglDisplay,
+        egl_surface: EglSurface,
+        egl_ctx: EglContext,
+    }
+
+    impl SharedWglContext {
+        pub fn make_current(&self) -> Result<(), String> {
+            if unsafe {
+                (self.wgl.egl_make_current)(
+                    self.egl_display,
+                    self.egl_surface,
+                    self.egl_surface,
+                    self.egl_ctx,
+                )
+            } == EGL_FALSE
+            {
+                let err = unsafe { (self.wgl.egl_get_error)() };
+                Err(format!("eglMakeCurrent(shared) failed (err=0x{err:04X})"))
+            } else {
+                Ok(())
+            }
+        }
+
+        pub fn thread_token(&self) -> SharedCtxThreadToken {
+            SharedCtxThreadToken {
+                wgl: self.wgl,
+                egl_display: self.egl_display as usize,
+                egl_surface: self.egl_surface as usize,
+                egl_ctx: self.egl_ctx as usize,
+            }
+        }
+    }
+
+    impl Drop for SharedWglContext {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.egl_ctx.is_null() {
+                    (self.wgl.egl_destroy_context)(self.egl_display, self.egl_ctx);
+                    self.egl_ctx = ptr::null_mut();
+                }
+                if !self.egl_surface.is_null() {
+                    (self.wgl.egl_destroy_surface)(self.egl_display, self.egl_surface);
+                    self.egl_surface = ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    pub struct SharedCtxThreadToken {
+        wgl: &'static WglLib,
+        egl_display: usize,
+        egl_surface: usize,
+        egl_ctx: usize,
+    }
+
+    pub struct WorkerCtxGuard {
+        wgl: &'static WglLib,
+        egl_display: EglDisplay,
+    }
+
+    impl SharedCtxThreadToken {
+        pub fn bind_current(self) -> Result<WorkerCtxGuard, String> {
+            let dpy = self.egl_display as EglDisplay;
+            let surf = self.egl_surface as EglSurface;
+            let ctx = self.egl_ctx as EglContext;
+            if unsafe { (self.wgl.egl_bind_api)(EGL_OPENGL_API) } == EGL_FALSE {
+                let err = unsafe { (self.wgl.egl_get_error)() };
+                return Err(format!("eglBindAPI(OPENGL) on worker thread failed (0x{err:04X})"));
+            }
+            if unsafe { (self.wgl.egl_make_current)(dpy, surf, surf, ctx) } == EGL_FALSE {
+                let err = unsafe { (self.wgl.egl_get_error)() };
+                return Err(format!("eglMakeCurrent on worker thread failed (0x{err:04X})"));
+            }
+            Ok(WorkerCtxGuard {
+                wgl: self.wgl,
+                egl_display: dpy,
+            })
+        }
+    }
+
+    impl Drop for WorkerCtxGuard {
+        fn drop(&mut self) {
+            unsafe {
+                (self.wgl.egl_make_current)(
+                    self.egl_display,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+            }
+        }
+    }
+
+    fn choose_egl_config(
+        wgl: &WglLib,
+        dpy: EglDisplay,
+        surface_bit: EglInt,
+        preferred_visual: Option<c_ulong>,
+    ) -> Option<EglConfig> {
+        let attempts: &[&[EglInt]] = &[
+            &[
+                EGL_SURFACE_TYPE, surface_bit,
+                EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+                EGL_RED_SIZE, 8,
+                EGL_GREEN_SIZE, 8,
+                EGL_BLUE_SIZE, 8,
+                EGL_ALPHA_SIZE, 8,
+                EGL_DEPTH_SIZE, 24,
+                EGL_STENCIL_SIZE, 8,
+                EGL_NONE,
+            ],
+            &[
+                EGL_SURFACE_TYPE, surface_bit,
+                EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+                EGL_RED_SIZE, 8,
+                EGL_GREEN_SIZE, 8,
+                EGL_BLUE_SIZE, 8,
+                EGL_DEPTH_SIZE, 24,
+                EGL_STENCIL_SIZE, 8,
+                EGL_NONE,
+            ],
+            &[
+                EGL_SURFACE_TYPE, surface_bit,
+                EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+                EGL_RED_SIZE, 8,
+                EGL_GREEN_SIZE, 8,
+                EGL_BLUE_SIZE, 8,
+                EGL_NONE,
+            ],
+            &[
+                EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+                EGL_RED_SIZE, 8,
+                EGL_GREEN_SIZE, 8,
+                EGL_BLUE_SIZE, 8,
+                EGL_NONE,
+            ],
+        ];
+
+        let mut fallback: Option<EglConfig> = None;
+        for attribs in attempts {
+            let mut configs = [ptr::null_mut::<c_void>(); 64];
+            let mut num: EglInt = 0;
+            let ok = unsafe {
+                (wgl.egl_choose_config)(
+                    dpy,
+                    attribs.as_ptr(),
+                    configs.as_mut_ptr(),
+                    configs.len() as EglInt,
+                    &mut num,
+                )
+            };
+            if ok != EGL_FALSE && num > 0 {
+                let slice = &configs[..(num as usize).min(configs.len())];
+                if fallback.is_none() {
+                    fallback = Some(slice[0]);
+                }
+                if let Some(target_vis) = preferred_visual {
+                    for &cfg in slice {
+                        let mut vid: EglInt = 0;
+                        if unsafe {
+                            (wgl.egl_get_config_attrib)(dpy, cfg, EGL_NATIVE_VISUAL_ID, &mut vid)
+                        } != EGL_FALSE
+                            && (vid as c_ulong) == target_vis
+                        {
+                            return Some(cfg);
+                        }
+                    }
+                } else {
+                    return Some(slice[0]);
+                }
+            }
+        }
+        fallback
+    }
+
+    struct CreatedEglContext {
+        ctx: EglContext,
+        profile: &'static str,
+        attribs: (EglInt, EglInt, EglInt),
+    }
+
+    fn create_egl_gl_context(
+        wgl: &WglLib,
+        dpy: EglDisplay,
+        cfg: EglConfig,
+        share_ctx: EglContext,
+    ) -> Result<CreatedEglContext, String> {
+        let candidates: &[(EglInt, EglInt, EglInt, &str)] = &[
+            (4, 6, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, "core-4.6"),
+            (4, 5, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, "core-4.5"),
+            (4, 3, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, "core-4.3"),
+            (3, 3, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, "core-3.3"),
+            (4, 6, EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT, "compat-4.6"),
+            (3, 3, EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT, "compat-3.3"),
+        ];
+        for &(maj, min, mask, label) in candidates {
+            let attribs = [
+                EGL_CONTEXT_MAJOR_VERSION,
+                maj,
+                EGL_CONTEXT_MINOR_VERSION,
+                min,
+                EGL_CONTEXT_OPENGL_PROFILE_MASK,
+                mask,
+                EGL_NONE,
+            ];
+            let ctx = unsafe { (wgl.egl_create_context)(dpy, cfg, share_ctx, attribs.as_ptr()) };
+            if !ctx.is_null() {
+                return Ok(CreatedEglContext {
+                    ctx,
+                    profile: label,
+                    attribs: (maj, min, mask),
+                });
+            }
+        }
+        let fallback_attribs = [EGL_NONE];
+        let ctx =
+            unsafe { (wgl.egl_create_context)(dpy, cfg, share_ctx, fallback_attribs.as_ptr()) };
+        if !ctx.is_null() {
+            return Ok(CreatedEglContext {
+                ctx,
+                profile: "egl-default",
+                attribs: (3, 3, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT),
+            });
+        }
+        let err = unsafe { (wgl.egl_get_error)() };
+        Err(format!("eglCreateContext(GL 4.6..3.3) failed (eglGetError=0x{err:04X})"))
+    }
+
+    /// Active Linux EGL OpenGL 4.6 Core context (either X11 windowed or headless pbuffer/surfaceless).
+    pub struct GlContext {
+        pub wgl: &'static WglLib,
+        pub win: LinuxGlWindow,
+        egl_display: EglDisplay,
+        egl_config: EglConfig,
+        egl_surface: EglSurface,
+        egl_ctx: EglContext,
+        owns_display: bool,
+        windowed: bool,
+        ctx_attribs: (EglInt, EglInt, EglInt),
+        pub vendor: String,
+        pub renderer: String,
+        pub version_str: String,
+        pub glsl_version: String,
+        pub version: GlVersion,
+        pub profile: &'static str,
+    }
+
+    impl GlContext {
+        /// Create an offscreen EGL context (pbuffer or surfaceless) for fixture tests.
+        pub fn create_offscreen(
+            _title: &str,
+            width: u32,
+            height: u32,
+            wd: &WatchdogHandle,
+        ) -> Result<Self, String> {
+            wd.beat("load_egl", 0);
+            let wgl = WglLib::get()?;
+            Self::create_headless_with(wgl, width, height, wd)
+        }
+
+        /// Create a windowed X11+EGL context if `DISPLAY` is set and X11 loads;
+        /// otherwise fall back cleanly to an offscreen EGL pbuffer/surfaceless context.
+        pub fn create(
+            title: &str,
+            width: u32,
+            height: u32,
+            _fullscreen: bool,
+            wd: &WatchdogHandle,
+        ) -> Result<Self, String> {
+            wd.beat("load_egl", 0);
+            let wgl = WglLib::get()?;
+
+            if let Ok(xwin) = LinuxGlWindow::try_x11(title, width, height) {
+                match Self::create_x11_with(wgl, xwin, wd) {
+                    Ok(ctx) => return Ok(ctx),
+                    Err(_) => {
+                        // Fall back cleanly to headless EGL if X11 EGL surface init fails.
+                    }
+                }
+            }
+            Self::create_headless_with(wgl, width, height, wd)
+        }
+
+        fn create_x11_with(
+            wgl: &'static WglLib,
+            win: LinuxGlWindow,
+            wd: &WatchdogHandle,
+        ) -> Result<Self, String> {
+            wd.beat("init_egl_x11", 0);
+            let mut dpy = wgl.egl_platform_display(EGL_PLATFORM_X11_KHR, win.x_dpy);
+            if dpy.is_null() {
+                dpy = unsafe { (wgl.egl_get_display)(win.x_dpy) };
+            }
+            if dpy.is_null() {
+                return Err("eglGetPlatformDisplay(X11) returned EGL_NO_DISPLAY".to_string());
+            }
+            let mut maj: EglInt = 0;
+            let mut min: EglInt = 0;
+            if unsafe { (wgl.egl_initialize)(dpy, &mut maj, &mut min) } == EGL_FALSE {
+                let err = unsafe { (wgl.egl_get_error)() };
+                return Err(format!("eglInitialize(X11) failed (0x{err:04X})"));
+            }
+            if unsafe { (wgl.egl_bind_api)(EGL_OPENGL_API) } == EGL_FALSE {
+                let err = unsafe { (wgl.egl_get_error)() };
+                unsafe { (wgl.egl_terminate)(dpy); }
+                return Err(format!("eglBindAPI(OPENGL) failed (0x{err:04X})"));
+            }
+            let Some(cfg) = choose_egl_config(wgl, dpy, EGL_WINDOW_BIT, win.default_visual_id) else {
+                unsafe { (wgl.egl_terminate)(dpy); }
+                return Err("eglChooseConfig(EGL_WINDOW_BIT) found no matching config".to_string());
+            };
+            let surf = unsafe {
+                (wgl.egl_create_window_surface)(dpy, cfg, win.x_win as EglNativeWindowType, ptr::null())
+            };
+            if surf.is_null() {
+                let err = unsafe { (wgl.egl_get_error)() };
+                unsafe { (wgl.egl_terminate)(dpy); }
+                return Err(format!("eglCreateWindowSurface failed (0x{err:04X})"));
+            }
+            let CreatedEglContext {
+                ctx,
+                profile,
+                attribs: ctx_attribs,
+            } = match create_egl_gl_context(wgl, dpy, cfg, ptr::null_mut()) {
+                Ok(v) => v,
+                Err(e) => {
+                    unsafe {
+                        (wgl.egl_destroy_surface)(dpy, surf);
+                        (wgl.egl_terminate)(dpy);
+                    }
+                    return Err(e);
+                }
+            };
+            if unsafe { (wgl.egl_make_current)(dpy, surf, surf, ctx) } == EGL_FALSE {
+                let err = unsafe { (wgl.egl_get_error)() };
+                unsafe {
+                    (wgl.egl_destroy_context)(dpy, ctx);
+                    (wgl.egl_destroy_surface)(dpy, surf);
+                    (wgl.egl_terminate)(dpy);
+                }
+                return Err(format!("eglMakeCurrent(X11) failed (0x{err:04X})"));
+            }
+            Ok(Self::finish_init(
+                wgl, win, dpy, cfg, surf, ctx, true, true, profile, ctx_attribs, wd,
+            ))
+        }
+
+        fn create_headless_with(
+            wgl: &'static WglLib,
+            width: u32,
+            height: u32,
+            wd: &WatchdogHandle,
+        ) -> Result<Self, String> {
+            wd.beat("init_egl_headless", 0);
+            let dpy = wgl.get_offscreen_display()?;
+            if unsafe { (wgl.egl_bind_api)(EGL_OPENGL_API) } == EGL_FALSE {
+                let err = unsafe { (wgl.egl_get_error)() };
+                return Err(format!("eglBindAPI(EGL_OPENGL_API) failed (0x{err:04X})"));
+            }
+            let cfg = choose_egl_config(wgl, dpy, EGL_PBUFFER_BIT, None)
+                .ok_or_else(|| "eglChooseConfig(EGL_OPENGL_BIT) returned no configs".to_string())?;
+
+            let pbuf_attribs = [
+                EGL_WIDTH,
+                width.max(1) as EglInt,
+                EGL_HEIGHT,
+                height.max(1) as EglInt,
+                EGL_NONE,
+            ];
+            // Pbuffer surface is preferred; EGL_NO_SURFACE (surfaceless) is valid fallback.
+            let surf = unsafe { (wgl.egl_create_pbuffer_surface)(dpy, cfg, pbuf_attribs.as_ptr()) };
+
+            let CreatedEglContext {
+                ctx,
+                profile,
+                attribs: ctx_attribs,
+            } = match create_egl_gl_context(wgl, dpy, cfg, ptr::null_mut()) {
+                Ok(v) => v,
+                Err(e) => {
+                    if !surf.is_null() {
+                        unsafe { (wgl.egl_destroy_surface)(dpy, surf); }
+                    }
+                    return Err(e);
+                }
+            };
+            if unsafe { (wgl.egl_make_current)(dpy, surf, surf, ctx) } == EGL_FALSE {
+                // Retry surfaceless if pbuffer binding failed.
+                if !surf.is_null() {
+                    unsafe { (wgl.egl_destroy_surface)(dpy, surf); }
+                    if unsafe { (wgl.egl_make_current)(dpy, ptr::null_mut(), ptr::null_mut(), ctx) }
+                        != EGL_FALSE
+                    {
+                        return Ok(Self::finish_init(
+                            wgl,
+                            LinuxGlWindow::offscreen(width, height),
+                            dpy,
+                            cfg,
+                            ptr::null_mut(),
+                            ctx,
+                            false,
+                            false,
+                            profile,
+                            ctx_attribs,
+                            wd,
+                        ));
+                    }
+                }
+                let err = unsafe { (wgl.egl_get_error)() };
+                unsafe { (wgl.egl_destroy_context)(dpy, ctx); }
+                return Err(format!("eglMakeCurrent(headless) failed (0x{err:04X})"));
+            }
+            Ok(Self::finish_init(
+                wgl,
+                LinuxGlWindow::offscreen(width, height),
+                dpy,
+                cfg,
+                surf,
+                ctx,
+                false,
+                false,
+                profile,
+                ctx_attribs,
+                wd,
+            ))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn finish_init(
+            wgl: &'static WglLib,
+            win: LinuxGlWindow,
+            egl_display: EglDisplay,
+            egl_config: EglConfig,
+            egl_surface: EglSurface,
+            egl_ctx: EglContext,
+            owns_display: bool,
+            windowed: bool,
+            profile: &'static str,
+            ctx_attribs: (EglInt, EglInt, EglInt),
+            wd: &WatchdogHandle,
+        ) -> Self {
+            wd.beat("query_gl_strings", 0);
+            let vendor = wgl.query_gl_string(GL_VENDOR);
+            let renderer = wgl.query_gl_string(GL_RENDERER);
+            let version_str = wgl.query_gl_string(GL_VERSION);
+            let version = GlVersion::parse(&version_str);
+            let glsl_version = if version.at_least(2, 0) {
+                wgl.query_gl_string(GL_SHADING_LANGUAGE_VERSION)
+            } else {
+                String::new()
+            };
+            let _ = wgl.drain_gl_errors();
+
+            Self {
+                wgl,
+                win,
+                egl_display,
+                egl_config,
+                egl_surface,
+                egl_ctx,
+                owns_display,
+                windowed,
+                ctx_attribs,
+                vendor,
+                renderer,
+                version_str,
+                glsl_version,
+                version,
+                profile,
+            }
+        }
+
+        pub fn create_shared_context(&self) -> Result<SharedWglContext, String> {
+            let (maj, min, mask) = self.ctx_attribs;
+            let attribs = [
+                EGL_CONTEXT_MAJOR_VERSION,
+                maj,
+                EGL_CONTEXT_MINOR_VERSION,
+                min,
+                EGL_CONTEXT_OPENGL_PROFILE_MASK,
+                mask,
+                EGL_NONE,
+            ];
+            let shared = unsafe {
+                (self.wgl.egl_create_context)(
+                    self.egl_display,
+                    self.egl_config,
+                    self.egl_ctx,
+                    attribs.as_ptr(),
+                )
+            };
+            if shared.is_null() {
+                let err = unsafe { (self.wgl.egl_get_error)() };
+                return Err(format!(
+                    "eglCreateContext(shared GL {maj}.{min}) failed (err=0x{err:04X})"
+                ));
+            }
+            // Give the shared context its own 64x64 pbuffer (or EGL_NO_SURFACE if surfaceless)
+            // so Thread 2 can bind it concurrently while Thread 1 keeps `self` current.
+            let surf = if !self.egl_surface.is_null() {
+                let pbuf_attribs = [EGL_WIDTH, 64, EGL_HEIGHT, 64, EGL_NONE];
+                unsafe {
+                    (self.wgl.egl_create_pbuffer_surface)(
+                        self.egl_display,
+                        self.egl_config,
+                        pbuf_attribs.as_ptr(),
+                    )
+                }
+            } else {
+                ptr::null_mut()
+            };
+            Ok(SharedWglContext {
+                wgl: self.wgl,
+                egl_display: self.egl_display,
+                egl_surface: surf,
+                egl_ctx: shared,
+            })
+        }
+
+        pub fn make_current(&self) -> Result<(), String> {
+            if unsafe {
+                (self.wgl.egl_make_current)(
+                    self.egl_display,
+                    self.egl_surface,
+                    self.egl_surface,
+                    self.egl_ctx,
+                )
+            } == EGL_FALSE
+            {
+                let err = unsafe { (self.wgl.egl_get_error)() };
+                Err(format!("eglMakeCurrent failed (err=0x{err:04X})"))
+            } else {
+                Ok(())
+            }
+        }
+
+        pub fn is_windowed(&self) -> bool {
+            self.windowed
+        }
+
+        pub fn has_default_framebuffer(&self) -> bool {
+            !self.egl_surface.is_null()
+        }
+
+        pub fn has_swap_interval(&self) -> bool {
+            self.windowed
+        }
+
+        pub fn set_swap_interval(&self, interval: i32) -> Option<bool> {
+            if !self.windowed {
+                return None;
+            }
+            Some(unsafe { (self.wgl.egl_swap_interval)(self.egl_display, interval) != EGL_FALSE })
+        }
+
+        pub fn swap_buffers(&self) -> Result<(), String> {
+            if self.windowed && !self.egl_surface.is_null() {
+                if unsafe { (self.wgl.egl_swap_buffers)(self.egl_display, self.egl_surface) }
+                    == EGL_FALSE
+                {
+                    let err = unsafe { (self.wgl.egl_get_error)() };
+                    return Err(format!("eglSwapBuffers failed (err=0x{err:04X})"));
+                }
+            } else {
+                unsafe { (self.wgl.gl_flush)(); }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for GlContext {
+        fn drop(&mut self) {
+            unsafe {
+                (self.wgl.egl_make_current)(
+                    self.egl_display,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+                if !self.egl_ctx.is_null() {
+                    (self.wgl.egl_destroy_context)(self.egl_display, self.egl_ctx);
+                    self.egl_ctx = ptr::null_mut();
+                }
+                if !self.egl_surface.is_null() {
+                    (self.wgl.egl_destroy_surface)(self.egl_display, self.egl_surface);
+                    self.egl_surface = ptr::null_mut();
+                }
+                if self.owns_display && !self.egl_display.is_null() {
+                    (self.wgl.egl_terminate)(self.egl_display);
+                    self.egl_display = ptr::null_mut();
+                }
+            }
+        }
+    }
+} // mod platform (linux)
+
+pub use platform::{GlContext, WglLib};
 
 /// Complete GL 3.3 - 4.6 loaded function pointer table.
 pub struct GlProcs {
@@ -2110,7 +3558,7 @@ pub struct GlFixture {
 
 impl GlFixture {
     pub fn create(wd: &WatchdogHandle) -> Result<Self, String> {
-        let ctx = GlContext::create("Helios GL 4.6 Deep Suite Fixture", 256, 256, false, wd)?;
+        let ctx = GlContext::create_offscreen("Helios GL 4.6 Deep Suite Fixture", 256, 256, wd)?;
         if !ctx.version.at_least(3, 3) {
             return Ok(Self {
                 ctx,

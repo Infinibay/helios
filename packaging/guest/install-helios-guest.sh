@@ -266,6 +266,10 @@ if [[ "${NO_DEPS}" -eq 0 && -z "${DESTDIR}" ]]; then
     apt-get install -y -qq --no-install-recommends \
       libvulkan1 libgl1-mesa-dri mesa-vulkan-drivers vulkan-tools \
       libwayland-client0 libxcb1 libxcb-shm0 libx11-xcb1 || true
+    # Best-effort DKMS + kernel headers so helios_shm.ko (/dev/helios-shm0 Write-Back BAR2)
+    # builds automatically for full ~20 GB/s COHERENT_SHM throughput instead of uncached resource2.
+    apt-get install -y -qq --no-install-recommends \
+      dkms build-essential "linux-headers-$(uname -r)" 2>/dev/null || true
   elif command -v dnf >/dev/null 2>&1; then
     dnf install -y -q \
       vulkan-loader mesa-dri-drivers mesa-vulkan-drivers vulkan-tools \
@@ -466,7 +470,8 @@ if [[ -z "${DESTDIR}" ]]; then
   fi
   if [[ -f "${AGENT_SERVICE_PATH}" ]] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true
-    systemctl enable --now helios-guest-agent.service || true
+    systemctl enable helios-guest-agent.service || true
+    systemctl restart helios-guest-agent.service || true
   fi
 fi
 

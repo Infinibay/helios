@@ -277,9 +277,36 @@ fn watchdog_loop(inner: Arc<WatchdogInner>) {
             }
 
             if inner.exit_on_hang {
-                std::process::exit(2);
+                // Terminate immediately without running C/C++ `atexit` destructors (Mesa/Zink/LLVM),
+                // which SIGSEGV when invoked from a background thread while the main thread is
+                // blocked inside a GPU driver call.
+                hard_exit(2);
             }
         }
+    }
+}
+
+fn hard_exit(code: i32) -> ! {
+    #[cfg(unix)]
+    unsafe {
+        extern "C" {
+            fn _exit(status: i32) -> !;
+        }
+        _exit(code);
+    }
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn TerminateProcess(h_process: *mut std::ffi::c_void, u_exit_code: u32) -> i32;
+        }
+        TerminateProcess(GetCurrentProcess(), code as u32);
+        std::process::exit(code);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::process::exit(code);
     }
 }
 

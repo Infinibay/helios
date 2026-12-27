@@ -257,7 +257,7 @@ impl HostServices {
         let pipeline_cas = Arc::new(PipelineCas::new(
             &part,
             cfg.cache_root.as_deref(),
-            256 * 1024 * 1024,
+            32 * 1024 * 1024,
         ));
         let auth = Arc::new(AuthManager::new(cfg.auth_secret.clone()));
         Ok(Arc::new(Self {

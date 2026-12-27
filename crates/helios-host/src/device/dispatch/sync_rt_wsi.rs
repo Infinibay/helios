@@ -295,6 +295,12 @@ impl VmVkDevice {
                 };
                 self.handle_wsi_wait_for_present(req)
             }
+            op::OP_WSI_SET_CURSOR => {
+                let Ok(req) = WsiSetCursorReq::decode(r) else {
+                    return self.malformed(wants_reply);
+                };
+                self.handle_wsi_set_cursor(req, wants_reply)
+            }
             _ => {
                 if wants_reply {
                     DispatchOutcome::err_reply(

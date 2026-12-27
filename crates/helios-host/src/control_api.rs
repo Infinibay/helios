@@ -179,6 +179,12 @@ impl VmRegistry {
         let shm_path = PathBuf::from(&req.shm_path);
         let shm_size_mib = req
             .shm_size_mib
+            .or_else(|| {
+                std::fs::metadata(&shm_path)
+                    .ok()
+                    .filter(|m| m.len() >= 64 * 1024 * 1024)
+                    .map(|m| m.len() / (1024 * 1024))
+            })
             .unwrap_or(services.cfg.shm_size_bytes / (1024 * 1024))
             .clamp(64, 4096);
         let shm_size_bytes = shm_size_mib * 1024 * 1024;

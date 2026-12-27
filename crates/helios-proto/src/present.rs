@@ -5,10 +5,11 @@ use crate::codec::{BinReader, BinWriter, ProtoError};
 use crate::handle::HeliosHandle;
 
 pub use helios_shm::layout::{
-    ExtraPlaneLayout, PresentAck, PresentSlot, RegisterSwapchainImage, UnregisterSurface,
-    HELIOS_PRESENT_MAGIC, HPRS_MSG_PRESENT_ACK, HPRS_MSG_PRESENT_SLOT,
-    HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE, HPRS_MSG_UNREGISTER_SURFACE,
-    PRESENT_ACK_RESERVED_CLIENT_VRR, PRESENT_ACK_STATUS_FALLBACK_STAGING, PRESENT_ACK_STATUS_OK,
+    ExtraPlaneLayout, PresentAck, PresentSlot, RegisterSwapchainImage, SetCursorHeader,
+    UnregisterSurface, CURSOR_FLAG_VISIBLE, HELIOS_PRESENT_MAGIC, HPRS_MSG_PRESENT_ACK,
+    HPRS_MSG_PRESENT_SLOT, HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE, HPRS_MSG_SET_CURSOR,
+    HPRS_MSG_UNREGISTER_SURFACE, MAX_HPRS_CURSOR_DIM, PRESENT_ACK_RESERVED_CLIENT_VRR,
+    PRESENT_ACK_STATUS_FALLBACK_STAGING, PRESENT_ACK_STATUS_OK,
     PRESENT_ACK_STATUS_SURFACE_NOT_FOUND, PRESENT_FLAG_DEMOTE_DESKTOP, PRESENT_FLAG_FORCE_IDR,
     PRESENT_FLAG_HAS_SYNC_FD, PRESENT_FLAG_HDR10, PRESENT_FLAG_RESIZE_PENDING,
     REG_FLAG_HAS_DEVICE_UUID, REG_FLAG_HAS_TIMELINE_SEM, REG_FLAG_MULTI_PLANE, REG_FLAG_OPAQUE_FD,
@@ -547,6 +548,58 @@ impl WsiWaitForPresentReq {
             swapchain_handle: r.read_handle()?,
             present_id: r.read_u64()?,
             timeout_ns: r.read_u64()?,
+        })
+    }
+}
+
+/// `OP_WSI_SET_CURSOR` (`0x0806`, Async Fire-and-Forget).
+///
+/// Carries the guest OS hardware cursor shape & visibility while a swapchain is
+/// presenting in `DirectZeroCopy` mode (bypassing the guest desktop compositor).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WsiSetCursorReq {
+    pub swapchain_handle: HeliosHandle,
+    pub visible: bool,
+    pub width: u16,
+    pub height: u16,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    pub rgba: Vec<u8>,
+}
+
+impl WsiSetCursorReq {
+    pub fn encode(&self, w: &mut BinWriter) -> Result<(), ProtoError> {
+        w.write_handle(self.swapchain_handle);
+        w.write_u8(u8::from(self.visible));
+        w.write_u8(0);
+        w.write_u16(self.width);
+        w.write_u16(self.height);
+        w.write_u16(self.hotspot_x);
+        w.write_u16(self.hotspot_y);
+        w.write_u16(0);
+        w.write_bytes(&self.rgba)
+    }
+
+    pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
+        let swapchain_handle = r.read_handle()?;
+        let visible = r.read_u8()? != 0;
+        let _pad0 = r.read_u8()?;
+        let width = r.read_u16()?;
+        let height = r.read_u16()?;
+        let hotspot_x = r.read_u16()?;
+        let hotspot_y = r.read_u16()?;
+        let _pad1 = r.read_u16()?;
+        let max_bytes =
+            (helios_shm::MAX_HPRS_CURSOR_DIM as usize) * (helios_shm::MAX_HPRS_CURSOR_DIM as usize) * 4;
+        let rgba = r.read_bytes_capped(max_bytes)?.to_vec();
+        Ok(Self {
+            swapchain_handle,
+            visible,
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+            rgba,
         })
     }
 }

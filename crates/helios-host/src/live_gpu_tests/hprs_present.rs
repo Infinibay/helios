@@ -3,8 +3,9 @@
 
 use super::*;
 use helios_proto::present::{
-    PresentAck, PresentSlot, RegisterSwapchainImage, UnregisterSurface, HELIOS_PRESENT_MAGIC,
-    HPRS_MSG_PRESENT_ACK, HPRS_MSG_PRESENT_SLOT, HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE,
+    PresentAck, PresentSlot, RegisterSwapchainImage, SetCursorHeader, UnregisterSurface,
+    WsiSetCursorReq, CURSOR_FLAG_VISIBLE, HELIOS_PRESENT_MAGIC, HPRS_MSG_PRESENT_ACK,
+    HPRS_MSG_PRESENT_SLOT, HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE, HPRS_MSG_SET_CURSOR,
     HPRS_MSG_UNREGISTER_SURFACE, PRESENT_ACK_STATUS_OK, PRESENT_FLAG_DEMOTE_DESKTOP,
     REG_FLAG_HAS_DEVICE_UUID, REG_FLAG_HAS_TIMELINE_SEM,
 };
@@ -170,6 +171,24 @@ fn live_gpu_hybrid_hprs_export_single_sem_fd_retire_poller_and_demote() {
             raw_ack.len() as isize
         );
 
+        // 2b. Expect HPRS_MSG_SET_CURSOR visible (4x4 RGBA8) + hidden updates during DirectZeroCopy.
+        let (c0, _) = recv_pkt(client_fd.as_raw_fd());
+        assert_eq!(c0.len(), core::mem::size_of::<SetCursorHeader>() + 4 * 4 * 4);
+        let ch0: SetCursorHeader =
+            bytemuck::pod_read_unaligned(&c0[..core::mem::size_of::<SetCursorHeader>()]);
+        assert_eq!(ch0.msg_type, HPRS_MSG_SET_CURSOR);
+        assert_ne!(ch0.flags & CURSOR_FLAG_VISIBLE, 0);
+        assert_eq!(ch0.surface_id, reg0.surface_id);
+        assert_eq!((ch0.width, ch0.height, ch0.hotspot_x, ch0.hotspot_y), (4, 4, 1, 2));
+        assert_eq!(&c0[core::mem::size_of::<SetCursorHeader>()..][..4], &[0x11, 0x22, 0x33, 0xFF]);
+
+        let (c1, _) = recv_pkt(client_fd.as_raw_fd());
+        assert_eq!(c1.len(), core::mem::size_of::<SetCursorHeader>());
+        let ch1: SetCursorHeader = bytemuck::pod_read_unaligned(&c1);
+        assert_eq!(ch1.msg_type, HPRS_MSG_SET_CURSOR);
+        assert_eq!(ch1.flags & CURSOR_FLAG_VISIBLE, 0);
+        assert_eq!((ch1.width, ch1.height), (0, 0));
+
         // 3. Expect immediate PRESENT_FLAG_DEMOTE_DESKTOP notify (wait=0, signal=0).
         let (p1, _) = recv_pkt(client_fd.as_raw_fd());
         let demote: PresentSlot = bytemuck::pod_read_unaligned(&p1);
@@ -317,6 +336,57 @@ fn live_gpu_hybrid_hprs_export_single_sem_fd_retire_poller_and_demote() {
     assert!(
         encode_us < 100_000,
         "last_encode_us must measure host monotonic duration (not clamp to 100_000 us on Unix epoch ACK), got {encode_us}"
+    );
+
+    // DirectZeroCopy hardware cursor updates: visible 4x4 RGBA8 followed by hidden cursor.
+    let mut cursor_rgba = vec![0u8; 4 * 4 * 4];
+    cursor_rgba[..4].copy_from_slice(&[0x11, 0x22, 0x33, 0xFF]);
+    let mut w = BinWriter::new();
+    WsiSetCursorReq {
+        swapchain_handle: sc_h,
+        visible: true,
+        width: 4,
+        height: 4,
+        hotspot_x: 1,
+        hotspot_y: 2,
+        rgba: cursor_rgba,
+    }
+    .encode(&mut w)
+    .unwrap();
+    let _ = VmVkDevice::dispatch_with_mutex(
+        &dev_mutex,
+        op::OP_WSI_SET_CURSOR,
+        0,
+        20,
+        0,
+        &w.into_vec(),
+        None,
+        Some(region.status_block()),
+        None,
+    );
+
+    let mut w = BinWriter::new();
+    WsiSetCursorReq {
+        swapchain_handle: sc_h,
+        visible: false,
+        width: 0,
+        height: 0,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        rgba: Vec::new(),
+    }
+    .encode(&mut w)
+    .unwrap();
+    let _ = VmVkDevice::dispatch_with_mutex(
+        &dev_mutex,
+        op::OP_WSI_SET_CURSOR,
+        0,
+        21,
+        0,
+        &w.into_vec(),
+        None,
+        Some(region.status_block()),
+        None,
     );
 
     // Hybrid demotion: ReadbackStream with PRESENT_FLAG_DEMOTE_DESKTOP notifies HPRS immediately!

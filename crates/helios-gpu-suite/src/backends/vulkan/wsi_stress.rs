@@ -31,6 +31,7 @@ pub const STANDALONE_CASES: &[(&str, StandaloneCaseFn)] = &[
     ("vk_wsi_old_swapchain_recreate_10x", test_wsi_old_swapchain_recreate_10x),
     ("vk_wsi_sequential_swapchain_5x", test_wsi_sequential_swapchain_5x),
     ("vk_wsi_present_id_wait_pacing", test_wsi_present_id_wait_pacing),
+    ("vk_wsi_direct_cursor_forwarding", test_wsi_direct_cursor_forwarding),
     ("vk_stress_device_lifecycle_5x", test_stress_device_lifecycle_5x),
 ];
 
@@ -361,10 +362,16 @@ fn vk_present_mode_name(mode: vk::PresentModeKHR) -> &'static str {
 fn create_wsi_context(
     enable_present_wait: bool,
     wd: &WatchdogHandle,
-) -> Result<VkContext, CaseOutcome> {
+) -> Result<(VkContext, Vec<String>), CaseOutcome> {
     #[cfg(windows)]
     let inst_exts: &[&CStr] = &[ash::khr::surface::NAME, ash::khr::win32_surface::NAME];
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    let inst_exts: &[&CStr] = &[
+        ash::khr::surface::NAME,
+        ash::khr::xlib_surface::NAME,
+        ash::ext::headless_surface::NAME,
+    ];
+    #[cfg(not(any(windows, target_os = "linux")))]
     let inst_exts: &[&CStr] = &[ash::khr::surface::NAME, ash::ext::headless_surface::NAME];
 
     let req_dev_exts: &[&CStr] = &[ash::khr::swapchain::NAME];
@@ -383,7 +390,12 @@ fn create_wsi_context(
 
     #[cfg(windows)]
     let surface_ext_ok = enabled_inst_exts.iter().any(|e| e == "VK_KHR_win32_surface");
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    let surface_ext_ok = enabled_inst_exts.iter().any(|e| e == "VK_KHR_surface")
+        && enabled_inst_exts
+            .iter()
+            .any(|e| e == "VK_KHR_xlib_surface" || e == "VK_EXT_headless_surface");
+    #[cfg(not(any(windows, target_os = "linux")))]
     let surface_ext_ok = enabled_inst_exts
         .iter()
         .any(|e| e == "VK_EXT_headless_surface");
@@ -392,7 +404,8 @@ fn create_wsi_context(
         #[cfg(not(windows))]
         {
             return Err(CaseOutcome::Skip(
-                "VK_EXT_headless_surface unavailable on this Linux Vulkan driver".to_string(),
+                "neither VK_KHR_xlib_surface nor VK_EXT_headless_surface advertised on this Vulkan driver"
+                    .to_string(),
             ));
         }
         #[cfg(windows)]
@@ -406,7 +419,7 @@ fn create_wsi_context(
             });
         }
     }
-    Ok(ctx)
+    Ok((ctx, enabled_inst_exts))
 }
 
 fn create_wsi_render_pass(ctx: &VkContext, format: vk::Format) -> Result<vk::RenderPass, String> {
@@ -518,9 +531,254 @@ fn create_wsi_pipeline(
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux_x11 {
+    use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
+    use std::ptr;
+    use std::sync::OnceLock;
+
+    const CW_OVERRIDE_REDIRECT: c_ulong = 1 << 9;
+
+    #[repr(C)]
+    struct XSetWindowAttributes {
+        background_pixmap: c_ulong,
+        background_pixel: c_ulong,
+        border_pixmap: c_ulong,
+        border_pixel: c_ulong,
+        bit_gravity: c_int,
+        win_gravity: c_int,
+        backing_store: c_int,
+        backing_planes: c_ulong,
+        backing_pixel: c_ulong,
+        save_under: c_int,
+        event_mask: c_long,
+        do_not_propagate_mask: c_long,
+        override_redirect: c_int,
+        colormap: c_ulong,
+        cursor: c_ulong,
+    }
+
+    type FnXInitThreads = unsafe extern "C" fn() -> c_int;
+    type FnXOpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type FnXCloseDisplay = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type FnXDefaultScreen = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type FnXRootWindow = unsafe extern "C" fn(*mut c_void, c_int) -> c_ulong;
+    type FnXCreateSimpleWindow = unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        c_int,
+        c_int,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_ulong,
+        c_ulong,
+    ) -> c_ulong;
+    type FnXChangeWindowAttributes =
+        unsafe extern "C" fn(*mut c_void, c_ulong, c_ulong, *mut XSetWindowAttributes) -> c_int;
+    type FnXStoreName = unsafe extern "C" fn(*mut c_void, c_ulong, *const c_char) -> c_int;
+    type FnXMapWindow = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+    type FnXResizeWindow = unsafe extern "C" fn(*mut c_void, c_ulong, c_uint, c_uint) -> c_int;
+    type FnXFlush = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type FnXSync = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+    type FnXPending = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type FnXNextEvent = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+    type FnXDestroyWindow = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+
+    struct X11Lib {
+        _lib: libloading::Library,
+        x_open_display: FnXOpenDisplay,
+        x_close_display: FnXCloseDisplay,
+        x_default_screen: FnXDefaultScreen,
+        x_root_window: FnXRootWindow,
+        x_create_simple_window: FnXCreateSimpleWindow,
+        x_change_window_attributes: Option<FnXChangeWindowAttributes>,
+        x_store_name: Option<FnXStoreName>,
+        x_map_window: FnXMapWindow,
+        x_resize_window: FnXResizeWindow,
+        x_flush: FnXFlush,
+        x_sync: Option<FnXSync>,
+        x_pending: Option<FnXPending>,
+        x_next_event: Option<FnXNextEvent>,
+        x_destroy_window: FnXDestroyWindow,
+    }
+
+    // SAFETY: Process-wide loaded shared object and immutable C function pointers.
+    unsafe impl Send for X11Lib {}
+    unsafe impl Sync for X11Lib {}
+
+    static X11: OnceLock<Result<X11Lib, String>> = OnceLock::new();
+
+    unsafe fn sym<T: Copy>(lib: &libloading::Library, name: &[u8]) -> Result<T, String> {
+        let s: libloading::Symbol<'_, T> = unsafe { lib.get(name) }
+            .map_err(|e| format!("missing X11 symbol {}: {e}", String::from_utf8_lossy(name)))?;
+        Ok(*s)
+    }
+
+    unsafe fn try_sym<T: Copy>(lib: &libloading::Library, name: &[u8]) -> Option<T> {
+        let s: libloading::Symbol<'_, T> = unsafe { lib.get(name) }.ok()?;
+        Some(*s)
+    }
+
+    impl X11Lib {
+        fn get() -> Result<&'static Self, String> {
+            match X11.get_or_init(|| {
+                let lib = unsafe {
+                    libloading::Library::new("libX11.so.6")
+                        .or_else(|_| libloading::Library::new("libX11.so"))
+                }
+                .map_err(|e| format!("failed to load libX11.so.6: {e}"))?;
+                if let Some(init_threads) = unsafe { try_sym::<FnXInitThreads>(&lib, b"XInitThreads\0") } {
+                    unsafe { init_threads(); }
+                }
+                Ok(Self {
+                    x_open_display: unsafe { sym(&lib, b"XOpenDisplay\0")? },
+                    x_close_display: unsafe { sym(&lib, b"XCloseDisplay\0")? },
+                    x_default_screen: unsafe { sym(&lib, b"XDefaultScreen\0")? },
+                    x_root_window: unsafe { sym(&lib, b"XRootWindow\0")? },
+                    x_create_simple_window: unsafe { sym(&lib, b"XCreateSimpleWindow\0")? },
+                    x_change_window_attributes: unsafe {
+                        try_sym(&lib, b"XChangeWindowAttributes\0")
+                    },
+                    x_store_name: unsafe { try_sym(&lib, b"XStoreName\0") },
+                    x_map_window: unsafe { sym(&lib, b"XMapWindow\0")? },
+                    x_resize_window: unsafe { sym(&lib, b"XResizeWindow\0")? },
+                    x_flush: unsafe { sym(&lib, b"XFlush\0")? },
+                    x_sync: unsafe { try_sym(&lib, b"XSync\0") },
+                    x_pending: unsafe { try_sym(&lib, b"XPending\0") },
+                    x_next_event: unsafe { try_sym(&lib, b"XNextEvent\0") },
+                    x_destroy_window: unsafe { sym(&lib, b"XDestroyWindow\0")? },
+                    _lib: lib,
+                })
+            }) {
+                Ok(l) => Ok(l),
+                Err(e) => Err(e.clone()),
+            }
+        }
+    }
+
+    pub struct LinuxX11Window {
+        x11: &'static X11Lib,
+        dpy: *mut c_void,
+        win: c_ulong,
+    }
+
+    impl LinuxX11Window {
+        pub fn try_create(title: &str, w: u32, h: u32) -> Result<Self, String> {
+            if std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty()) {
+                return Err("DISPLAY is unset".to_string());
+            }
+            let x11 = X11Lib::get()?;
+            let dpy = unsafe { (x11.x_open_display)(ptr::null()) };
+            if dpy.is_null() {
+                return Err("XOpenDisplay(NULL) failed".to_string());
+            }
+            let screen = unsafe { (x11.x_default_screen)(dpy) };
+            let root = unsafe { (x11.x_root_window)(dpy, screen) };
+            let win = unsafe {
+                (x11.x_create_simple_window)(
+                    dpy,
+                    root,
+                    0,
+                    0,
+                    w.max(1) as c_uint,
+                    h.max(1) as c_uint,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            if win == 0 {
+                unsafe { (x11.x_close_display)(dpy); }
+                return Err("XCreateSimpleWindow failed".to_string());
+            }
+            if let Some(change_attrs) = x11.x_change_window_attributes {
+                let mut attrs = XSetWindowAttributes {
+                    background_pixmap: 0,
+                    background_pixel: 0,
+                    border_pixmap: 0,
+                    border_pixel: 0,
+                    bit_gravity: 0,
+                    win_gravity: 0,
+                    backing_store: 0,
+                    backing_planes: 0,
+                    backing_pixel: 0,
+                    save_under: 0,
+                    event_mask: 0,
+                    do_not_propagate_mask: 0,
+                    override_redirect: 1,
+                    colormap: 0,
+                    cursor: 0,
+                };
+                unsafe { change_attrs(dpy, win, CW_OVERRIDE_REDIRECT, &mut attrs); }
+            }
+            if let (Some(store_name), Ok(ctitle)) = (x11.x_store_name, CString::new(title)) {
+                unsafe { store_name(dpy, win, ctitle.as_ptr()); }
+            }
+            unsafe {
+                (x11.x_map_window)(dpy, win);
+                if let Some(sync) = x11.x_sync {
+                    sync(dpy, 0);
+                } else {
+                    (x11.x_flush)(dpy);
+                }
+            }
+            Ok(Self { x11, dpy, win })
+        }
+
+        pub fn dpy(&self) -> *mut c_void {
+            self.dpy
+        }
+
+        pub fn win(&self) -> c_ulong {
+            self.win
+        }
+
+        pub fn pump(&mut self) {
+            if let (Some(pending), Some(next_ev)) = (self.x11.x_pending, self.x11.x_next_event) {
+                let mut ev = [0 as c_long; 24];
+                let mut drained = 0u32;
+                while drained < 256 && unsafe { pending(self.dpy) } > 0 {
+                    unsafe { next_ev(self.dpy, ev.as_mut_ptr() as *mut c_void); }
+                    drained += 1;
+                }
+            }
+        }
+
+        pub fn resize(&mut self, w: u32, h: u32) {
+            unsafe {
+                (self.x11.x_resize_window)(self.dpy, self.win, w.max(1) as c_uint, h.max(1) as c_uint);
+                if let Some(sync) = self.x11.x_sync {
+                    sync(self.dpy, 0);
+                } else {
+                    (self.x11.x_flush)(self.dpy);
+                }
+            }
+        }
+    }
+
+    impl Drop for LinuxX11Window {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.dpy.is_null() {
+                    if self.win != 0 {
+                        (self.x11.x_destroy_window)(self.dpy, self.win);
+                        self.win = 0;
+                    }
+                    (self.x11.x_flush)(self.dpy);
+                    (self.x11.x_close_display)(self.dpy);
+                    self.dpy = ptr::null_mut();
+                }
+            }
+        }
+    }
+}
+
 struct WsiSurfaceGuard {
     #[cfg(windows)]
     window: crate::win32_window::TestWindow,
+    #[cfg(target_os = "linux")]
+    x11_window: Option<linux_x11::LinuxX11Window>,
     surface: vk::SurfaceKHR,
     surface_loader: ash::khr::surface::Instance,
 }
@@ -528,40 +786,137 @@ struct WsiSurfaceGuard {
 impl WsiSurfaceGuard {
     fn new(
         ctx: &VkContext,
+        enabled_inst_exts: &[String],
         title: &str,
         w: u32,
         h: u32,
         fullscreen: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, CaseOutcome> {
         let surface_loader = ash::khr::surface::Instance::new(ctx.entry, &ctx.instance);
         #[cfg(windows)]
-        let window = crate::win32_window::TestWindow::new(title, w, h, fullscreen)?;
-        #[cfg(not(windows))]
-        let _ = (title, w, h, fullscreen);
-
-        #[cfg(windows)]
-        let surface = {
+        {
+            let _ = enabled_inst_exts;
+            let window = match crate::win32_window::TestWindow::new(title, w, h, fullscreen) {
+                Ok(win) => win,
+                Err(error) => {
+                    return Err(CaseOutcome::Fail {
+                        error,
+                        metrics: TestMetrics {
+                            vram_mb: Some(ctx.info.vram_mb),
+                            ..Default::default()
+                        },
+                    });
+                }
+            };
             let win32_loader = ash::khr::win32_surface::Instance::new(ctx.entry, &ctx.instance);
             let ci = vk::Win32SurfaceCreateInfoKHR::default()
                 .hinstance(window.hinstance() as vk::HINSTANCE)
                 .hwnd(window.hwnd() as vk::HWND);
-            unsafe { win32_loader.create_win32_surface(&ci, None) }
-                .map_err(|e| format!("vkCreateWin32SurfaceKHR: {e}"))?
-        };
-        #[cfg(not(windows))]
-        let surface = {
+            let surface = match unsafe { win32_loader.create_win32_surface(&ci, None) } {
+                Ok(s) => s,
+                Err(e) => {
+                    return Err(CaseOutcome::Fail {
+                        error: format!("vkCreateWin32SurfaceKHR: {e}"),
+                        metrics: TestMetrics {
+                            vram_mb: Some(ctx.info.vram_mb),
+                            ..Default::default()
+                        },
+                    });
+                }
+            };
+            Ok(Self {
+                window,
+                surface,
+                surface_loader,
+            })
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let _ = fullscreen;
+            let has_xlib = enabled_inst_exts.iter().any(|e| e == "VK_KHR_xlib_surface");
+            let has_headless = enabled_inst_exts.iter().any(|e| e == "VK_EXT_headless_surface");
+
+            if has_xlib {
+                if let Ok(xwin) = linux_x11::LinuxX11Window::try_create(title, w, h) {
+                    let xlib_loader = ash::khr::xlib_surface::Instance::new(ctx.entry, &ctx.instance);
+                    let ci = vk::XlibSurfaceCreateInfoKHR::default()
+                        .dpy(xwin.dpy() as *mut vk::Display)
+                        .window(xwin.win() as vk::Window);
+                    match unsafe { xlib_loader.create_xlib_surface(&ci, None) } {
+                        Ok(surface) => {
+                            return Ok(Self {
+                                x11_window: Some(xwin),
+                                surface,
+                                surface_loader,
+                            });
+                        }
+                        Err(e) if !has_headless => {
+                            return Err(CaseOutcome::Fail {
+                                error: format!("vkCreateXlibSurfaceKHR: {e}"),
+                                metrics: TestMetrics {
+                                    vram_mb: Some(ctx.info.vram_mb),
+                                    ..Default::default()
+                                },
+                            });
+                        }
+                        Err(_) => {
+                            // Fall through to VK_EXT_headless_surface if available.
+                        }
+                    }
+                }
+            }
+
+            if has_headless {
+                let headless = ash::ext::headless_surface::Instance::new(ctx.entry, &ctx.instance);
+                let ci = vk::HeadlessSurfaceCreateInfoEXT::default();
+                let surface = match unsafe { headless.create_headless_surface(&ci, None) } {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Err(CaseOutcome::Fail {
+                            error: format!("vkCreateHeadlessSurfaceEXT: {e}"),
+                            metrics: TestMetrics {
+                                vram_mb: Some(ctx.info.vram_mb),
+                                ..Default::default()
+                            },
+                        });
+                    }
+                };
+                return Ok(Self {
+                    x11_window: None,
+                    surface,
+                    surface_loader,
+                });
+            }
+
+            Err(CaseOutcome::Skip(
+                "Vulkan WSI on Linux requires DISPLAY+libX11 (VK_KHR_xlib_surface) or VK_EXT_headless_surface"
+                    .to_string(),
+            ))
+        }
+
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = (enabled_inst_exts, title, w, h, fullscreen);
             let headless = ash::ext::headless_surface::Instance::new(ctx.entry, &ctx.instance);
             let ci = vk::HeadlessSurfaceCreateInfoEXT::default();
-            unsafe { headless.create_headless_surface(&ci, None) }
-                .map_err(|e| format!("vkCreateHeadlessSurfaceEXT: {e}"))?
-        };
-
-        Ok(Self {
-            #[cfg(windows)]
-            window,
-            surface,
-            surface_loader,
-        })
+            let surface = match unsafe { headless.create_headless_surface(&ci, None) } {
+                Ok(s) => s,
+                Err(e) => {
+                    return Err(CaseOutcome::Fail {
+                        error: format!("vkCreateHeadlessSurfaceEXT: {e}"),
+                        metrics: TestMetrics {
+                            vram_mb: Some(ctx.info.vram_mb),
+                            ..Default::default()
+                        },
+                    });
+                }
+            };
+            Ok(Self {
+                surface,
+                surface_loader,
+            })
+        }
     }
 
     fn pump(&mut self) -> Result<(), String> {
@@ -569,6 +924,12 @@ impl WsiSurfaceGuard {
         {
             if !self.window.pump_messages() {
                 return Err("Win32 window received WM_QUIT".into());
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(ref mut xwin) = self.x11_window {
+                xwin.pump();
             }
         }
         Ok(())
@@ -581,7 +942,13 @@ impl WsiSurfaceGuard {
                 self.window.resize(w, h)?;
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(ref mut xwin) = self.x11_window {
+                xwin.resize(w, h);
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = (w, h);
         Ok(())
     }
@@ -589,6 +956,8 @@ impl WsiSurfaceGuard {
 
 impl Drop for WsiSurfaceGuard {
     fn drop(&mut self) {
+        // SAFETY: `Drop::drop` runs before struct fields (`window` / `x11_window`) are dropped,
+        // so `vkDestroySurfaceKHR` always executes before native window/display teardown.
         unsafe { self.surface_loader.destroy_surface(self.surface, None) };
     }
 }
@@ -776,18 +1145,15 @@ fn render_and_present_frame(
 // ---------------------------------------------------------------------------
 
 fn test_wsi_surface_capabilities(cfg: &SuiteConfig, wd: &WatchdogHandle) -> CaseOutcome {
-    let ctx = match create_wsi_context(false, wd) {
+    let (ctx, enabled_exts) = match create_wsi_context(false, wd) {
         Ok(c) => c,
         Err(out) => return out,
     };
-    let sg = match WsiSurfaceGuard::new(&ctx, "Helios WSI Caps", cfg.width.min(640), cfg.height.min(480), false) {
+    let sg = match WsiSurfaceGuard::new(
+        &ctx, &enabled_exts, "Helios WSI Caps", cfg.width.min(640), cfg.height.min(480), false,
+    ) {
         Ok(s) => s,
-        Err(e) => {
-            return CaseOutcome::Fail {
-                error: e,
-                metrics: TestMetrics { vram_mb: Some(ctx.info.vram_mb), ..Default::default() },
-            };
-        }
+        Err(out) => return out,
     };
     let res = (|| -> Result<CaseOutcome, String> {
         let supported = unsafe {
@@ -842,20 +1208,15 @@ fn test_wsi_surface_capabilities(cfg: &SuiteConfig, wd: &WatchdogHandle) -> Case
 // ---------------------------------------------------------------------------
 
 fn test_wsi_swapchain_present(cfg: &SuiteConfig, wd: &WatchdogHandle) -> CaseOutcome {
-    let ctx = match create_wsi_context(true, wd) {
+    let (ctx, enabled_exts) = match create_wsi_context(true, wd) {
         Ok(c) => c,
         Err(out) => return out,
     };
     let mut sg = match WsiSurfaceGuard::new(
-        &ctx, "Helios GPU Suite - Vulkan WSI", cfg.width, cfg.height, cfg.fullscreen,
+        &ctx, &enabled_exts, "Helios GPU Suite - Vulkan WSI", cfg.width, cfg.height, cfg.fullscreen,
     ) {
         Ok(s) => s,
-        Err(e) => {
-            return CaseOutcome::Fail {
-                error: e,
-                metrics: TestMetrics { vram_mb: Some(ctx.info.vram_mb), ..Default::default() },
-            };
-        }
+        Err(out) => return out,
     };
     let swapchain_loader = ash::khr::swapchain::Device::new(&ctx.instance, &ctx.device);
     let present_wait_loader = if ctx.present_wait_enabled {
@@ -1044,18 +1405,15 @@ fn test_wsi_swapchain_present(cfg: &SuiteConfig, wd: &WatchdogHandle) -> CaseOut
 // ---------------------------------------------------------------------------
 
 fn test_wsi_swapchain_resize_matrix(_cfg: &SuiteConfig, wd: &WatchdogHandle) -> CaseOutcome {
-    let ctx = match create_wsi_context(false, wd) {
+    let (ctx, enabled_exts) = match create_wsi_context(false, wd) {
         Ok(c) => c,
         Err(out) => return out,
     };
-    let mut sg = match WsiSurfaceGuard::new(&ctx, "Helios WSI Resize Matrix", 640, 480, false) {
+    let mut sg = match WsiSurfaceGuard::new(
+        &ctx, &enabled_exts, "Helios WSI Resize Matrix", 640, 480, false,
+    ) {
         Ok(s) => s,
-        Err(e) => {
-            return CaseOutcome::Fail {
-                error: e,
-                metrics: TestMetrics { vram_mb: Some(ctx.info.vram_mb), ..Default::default() },
-            };
-        }
+        Err(out) => return out,
     };
     let swapchain_loader = ash::khr::swapchain::Device::new(&ctx.instance, &ctx.device);
 
@@ -1182,18 +1540,15 @@ fn run_present_mode_test(
     wd: &WatchdogHandle,
     mode: vk::PresentModeKHR,
 ) -> CaseOutcome {
-    let ctx = match create_wsi_context(false, wd) {
+    let (ctx, enabled_exts) = match create_wsi_context(false, wd) {
         Ok(c) => c,
         Err(out) => return out,
     };
-    let mut sg = match WsiSurfaceGuard::new(&ctx, "Helios WSI PresentMode", 640, 480, false) {
+    let mut sg = match WsiSurfaceGuard::new(
+        &ctx, &enabled_exts, "Helios WSI PresentMode", 640, 480, false,
+    ) {
         Ok(s) => s,
-        Err(e) => {
-            return CaseOutcome::Fail {
-                error: e,
-                metrics: TestMetrics { vram_mb: Some(ctx.info.vram_mb), ..Default::default() },
-            };
-        }
+        Err(out) => return out,
     };
     let swapchain_loader = ash::khr::swapchain::Device::new(&ctx.instance, &ctx.device);
 
@@ -1321,18 +1676,15 @@ fn run_swapchain_recreate_test(
     generations: u32,
     pass_old_swapchain: bool,
 ) -> CaseOutcome {
-    let ctx = match create_wsi_context(false, wd) {
+    let (ctx, enabled_exts) = match create_wsi_context(false, wd) {
         Ok(c) => c,
         Err(out) => return out,
     };
-    let mut sg = match WsiSurfaceGuard::new(&ctx, "Helios WSI Recreate", 640, 480, false) {
+    let mut sg = match WsiSurfaceGuard::new(
+        &ctx, &enabled_exts, "Helios WSI Recreate", 640, 480, false,
+    ) {
         Ok(s) => s,
-        Err(e) => {
-            return CaseOutcome::Fail {
-                error: e,
-                metrics: TestMetrics { vram_mb: Some(ctx.info.vram_mb), ..Default::default() },
-            };
-        }
+        Err(out) => return out,
     };
     let swapchain_loader = ash::khr::swapchain::Device::new(&ctx.instance, &ctx.device);
 
@@ -1447,21 +1799,18 @@ fn test_wsi_sequential_swapchain_5x(_cfg: &SuiteConfig, wd: &WatchdogHandle) -> 
 // ---------------------------------------------------------------------------
 
 fn test_wsi_present_id_wait_pacing(_cfg: &SuiteConfig, wd: &WatchdogHandle) -> CaseOutcome {
-    let ctx = match create_wsi_context(true, wd) {
+    let (ctx, enabled_exts) = match create_wsi_context(true, wd) {
         Ok(c) => c,
         Err(out) => return out,
     };
     if !ctx.present_wait_enabled {
         return CaseOutcome::Skip("VK_KHR_present_id / VK_KHR_present_wait not supported".into());
     }
-    let mut sg = match WsiSurfaceGuard::new(&ctx, "Helios WSI PresentWait", 640, 480, false) {
+    let mut sg = match WsiSurfaceGuard::new(
+        &ctx, &enabled_exts, "Helios WSI PresentWait", 640, 480, false,
+    ) {
         Ok(s) => s,
-        Err(e) => {
-            return CaseOutcome::Fail {
-                error: e,
-                metrics: TestMetrics { vram_mb: Some(ctx.info.vram_mb), ..Default::default() },
-            };
-        }
+        Err(out) => return out,
     };
     let swapchain_loader = ash::khr::swapchain::Device::new(&ctx.instance, &ctx.device);
     let present_wait_loader = ash::khr::present_wait::Device::new(&ctx.instance, &ctx.device);
@@ -1538,6 +1887,302 @@ fn test_wsi_present_id_wait_pacing(_cfg: &SuiteConfig, wd: &WatchdogHandle) -> C
             metrics: TestMetrics { vram_mb: Some(ctx.info.vram_mb), ..Default::default() },
         },
     }
+}
+
+// ---------------------------------------------------------------------------
+// 10b. vk_wsi_direct_cursor_forwarding (DirectZeroCopy HPRS cursor regression)
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn poll_infinigpu_cursor(url: &str) -> Result<(u64, bool, u32, u32), String> {
+    let val = crate::fetch_http_json(url, std::time::Duration::from_millis(800))?;
+    let hp = val
+        .get("helios_present")
+        .ok_or_else(|| "missing helios_present in /telemetry".to_string())?;
+    let updates = hp
+        .get("cursor_updates")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "missing helios_present.cursor_updates (upgrade infinigpu-host)".to_string())?;
+    let visible = hp
+        .get("cursor_visible")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let width = hp.get("cursor_width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let height = hp.get("cursor_height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    Ok((updates, visible, width, height))
+}
+
+#[cfg(windows)]
+fn test_wsi_direct_cursor_forwarding(cfg: &SuiteConfig, wd: &WatchdogHandle) -> CaseOutcome {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn LoadCursorW(h_instance: *mut c_void, lp_cursor_name: *const u16) -> *mut c_void;
+        fn SetCursor(h_cursor: *mut c_void) -> *mut c_void;
+        fn ShowCursor(b_show: i32) -> i32;
+        fn SetCursorPos(x: i32, y: i32) -> i32;
+        fn SetForegroundWindow(h_wnd: *mut c_void) -> i32;
+    }
+
+    const IDC_ARROW: *const u16 = 32512usize as *const u16;
+
+    struct CursorRestoreGuard {
+        arrow: *mut c_void,
+    }
+    impl Drop for CursorRestoreGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let mut guard = 0;
+                while ShowCursor(1) < 0 && guard < 16 {
+                    guard += 1;
+                }
+                if !self.arrow.is_null() {
+                    SetCursor(self.arrow);
+                }
+            }
+        }
+    }
+
+    let explicit_telemetry = cfg.infinigpu_diag_url.as_deref();
+    let probe_url = explicit_telemetry.unwrap_or("http://10.10.1.1:9444/telemetry");
+    let telemetry_baseline = match poll_infinigpu_cursor(probe_url) {
+        Ok(t) => Some((probe_url, t.0)),
+        Err(reason) => {
+            if explicit_telemetry.is_some() {
+                return CaseOutcome::Fail {
+                    error: format!("InfiniGPU telemetry unreachable at {probe_url}: {reason}"),
+                    metrics: TestMetrics::default(),
+                };
+            }
+            None
+        }
+    };
+
+    let (ctx, enabled_exts) = match create_wsi_context(true, wd) {
+        Ok(c) => c,
+        Err(out) => return out,
+    };
+    let mut sg = match WsiSurfaceGuard::new(
+        &ctx,
+        &enabled_exts,
+        "Helios DirectZeroCopy Cursor Regression",
+        cfg.width,
+        cfg.height,
+        true, // fullscreen triggers DirectZeroCopy promotion
+    ) {
+        Ok(s) => s,
+        Err(out) => return out,
+    };
+    let swapchain_loader = ash::khr::swapchain::Device::new(&ctx.instance, &ctx.device);
+    let arrow = unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) };
+    let _restore = CursorRestoreGuard { arrow };
+
+    let res = (|| -> Result<CaseOutcome, String> {
+        let supported = unsafe {
+            sg.surface_loader.get_physical_device_surface_support(
+                ctx.info.phys,
+                ctx.info.queue_family_index,
+                sg.surface,
+            )
+        }
+        .map_err(|e| format!("surface_support: {e}"))?;
+        if !supported {
+            return Err("Win32 surface presentation unsupported".into());
+        }
+        let fmts = unsafe {
+            sg.surface_loader
+                .get_physical_device_surface_formats(ctx.info.phys, sg.surface)
+        }
+        .map_err(|e| format!("surface_formats: {e}"))?;
+        let chosen = pick_surface_format(&fmts)?;
+        let rp = create_wsi_render_pass(&ctx, chosen.format)?;
+        let (pipe_layout, pipe) = create_wsi_pipeline(&ctx, rp)?;
+        let mut sc = SwapchainState::create(
+            &ctx,
+            &sg.surface_loader,
+            &swapchain_loader,
+            sg.surface,
+            rp,
+            cfg.width,
+            cfg.height,
+            None,
+            vk::SwapchainKHR::null(),
+        )?;
+        let cbs = ctx.alloc_cmd_buffers(1)?;
+        let img_avail = ctx.create_binary_semaphore()?;
+        let render_done = ctx.create_binary_semaphore()?;
+        let fence = ctx.create_fence(true)?;
+
+        // Phase 1: visible cursor on fullscreen DirectZeroCopy swapchain.
+        unsafe {
+            SetForegroundWindow(sg.window.hwnd());
+            SetCursorPos((cfg.width / 2) as i32, (cfg.height / 2) as i32);
+            let mut g = 0;
+            while ShowCursor(1) < 0 && g < 16 {
+                g += 1;
+            }
+            SetCursor(arrow);
+        }
+
+        let mut visible_snapshot = (0u64, false, 0u32, 0u32);
+        let mut hidden_snapshot = (0u64, true, 0u32, 0u32);
+
+        let run = (|| -> Result<(), String> {
+            for frame in 0..10u64 {
+                sg.pump()?;
+                unsafe {
+                    SetCursor(arrow);
+                }
+                let _ = render_and_present_frame(
+                    &ctx,
+                    &swapchain_loader,
+                    None,
+                    rp,
+                    pipe_layout,
+                    pipe,
+                    &mut sc,
+                    cbs[0],
+                    img_avail,
+                    render_done,
+                    fence,
+                    frame,
+                    None,
+                    wd,
+                )?;
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+            if let Some((t_url, base_updates)) = telemetry_baseline {
+                for _ in 0..10 {
+                    visible_snapshot = poll_infinigpu_cursor(t_url)?;
+                    if visible_snapshot.0 > base_updates
+                        && visible_snapshot.1
+                        && visible_snapshot.2 > 0
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+                if visible_snapshot.0 <= base_updates
+                    || !visible_snapshot.1
+                    || visible_snapshot.2 == 0
+                    || visible_snapshot.3 == 0
+                {
+                    return Err(format!(
+                        "DirectZeroCopy cursor NOT forwarded while visible (base_updates={base_updates}, got updates={} visible={} {}x{})",
+                        visible_snapshot.0, visible_snapshot.1, visible_snapshot.2, visible_snapshot.3
+                    ));
+                }
+            }
+
+            // Phase 2: hide cursor (FPS / mouse-look mode) and confirm hide propagates.
+            unsafe {
+                let mut g = 0;
+                while ShowCursor(0) >= 0 && g < 16 {
+                    g += 1;
+                }
+                SetCursor(ptr::null_mut());
+            }
+            let after_vis_updates = visible_snapshot.0;
+            for frame in 10..16u64 {
+                sg.pump()?;
+                let _ = render_and_present_frame(
+                    &ctx,
+                    &swapchain_loader,
+                    None,
+                    rp,
+                    pipe_layout,
+                    pipe,
+                    &mut sc,
+                    cbs[0],
+                    img_avail,
+                    render_done,
+                    fence,
+                    frame,
+                    None,
+                    wd,
+                )?;
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+            if let Some((t_url, _)) = telemetry_baseline {
+                for _ in 0..10 {
+                    hidden_snapshot = poll_infinigpu_cursor(t_url)?;
+                    if hidden_snapshot.0 > after_vis_updates && !hidden_snapshot.1 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+                if hidden_snapshot.0 <= after_vis_updates || hidden_snapshot.1 {
+                    return Err(format!(
+                        "DirectZeroCopy cursor hide NOT forwarded (after_vis_updates={after_vis_updates}, got updates={} visible={})",
+                        hidden_snapshot.0, hidden_snapshot.1
+                    ));
+                }
+            }
+            Ok(())
+        })();
+
+        unsafe {
+            let _ = ctx.device.device_wait_idle();
+        }
+        sc.destroy(&ctx, &swapchain_loader);
+        unsafe {
+            ctx.device.destroy_fence(fence, None);
+            ctx.device.destroy_semaphore(render_done, None);
+            ctx.device.destroy_semaphore(img_avail, None);
+            ctx.device.free_command_buffers(ctx.cmd_pool, &cbs);
+            ctx.device.destroy_pipeline(pipe, None);
+            ctx.device.destroy_pipeline_layout(pipe_layout, None);
+            ctx.device.destroy_render_pass(rp, None);
+        }
+        run?;
+
+        let notes = if let Some((t_url, _)) = telemetry_baseline {
+            // Phase 3: after swapchain teardown/demote, cursor slot must be cleared (visible=false).
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let post_destroy = poll_infinigpu_cursor(t_url)?;
+            if post_destroy.1 {
+                return Err(format!(
+                    "cursor remained visible after swapchain destroy (updates={} visible={})",
+                    post_destroy.0, post_destroy.1
+                ));
+            }
+            format!(
+                "DirectZeroCopy cursor verified: visible {}x{} (upd {}), hidden (upd {}), cleared on destroy",
+                visible_snapshot.2, visible_snapshot.3, visible_snapshot.0, hidden_snapshot.0
+            )
+        } else {
+            "Win32 DirectZeroCopy cursor show/hide/destroy cycle OK (pass --infinigpu-diag <url> for host telemetry assert)".into()
+        };
+
+        Ok(CaseOutcome::Pass(TestMetrics {
+            frames: 16,
+            vram_mb: Some(ctx.info.vram_mb),
+            notes,
+            ..Default::default()
+        }))
+    })();
+
+    drop(sg);
+    match res {
+        Ok(o) => o,
+        Err(error) => CaseOutcome::Fail {
+            error,
+            metrics: TestMetrics {
+                vram_mb: Some(ctx.info.vram_mb),
+                ..Default::default()
+            },
+        },
+    }
+}
+
+#[cfg(not(windows))]
+fn test_wsi_direct_cursor_forwarding(_cfg: &SuiteConfig, _wd: &WatchdogHandle) -> CaseOutcome {
+    CaseOutcome::Skip(
+        "Win32 DirectZeroCopy cursor capture is Windows-only (X11/Wayland compositor owns cursor)"
+            .into(),
+    )
 }
 
 // ---------------------------------------------------------------------------

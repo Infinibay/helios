@@ -209,6 +209,8 @@ pub struct SuiteConfig {
     pub watchdog_ms: u64,
     pub json_path: Option<String>,
     pub host_diag_url: Option<String>,
+    #[serde(default)]
+    pub infinigpu_diag_url: Option<String>,
 }
 
 impl Default for SuiteConfig {
@@ -228,6 +230,7 @@ impl Default for SuiteConfig {
             watchdog_ms: 3000,
             json_path: None,
             host_diag_url: None,
+            infinigpu_diag_url: None,
         }
     }
 }

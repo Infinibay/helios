@@ -32,6 +32,7 @@ fn print_usage() {
            --watchdog-ms <ms>                 Stall watchdog timeout in ms (default: 3000)\n\
            --json <path>                      Write JSON report to path (always includes all tests)\n\
            --host-diag <url>                  Optional HTTP URL for host shm-diag snapshot\n\
+           --infinigpu-diag <url>             Optional HTTP URL for InfiniGPU /telemetry (default auto-probe)\n\
            -h, --help                         Show this help message"
     );
 }
@@ -130,6 +131,10 @@ fn parse_cli<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction, Strin
                 let v = iter.next().ok_or("--host-diag requires an HTTP URL")?;
                 cfg.host_diag_url = Some(v);
             }
+            "--infinigpu-diag" => {
+                let v = iter.next().ok_or("--infinigpu-diag requires an HTTP URL")?;
+                cfg.infinigpu_diag_url = Some(v);
+            }
             "--internal-worker" => {
                 let v = iter.next().ok_or("--internal-worker requires a mode")?;
                 internal_worker = Some(v);
@@ -154,17 +159,11 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<SuiteCon
     }
 }
 
-/// Lightweight dependency-free HTTP/1.1 GET for `--host-diag http://host:port/path`.
-fn fetch_host_diag(url: &str) -> serde_json::Value {
-    let stripped = match url.strip_prefix("http://") {
-        Some(rest) => rest,
-        None => {
-            return serde_json::json!({
-                "error": "only http:// URLs are supported for --host-diag",
-                "url": url,
-            });
-        }
-    };
+/// Lightweight dependency-free HTTP/1.1 GET returning parsed JSON (`http://host:port/path`).
+pub fn fetch_http_json(url: &str, timeout: Duration) -> Result<serde_json::Value, String> {
+    let stripped = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("only http:// URLs are supported (got '{url}')"))?;
     let (host_port, path) = match stripped.split_once('/') {
         Some((hp, p)) => (hp, format!("/{p}")),
         None => (stripped, "/".to_string()),
@@ -175,28 +174,32 @@ fn fetch_host_diag(url: &str) -> serde_json::Value {
         format!("{host_port}:80")
     };
 
-    let mut stream = match TcpStream::connect(&addr) {
-        Ok(s) => s,
-        Err(e) => {
-            return serde_json::json!({
-                "error": format!("connect {addr}: {e}"),
-                "url": url,
-            });
-        }
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let sock_addr: std::net::SocketAddr = addr
+        .parse()
+        .or_else(|_| {
+            use std::net::ToSocketAddrs;
+            addr.to_socket_addrs()
+                .ok()
+                .and_then(|mut it| it.next())
+                .ok_or(())
+        })
+        .map_err(|_| format!("invalid address '{addr}'"))?;
+    let mut stream = TcpStream::connect_timeout(&sock_addr, timeout)
+        .map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
 
+    // Use HTTP/1.0 so servers never wrap the JSON body in `Transfer-Encoding: chunked`.
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
+        "GET {path} HTTP/1.0\r\nHost: {host_port}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
     );
-    if let Err(e) = stream.write_all(req.as_bytes()) {
-        return serde_json::json!({ "error": format!("write: {e}"), "url": url });
-    }
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write: {e}"))?;
     let mut raw = Vec::new();
     if let Err(e) = stream.read_to_end(&mut raw) {
         if raw.is_empty() {
-            return serde_json::json!({ "error": format!("read: {e}"), "url": url });
+            return Err(format!("read: {e}"));
         }
     }
     let text = String::from_utf8_lossy(&raw);
@@ -205,9 +208,15 @@ fn fetch_host_diag(url: &str) -> serde_json::Value {
         .map(|(_, b)| b)
         .unwrap_or(&text)
         .trim();
-    match serde_json::from_str::<serde_json::Value>(body) {
+    serde_json::from_str::<serde_json::Value>(body)
+        .map_err(|e| format!("invalid JSON from {url}: {e}"))
+}
+
+/// Lightweight dependency-free HTTP/1.1 GET for `--host-diag http://host:port/path`.
+fn fetch_host_diag(url: &str) -> serde_json::Value {
+    match fetch_http_json(url, Duration::from_secs(3)) {
         Ok(val) => val,
-        Err(_) => serde_json::json!({ "raw": body, "url": url }),
+        Err(e) => serde_json::json!({ "error": e, "url": url }),
     }
 }
 

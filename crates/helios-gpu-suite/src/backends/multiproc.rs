@@ -46,17 +46,18 @@ const VICTIM_PRESENT_FRAMES: u32 = 50_000;
 const RECOVERY_PRESENT_FRAMES: u32 = 20;
 const DUAL_WSI_FRAMES: u32 = 30;
 
-/// Complete catalog of all 14 multi-process & abrupt-kill recovery tests.
+/// Complete catalog of all 15 multi-process & abrupt-kill recovery tests.
 pub const ALL_MP_TEST_NAMES: &[&str] = &[
-    // Concurrent Multi-Process COHERENT_SHM (7 tests)
+    // Concurrent Multi-Process COHERENT_SHM (8 tests)
     "mp_sync_concurrent_2x_vk_compute",
     "mp_sync_concurrent_4x_vk_mixed",
+    "mp_sync_concurrent_vk_plus_gl",
     "mp_sync_concurrent_vk_plus_dx11",
     "mp_sync_concurrent_dx11_plus_dx12",
     "mp_sync_concurrent_dx12_plus_gl",
     "mp_stress_concurrent_all_4_apis",
     "mp_stress_concurrent_dual_wsi_present",
-    // Abrupt TerminateProcess Teardown & Recovery Torture (7 tests)
+    // Abrupt TerminateProcess / SIGKILL Teardown & Recovery Torture (7 tests)
     "mp_stress_kill_vk_mid_compute",
     "mp_stress_kill_vk_mid_present",
     "mp_stress_kill_dx11_mid_present",
@@ -70,7 +71,9 @@ pub const ALL_MP_TEST_NAMES: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChildApi {
     Vk,
+    #[cfg_attr(not(windows), allow(dead_code))]
     Dx11,
+    #[cfg_attr(not(windows), allow(dead_code))]
     Dx12,
     Gl,
 }
@@ -486,7 +489,11 @@ impl ChildFinished {
                     // On non-Windows hosts, Windows-only API stubs (e.g. dx11) only register
                     // a handful of legacy names so category filters may match 0 stub tests.
                     #[cfg(not(windows))]
-                    if s.total == 0 && (self.label.starts_with("dx11") || self.label.starts_with("dx12") || self.label.starts_with("gl")) {
+                    if s.total == 0
+                        && (self.label.starts_with("dx11")
+                            || self.label.starts_with("dx12")
+                            || (cfg!(not(target_os = "linux")) && self.label.starts_with("gl")))
+                    {
                         return true;
                     }
                 }
@@ -940,59 +947,118 @@ pub fn run_tests(cfg: &SuiteConfig, wd: &WatchdogHandle) -> Vec<TestResult> {
         results.push(r);
     }
 
-    // 3. mp_sync_concurrent_vk_plus_dx11
-    if let Some(r) = run_case(API, "mp_sync_concurrent_vk_plus_dx11", cfg, wd, |cfg, wd| {
+    // 3. mp_sync_concurrent_vk_plus_gl
+    if let Some(r) = run_case(API, "mp_sync_concurrent_vk_plus_gl", cfg, wd, |cfg, wd| {
         let specs = [
             ChildSpec::api_category("vk-ordering", ChildApi::Vk, "ordering", cfg),
-            ChildSpec::api_category("dx11-ordering", ChildApi::Dx11, "ordering", cfg),
-        ];
-        run_concurrent_specs(&exe, &specs, "mp_vk_dx11", CONCURRENT_TIMEOUT, wd)
-    }) {
-        results.push(r);
-    }
-
-    // 4. mp_sync_concurrent_dx11_plus_dx12
-    if let Some(r) = run_case(API, "mp_sync_concurrent_dx11_plus_dx12", cfg, wd, |cfg, wd| {
-        let specs = [
-            ChildSpec::api_category("dx11-compute", ChildApi::Dx11, "compute", cfg),
-            ChildSpec::api_category("dx12-compute", ChildApi::Dx12, "compute", cfg),
-        ];
-        run_concurrent_specs(&exe, &specs, "mp_dx11_dx12", CONCURRENT_TIMEOUT, wd)
-    }) {
-        results.push(r);
-    }
-
-    // 5. mp_sync_concurrent_dx12_plus_gl
-    if let Some(r) = run_case(API, "mp_sync_concurrent_dx12_plus_gl", cfg, wd, |cfg, wd| {
-        let specs = [
-            ChildSpec::api_category("dx12-ordering", ChildApi::Dx12, "ordering", cfg),
             ChildSpec::api_category("gl-compute", ChildApi::Gl, "compute", cfg),
         ];
-        run_concurrent_specs(&exe, &specs, "mp_dx12_gl", CONCURRENT_TIMEOUT, wd)
+        run_concurrent_specs(&exe, &specs, "mp_vk_gl", CONCURRENT_TIMEOUT, wd)
     }) {
         results.push(r);
     }
 
-    // 6. mp_stress_concurrent_all_4_apis
+    // 4. mp_sync_concurrent_vk_plus_dx11
+    if let Some(r) = run_case(API, "mp_sync_concurrent_vk_plus_dx11", cfg, wd, |cfg, wd| {
+        #[cfg(not(windows))]
+        {
+            let _ = (cfg, wd);
+            CaseOutcome::Skip("DirectX is Windows-only".to_string())
+        }
+        #[cfg(windows)]
+        {
+            let specs = [
+                ChildSpec::api_category("vk-ordering", ChildApi::Vk, "ordering", cfg),
+                ChildSpec::api_category("dx11-ordering", ChildApi::Dx11, "ordering", cfg),
+            ];
+            run_concurrent_specs(&exe, &specs, "mp_vk_dx11", CONCURRENT_TIMEOUT, wd)
+        }
+    }) {
+        results.push(r);
+    }
+
+    // 5. mp_sync_concurrent_dx11_plus_dx12
+    if let Some(r) = run_case(API, "mp_sync_concurrent_dx11_plus_dx12", cfg, wd, |cfg, wd| {
+        #[cfg(not(windows))]
+        {
+            let _ = (cfg, wd);
+            CaseOutcome::Skip("DirectX is Windows-only".to_string())
+        }
+        #[cfg(windows)]
+        {
+            let specs = [
+                ChildSpec::api_category("dx11-compute", ChildApi::Dx11, "compute", cfg),
+                ChildSpec::api_category("dx12-compute", ChildApi::Dx12, "compute", cfg),
+            ];
+            run_concurrent_specs(&exe, &specs, "mp_dx11_dx12", CONCURRENT_TIMEOUT, wd)
+        }
+    }) {
+        results.push(r);
+    }
+
+    // 6. mp_sync_concurrent_dx12_plus_gl
+    if let Some(r) = run_case(API, "mp_sync_concurrent_dx12_plus_gl", cfg, wd, |cfg, wd| {
+        #[cfg(not(windows))]
+        {
+            let _ = (cfg, wd);
+            CaseOutcome::Skip("DirectX is Windows-only".to_string())
+        }
+        #[cfg(windows)]
+        {
+            let specs = [
+                ChildSpec::api_category("dx12-ordering", ChildApi::Dx12, "ordering", cfg),
+                ChildSpec::api_category("gl-compute", ChildApi::Gl, "compute", cfg),
+            ];
+            run_concurrent_specs(&exe, &specs, "mp_dx12_gl", CONCURRENT_TIMEOUT, wd)
+        }
+    }) {
+        results.push(r);
+    }
+
+    // 7. mp_stress_concurrent_all_4_apis
     if let Some(r) = run_case(API, "mp_stress_concurrent_all_4_apis", cfg, wd, |cfg, wd| {
-        let specs = [
-            ChildSpec::api_category("vk-sync", ChildApi::Vk, "sync", cfg),
-            ChildSpec::api_category("dx11-ordering", ChildApi::Dx11, "ordering", cfg),
-            ChildSpec::api_category("dx12-sync", ChildApi::Dx12, "sync", cfg),
-            ChildSpec::api_category("gl-ordering", ChildApi::Gl, "ordering", cfg),
-        ];
-        run_concurrent_specs(&exe, &specs, "mp_all_4_apis", CONCURRENT_TIMEOUT, wd)
+        #[cfg(not(windows))]
+        {
+            let _ = (cfg, wd);
+            CaseOutcome::Skip("DirectX is Windows-only".to_string())
+        }
+        #[cfg(windows)]
+        {
+            let specs = [
+                ChildSpec::api_category("vk-sync", ChildApi::Vk, "sync", cfg),
+                ChildSpec::api_category("dx11-ordering", ChildApi::Dx11, "ordering", cfg),
+                ChildSpec::api_category("dx12-sync", ChildApi::Dx12, "sync", cfg),
+                ChildSpec::api_category("gl-ordering", ChildApi::Gl, "ordering", cfg),
+            ];
+            run_concurrent_specs(&exe, &specs, "mp_all_4_apis", CONCURRENT_TIMEOUT, wd)
+        }
     }) {
         results.push(r);
     }
 
-    // 7. mp_stress_concurrent_dual_wsi_present
+    // 8. mp_stress_concurrent_dual_wsi_present
     if let Some(r) = run_case(API, "mp_stress_concurrent_dual_wsi_present", cfg, wd, |cfg, wd| {
-        let specs = [
-            ChildSpec::api_present("vk-wsi", ChildApi::Vk, DUAL_WSI_FRAMES, cfg),
-            ChildSpec::api_present("dx11-wsi", ChildApi::Dx11, DUAL_WSI_FRAMES, cfg),
-        ];
-        run_concurrent_specs(&exe, &specs, "mp_dual_wsi", CONCURRENT_TIMEOUT, wd)
+        #[cfg(windows)]
+        {
+            let specs = [
+                ChildSpec::api_present("vk-wsi", ChildApi::Vk, DUAL_WSI_FRAMES, cfg),
+                ChildSpec::api_present("dx11-wsi", ChildApi::Dx11, DUAL_WSI_FRAMES, cfg),
+            ];
+            run_concurrent_specs(&exe, &specs, "mp_dual_wsi", CONCURRENT_TIMEOUT, wd)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let specs = [
+                ChildSpec::api_present("vk-wsi", ChildApi::Vk, DUAL_WSI_FRAMES, cfg),
+                ChildSpec::api_present("gl-wsi", ChildApi::Gl, DUAL_WSI_FRAMES, cfg),
+            ];
+            run_concurrent_specs(&exe, &specs, "mp_dual_wsi", CONCURRENT_TIMEOUT, wd)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = (cfg, wd);
+            CaseOutcome::Skip("DirectX is Windows-only".to_string())
+        }
     }) {
         results.push(r);
     }
@@ -1034,34 +1100,50 @@ pub fn run_tests(cfg: &SuiteConfig, wd: &WatchdogHandle) -> Vec<TestResult> {
         results.push(r);
     }
 
-    // 10. mp_stress_kill_dx11_mid_present
+    // 11. mp_stress_kill_dx11_mid_present
     if let Some(r) = run_case(API, "mp_stress_kill_dx11_mid_present", cfg, wd, |cfg, wd| {
-        let victim = ChildSpec::api_present("dx11-present-victim", ChildApi::Dx11, VICTIM_PRESENT_FRAMES, cfg);
-        let recovery = ChildSpec::api_present("dx11-present-recover", ChildApi::Dx11, RECOVERY_PRESENT_FRAMES, cfg);
-        run_kill_and_recover(
-            &exe,
-            &victim,
-            &recovery,
-            Duration::from_millis(800),
-            "kill_dx11_present",
-            wd,
-        )
+        #[cfg(not(windows))]
+        {
+            let _ = (cfg, wd);
+            CaseOutcome::Skip("DirectX is Windows-only".to_string())
+        }
+        #[cfg(windows)]
+        {
+            let victim = ChildSpec::api_present("dx11-present-victim", ChildApi::Dx11, VICTIM_PRESENT_FRAMES, cfg);
+            let recovery = ChildSpec::api_present("dx11-present-recover", ChildApi::Dx11, RECOVERY_PRESENT_FRAMES, cfg);
+            run_kill_and_recover(
+                &exe,
+                &victim,
+                &recovery,
+                Duration::from_millis(800),
+                "kill_dx11_present",
+                wd,
+            )
+        }
     }) {
         results.push(r);
     }
 
-    // 11. mp_stress_kill_dx12_mid_present
+    // 12. mp_stress_kill_dx12_mid_present
     if let Some(r) = run_case(API, "mp_stress_kill_dx12_mid_present", cfg, wd, |cfg, wd| {
-        let victim = ChildSpec::api_present("dx12-present-victim", ChildApi::Dx12, VICTIM_PRESENT_FRAMES, cfg);
-        let recovery = ChildSpec::api_present("dx12-present-recover", ChildApi::Dx12, RECOVERY_PRESENT_FRAMES, cfg);
-        run_kill_and_recover(
-            &exe,
-            &victim,
-            &recovery,
-            Duration::from_millis(800),
-            "kill_dx12_present",
-            wd,
-        )
+        #[cfg(not(windows))]
+        {
+            let _ = (cfg, wd);
+            CaseOutcome::Skip("DirectX is Windows-only".to_string())
+        }
+        #[cfg(windows)]
+        {
+            let victim = ChildSpec::api_present("dx12-present-victim", ChildApi::Dx12, VICTIM_PRESENT_FRAMES, cfg);
+            let recovery = ChildSpec::api_present("dx12-present-recover", ChildApi::Dx12, RECOVERY_PRESENT_FRAMES, cfg);
+            run_kill_and_recover(
+                &exe,
+                &victim,
+                &recovery,
+                Duration::from_millis(800),
+                "kill_dx12_present",
+                wd,
+            )
+        }
     }) {
         results.push(r);
     }
@@ -1298,10 +1380,10 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn catalog_has_14_unique_tests_with_expected_categories() {
-        assert_eq!(ALL_MP_TEST_NAMES.len(), 14);
+    fn catalog_has_15_unique_tests_with_expected_categories() {
+        assert_eq!(ALL_MP_TEST_NAMES.len(), 15);
         let unique: HashSet<&str> = ALL_MP_TEST_NAMES.iter().copied().collect();
-        assert_eq!(unique.len(), 14);
+        assert_eq!(unique.len(), 15);
 
         let sync_count = ALL_MP_TEST_NAMES
             .iter()
@@ -1311,7 +1393,7 @@ mod tests {
             .iter()
             .filter(|&&n| infer_category(n) == "stress")
             .count();
-        assert_eq!(sync_count, 5);
+        assert_eq!(sync_count, 6);
         assert_eq!(stress_count, 9);
 
         let kill_count = ALL_MP_TEST_NAMES

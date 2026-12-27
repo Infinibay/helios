@@ -480,6 +480,10 @@ impl PipelineCas {
         self.partition_fingerprint
     }
 
+    pub fn max_blob_bytes(&self) -> usize {
+        self.max_blob_bytes
+    }
+
     /// Returns a verified host-generated initial data blob for creating a read-only host `VkPipelineCache`.
     pub fn read_initial_data(&self) -> Vec<u8> {
         self.in_memory_blob.read().clone()

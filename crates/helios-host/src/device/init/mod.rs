@@ -390,6 +390,7 @@ impl VmVkDevice {
             queues,
             scratch: ReplayScratch::default(),
             shared_pipeline_cache,
+            pipeline_cache_dirty: false,
             wsi_pool: Arc::new(Mutex::new(WsiSyncSlotPool::default())),
             memories: GenSlab::new(HandleType::DeviceMemory, device_slot, mem_slab_cap),
             buffers: GenSlab::new(

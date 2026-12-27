@@ -841,6 +841,62 @@ fn live_gpu_graphics_render_pass_triangle_golden_pixels_readback_shm() {
             .0,
             0
         );
+
+        // Regression test: an unmatched guest `initial_data_sha256` (e.g., Mesa Zink passing its
+        // own stale disk cache after host restart) MUST NOT inherit the large cross-VM `PipelineCas`
+        // blob (`big_dummy` >1 MiB), keeping per-app `vkGetPipelineCacheData` compact and isolated!
+        let pc3_h = HeliosHandle::pack(HandleType::PipelineCache, 1, 1, 2);
+        let mut w = BinWriter::new();
+        CreatePipelineCacheReq {
+            cache_handle: pc3_h,
+            flags: 0,
+            has_initial_data: true,
+            initial_data_sha256: [0x5Au8; 32],
+        }
+        .encode(&mut w);
+        assert_eq!(
+            dev.dispatch_packet(
+                op::OP_VK_CREATE_PIPELINE_CACHE,
+                FLAG_SYNC_REPLY,
+                26,
+                0,
+                &w.into_vec(),
+                None,
+                Some(region.status_block()),
+            )
+            .reply
+            .unwrap()
+            .0,
+            0
+        );
+        let mut w = BinWriter::new();
+        GetPipelineCacheDataReq {
+            cache_handle: pc3_h,
+            max_bytes: 0,
+            size_only: true,
+        }
+        .encode(&mut w);
+        let pc3_sz = GetPipelineCacheDataResp::decode(&mut BinReader::new(
+            &dev.dispatch_packet(
+                op::OP_VK_GET_PIPELINE_CACHE_DATA,
+                FLAG_SYNC_REPLY,
+                27,
+                0,
+                &w.into_vec(),
+                None,
+                Some(region.status_block()),
+            )
+            .reply
+            .unwrap()
+            .1,
+        ))
+        .unwrap();
+        assert_eq!(pc3_sz.vk_result, vk::Result::SUCCESS.as_raw());
+        assert!(
+            pc3_sz.total_size < 1024 * 1024,
+            "unmatched guest PipelineCache must stay compact/isolated, got {} bytes",
+            pc3_sz.total_size
+        );
     }
 
     // 7. Verify timeline semaphore wait(timeout=0) -> VK_TIMEOUT, then sync signal(5) ->

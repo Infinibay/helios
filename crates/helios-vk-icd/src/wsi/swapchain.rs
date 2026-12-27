@@ -27,6 +27,9 @@ pub(super) struct IcdSwapchain {
     pub(super) pacer: Mutex<FramePacer>,
     pub(super) hybrid: Mutex<HybridPromoteState>,
     pub(super) presenter: Mutex<PlatformPresenter>,
+    /// Last Win32 hardware cursor state `(visible, hcursor)` forwarded during `DirectZeroCopy`.
+    #[cfg(target_os = "windows")]
+    pub(super) last_cursor: Mutex<Option<(bool, usize)>>,
 }
 
 pub(super) enum PlatformPresenter {
@@ -375,6 +378,8 @@ pub(crate) unsafe extern "system" fn vk_create_swapchain_khr(
                 consecutive_matches: 0,
             }),
             presenter: Mutex::new(PlatformPresenter::from_target(target, use_alpha)),
+            #[cfg(target_os = "windows")]
+            last_cursor: Mutex::new(None),
         });
 
         swapchain_map().lock().insert(sc_handle.raw(), sc);

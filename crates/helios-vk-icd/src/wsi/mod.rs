@@ -18,6 +18,8 @@ use helios_proto::opcodes::{
     OP_VK_REGISTER_SHM_MEMORY, OP_WSI_ACQUIRE_SYNC, OP_WSI_CREATE_SWAPCHAIN,
     OP_WSI_DESTROY_SWAPCHAIN, OP_WSI_PRESENT, OP_WSI_WAIT_FOR_PRESENT,
 };
+#[cfg(target_os = "windows")]
+use helios_proto::opcodes::OP_WSI_SET_CURSOR;
 use helios_proto::present::{
     decompress_pixels_rle4, PresentMode, WsiAcquireSyncReq, WsiCreateSwapchainReq,
     WsiCreateSwapchainResp, WsiDestroySwapchainReq, WsiPresentReq, WsiPresentResp,
@@ -25,6 +27,8 @@ use helios_proto::present::{
     WSI_PRESENT_FLAG_ALLOW_RLE4, WSI_PRESENT_FLAG_ALLOW_SHM_DELTA, WSI_PRESENT_FLAG_ASYNC_READBACK,
     WSI_PRESENT_FLAG_FULL_FRAME,
 };
+#[cfg(target_os = "windows")]
+use helios_proto::present::WsiSetCursorReq;
 use helios_proto::vulkan::{
     BindMemoryBatchReq, BindMemoryEntry, CreateBufferReq, DestroyHandleReq, RegisterShmMemoryReq,
     VkResultResp,

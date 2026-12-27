@@ -1,7 +1,7 @@
 //! OpenGL 4.6 texture/FBO formats, MRT, mipmaps, 3D/array/cubemap, MSAA, blit,
 //! copy, and memory/buffer size matrix tests (`gl_fmt_*`, `gl_mem_*` — 44 tests).
 
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 use super::fixture::*;
 use crate::backends::CaseOutcome;

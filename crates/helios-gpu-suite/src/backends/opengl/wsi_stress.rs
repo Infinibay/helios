@@ -3,7 +3,7 @@
 //! `gl_fbo_shader_readback`, `gl_swap_buffers_present`, `gl_resize_stress`,
 //! `gl_wsi_*`, `gl_stress_*` — 16 tests).
 
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 use super::fixture::*;
 use super::RendererKind;
@@ -508,9 +508,10 @@ fn test_gl_swap_buffers_present(_cfg: &SuiteConfig, wd: &WatchdogHandle) -> Case
         Ok(c) => c,
         Err(e) => return CaseOutcome::Fail { error: e, metrics: TestMetrics::default() },
     };
-    if let Some(set_iv) = ctx.swap_interval_ext {
-        unsafe { set_iv(0); }
+    if !ctx.is_windowed() {
+        return CaseOutcome::Skip("OpenGL windowed SwapBuffers test requires X11 DISPLAY on Linux".to_string());
     }
+    let _ = ctx.set_swap_interval(0);
     let tri = if ctx.version.at_least(3, 3) {
         SimpleTriRenderer::new(&ctx).ok()
     } else {
@@ -575,9 +576,10 @@ fn test_gl_resize_stress(_cfg: &SuiteConfig, wd: &WatchdogHandle) -> CaseOutcome
         Ok(c) => c,
         Err(e) => return CaseOutcome::Fail { error: e, metrics: TestMetrics::default() },
     };
-    if let Some(set_iv) = ctx.swap_interval_ext {
-        unsafe { set_iv(0); }
+    if !ctx.is_windowed() {
+        return CaseOutcome::Skip("OpenGL windowed resize stress requires X11 DISPLAY on Linux".to_string());
     }
+    let _ = ctx.set_swap_interval(0);
     let tri = if ctx.version.at_least(3, 3) {
         match SimpleTriRenderer::new(&ctx) {
             Ok(r) => Some(r),
@@ -669,9 +671,10 @@ fn test_wsi_resize_oscillate_12x(_cfg: &SuiteConfig, wd: &WatchdogHandle) -> Cas
         Ok(c) => c,
         Err(e) => return CaseOutcome::Fail { error: e, metrics: TestMetrics::default() },
     };
-    if let Some(set_iv) = ctx.swap_interval_ext {
-        unsafe { set_iv(0); }
+    if !ctx.is_windowed() {
+        return CaseOutcome::Skip("OpenGL windowed resize oscillate requires X11 DISPLAY on Linux".to_string());
     }
+    let _ = ctx.set_swap_interval(0);
     let tri = if ctx.version.at_least(3, 3) { SimpleTriRenderer::new(&ctx).ok() } else { None };
     let mut err_opt = None;
     for step in 0..12u32 {
@@ -759,13 +762,16 @@ fn test_wsi_swap_interval_toggle(_cfg: &SuiteConfig, wd: &WatchdogHandle) -> Cas
         Ok(c) => c,
         Err(e) => return CaseOutcome::Fail { error: e, metrics: TestMetrics::default() },
     };
-    let Some(set_iv) = ctx.swap_interval_ext else {
-        return CaseOutcome::Skip("wglSwapIntervalEXT unavailable".to_string());
-    };
+    if !ctx.is_windowed() {
+        return CaseOutcome::Skip("OpenGL SwapInterval test requires X11 DISPLAY on Linux".to_string());
+    }
+    if !ctx.has_swap_interval() {
+        return CaseOutcome::Skip("swap interval control unavailable".to_string());
+    }
     let tri = if ctx.version.at_least(3, 3) { SimpleTriRenderer::new(&ctx).ok() } else { None };
     let mut err_opt = None;
     for &(iv, count) in &[(0i32, 6u32), (1, 3), (0, 6)] {
-        unsafe { set_iv(iv); }
+        let _ = ctx.set_swap_interval(iv);
         for f in 0..count {
             wd.beat("swap_interval", f as u64);
             ctx.win.pump_messages();
@@ -795,6 +801,9 @@ fn test_wsi_backbuffer_readback(_cfg: &SuiteConfig, wd: &WatchdogHandle) -> Case
         Ok(c) => c,
         Err(e) => return CaseOutcome::Fail { error: e, metrics: TestMetrics::default() },
     };
+    if !ctx.is_windowed() {
+        return CaseOutcome::Skip("OpenGL GL_BACK readback requires X11 DISPLAY on Linux".to_string());
+    }
     let tri = if ctx.version.at_least(3, 3) { SimpleTriRenderer::new(&ctx).ok() } else { None };
     let mut capture = |phase: f32| -> Result<Vec<u8>, String> {
         ctx.win.pump_messages();
@@ -855,11 +864,10 @@ fn test_stress_swapbuffers_sustained(cfg: &SuiteConfig, wd: &WatchdogHandle) -> 
         Ok(c) => c,
         Err(e) => return CaseOutcome::Fail { error: e, metrics: TestMetrics::default() },
     };
-    let vsync_off = if let Some(set_iv) = ctx.swap_interval_ext {
-        unsafe { set_iv(0) != 0 }
-    } else {
-        false
-    };
+    if !ctx.has_default_framebuffer() {
+        return CaseOutcome::Skip("OpenGL present stress requires a window or pbuffer surface".to_string());
+    }
+    let vsync_off = ctx.set_swap_interval(0).unwrap_or(false);
     let use_core_33 = ctx.version.at_least(3, 3);
     let tri = if use_core_33 { SimpleTriRenderer::new(&ctx).ok() } else { None };
 

@@ -139,7 +139,7 @@ mod tests {
             "expected >= 245 Vulkan tests, got {}",
             names.len()
         );
-        assert_eq!(names.len(), 255);
+        assert_eq!(names.len(), 256);
     }
 
     #[test]

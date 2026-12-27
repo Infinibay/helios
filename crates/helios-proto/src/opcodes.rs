@@ -130,13 +130,14 @@ pub const OP_VK_GET_CALIBRATEABLE_TIME_DOMAINS: u16 = 0x0207;
 pub const OP_VK_GET_CALIBRATED_TIMESTAMPS: u16 = 0x0208;
 
 // ---------------------------------------------------------------------------
-// 0x0801..=0x0805: WSI & Zero-Copy Present (Spec 04 §5.3)
+// 0x0801..=0x0806: WSI & Zero-Copy Present (Spec 04 §5.3)
 // ---------------------------------------------------------------------------
 pub const OP_WSI_CREATE_SWAPCHAIN: u16 = 0x0801;
 pub const OP_WSI_DESTROY_SWAPCHAIN: u16 = 0x0802;
 pub const OP_WSI_ACQUIRE_SYNC: u16 = 0x0803;
 pub const OP_WSI_PRESENT: u16 = 0x0804;
 pub const OP_WSI_WAIT_FOR_PRESENT: u16 = 0x0805;
+pub const OP_WSI_SET_CURSOR: u16 = 0x0806;
 
 // ---------------------------------------------------------------------------
 // 0x0901..=0x0905: Host -> Guest Async Events (Spec 02, 03, 04, 05)

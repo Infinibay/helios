@@ -373,3 +373,34 @@ const _: () = {
     assert!(offset_of!(UnregisterSurface, vm_id_hash) == 8);
     assert!(offset_of!(UnregisterSurface, surface_id) == 16);
 };
+
+/// Header for `HPRS_MSG_SET_CURSOR` (msg_type = 5), immediately followed in the same
+/// `SOCK_SEQPACKET` datagram by `width * height * 4` bytes of `RGBA8` pixels when
+/// `(flags & CURSOR_FLAG_VISIBLE) != 0`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct SetCursorHeader {
+    pub magic: [u8; 4],
+    pub msg_type: u16,
+    pub flags: u16,
+    pub vm_id_hash: u64,
+    pub surface_id: u64,
+    pub width: u16,
+    pub height: u16,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+}
+
+const _: () = {
+    assert!(size_of::<SetCursorHeader>() == 32);
+    assert!(align_of::<SetCursorHeader>() == 8);
+    assert!(offset_of!(SetCursorHeader, magic) == 0);
+    assert!(offset_of!(SetCursorHeader, msg_type) == 4);
+    assert!(offset_of!(SetCursorHeader, flags) == 6);
+    assert!(offset_of!(SetCursorHeader, vm_id_hash) == 8);
+    assert!(offset_of!(SetCursorHeader, surface_id) == 16);
+    assert!(offset_of!(SetCursorHeader, width) == 24);
+    assert!(offset_of!(SetCursorHeader, height) == 26);
+    assert!(offset_of!(SetCursorHeader, hotspot_x) == 28);
+    assert!(offset_of!(SetCursorHeader, hotspot_y) == 30);
+};

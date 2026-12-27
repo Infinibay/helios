@@ -1,7 +1,7 @@
 //! OpenGL 4.6 synchronization, memory barrier, and execution ordering tests
 //! (`gl_sync_*`, `gl_order_*` — 28 tests).
 
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 use super::fixture::*;
 use crate::backends::CaseOutcome;

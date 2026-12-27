@@ -161,6 +161,7 @@ impl VmVkDevice {
                 }
             }
         }
+        self.pipeline_cache_dirty = true;
         self.ok_if_sync(wants_reply)
     }
 
@@ -353,6 +354,9 @@ impl VmVkDevice {
                     status_block,
                 );
             }
+        }
+        if !resolved.is_empty() {
+            dev.pipeline_cache_dirty = true;
         }
         dev.ok_if_sync(wants_reply)
     }

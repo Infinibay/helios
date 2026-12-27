@@ -2,7 +2,7 @@
 //! instancing, indirect draw, geometry shader, transform feedback, pipeline
 //! state, and query tests (`gl_pipe_*`, `gl_compute_*` — 48 tests).
 
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 use super::fixture::*;
 use crate::backends::CaseOutcome;

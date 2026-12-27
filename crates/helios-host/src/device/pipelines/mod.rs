@@ -114,18 +114,18 @@ impl VmVkDevice {
         queue_id: u16,
         status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
-        // Security invariant (Spec 03 §4.2): NEVER ingest untrusted guest `pInitialData` bytes
-        // into the host Vulkan driver!
-        // - When the guest creates an empty cache (`!req.has_initial_data`), create an empty host
-        //   `VkPipelineCache` so per-app caches stay compact, isolated (no cross-VM shader ISA
-        //   leakage), and never balloon past wire caps during `vkGetPipelineCacheData`.
-        // - When the guest passes non-empty `pInitialData`, seed strictly from a trusted
-        //   host-generated blob: exact SHA-256 match from `register_verified_blob`, falling back
-        //   to the host-verified `PipelineCas` disk seed across restarts.
+        // Security & isolation invariant (Spec 03 §4.2): NEVER ingest untrusted guest
+        // `pInitialData` bytes into the host Vulkan driver, and NEVER seed a per-app guest
+        // `VkPipelineCache` with the cross-VM `PipelineCas` blob (doing so leaks cross-VM shader
+        // ISA AND causes every Mesa Zink / DXVK `vkGetPipelineCacheData` call to serialize tens
+        // of megabytes per shader compile!).
+        // - When the guest passes non-empty `pInitialData`, restore strictly on an exact SHA-256
+        //   hit in `verified_guest_blobs`; otherwise start an empty per-app cache (cross-VM
+        //   warm-up still runs automatically on `shared_pipeline_cache` when `pipeline_cache == NULL`).
         let host_seed = if req.has_initial_data {
             self.pipeline_cas
                 .lookup_verified_blob(&req.initial_data_sha256)
-                .unwrap_or_else(|| self.pipeline_cas.read_initial_data())
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -190,6 +190,7 @@ impl VmVkDevice {
             if !srcs.is_empty() {
                 // SAFETY: `dst` and `srcs` belong to `self.device`.
                 let _ = unsafe { self.device.merge_pipeline_caches(dst, &srcs) };
+                self.pipeline_cache_dirty = true;
             }
         }
         self.ok_if_sync(wants_reply)
@@ -206,47 +207,85 @@ impl VmVkDevice {
                 "unknown pipeline cache handle",
             );
         };
-        // SAFETY: `cache` belongs to `self.device`.
-        match unsafe { self.device.get_pipeline_cache_data(cache) } {
-            Ok(mut data) => {
-                // Record exact host-generated blob by SHA-256 so `vkCreatePipelineCache(pInitialData)`
-                // can restore this exact cache safely without parsing untrusted guest bytes.
-                self.pipeline_cas.register_verified_blob(&data);
-                // Opportunistically merge into `shared_pipeline_cache` and persist the union into
-                // cross-VM `PipelineCas` (skipping disk I/O automatically when bytes are unchanged).
-                if self.shared_pipeline_cache != vk::PipelineCache::null() && !self.device_lost {
-                    // SAFETY: `self.shared_pipeline_cache` and `cache` belong to `self.device`.
-                    let _ = unsafe {
-                        self.device
-                            .merge_pipeline_caches(self.shared_pipeline_cache, &[cache])
-                    };
-                    if let Ok(merged) = unsafe {
-                        self.device
-                            .get_pipeline_cache_data(self.shared_pipeline_cache)
-                    } {
-                        let _ = self.pipeline_cas.store_host_generated_blob(&merged);
-                    }
-                } else {
-                    let _ = self.pipeline_cas.store_host_generated_blob(&data);
-                }
-                // H2G bulk transport streams arbitrary replies via `FLAG_MORE_FRAGMENTS` up to
-                // `MAX_STREAM_PACKET_LEN` (16 MiB); keep a 12 MiB cap for safety margin.
-                const MAX_GUEST_PIPELINE_CACHE_WIRE_BYTES: usize = 12 * 1024 * 1024;
-                if data.len() > MAX_GUEST_PIPELINE_CACHE_WIRE_BYTES {
-                    log::warn!(
-                        "vkGetPipelineCacheData blob ({} bytes) exceeds 12 MiB wire cap; persisted in host PipelineCas",
-                        data.len()
-                    );
-                    data.clear();
+        // H2G bulk transport streams arbitrary replies via `FLAG_MORE_FRAGMENTS` up to
+        // `MAX_STREAM_PACKET_LEN` (16 MiB); keep a 12 MiB cap for safety margin.
+        const MAX_GUEST_PIPELINE_CACHE_WIRE_BYTES: usize = 12 * 1024 * 1024;
+
+        // First query the cache size in O(1) without allocating or copying megabytes out of the
+        // host driver (and NEVER synchronously merge/fsync `shared_pipeline_cache` on the hot
+        // `vkGetPipelineCacheData` RPC path — teardown handles cross-VM persistence).
+        let mut size: usize = 0;
+        // SAFETY: `cache` belongs to `self.device`; NULL `pData` performs a size-only query.
+        let size_res = unsafe {
+            (self.device.fp_v1_0().get_pipeline_cache_data)(
+                self.device.handle(),
+                cache,
+                &mut size,
+                std::ptr::null_mut(),
+            )
+        };
+        if size_res != vk::Result::SUCCESS {
+            return DispatchOutcome::err_reply(
+                size_res.as_raw(),
+                HeliosErrorCode::InternalError,
+                format!("vkGetPipelineCacheData(size) failed: {size_res:?}"),
+            );
+        }
+
+        if size > MAX_GUEST_PIPELINE_CACHE_WIRE_BYTES {
+            log::warn!(
+                "vkGetPipelineCacheData blob ({size} bytes) exceeds 12 MiB wire cap; returning empty guest slice"
+            );
+            let mut w = BinWriter::new();
+            let _ = GetPipelineCacheDataResp {
+                vk_result: vk::Result::SUCCESS.as_raw(),
+                data: Vec::new(),
+                total_size: 0,
+            }
+            .encode(&mut w);
+            return DispatchOutcome::ok_reply(w.into_vec());
+        }
+
+        if req.size_only || size == 0 {
+            let mut w = BinWriter::new();
+            let _ = GetPipelineCacheDataResp {
+                vk_result: vk::Result::SUCCESS.as_raw(),
+                data: Vec::new(),
+                total_size: size as u64,
+            }
+            .encode(&mut w);
+            return DispatchOutcome::ok_reply(w.into_vec());
+        }
+
+        // `size <= MAX_GUEST_PIPELINE_CACHE_WIRE_BYTES` (12 MiB) is guaranteed above, so reading
+        // the full host blob is bounded and lets us both register its SHA-256 and honor any
+        // caller `max_bytes` truncation (`VK_INCOMPLETE`) consistently across GPU drivers.
+        let mut data = vec![0u8; size];
+        let mut written = size;
+        // SAFETY: `cache` belongs to `self.device`; `data` has `written` writable bytes.
+        let data_res = unsafe {
+            (self.device.fp_v1_0().get_pipeline_cache_data)(
+                self.device.handle(),
+                cache,
+                &mut written,
+                data.as_mut_ptr().cast(),
+            )
+        };
+        match data_res {
+            vk::Result::SUCCESS | vk::Result::INCOMPLETE => {
+                data.truncate(written);
+                if data_res == vk::Result::SUCCESS {
+                    // Record exact host-generated blob by SHA-256 so `vkCreatePipelineCache(pInitialData)`
+                    // can restore this exact cache safely without parsing untrusted guest bytes.
+                    self.pipeline_cas.register_verified_blob(&data);
                 }
                 let total_size = data.len() as u64;
-                let (vk_result, reply_data) = if req.size_only {
-                    (vk::Result::SUCCESS.as_raw(), Vec::new())
-                } else if (req.max_bytes as usize) < data.len() {
-                    data.truncate(req.max_bytes as usize);
+                let max_bytes = req.max_bytes as usize;
+                let (vk_result, reply_data) = if max_bytes < data.len() {
+                    data.truncate(max_bytes);
                     (vk::Result::INCOMPLETE.as_raw(), data)
                 } else {
-                    (vk::Result::SUCCESS.as_raw(), data)
+                    (data_res.as_raw(), data)
                 };
                 let mut w = BinWriter::new();
                 let _ = GetPipelineCacheDataResp {
@@ -257,7 +296,7 @@ impl VmVkDevice {
                 .encode(&mut w);
                 DispatchOutcome::ok_reply(w.into_vec())
             }
-            Err(e) => DispatchOutcome::err_reply(
+            e => DispatchOutcome::err_reply(
                 e.as_raw(),
                 HeliosErrorCode::InternalError,
                 format!("vkGetPipelineCacheData failed: {e:?}"),
@@ -377,6 +416,7 @@ impl VmVkDevice {
                 }
             }
         }
+        self.pipeline_cache_dirty = true;
         self.ok_if_sync(wants_reply)
     }
 
@@ -531,6 +571,9 @@ impl VmVkDevice {
                     status_block,
                 );
             }
+        }
+        if !resolved.is_empty() {
+            dev.pipeline_cache_dirty = true;
         }
         dev.ok_if_sync(wants_reply)
     }

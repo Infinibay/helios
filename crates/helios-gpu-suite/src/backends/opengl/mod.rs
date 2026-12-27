@@ -12,17 +12,17 @@
 //! - [`wsi_stress`]: `gl_context_info`, `gl_fbo_shader_readback`, `gl_swap_buffers_present`,
 //!   `gl_resize_stress`, `gl_wsi_*`, `gl_stress_*` (16 tests)
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod advanced_game;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod fixture;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod formats_fbo;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod shaders_compute;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod sync_ordering;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod wsi_stress;
 
 use crate::backends::{run_case, CaseOutcome};
@@ -30,14 +30,14 @@ use crate::report::{SuiteConfig, TestResult};
 use crate::watchdog::WatchdogHandle;
 
 /// Parsed OpenGL `major.minor` version from `GL_VERSION`.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct GlVersion {
     pub(crate) major: u32,
     pub(crate) minor: u32,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 impl GlVersion {
     pub(crate) fn parse(version_str: &str) -> Self {
         let token = version_str.split_whitespace().next().unwrap_or("");
@@ -53,7 +53,7 @@ impl GlVersion {
 }
 
 /// Classification of the active OpenGL renderer string.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RendererKind {
     /// Microsoft inbox `opengl32.dll` GDI Generic 1.1 software fallback.
@@ -64,7 +64,7 @@ pub(crate) enum RendererKind {
     HardwareOrZink,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub(crate) fn classify_renderer(renderer: &str) -> RendererKind {
     let lower = renderer.to_ascii_lowercase();
     if lower.contains("gdi generic") {
@@ -79,8 +79,8 @@ pub(crate) fn classify_renderer(renderer: &str) -> RendererKind {
     }
 }
 
-/// Complete catalog of all 207 OpenGL 4.6 test names (used on non-Windows stubs and unit tests).
-#[cfg(any(not(windows), test))]
+/// Complete catalog of all 207 OpenGL 4.6 test names (used on unsupported platforms and unit tests).
+#[cfg(any(not(any(windows, target_os = "linux")), test))]
 const ALL_GL_TEST_NAMES: &[&str] = &[
     // Context & core readback (2)
     "gl_context_info",
@@ -302,7 +302,7 @@ const ALL_GL_TEST_NAMES: &[&str] = &[
 pub fn run_tests(cfg: &SuiteConfig, wd: &WatchdogHandle) -> Vec<TestResult> {
     let mut results = Vec::new();
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         use crate::report::TestMetrics;
         use fixture::GlFixture;
@@ -346,11 +346,11 @@ pub fn run_tests(cfg: &SuiteConfig, wd: &WatchdogHandle) -> Vec<TestResult> {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         for &name in ALL_GL_TEST_NAMES {
             if let Some(res) = run_case("gl", name, cfg, wd, |_cfg, _wd| {
-                CaseOutcome::Skip("OpenGL/WGL backend is Windows-only".to_string())
+                CaseOutcome::Skip("OpenGL backend is only supported on Windows and Linux".to_string())
             }) {
                 results.push(res);
             }

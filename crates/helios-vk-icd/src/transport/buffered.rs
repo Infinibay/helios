@@ -9,6 +9,7 @@ use helios_proto::opcodes::{
     OP_CTRL_DESTROY_CONTEXT, OP_CTRL_SHUTDOWN, OP_EVT_VRAM_PRESSURE_ACK, OP_VK_DESTROY_DEVICE,
     OP_VK_DESTROY_INSTANCE, OP_VK_QUEUE_BIND_SPARSE, OP_VK_QUEUE_SUBMIT2, OP_VK_RESET_EVENT,
     OP_VK_SET_EVENT, OP_VK_SIGNAL_SEMAPHORE, OP_WSI_DESTROY_SWAPCHAIN, OP_WSI_PRESENT,
+    OP_WSI_SET_CURSOR,
 };
 use helios_shm::layout::FLAG_END_OF_FRAME;
 use std::io::{Read, Write};
@@ -29,6 +30,7 @@ pub(super) fn should_flush_async_stream_opcode(opcode: u16, flags: u16) -> bool 
         OP_VK_QUEUE_SUBMIT2
             | OP_VK_QUEUE_BIND_SPARSE
             | OP_WSI_PRESENT
+            | OP_WSI_SET_CURSOR
             | OP_WSI_DESTROY_SWAPCHAIN
             | OP_VK_SIGNAL_SEMAPHORE
             | OP_VK_SET_EVENT

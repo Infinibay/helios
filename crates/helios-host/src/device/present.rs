@@ -835,4 +835,24 @@ impl VmVkDevice {
         VkResultResp { vk_result: vk_res }.encode(&mut w);
         DispatchOutcome::ok_reply(w.into_vec())
     }
+
+    pub(super) fn handle_wsi_set_cursor(
+        &self,
+        req: WsiSetCursorReq,
+        wants_reply: bool,
+    ) -> DispatchOutcome {
+        if let Ok(sc) = self.swapchains.get(req.swapchain_handle) {
+            self.present_ipc.send_set_cursor(
+                crate::present::hash_vm_id(&self.vm_id),
+                sc.surface_id,
+                req.visible,
+                req.width,
+                req.height,
+                req.hotspot_x,
+                req.hotspot_y,
+                &req.rgba,
+            );
+        }
+        self.ok_if_sync(wants_reply)
+    }
 }

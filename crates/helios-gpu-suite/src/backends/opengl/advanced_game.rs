@@ -19,7 +19,7 @@
 //!    per-MRT independent blend, 3D image compute, SSBO atomics (min/max/CAS), 3-pass deferred
 //!    G-buffer renderer, and 60x mixed DSA+compute+FBO soak.
 
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 use super::fixture::*;
 use crate::backends::CaseOutcome;
@@ -29,7 +29,6 @@ use crate::crc::{
 };
 use crate::report::TestMetrics;
 use crate::watchdog::WatchdogHandle;
-use crate::win32_window::TestWindow;
 use std::ffi::{c_char, c_void, CString};
 use std::mem::size_of;
 use std::ptr;
@@ -2353,7 +2352,7 @@ fn test_sync_shared_ctx_cross_thread_tex(fx: &GlFixture, wd: &WatchdogHandle) ->
         };
 
         // Pass Copy function pointers & integer handles to OS Thread 2
-        let hglrc_b_addr = shared_ctx.hglrc_addr();
+        let thread_token = shared_ctx.thread_token();
         let sync_addr = sync as usize;
         let quad_vbo = fx.quad_vbo;
         let prog_tex2d = fx.prog_tex2d;
@@ -2380,9 +2379,7 @@ fn test_sync_shared_ctx_cross_thread_tex(fx: &GlFixture, wd: &WatchdogHandle) ->
         let fn_u1f = gl.uniform1f;
 
         let worker = std::thread::spawn(move || -> Result<Vec<u8>, String> {
-            let win2 = TestWindow::new("Helios GL Shared Thread2", 64, 64, false)?;
-            wgl.setup_window_pixel_format(win2.hdc())?;
-            wgl.make_current_raw(win2.hdc(), hglrc_b_addr as Hglrc)?;
+            let _worker_ctx = thread_token.bind_current()?;
 
             let run = (|| -> Result<Vec<u8>, String> {
                 let s = sync_addr as GLsync;
@@ -2463,8 +2460,7 @@ fn test_sync_shared_ctx_cross_thread_tex(fx: &GlFixture, wd: &WatchdogHandle) ->
                 Ok(px)
             })();
 
-            wgl.unbind_current();
-            drop(win2);
+            drop(_worker_ctx);
             run
         });
 

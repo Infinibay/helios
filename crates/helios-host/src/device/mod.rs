@@ -36,7 +36,7 @@ use helios_proto::handle::{handle_caps, HandleType, HeliosHandle};
 use helios_proto::opcodes::{self as op, HeliosErrorCode};
 use helios_proto::present::{
     PresentMode, WsiAcquireSyncReq, WsiCreateSwapchainReq, WsiCreateSwapchainResp,
-    WsiDestroySwapchainReq, WsiPresentReq, WsiPresentResp, WsiWaitForPresentReq,
+    WsiDestroySwapchainReq, WsiPresentReq, WsiPresentResp, WsiSetCursorReq, WsiWaitForPresentReq,
     PRESENT_ACK_STATUS_FALLBACK_STAGING,
 };
 use helios_proto::vulkan::{
@@ -178,6 +178,7 @@ pub struct VmVkDevice {
 
     // Shared read-only host pipeline cache handle (VM-private wrapper)
     pub(crate) shared_pipeline_cache: vk::PipelineCache,
+    pub(crate) pipeline_cache_dirty: bool,
 
     // Sync-slot allocator for swapchain timeline / present_id slots (top of 384..480) shared
     // across all devices in the owning `VmSession`.

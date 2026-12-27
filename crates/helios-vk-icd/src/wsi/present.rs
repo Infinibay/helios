@@ -304,6 +304,32 @@ fn should_promote_to_direct(sc: &IcdSwapchain) -> (bool, bool) {
     )
 }
 
+#[cfg(target_os = "windows")]
+fn sync_win32_cursor_for_direct(dev: &IcdDeviceInner, q: u16, sc: &IcdSwapchain) {
+    let update = {
+        let mut last = sc.last_cursor.lock();
+        win32::capture_win32_cursor_if_changed(&mut last)
+    };
+    let Some(cur) = update else {
+        return;
+    };
+    let req = WsiSetCursorReq {
+        swapchain_handle: sc.swapchain_handle,
+        visible: cur.visible,
+        width: cur.width,
+        height: cur.height,
+        hotspot_x: cur.hotspot_x,
+        hotspot_y: cur.hotspot_y,
+        rgba: cur.rgba,
+    };
+    let mut w = BinWriter::with_capacity(32 + req.rgba.len());
+    if req.encode(&mut w).is_ok() {
+        let _ =
+            dev.transport
+                .send_async_on_queue(q, OP_WSI_SET_CURSOR, 0, dev.context_id, w.as_slice());
+    }
+}
+
 pub(crate) unsafe extern "system" fn vk_queue_present_khr(
     queue: vk::Queue,
     p_present_info: *const vk::PresentInfoKHR<'_>,
@@ -394,6 +420,10 @@ pub(crate) unsafe extern "system" fn vk_queue_present_khr(
                         // Force a full-frame Win32 DIB refresh when demoting back from HPRS so
                         // stale pre-fullscreen DIB pixels never flash (`#106` Gap #7).
                         sc.presenter.lock().invalidate_for_full_frame();
+                        #[cfg(target_os = "windows")]
+                        {
+                            *sc.last_cursor.lock() = None;
+                        }
                     }
                     let demote_flag = if demoted_from_direct {
                         PRESENT_FLAG_DEMOTE_DESKTOP
@@ -407,6 +437,13 @@ pub(crate) unsafe extern "system" fn vk_queue_present_khr(
                     } else {
                         PresentMode::ReadbackStream
                     };
+
+                    #[cfg(target_os = "windows")]
+                    if mode == PresentMode::DirectZeroCopy
+                        && matches!(sc.target, SurfaceTarget::Win32 { .. })
+                    {
+                        sync_win32_cursor_for_direct(&dev, q, &sc);
+                    }
 
                     let needs_full = mode == PresentMode::ReadbackShm
                         && (demoted_from_direct || sc.presenter.lock().needs_full_frame());

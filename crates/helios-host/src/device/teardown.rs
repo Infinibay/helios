@@ -95,9 +95,13 @@ impl VmVkDevice {
             }
         }
 
-        // Stage 7: Merge & persist live pipeline caches, then destroy them (VM-private).
+        // Stage 7: Merge & persist live pipeline caches only when new pipelines were compiled,
+        // skipping redundant multi-MB serialization + fsync on read-only / lifecycle devices.
         let live_caches = self.pipeline_caches.drain_live();
-        if self.shared_pipeline_cache != vk::PipelineCache::null() && !self.device_lost {
+        if self.shared_pipeline_cache != vk::PipelineCache::null()
+            && !self.device_lost
+            && self.pipeline_cache_dirty
+        {
             if !live_caches.is_empty() {
                 // SAFETY: `self.shared_pipeline_cache` and `live_caches` belong to `self.device`.
                 let _ = unsafe {
@@ -105,12 +109,36 @@ impl VmVkDevice {
                         .merge_pipeline_caches(self.shared_pipeline_cache, &live_caches)
                 };
             }
+            // Query size first so an oversized driver cache never allocates > max_blob_bytes.
+            let mut blob_size: usize = 0;
             // SAFETY: `self.shared_pipeline_cache` belongs to `self.device`.
-            if let Ok(blob) = unsafe {
-                self.device
-                    .get_pipeline_cache_data(self.shared_pipeline_cache)
-            } {
-                let _ = self.pipeline_cas.store_host_generated_blob(&blob);
+            let size_res = unsafe {
+                (self.device.fp_v1_0().get_pipeline_cache_data)(
+                    self.device.handle(),
+                    self.shared_pipeline_cache,
+                    &mut blob_size,
+                    std::ptr::null_mut(),
+                )
+            };
+            if size_res == vk::Result::SUCCESS
+                && blob_size > 0
+                && blob_size <= self.pipeline_cas.max_blob_bytes()
+            {
+                let mut blob = vec![0u8; blob_size];
+                let mut read_size = blob_size;
+                // SAFETY: `blob` is writable for `read_size` bytes.
+                let data_res = unsafe {
+                    (self.device.fp_v1_0().get_pipeline_cache_data)(
+                        self.device.handle(),
+                        self.shared_pipeline_cache,
+                        &mut read_size,
+                        blob.as_mut_ptr().cast(),
+                    )
+                };
+                if data_res == vk::Result::SUCCESS {
+                    blob.truncate(read_size);
+                    let _ = self.pipeline_cas.store_host_generated_blob(&blob);
+                }
             }
         }
         for pc in live_caches {

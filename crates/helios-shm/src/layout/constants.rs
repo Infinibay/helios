@@ -128,6 +128,10 @@ pub const HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE: u16 = 1;
 pub const HPRS_MSG_PRESENT_SLOT: u16 = 2;
 pub const HPRS_MSG_PRESENT_ACK: u16 = 3;
 pub const HPRS_MSG_UNREGISTER_SURFACE: u16 = 4;
+pub const HPRS_MSG_SET_CURSOR: u16 = 5;
+
+pub const CURSOR_FLAG_VISIBLE: u16 = 1 << 0;
+pub const MAX_HPRS_CURSOR_DIM: u16 = 128;
 
 pub const REG_FLAG_OPAQUE_FD: u16 = 1 << 0;
 pub const REG_FLAG_HAS_TIMELINE_SEM: u16 = 1 << 1;
