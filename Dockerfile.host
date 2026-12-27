@@ -35,8 +35,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /src/target/release/helios-host /usr/local/bin/helios-host
 
-ENV LD_LIBRARY_PATH="/usr/local/lib/nvidia-egl" \
-    HELIOS_CONTROL_BIND="127.0.0.1:9454" \
+ENV HELIOS_CONTROL_BIND="127.0.0.1:9454" \
     HELIOS_TCP_BIND="127.0.0.1:9456" \
     HELIOS_VSOCK_PORT="9455" \
     HELIOS_SHM_DIR="/dev/shm/helios" \
