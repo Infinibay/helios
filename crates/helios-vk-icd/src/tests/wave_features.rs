@@ -461,3 +461,342 @@ fn external_semaphore_win32_procs_blob_codec_and_refcounted_aliasing() {
     assert!(free_b);
     assert!(tbl.host_semaphore_refs.is_empty());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn timeline_wait_timeout_zero_and_pipeline_cache_roundtrip_over_shm() {
+    use helios_proto::opcodes::{
+        OP_VK_CREATE_PIPELINE_CACHE, OP_VK_GET_PIPELINE_CACHE_DATA, OP_VK_SIGNAL_SEMAPHORE,
+    };
+    use helios_proto::vulkan::{
+        CreatePipelineCacheReq, GetPipelineCacheDataReq, GetPipelineCacheDataResp,
+        SignalSemaphoreReq,
+    };
+    use helios_shm::layout::{FEAT_BULK_ARENA, FEAT_TIMELINE_SLOTS};
+
+    let mut cfg = ShmLayoutConfig::compact_for_testing(1);
+    cfg.total_shm_size = 32 * 1024 * 1024;
+    cfg.host_features = FEAT_COHERENT_SHM | FEAT_BULK_ARENA | FEAT_TIMELINE_SLOTS;
+    let region = ShmRegion::create_memfd("helios-tl-pc-test", cfg.total_shm_size).unwrap();
+    let guest_region = region.clone();
+    let mut host = ShmHostSession::init(region, cfg).unwrap();
+
+    let host_blob = b"MOCK-HOST-PIPELINE-CACHE-HEADER-AND-DATA-PAYLOAD-0123456789".to_vec();
+    let expected_sha = helios_proto::sha256_bytes(&host_blob);
+    let host_blob_srv = host_blob.clone();
+
+    let srv = thread::spawn(move || {
+        let _ = host
+            .wait_guest_handshake(Duration::from_secs(2))
+            .expect("handshake");
+        let mut ch = host.take_queue_channel(0, None).unwrap();
+        let mut raw = Vec::new();
+        let mut sem_slots: HashMap<u64, u16> = HashMap::new();
+        let mut saw_initial_sha = false;
+        let mut stop = false;
+        while !stop {
+            while let Ok(Some(hdr)) = ch.cmd_rx.try_pop(&mut raw) {
+                let body = &raw[helios_shm::HeliosPacketHeader::SIZE..];
+                match hdr.opcode {
+                    OP_CTRL_CREATE_CONTEXT => {
+                        let mut w = BinWriter::with_capacity(256);
+                        CreateContextResp {
+                            context_id: 7,
+                            snapshot: PhysicalDeviceSnapshot {
+                                api_version: vk::make_api_version(0, 1, 3, 296),
+                                ..Default::default()
+                            },
+                        }
+                        .encode(&mut w)
+                        .unwrap();
+                        ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+                        ch.comp_tx
+                            .push_blocking(hdr.opcode, 0, hdr.seq_id, 7, w.as_slice(), None)
+                            .unwrap();
+                    }
+                    OP_VK_CREATE_DEVICE => {
+                        let mut w = BinWriter::with_capacity(64);
+                        CreateDeviceResp {
+                            vk_result: 0,
+                            coherent_shm_active: false,
+                            super_slab_size: 0,
+                            super_slab_count: 0,
+                            bda_active: false,
+                            buffer_req_table: BufferMemoryReqTable::default(),
+                        }
+                        .encode(&mut w)
+                        .unwrap();
+                        ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+                        ch.comp_tx
+                            .push_blocking(
+                                hdr.opcode,
+                                0,
+                                hdr.seq_id,
+                                hdr.context_id,
+                                w.as_slice(),
+                                None,
+                            )
+                            .unwrap();
+                    }
+                    OP_VK_CREATE_SEMAPHORE => {
+                        let req = CreateSemaphoreReq::decode(&mut BinReader::new(body)).unwrap();
+                        if req.is_timeline && req.sync_slot_idx != u16::MAX {
+                            sem_slots.insert(req.semaphore_handle.raw(), req.sync_slot_idx);
+                            host.status_block()
+                                .reset_sync_slot(req.sync_slot_idx, req.initial_value);
+                        }
+                        ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+                    }
+                    OP_VK_SIGNAL_SEMAPHORE => {
+                        let req = SignalSemaphoreReq::decode(&mut BinReader::new(body)).unwrap();
+                        if let Some(&slot) = sem_slots.get(&req.semaphore_handle.raw()) {
+                            host.status_block().write_sync_slot(slot, req.value);
+                        }
+                        let mut w = BinWriter::with_capacity(8);
+                        VkResultResp { vk_result: 0 }.encode(&mut w);
+                        ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+                        ch.comp_tx
+                            .push_blocking(
+                                hdr.opcode,
+                                0,
+                                hdr.seq_id,
+                                hdr.context_id,
+                                w.as_slice(),
+                                None,
+                            )
+                            .unwrap();
+                    }
+                    OP_VK_CREATE_PIPELINE_CACHE => {
+                        let req =
+                            CreatePipelineCacheReq::decode(&mut BinReader::new(body)).unwrap();
+                        if req.has_initial_data && req.initial_data_sha256 == expected_sha {
+                            saw_initial_sha = true;
+                        }
+                        ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+                    }
+                    OP_VK_GET_PIPELINE_CACHE_DATA => {
+                        let req =
+                            GetPipelineCacheDataReq::decode(&mut BinReader::new(body)).unwrap();
+                        let total_size = host_blob_srv.len() as u64;
+                        let (vk_result, data) = if req.size_only {
+                            (vk::Result::SUCCESS.as_raw(), Vec::new())
+                        } else if (req.max_bytes as usize) < host_blob_srv.len() {
+                            (
+                                vk::Result::INCOMPLETE.as_raw(),
+                                host_blob_srv[..req.max_bytes as usize].to_vec(),
+                            )
+                        } else {
+                            (vk::Result::SUCCESS.as_raw(), host_blob_srv.clone())
+                        };
+                        let mut w = BinWriter::with_capacity(128);
+                        GetPipelineCacheDataResp {
+                            vk_result,
+                            data,
+                            total_size,
+                        }
+                        .encode(&mut w)
+                        .unwrap();
+                        ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+                        ch.comp_tx
+                            .push_blocking(
+                                hdr.opcode,
+                                0,
+                                hdr.seq_id,
+                                hdr.context_id,
+                                w.as_slice(),
+                                None,
+                            )
+                            .unwrap();
+                    }
+                    OP_VK_DESTROY_DEVICE => {
+                        let mut w = BinWriter::with_capacity(8);
+                        VkResultResp { vk_result: 0 }.encode(&mut w);
+                        ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+                        ch.comp_tx
+                            .push_blocking(
+                                hdr.opcode,
+                                0,
+                                hdr.seq_id,
+                                hdr.context_id,
+                                w.as_slice(),
+                                None,
+                            )
+                            .unwrap();
+                    }
+                    OP_CTRL_DESTROY_CONTEXT => {
+                        ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+                        stop = true;
+                    }
+                    _ => {
+                        ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        saw_initial_sha
+    });
+
+    let guest = ShmGuestSession::attach(
+        guest_region,
+        FEAT_COHERENT_SHM | FEAT_TIMELINE_SLOTS,
+        1,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let transport = Arc::new(TransportClient::from_shm_session(guest).unwrap());
+    let instance =
+        create_instance_with_transport(transport, "tl-pc-test", vk::API_VERSION_1_3).unwrap();
+    let mut pd_cnt = 1u32;
+    let mut pdev = vk::PhysicalDevice::null();
+    assert_eq!(
+        unsafe { vk_enumerate_physical_devices(instance, &mut pd_cnt, &mut pdev) },
+        vk::Result::SUCCESS
+    );
+    let q_prio = [1.0f32];
+    let qci = vk::DeviceQueueCreateInfo::default()
+        .queue_family_index(0)
+        .queue_priorities(&q_prio);
+    let dci = vk::DeviceCreateInfo::default().queue_create_infos(std::slice::from_ref(&qci));
+    let mut device = vk::Device::null();
+    assert_eq!(
+        unsafe { vk_create_device(pdev, &dci, ptr::null(), &mut device) },
+        vk::Result::SUCCESS
+    );
+
+    // 1. Timeline wait(timeout=0) for ALL & ANY + synchronous signal(5) -> immediate SUCCESS.
+    let mut sem_a = vk::Semaphore::null();
+    let mut sem_b = vk::Semaphore::null();
+    let mut tl0 = vk::SemaphoreTypeCreateInfo::default()
+        .semaphore_type(vk::SemaphoreType::TIMELINE)
+        .initial_value(0);
+    let sci0 = vk::SemaphoreCreateInfo::default().push_next(&mut tl0);
+    assert_eq!(
+        unsafe { vk_create_semaphore(device, &sci0, ptr::null(), &mut sem_a) },
+        vk::Result::SUCCESS
+    );
+    let mut tl5 = vk::SemaphoreTypeCreateInfo::default()
+        .semaphore_type(vk::SemaphoreType::TIMELINE)
+        .initial_value(5);
+    let sci5 = vk::SemaphoreCreateInfo::default().push_next(&mut tl5);
+    assert_eq!(
+        unsafe { vk_create_semaphore(device, &sci5, ptr::null(), &mut sem_b) },
+        vk::Result::SUCCESS
+    );
+
+    // sem_b was created with initial_value=5: timeout=0 MUST drain create origin and return SUCCESS.
+    let wi_b = vk::SemaphoreWaitInfo::default()
+        .semaphores(std::slice::from_ref(&sem_b))
+        .values(&[5]);
+    assert_eq!(
+        unsafe { vk13::vk_wait_semaphores(device, &wi_b, 0) },
+        vk::Result::SUCCESS
+    );
+
+    // sem_a is at 0: wait(5, 0) MUST return TIMEOUT.
+    let wi_a = vk::SemaphoreWaitInfo::default()
+        .semaphores(std::slice::from_ref(&sem_a))
+        .values(&[5]);
+    assert_eq!(
+        unsafe { vk13::vk_wait_semaphores(device, &wi_a, 0) },
+        vk::Result::TIMEOUT
+    );
+
+    // Wait ALL [sem_a>=5, sem_b>=5] with timeout=0 -> TIMEOUT; Wait ANY -> SUCCESS!
+    let both_sems = [sem_a, sem_b];
+    let both_vals = [5u64, 5u64];
+    let wi_all = vk::SemaphoreWaitInfo::default()
+        .semaphores(&both_sems)
+        .values(&both_vals);
+    assert_eq!(
+        unsafe { vk13::vk_wait_semaphores(device, &wi_all, 0) },
+        vk::Result::TIMEOUT
+    );
+    let wi_any = vk::SemaphoreWaitInfo::default()
+        .flags(vk::SemaphoreWaitFlags::ANY)
+        .semaphores(&both_sems)
+        .values(&both_vals);
+    assert_eq!(
+        unsafe { vk13::vk_wait_semaphores(device, &wi_any, 0) },
+        vk::Result::SUCCESS
+    );
+
+    // Signal sem_a = 5 (synchronous) -> immediate wait(5, 0) MUST return SUCCESS!
+    let sig_a = vk::SemaphoreSignalInfo::default()
+        .semaphore(sem_a)
+        .value(5);
+    assert_eq!(
+        unsafe { vk13::vk_signal_semaphore(device, &sig_a) },
+        vk::Result::SUCCESS
+    );
+    assert_eq!(
+        unsafe { vk13::vk_wait_semaphores(device, &wi_a, 0) },
+        vk::Result::SUCCESS
+    );
+    assert_eq!(
+        unsafe { vk13::vk_wait_semaphores(device, &wi_all, 0) },
+        vk::Result::SUCCESS
+    );
+
+    // 2. PipelineCache size query, VK_INCOMPLETE truncation, full read, and digest-backed recreate.
+    let mut pc1 = vk::PipelineCache::null();
+    let pcci1 = vk::PipelineCacheCreateInfo::default();
+    assert_eq!(
+        unsafe { vk13::vk_create_pipeline_cache(device, &pcci1, ptr::null(), &mut pc1) },
+        vk::Result::SUCCESS
+    );
+    let mut sz = 0usize;
+    assert_eq!(
+        unsafe { vk13::vk_get_pipeline_cache_data(device, pc1, &mut sz, ptr::null_mut()) },
+        vk::Result::SUCCESS
+    );
+    assert_eq!(sz, host_blob.len());
+
+    let mut small = [0u8; 12];
+    let mut small_sz = small.len();
+    assert_eq!(
+        unsafe {
+            vk13::vk_get_pipeline_cache_data(
+                device,
+                pc1,
+                &mut small_sz,
+                small.as_mut_ptr().cast(),
+            )
+        },
+        vk::Result::INCOMPLETE
+    );
+    assert_eq!(small_sz, 12);
+    assert_eq!(&small[..], &host_blob[..12]);
+
+    let mut full = vec![0u8; sz];
+    let mut full_sz = full.len();
+    assert_eq!(
+        unsafe {
+            vk13::vk_get_pipeline_cache_data(device, pc1, &mut full_sz, full.as_mut_ptr().cast())
+        },
+        vk::Result::SUCCESS
+    );
+    assert_eq!(full_sz, host_blob.len());
+    assert_eq!(full, host_blob);
+
+    let mut pc2 = vk::PipelineCache::null();
+    let pcci2 = vk::PipelineCacheCreateInfo::default().initial_data(&full);
+    assert_eq!(
+        unsafe { vk13::vk_create_pipeline_cache(device, &pcci2, ptr::null(), &mut pc2) },
+        vk::Result::SUCCESS
+    );
+
+    unsafe {
+        vk13::vk_destroy_pipeline_cache(device, pc2, ptr::null());
+        vk13::vk_destroy_pipeline_cache(device, pc1, ptr::null());
+        vk_destroy_semaphore(device, sem_b, ptr::null());
+        vk_destroy_semaphore(device, sem_a, ptr::null());
+        vk_destroy_device(device, ptr::null());
+        vk_destroy_instance(instance, ptr::null());
+    }
+    let saw_initial_sha = srv.join().expect("mock server clean exit");
+    assert!(
+        saw_initial_sha,
+        "host must receive exact SHA-256 digest of pInitialData"
+    );
+}

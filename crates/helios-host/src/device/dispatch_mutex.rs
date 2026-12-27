@@ -213,6 +213,22 @@ impl VmVkDevice {
                     // SAFETY: `sem` belongs to `vk_dev` and caller holds `alive.read()`.
                     let res = unsafe { vk_dev.wait_semaphores(&wi, u64::MAX) };
                     let mut dev = dev_mutex.lock();
+                    if res.is_ok() {
+                        if let Some(sb) = status_block {
+                            for sem in dev.semaphores.values() {
+                                if sem.is_timeline {
+                                    if let Some(slot) = sem.sync_slot_idx {
+                                        // SAFETY: `sem.vk_semaphore` belongs to `dev.device`.
+                                        if let Ok(cur) = unsafe {
+                                            dev.device.get_semaphore_counter_value(sem.vk_semaphore)
+                                        } {
+                                            sb.write_sync_slot(slot, cur);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     return dev.sync_vk_result(res, seq_id, queue_id, opcode, status_block);
                 }
                 DispatchOutcome::none()
@@ -283,6 +299,22 @@ impl VmVkDevice {
                     // SAFETY: All `sems` belong to `vk_dev` and caller holds `alive.read()`.
                     let res = unsafe { vk_dev.wait_semaphores(&wi, u64::MAX) };
                     let mut dev = dev_mutex.lock();
+                    if res.is_ok() {
+                        if let Some(sb) = status_block {
+                            for sem in dev.semaphores.values() {
+                                if sem.is_timeline {
+                                    if let Some(slot) = sem.sync_slot_idx {
+                                        // SAFETY: `sem.vk_semaphore` belongs to `dev.device`.
+                                        if let Ok(cur) = unsafe {
+                                            dev.device.get_semaphore_counter_value(sem.vk_semaphore)
+                                        } {
+                                            sb.write_sync_slot(slot, cur);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     return dev.sync_vk_result(res, seq_id, queue_id, opcode, status_block);
                 }
                 DispatchOutcome::none()

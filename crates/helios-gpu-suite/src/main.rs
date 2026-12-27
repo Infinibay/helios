@@ -6,7 +6,7 @@ pub mod report;
 pub mod watchdog;
 pub mod win32_window;
 
-use report::{ApiFilter, SuiteConfig, SuiteReport};
+use report::{ApiFilter, CategoryFilter, SuiteConfig, SuiteReport};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::ExitCode;
@@ -19,13 +19,18 @@ fn print_usage() {
          \n\
          Options:\n\
            --api <all|vk|dx12|dx11|dx10|gl>   GPU API backend filter (default: all)\n\
+           --category <all|sync|ordering|mem|fmt|pipe|compute|wsi|stress>\n\
+                                              Filter tests by inferred category (default: all)\n\
            --test <substring>                 Run only tests whose name contains substring\n\
+           --repeat <N>                       Repeat selected backends N times (default: 1)\n\
+           --fail-fast                        Stop running further tests after first FAIL or HANG\n\
+           --verbose                          Print full per-test ASCII table even when >40 tests\n\
            --res <WxH>                        Target render/window resolution (default: 1920x1080)\n\
            --fullscreen                       Create borderless fullscreen WSI windows\n\
            --frames <N>                       Frames for swapchain tests (default: 180)\n\
            --stream-stress                    Enable long stress + mid-run resize tests\n\
            --watchdog-ms <ms>                 Stall watchdog timeout in ms (default: 3000)\n\
-           --json <path>                      Write JSON report to path\n\
+           --json <path>                      Write JSON report to path (always includes all tests)\n\
            --host-diag <url>                  Optional HTTP URL for host shm-diag snapshot\n\
            -h, --help                         Show this help message"
     );
@@ -59,9 +64,29 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<SuiteCon
                 let v = iter.next().ok_or("--api requires a value")?;
                 cfg.api = ApiFilter::parse(&v)?;
             }
+            "--category" => {
+                let v = iter.next().ok_or("--category requires a value")?;
+                cfg.category = CategoryFilter::parse(&v)?;
+            }
             "--test" => {
                 let v = iter.next().ok_or("--test requires a value")?;
                 cfg.test_filter = Some(v);
+            }
+            "--repeat" => {
+                let v = iter.next().ok_or("--repeat requires a positive integer")?;
+                let n = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --repeat '{v}'"))?;
+                if n == 0 {
+                    return Err("--repeat must be at least 1".to_string());
+                }
+                cfg.repeat = n;
+            }
+            "--fail-fast" => {
+                cfg.fail_fast = true;
+            }
+            "-v" | "--verbose" => {
+                cfg.verbose = true;
             }
             "--res" => {
                 let v = iter.next().ok_or("--res requires a value (WxH)")?;
@@ -163,6 +188,69 @@ fn fetch_host_diag(url: &str) -> serde_json::Value {
     }
 }
 
+/// Preload app-local DXVK DLLs (`dxgi.dll`, `d3d11.dll`, `d3d10core.dll`) from `<exe_dir>`
+/// before any backend runs so LunarG `vulkan-1.dll` or Windows `d3d10.dll` cannot bind to
+/// `C:\Windows\System32\{dxgi,d3d11,d3d10core}.dll` first during `--api all`.
+#[cfg(windows)]
+fn preload_local_dx_dlls(cfg: &SuiteConfig) {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::OnceLock;
+
+    if !(cfg.api.includes("dx10") || cfg.api.includes("dx11") || cfg.api.includes("dx12")) {
+        return;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+    }
+
+    static PRELOADED_HANDLES: OnceLock<Vec<usize>> = OnceLock::new();
+
+    let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()))
+    else {
+        return;
+    };
+
+    let mut handles = Vec::new();
+    let mut loaded_names = Vec::new();
+    for dll in ["dxgi.dll", "d3d11.dll", "d3d10core.dll"] {
+        let dll_path = exe_dir.join(dll);
+        if !dll_path.is_file() {
+            continue;
+        }
+        let wide: Vec<u16> = dll_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 path string.
+        let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if !handle.is_null() {
+            handles.push(handle as usize);
+            loaded_names.push(dll);
+        } else {
+            let err = std::io::Error::last_os_error();
+            eprintln!(
+                "[SUITE] warning: failed to preload {}: {err}",
+                dll_path.display()
+            );
+        }
+    }
+
+    if !loaded_names.is_empty() {
+        let _ = PRELOADED_HANDLES.set(handles);
+        eprintln!(
+            "[SUITE] preloaded app-local DLLs from {}: {}",
+            exe_dir.display(),
+            loaded_names.join(", ")
+        );
+    }
+}
+
 fn main() -> ExitCode {
     let cfg = match parse_args(std::env::args()) {
         Ok(Some(c)) => c,
@@ -176,6 +264,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    #[cfg(windows)]
+    preload_local_dx_dlls(&cfg);
 
     let wd = WatchdogHandle::new(cfg.clone(), true);
     let results = backends::run_selected_backends(&cfg, &wd);
@@ -211,8 +302,14 @@ mod tests {
             "helios-gpu-suite",
             "--api",
             "dx11",
+            "--category",
+            "ordering",
             "--test",
             "swapchain",
+            "--repeat",
+            "3",
+            "--fail-fast",
+            "--verbose",
             "--res",
             "1280x720",
             "--fullscreen",
@@ -231,7 +328,11 @@ mod tests {
 
         let cfg = parse_args(args).unwrap().unwrap();
         assert_eq!(cfg.api, ApiFilter::Dx11);
+        assert_eq!(cfg.category, CategoryFilter::Ordering);
         assert_eq!(cfg.test_filter.as_deref(), Some("swapchain"));
+        assert_eq!(cfg.repeat, 3);
+        assert!(cfg.fail_fast);
+        assert!(cfg.verbose);
         assert_eq!(cfg.width, 1280);
         assert_eq!(cfg.height, 720);
         assert!(cfg.fullscreen);
@@ -243,5 +344,18 @@ mod tests {
             cfg.host_diag_url.as_deref(),
             Some("http://10.10.1.1:8080/v1/vms/abc/shm-diag")
         );
+    }
+
+    #[test]
+    fn cli_rejects_invalid_repeat_and_category() {
+        let bad_repeat = ["helios-gpu-suite", "--repeat", "0"]
+            .into_iter()
+            .map(String::from);
+        assert!(parse_args(bad_repeat).is_err());
+
+        let bad_cat = ["helios-gpu-suite", "--category", "bogus"]
+            .into_iter()
+            .map(String::from);
+        assert!(parse_args(bad_cat).is_err());
     }
 }

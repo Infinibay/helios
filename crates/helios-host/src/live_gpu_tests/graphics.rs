@@ -442,10 +442,7 @@ fn live_gpu_graphics_render_pass_triangle_golden_pixels_readback_shm() {
     );
 
     let pipe_h = HeliosHandle::pack(HandleType::Pipeline, 1, 1, 0);
-    let mut w = BinWriter::new();
-    CreateGraphicsPipelinesReq {
-        pipeline_cache: HeliosHandle::NULL,
-        pipelines: vec![GraphicsPipelineDesc {
+    let base_pipe_desc = GraphicsPipelineDesc {
             pipeline_handle: pipe_h,
             flags: 0,
             stages: vec![
@@ -527,7 +524,11 @@ fn live_gpu_graphics_render_pass_triangle_golden_pixels_readback_shm() {
             rendering_depth_format: 0,
             rendering_stencil_format: 0,
             ..Default::default()
-        }],
+        };
+    let mut w = BinWriter::new();
+    CreateGraphicsPipelinesReq {
+        pipeline_cache: HeliosHandle::NULL,
+        pipelines: vec![base_pipe_desc.clone()],
     }
     .encode(&mut w)
     .unwrap();
@@ -679,6 +680,498 @@ fn live_gpu_graphics_render_pass_triangle_golden_pixels_readback_shm() {
         [0, 255, 0, 255],
         "center pixel must be GREEN triangle"
     );
+
+    // 6. Verify PipelineCache serialize/recreate (empty create -> compile -> size_only ->
+    //    VK_INCOMPLETE truncation -> full read -> recreate via verified SHA-256 digest), even when
+    //    cross-VM `PipelineCas` already contains a >1 MiB blob!
+    {
+        use helios_proto::vulkan::{
+            CreatePipelineCacheReq, GetPipelineCacheDataReq, GetPipelineCacheDataResp,
+        };
+        let big_dummy = vec![0xABu8; 1024 * 1024 + 64];
+        let _ = pipeline_cas.store_host_generated_blob(&big_dummy);
+
+        let pc1_h = HeliosHandle::pack(HandleType::PipelineCache, 1, 1, 0);
+        let mut w = BinWriter::new();
+        CreatePipelineCacheReq {
+            cache_handle: pc1_h,
+            flags: 0,
+            has_initial_data: false,
+            initial_data_sha256: [0u8; 32],
+        }
+        .encode(&mut w);
+        assert_eq!(
+            dev.dispatch_packet(
+                op::OP_VK_CREATE_PIPELINE_CACHE,
+                FLAG_SYNC_REPLY,
+                20,
+                0,
+                &w.into_vec(),
+                None,
+                Some(region.status_block()),
+            )
+            .reply
+            .unwrap()
+            .0,
+            0
+        );
+
+        let pipe2_h = HeliosHandle::pack(HandleType::Pipeline, 1, 1, 1);
+        let mut pipe2_desc = base_pipe_desc.clone();
+        pipe2_desc.pipeline_handle = pipe2_h;
+        let mut w = BinWriter::new();
+        CreateGraphicsPipelinesReq {
+            pipeline_cache: pc1_h,
+            pipelines: vec![pipe2_desc],
+        }
+        .encode(&mut w)
+        .unwrap();
+        assert_eq!(
+            dev.dispatch_packet(
+                op::OP_VK_CREATE_GRAPHICS_PIPELINES,
+                FLAG_SYNC_REPLY,
+                21,
+                0,
+                &w.into_vec(),
+                None,
+                Some(region.status_block()),
+            )
+            .reply
+            .unwrap()
+            .0,
+            0
+        );
+
+        // Size-only query returns total_size > 0 with empty payload.
+        let mut w = BinWriter::new();
+        GetPipelineCacheDataReq {
+            cache_handle: pc1_h,
+            max_bytes: 0,
+            size_only: true,
+        }
+        .encode(&mut w);
+        let sz_out = dev.dispatch_packet(
+            op::OP_VK_GET_PIPELINE_CACHE_DATA,
+            FLAG_SYNC_REPLY,
+            22,
+            0,
+            &w.into_vec(),
+            None,
+            Some(region.status_block()),
+        );
+        let sz_resp =
+            GetPipelineCacheDataResp::decode(&mut BinReader::new(&sz_out.reply.unwrap().1))
+                .unwrap();
+        assert_eq!(sz_resp.vk_result, vk::Result::SUCCESS.as_raw());
+        assert!(sz_resp.data.is_empty());
+        assert!(
+            sz_resp.total_size >= 32,
+            "expected valid Vulkan pipeline cache header (>=32 B), got {}",
+            sz_resp.total_size
+        );
+
+        // Undersized buffer returns VK_INCOMPLETE.
+        let mut w = BinWriter::new();
+        GetPipelineCacheDataReq {
+            cache_handle: pc1_h,
+            max_bytes: 16,
+            size_only: false,
+        }
+        .encode(&mut w);
+        let inc_out = dev.dispatch_packet(
+            op::OP_VK_GET_PIPELINE_CACHE_DATA,
+            FLAG_SYNC_REPLY,
+            23,
+            0,
+            &w.into_vec(),
+            None,
+            Some(region.status_block()),
+        );
+        let inc_resp =
+            GetPipelineCacheDataResp::decode(&mut BinReader::new(&inc_out.reply.unwrap().1))
+                .unwrap();
+        assert_eq!(inc_resp.vk_result, vk::Result::INCOMPLETE.as_raw());
+        assert_eq!(inc_resp.data.len(), 16);
+
+        // Full read returns VK_SUCCESS and full cache bytes.
+        let mut w = BinWriter::new();
+        GetPipelineCacheDataReq {
+            cache_handle: pc1_h,
+            max_bytes: sz_resp.total_size as u32,
+            size_only: false,
+        }
+        .encode(&mut w);
+        let full_out = dev.dispatch_packet(
+            op::OP_VK_GET_PIPELINE_CACHE_DATA,
+            FLAG_SYNC_REPLY,
+            24,
+            0,
+            &w.into_vec(),
+            None,
+            Some(region.status_block()),
+        );
+        let full_resp =
+            GetPipelineCacheDataResp::decode(&mut BinReader::new(&full_out.reply.unwrap().1))
+                .unwrap();
+        assert_eq!(full_resp.vk_result, vk::Result::SUCCESS.as_raw());
+        assert_eq!(full_resp.data.len(), sz_resp.total_size as usize);
+
+        // Recreate cache2 from serialized SHA-256 digest.
+        let pc2_h = HeliosHandle::pack(HandleType::PipelineCache, 1, 1, 1);
+        let mut w = BinWriter::new();
+        CreatePipelineCacheReq {
+            cache_handle: pc2_h,
+            flags: 0,
+            has_initial_data: true,
+            initial_data_sha256: helios_proto::sha256_bytes(&full_resp.data),
+        }
+        .encode(&mut w);
+        assert_eq!(
+            dev.dispatch_packet(
+                op::OP_VK_CREATE_PIPELINE_CACHE,
+                FLAG_SYNC_REPLY,
+                25,
+                0,
+                &w.into_vec(),
+                None,
+                Some(region.status_block()),
+            )
+            .reply
+            .unwrap()
+            .0,
+            0
+        );
+    }
+
+    // 7. Verify timeline semaphore wait(timeout=0) -> VK_TIMEOUT, then sync signal(5) ->
+    //    status_block sync_slot == 5 immediately and wait(timeout=0) -> VK_SUCCESS.
+    if gpu.supports_timeline_semaphore {
+        use helios_proto::vulkan::{
+            CreateSemaphoreReq, SignalSemaphoreReq, VkResultResp, WaitSemaphoresReq,
+        };
+        let sem_h = HeliosHandle::pack(HandleType::Semaphore, 1, 1, 0);
+        let mut w = BinWriter::new();
+        CreateSemaphoreReq {
+            semaphore_handle: sem_h,
+            is_timeline: true,
+            initial_value: 0,
+            sync_slot_idx: 7,
+        }
+        .encode(&mut w);
+        assert_eq!(
+            dev.dispatch_packet(
+                op::OP_VK_CREATE_SEMAPHORE,
+                FLAG_SYNC_REPLY,
+                30,
+                0,
+                &w.into_vec(),
+                None,
+                Some(region.status_block()),
+            )
+            .reply
+            .unwrap()
+            .0,
+            0
+        );
+
+        let mut w = BinWriter::new();
+        WaitSemaphoresReq {
+            flags: 0,
+            semaphores: vec![sem_h],
+            values: vec![5],
+            timeout_ns: 0,
+        }
+        .encode(&mut w)
+        .unwrap();
+        let w0 = dev.dispatch_packet(
+            op::OP_VK_WAIT_SEMAPHORES,
+            FLAG_SYNC_REPLY,
+            31,
+            0,
+            &w.into_vec(),
+            None,
+            Some(region.status_block()),
+        );
+        let w0_res = VkResultResp::decode(&mut BinReader::new(&w0.reply.unwrap().1)).unwrap();
+        assert_eq!(w0_res.vk_result, vk::Result::TIMEOUT.as_raw());
+
+        let mut w = BinWriter::new();
+        SignalSemaphoreReq {
+            semaphore_handle: sem_h,
+            value: 5,
+        }
+        .encode(&mut w);
+        let s5 = dev.dispatch_packet(
+            op::OP_VK_SIGNAL_SEMAPHORE,
+            FLAG_SYNC_REPLY,
+            32,
+            0,
+            &w.into_vec(),
+            None,
+            Some(region.status_block()),
+        );
+        let s5_res = VkResultResp::decode(&mut BinReader::new(&s5.reply.unwrap().1)).unwrap();
+        assert_eq!(s5_res.vk_result, vk::Result::SUCCESS.as_raw());
+        assert_eq!(region.status_block().read_sync_slot(7), Some(5));
+
+        let mut w = BinWriter::new();
+        WaitSemaphoresReq {
+            flags: 0,
+            semaphores: vec![sem_h],
+            values: vec![5],
+            timeout_ns: 0,
+        }
+        .encode(&mut w)
+        .unwrap();
+        let w1 = dev.dispatch_packet(
+            op::OP_VK_WAIT_SEMAPHORES,
+            FLAG_SYNC_REPLY,
+            33,
+            0,
+            &w.into_vec(),
+            None,
+            Some(region.status_block()),
+        );
+        let w1_res = VkResultResp::decode(&mut BinReader::new(&w1.reply.unwrap().1)).unwrap();
+        assert_eq!(w1_res.vk_result, vk::Result::SUCCESS.as_raw());
+    }
+
+    // 8. Verify live VK_EXT_conditional_rendering (predicate=0 skip, predicate=1 pass, + INVERTED).
+    if gpu.ext_features.conditional_rendering {
+        use helios_proto::cmd_stream::CmdBeginConditionalRenderingArgs;
+        let pred_off = 65536u64;
+        let pred_mem_h = HeliosHandle::pack(HandleType::DeviceMemory, 1, 1, 1);
+        let pred_buf_h = HeliosHandle::pack(HandleType::Buffer, 1, 1, 1);
+        let mut w = BinWriter::new();
+        RegisterShmMemoryReq {
+            memory_handle: pred_mem_h,
+            super_slab_id: 0,
+            slab_offset: pred_off,
+            size: 256,
+        }
+        .encode(&mut w);
+        assert_eq!(
+            dev.dispatch_packet(
+                op::OP_VK_REGISTER_SHM_MEMORY,
+                FLAG_SYNC_REPLY,
+                40,
+                0,
+                &w.into_vec(),
+                None,
+                Some(region.status_block()),
+            )
+            .reply
+            .unwrap()
+            .0,
+            0
+        );
+        let mut w = BinWriter::new();
+        CreateBufferReq {
+            buffer_handle: pred_buf_h,
+            flags: 0,
+            size: 256,
+            usage: vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT.as_raw(),
+            usage2: 0,
+            sharing_mode: 0,
+            queue_family_indices: Vec::new(),
+        }
+        .encode(&mut w);
+        assert_eq!(
+            dev.dispatch_packet(
+                op::OP_VK_CREATE_BUFFER,
+                FLAG_SYNC_REPLY,
+                41,
+                0,
+                &w.into_vec(),
+                None,
+                Some(region.status_block()),
+            )
+            .reply
+            .unwrap()
+            .0,
+            0
+        );
+        let mut w = BinWriter::new();
+        BindMemoryBatchReq {
+            binds: vec![BindMemoryEntry {
+                resource_handle: pred_buf_h,
+                memory_handle: pred_mem_h,
+                memory_offset: 0,
+            }],
+        }
+        .encode(&mut w)
+        .unwrap();
+        assert_eq!(
+            dev.dispatch_packet(
+                op::OP_VK_BIND_BUFFER_MEMORY2,
+                FLAG_SYNC_REPLY,
+                42,
+                0,
+                &w.into_vec(),
+                None,
+                Some(region.status_block()),
+            )
+            .reply
+            .unwrap()
+            .0,
+            0
+        );
+        // Write [0u32, 1u32] into COHERENT_SHM predicate buffer (offset 0 = 0, offset 4 = 1).
+        // SAFETY: `heap_ptr + pred_off` is within the 64 MiB COHERENT_SHM slab.
+        unsafe {
+            let p = heap_ptr.add(pred_off as usize).cast::<u32>();
+            p.write_volatile(0);
+            p.add(1).write_volatile(1);
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+
+        let cases = [
+            (0u64, 0u32, [255u8, 0, 0, 255], "pred=0 normal must SKIP draw"),
+            (4u64, 0u32, [0u8, 255, 0, 255], "pred=1 normal must DRAW"),
+            (
+                0u64,
+                vk::ConditionalRenderingFlagsEXT::INVERTED.as_raw(),
+                [0u8, 255, 0, 255],
+                "pred=0 inverted must DRAW",
+            ),
+            (
+                4u64,
+                vk::ConditionalRenderingFlagsEXT::INVERTED.as_raw(),
+                [255u8, 0, 0, 255],
+                "pred=1 inverted must SKIP draw",
+            ),
+        ];
+        for (i, &(offset, cr_flags, exp_center, label)) in cases.iter().enumerate() {
+            let seq_base = 50 + (i as u64) * 2;
+            let mut cw = CmdStreamWriter::new(0);
+            let clear_red = CmdClearValuePod {
+                words: [1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()],
+            };
+            cw.push_record_with(cmd_op::BEGIN_RENDER_PASS2, 0, |rec| {
+                rec.write_pod(&CmdBeginRenderPassHeader {
+                    render_pass: rp_h,
+                    framebuffer: fb_h,
+                    render_area: CmdRect2DPod {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                    },
+                    contents: 0,
+                    _pad: 0,
+                });
+                rec.write_pod_slice(&[clear_red]);
+            });
+            cw.push_pod(
+                cmd_op::BIND_PIPELINE,
+                0,
+                &CmdBindPipelineArgs {
+                    bind_point: vk::PipelineBindPoint::GRAPHICS.as_raw() as u32,
+                    _pad: 0,
+                    pipeline: pipe_h,
+                },
+            );
+            cw.push_record_with(cmd_op::SET_VIEWPORT_WITH_COUNT, 0, |rec| {
+                rec.write_pod_slice(&[CmdViewportPod {
+                    x: 0.0,
+                    y: 0.0,
+                    width: width as f32,
+                    height: height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }]);
+            });
+            cw.push_record_with(cmd_op::SET_SCISSOR_WITH_COUNT, 0, |rec| {
+                rec.write_pod_slice(&[CmdRect2DPod {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                }]);
+            });
+            cw.push_pod(
+                cmd_op::BEGIN_CONDITIONAL_RENDERING,
+                0,
+                &CmdBeginConditionalRenderingArgs {
+                    buffer: pred_buf_h,
+                    offset,
+                    flags: cr_flags,
+                    _pad: 0,
+                },
+            );
+            cw.push_pod(
+                cmd_op::DRAW,
+                0,
+                &CmdDrawArgs {
+                    vertex_count: 3,
+                    instance_count: 1,
+                    first_vertex: 0,
+                    first_instance: 0,
+                },
+            );
+            cw.push_raw_record(cmd_op::END_CONDITIONAL_RENDERING, 0, &[]);
+            cw.push_raw_record(cmd_op::END_RENDER_PASS2, 0, &[]);
+            let hcmd = cw.finish().to_vec();
+
+            let mut w = BinWriter::new();
+            QueueSubmit2Req {
+                queue_family_index: dev.primary_queue_family(),
+                queue_index: 0,
+                fence_handle: HeliosHandle::NULL,
+                fence_signal_epoch: 0,
+                wait_semaphores: vec![],
+                signal_semaphores: vec![],
+                cmd_streams: vec![hcmd],
+            }
+            .encode(&mut w)
+            .unwrap();
+            assert_eq!(
+                dev.dispatch_packet(
+                    op::OP_VK_QUEUE_SUBMIT2,
+                    FLAG_SYNC_REPLY,
+                    seq_base,
+                    0,
+                    &w.into_vec(),
+                    None,
+                    Some(region.status_block()),
+                )
+                .reply
+                .unwrap()
+                .0,
+                0
+            );
+
+            let mut w = BinWriter::new();
+            WsiPresentReq {
+                swapchain_handle: sc_h,
+                queue_family_index: dev.primary_queue_family(),
+                queue_index: 0,
+                image_index: 0,
+                mode: PresentMode::ReadbackShm,
+                flags: 0,
+                present_id: (i as u64) + 2,
+                guest_submit_ns: 0,
+                readback_buffer_handle: rb_buf_h,
+                wait_semaphores: vec![],
+            }
+            .encode(&mut w)
+            .unwrap();
+            let pres_out = dev.dispatch_packet(
+                op::OP_WSI_PRESENT,
+                FLAG_SYNC_REPLY,
+                seq_base + 1,
+                0,
+                &w.into_vec(),
+                None,
+                Some(region.status_block()),
+            );
+            let pres_resp =
+                WsiPresentResp::decode(&mut BinReader::new(&pres_out.reply.unwrap().1)).unwrap();
+            assert_eq!(pres_resp.vk_result, 0);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            assert_eq!(px(32, 24), exp_center, "{label}");
+        }
+    }
 
     dev.destroy(Some(region.status_block()));
     drop(dev);

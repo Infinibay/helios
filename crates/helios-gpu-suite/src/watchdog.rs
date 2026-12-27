@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -47,6 +47,8 @@ struct WatchdogInner {
     exit_on_hang: bool,
     stop: AtomicBool,
     hung_flag: AtomicBool,
+    fail_fast_tripped: AtomicBool,
+    test_counter: AtomicUsize,
     state: Mutex<WatchdogState>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -106,6 +108,8 @@ impl WatchdogHandle {
             exit_on_hang,
             stop: AtomicBool::new(false),
             hung_flag: AtomicBool::new(false),
+            fail_fast_tripped: AtomicBool::new(false),
+            test_counter: AtomicUsize::new(0),
             state: Mutex::new(WatchdogState {
                 active: None,
                 last_hang: None,
@@ -181,6 +185,24 @@ impl WatchdogHandle {
         self.inner.timeout_ms
     }
 
+    /// Record that a test failed or hung so `--fail-fast` skips remaining tests.
+    #[inline]
+    pub fn mark_fail_fast(&self) {
+        self.inner.fail_fast_tripped.store(true, Ordering::Release);
+    }
+
+    /// Returns true once any FAIL or HANG has triggered fail-fast mode.
+    #[inline]
+    pub fn is_fail_fast_tripped(&self) -> bool {
+        self.inner.fail_fast_tripped.load(Ordering::Acquire)
+    }
+
+    /// Return the next 1-based global test execution index for live progress output.
+    #[inline]
+    pub fn next_test_index(&self) -> usize {
+        self.inner.test_counter.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     /// Shut down the background watchdog thread cleanly.
     pub fn shutdown(&self) {
         self.inner.stop.store(true, Ordering::Release);
@@ -217,6 +239,9 @@ fn watchdog_loop(inner: Arc<WatchdogInner>) {
                     };
                     st.last_hang = Some(info.clone());
                     inner.hung_flag.store(true, Ordering::Release);
+                    if inner.config.fail_fast {
+                        inner.fail_fast_tripped.store(true, Ordering::Release);
+                    }
                     Some((info, total_ms, st.completed_results.clone()))
                 } else {
                     None
@@ -230,7 +255,7 @@ fn watchdog_loop(inner: Arc<WatchdogInner>) {
             let mut stderr = std::io::stderr().lock();
             let _ = writeln!(
                 stderr,
-                "[SUITE-HANG] api={} test={} stage={} frame={} elapsed_ms={}",
+                "\n[SUITE-HANG] api={} test={} stage={} frame={} elapsed_ms={}",
                 info.api, info.test, info.stage, info.frame, info.elapsed_ms
             );
             let _ = stderr.flush();
@@ -275,10 +300,12 @@ mod tests {
 
     #[test]
     fn watchdog_detects_stall_without_exiting() {
-        let mut cfg = SuiteConfig::default();
-        cfg.watchdog_ms = 120;
         let tmp = std::env::temp_dir().join("helios_gpu_suite_wd_test.json");
-        cfg.json_path = Some(tmp.to_string_lossy().into_owned());
+        let cfg = SuiteConfig {
+            watchdog_ms: 120,
+            json_path: Some(tmp.to_string_lossy().into_owned()),
+            ..SuiteConfig::default()
+        };
 
         let wd = WatchdogHandle::new(cfg, false);
         let guard = wd.start_test("vk", "stall_unit_test");

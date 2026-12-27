@@ -87,6 +87,9 @@ pub(super) fn stage2_to_stage1(raw: u64) -> vk::PipelineStageFlags {
     if (raw & vk::PipelineStageFlags2::RAY_TRACING_SHADER_KHR.as_raw()) != 0 {
         out |= vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR;
     }
+    if (raw & vk::PipelineStageFlags2::CONDITIONAL_RENDERING_EXT.as_raw()) != 0 {
+        out |= vk::PipelineStageFlags::CONDITIONAL_RENDERING_EXT;
+    }
     if out.is_empty() {
         out = vk::PipelineStageFlags::ALL_COMMANDS;
     }
@@ -110,6 +113,9 @@ pub(super) fn access2_to_access1(raw: u64) -> vk::AccessFlags {
     }
     if (raw & vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR.as_raw()) != 0 {
         out |= vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR;
+    }
+    if (raw & vk::AccessFlags2::CONDITIONAL_RENDERING_READ_EXT.as_raw()) != 0 {
+        out |= vk::AccessFlags::CONDITIONAL_RENDERING_READ_EXT;
     }
     out
 }

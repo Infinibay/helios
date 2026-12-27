@@ -114,12 +114,27 @@ impl VmVkDevice {
         queue_id: u16,
         status_block: Option<StatusBlockRef<'_>>,
     ) -> DispatchOutcome {
-        // Security invariant (Spec 03 §4.2): NEVER ingest guest pInitialData; seed ONLY from trusted host PipelineCas!
-        let host_seed = self.pipeline_cas.read_initial_data();
-        let ci = vk::PipelineCacheCreateInfo::default()
-            .flags(vk::PipelineCacheCreateFlags::from_raw(req.flags))
-            .initial_data(&host_seed);
-        // SAFETY: `host_seed` was produced exclusively by the trusted host Vulkan driver.
+        // Security invariant (Spec 03 §4.2): NEVER ingest untrusted guest `pInitialData` bytes
+        // into the host Vulkan driver!
+        // - When the guest creates an empty cache (`!req.has_initial_data`), create an empty host
+        //   `VkPipelineCache` so per-app caches stay compact, isolated (no cross-VM shader ISA
+        //   leakage), and never balloon past wire caps during `vkGetPipelineCacheData`.
+        // - When the guest passes non-empty `pInitialData`, seed strictly from a trusted
+        //   host-generated blob: exact SHA-256 match from `register_verified_blob`, falling back
+        //   to the host-verified `PipelineCas` disk seed across restarts.
+        let host_seed = if req.has_initial_data {
+            self.pipeline_cas
+                .lookup_verified_blob(&req.initial_data_sha256)
+                .unwrap_or_else(|| self.pipeline_cas.read_initial_data())
+        } else {
+            Vec::new()
+        };
+        let mut ci = vk::PipelineCacheCreateInfo::default()
+            .flags(vk::PipelineCacheCreateFlags::from_raw(req.flags));
+        if !host_seed.is_empty() {
+            ci = ci.initial_data(&host_seed);
+        }
+        // SAFETY: `host_seed` (when non-empty) was produced exclusively by the trusted host Vulkan driver.
         match unsafe { self.device.create_pipeline_cache(&ci, None) } {
             Ok(vk_pc) => {
                 if let Err(e) = self.pipeline_caches.insert(req.cache_handle, vk_pc) {
@@ -194,6 +209,9 @@ impl VmVkDevice {
         // SAFETY: `cache` belongs to `self.device`.
         match unsafe { self.device.get_pipeline_cache_data(cache) } {
             Ok(mut data) => {
+                // Record exact host-generated blob by SHA-256 so `vkCreatePipelineCache(pInitialData)`
+                // can restore this exact cache safely without parsing untrusted guest bytes.
+                self.pipeline_cas.register_verified_blob(&data);
                 // Opportunistically merge into `shared_pipeline_cache` and persist the union into
                 // cross-VM `PipelineCas` (skipping disk I/O automatically when bytes are unchanged).
                 if self.shared_pipeline_cache != vk::PipelineCache::null() && !self.device_lost {
@@ -211,24 +229,32 @@ impl VmVkDevice {
                 } else {
                     let _ = self.pipeline_cas.store_host_generated_blob(&data);
                 }
-                // Keep guest wire replies safely within the SHM H2G bulk arena max slice
-                // (1 MiB on canonical 4 MiB/queue 50/50 split). Because the host already
-                // persists the full native binary blob in `self.pipeline_cas`, returning an
-                // empty guest cache blob when the native cache exceeds the wire cap is 100%
-                // Vulkan-spec compliant and never truncates or overflows H2G bulk transport.
-                const MAX_GUEST_PIPELINE_CACHE_WIRE_BYTES: usize = 768 * 1024;
+                // H2G bulk transport streams arbitrary replies via `FLAG_MORE_FRAGMENTS` up to
+                // `MAX_STREAM_PACKET_LEN` (16 MiB); keep a 12 MiB cap for safety margin.
+                const MAX_GUEST_PIPELINE_CACHE_WIRE_BYTES: usize = 12 * 1024 * 1024;
                 if data.len() > MAX_GUEST_PIPELINE_CACHE_WIRE_BYTES {
-                    log::debug!(
-                        "vkGetPipelineCacheData blob ({} bytes) exceeds guest H2G wire cap ({}); persisted in host PipelineCas",
-                        data.len(),
-                        MAX_GUEST_PIPELINE_CACHE_WIRE_BYTES
+                    log::warn!(
+                        "vkGetPipelineCacheData blob ({} bytes) exceeds 12 MiB wire cap; persisted in host PipelineCas",
+                        data.len()
                     );
                     data.clear();
-                } else if req.max_bytes > 0 && data.len() > req.max_bytes as usize {
-                    data.truncate(req.max_bytes as usize);
                 }
+                let total_size = data.len() as u64;
+                let (vk_result, reply_data) = if req.size_only {
+                    (vk::Result::SUCCESS.as_raw(), Vec::new())
+                } else if (req.max_bytes as usize) < data.len() {
+                    data.truncate(req.max_bytes as usize);
+                    (vk::Result::INCOMPLETE.as_raw(), data)
+                } else {
+                    (vk::Result::SUCCESS.as_raw(), data)
+                };
                 let mut w = BinWriter::new();
-                let _ = GetPipelineCacheDataResp { vk_result: 0, data }.encode(&mut w);
+                let _ = GetPipelineCacheDataResp {
+                    vk_result,
+                    data: reply_data,
+                    total_size,
+                }
+                .encode(&mut w);
                 DispatchOutcome::ok_reply(w.into_vec())
             }
             Err(e) => DispatchOutcome::err_reply(

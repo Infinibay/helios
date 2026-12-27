@@ -53,17 +53,37 @@ impl CreatePipelineLayoutReq {
 pub struct CreatePipelineCacheReq {
     pub cache_handle: HeliosHandle,
     pub flags: u32,
+    pub has_initial_data: bool,
+    pub initial_data_sha256: [u8; 32],
 }
 
 impl CreatePipelineCacheReq {
     pub fn encode(&self, w: &mut BinWriter) {
         w.write_handle(self.cache_handle);
         w.write_u32(self.flags);
+        w.write_bool(self.has_initial_data);
+        if self.has_initial_data {
+            w.write_raw_bytes(&self.initial_data_sha256);
+        }
     }
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
+        let cache_handle = r.read_handle()?;
+        let flags = r.read_u32()?;
+        let has_initial_data = if r.remaining() > 0 {
+            r.read_bool()?
+        } else {
+            false
+        };
+        let initial_data_sha256 = if has_initial_data && r.remaining() >= 32 {
+            r.read_array::<32>()?
+        } else {
+            [0u8; 32]
+        };
         Ok(Self {
-            cache_handle: r.read_handle()?,
-            flags: r.read_u32()?,
+            cache_handle,
+            flags,
+            has_initial_data,
+            initial_data_sha256,
         })
     }
 }
@@ -72,17 +92,27 @@ impl CreatePipelineCacheReq {
 pub struct GetPipelineCacheDataReq {
     pub cache_handle: HeliosHandle,
     pub max_bytes: u32,
+    pub size_only: bool,
 }
 
 impl GetPipelineCacheDataReq {
     pub fn encode(&self, w: &mut BinWriter) {
         w.write_handle(self.cache_handle);
         w.write_u32(self.max_bytes);
+        w.write_bool(self.size_only);
     }
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
+        let cache_handle = r.read_handle()?;
+        let max_bytes = r.read_u32()?;
+        let size_only = if r.remaining() > 0 {
+            r.read_bool()?
+        } else {
+            max_bytes == 0
+        };
         Ok(Self {
-            cache_handle: r.read_handle()?,
-            max_bytes: r.read_u32()?,
+            cache_handle,
+            max_bytes,
+            size_only,
         })
     }
 }
@@ -91,17 +121,28 @@ impl GetPipelineCacheDataReq {
 pub struct GetPipelineCacheDataResp {
     pub vk_result: i32,
     pub data: Vec<u8>,
+    pub total_size: u64,
 }
 
 impl GetPipelineCacheDataResp {
     pub fn encode(&self, w: &mut BinWriter) -> Result<(), ProtoError> {
         w.write_i32(self.vk_result);
-        w.write_bytes(&self.data)
+        w.write_bytes(&self.data)?;
+        w.write_u64(self.total_size);
+        Ok(())
     }
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self, ProtoError> {
+        let vk_result = r.read_i32()?;
+        let data = r.read_bytes()?.to_vec();
+        let total_size = if r.remaining() >= 8 {
+            r.read_u64()?
+        } else {
+            data.len() as u64
+        };
         Ok(Self {
-            vk_result: r.read_i32()?,
-            data: r.read_bytes()?.to_vec(),
+            vk_result,
+            data,
+            total_size,
         })
     }
 }

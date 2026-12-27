@@ -112,6 +112,40 @@ pub(crate) fn free_device_slot(slot: u8) {
 /// Hard cycle-guard bound for Vulkan `pNext` linked-list traversal (H4 fix).
 pub(crate) const MAX_PNEXT_NODES: usize = 64;
 
+/// Pins `helios_vk_icd.dll` in the current Windows process so LunarG `vulkan-1.dll`'s
+/// `FreeLibrary` on `vkDestroyInstance` cannot unmap code still executing on process-lifetime
+/// singleton ICD threads (`helios-hang-wd`, `helios-shm-rd-*`), preventing `0xC0000005`
+/// `helios_vk_icd.dll_unloaded` crashes on process teardown.
+#[cfg(target_os = "windows")]
+pub(crate) fn pin_icd_module_on_windows() {
+    static PINNED: std::sync::Once = std::sync::Once::new();
+    PINNED.call_once(|| {
+        const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x0000_0001;
+        const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+        extern "system" {
+            fn GetModuleHandleExW(
+                dw_flags: u32,
+                lp_module_name: *const c_void,
+                ph_module: *mut *mut c_void,
+            ) -> i32;
+        }
+        let mut module: *mut c_void = ptr::null_mut();
+        // SAFETY: Passing our own function address with `FROM_ADDRESS | PIN` pins this DLL
+        // in process memory for the lifetime of the process.
+        unsafe {
+            let _ = GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                pin_icd_module_on_windows as *const () as *const c_void,
+                &mut module,
+            );
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+#[inline]
+pub(crate) fn pin_icd_module_on_windows() {}
+
 // ---------------------------------------------------------------------------
 // FFI panic guard & shared crate helpers
 // ---------------------------------------------------------------------------

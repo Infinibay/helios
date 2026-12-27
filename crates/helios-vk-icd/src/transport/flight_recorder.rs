@@ -207,6 +207,7 @@ pub fn ensure_watchdog_started() {
     }
     let _ = MONO_EPOCH.get_or_init(Instant::now);
     WATCHDOG_INIT.call_once(|| {
+        crate::pin_icd_module_on_windows();
         let _ = std::thread::Builder::new()
             .name("helios-hang-wd".into())
             .spawn(watchdog_loop);

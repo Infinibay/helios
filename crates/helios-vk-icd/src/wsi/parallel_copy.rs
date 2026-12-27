@@ -78,6 +78,7 @@ impl ParallelShmPool {
         let done_remaining = Arc::new(AtomicUsize::new(0));
         let done_notify = Arc::new((Mutex::new(()), Condvar::new()));
 
+        crate::pin_icd_module_on_windows();
         for worker_idx in 1..worker_count {
             let st = Arc::clone(&state);
             let rem = Arc::clone(&done_remaining);

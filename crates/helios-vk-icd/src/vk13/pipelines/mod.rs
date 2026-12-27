@@ -136,11 +136,25 @@ pub(crate) unsafe extern "system" fn vk_create_pipeline_cache(
                 None => return vk::Result::ERROR_TOO_MANY_OBJECTS,
             }
         };
-        // Security invariant (Spec 03 §4): Guest `pInitialData` is NEVER sent to host!
-        let mut w = BinWriter::with_capacity(16);
+        // Security invariant (Spec 03 §4.2): Guest `pInitialData` raw bytes are NEVER sent to
+        // the host Vulkan driver; send only the SHA-256 digest when non-empty so the host can
+        // safely match a previously host-generated cache blob or its verified `PipelineCas`.
+        let (has_initial_data, initial_data_sha256) =
+            if ci.initial_data_size > 0 && !ci.p_initial_data.is_null() {
+                // SAFETY: Caller guarantees `p_initial_data` points to `initial_data_size` readable bytes.
+                let init_bytes = unsafe {
+                    slice::from_raw_parts(ci.p_initial_data.cast::<u8>(), ci.initial_data_size)
+                };
+                (true, helios_proto::sha256_bytes(init_bytes))
+            } else {
+                (false, [0u8; 32])
+            };
+        let mut w = BinWriter::with_capacity(if has_initial_data { 48 } else { 16 });
         CreatePipelineCacheReq {
             cache_handle: cache_h,
             flags: ci.flags.as_raw(),
+            has_initial_data,
+            initial_data_sha256,
         }
         .encode(&mut w);
         let Ok((q, seq)) =
@@ -190,8 +204,9 @@ pub(crate) unsafe extern "system" fn vk_get_pipeline_cache_data(
         let cache_h = HeliosHandle(pipeline_cache.as_raw());
         let q = dev.transport.select_thread_queue();
         ensure_deps_on_queue(&dev, q, &[cache_h]);
+        let size_only = p_data.is_null();
         // SAFETY: `p_data_size` checked non-null above.
-        let cap = if p_data.is_null() {
+        let cap = if size_only {
             0u32
         } else {
             (unsafe { *p_data_size }).min(u32::MAX as usize) as u32
@@ -200,6 +215,7 @@ pub(crate) unsafe extern "system" fn vk_get_pipeline_cache_data(
         GetPipelineCacheDataReq {
             cache_handle: cache_h,
             max_bytes: cap,
+            size_only,
         }
         .encode(&mut w);
         let Ok((_, resp_bytes)) = dev.transport.call_sync_on_queue(
@@ -219,10 +235,10 @@ pub(crate) unsafe extern "system" fn vk_get_pipeline_cache_data(
         if vr != vk::Result::SUCCESS && vr != vk::Result::INCOMPLETE {
             return vr;
         }
-        if p_data.is_null() {
+        if size_only {
             // SAFETY: `p_data_size` checked non-null above.
             unsafe {
-                *p_data_size = resp.data.len();
+                *p_data_size = resp.total_size as usize;
             }
             return vk::Result::SUCCESS;
         }
@@ -230,10 +246,12 @@ pub(crate) unsafe extern "system" fn vk_get_pipeline_cache_data(
         let out_cap = unsafe { *p_data_size };
         let n = out_cap.min(resp.data.len());
         unsafe {
-            ptr::copy_nonoverlapping(resp.data.as_ptr(), p_data.cast::<u8>(), n);
+            if n > 0 {
+                ptr::copy_nonoverlapping(resp.data.as_ptr(), p_data.cast::<u8>(), n);
+            }
             *p_data_size = n;
         }
-        if n < resp.data.len() {
+        if vr == vk::Result::INCOMPLETE || n < resp.data.len() || (n as u64) < resp.total_size {
             vk::Result::INCOMPLETE
         } else {
             vk::Result::SUCCESS

@@ -433,12 +433,26 @@ impl DriverCachePartition {
     }
 }
 
+/// Bounded host-side registry of host-driver-generated `vkGetPipelineCacheData` blobs keyed by
+/// SHA-256 digest, allowing `vkCreatePipelineCache(pInitialData)` to restore an exact verified
+/// host cache blob without ever passing untrusted guest bytes to the host Vulkan driver.
+#[derive(Default)]
+struct VerifiedGuestBlobCache {
+    entries: HashMap<[u8; 32], Vec<u8>>,
+    lru: VecDeque<[u8; 32]>,
+    total_bytes: usize,
+}
+
+const MAX_VERIFIED_GUEST_BLOBS: usize = 32;
+const MAX_VERIFIED_GUEST_BLOB_BYTES: usize = 32 * 1024 * 1024;
+
 /// Host-only validated pipeline cache store. Never ingests guest `pInitialData`.
 pub struct PipelineCas {
     partition_fingerprint: [u8; 32],
     cache_dir: Option<PathBuf>,
     max_blob_bytes: usize,
     in_memory_blob: RwLock<Vec<u8>>,
+    verified_guest_blobs: RwLock<VerifiedGuestBlobCache>,
 }
 
 impl PipelineCas {
@@ -458,6 +472,7 @@ impl PipelineCas {
             cache_dir,
             max_blob_bytes,
             in_memory_blob: RwLock::new(initial),
+            verified_guest_blobs: RwLock::new(VerifiedGuestBlobCache::default()),
         }
     }
 
@@ -468,6 +483,38 @@ impl PipelineCas {
     /// Returns a verified host-generated initial data blob for creating a read-only host `VkPipelineCache`.
     pub fn read_initial_data(&self) -> Vec<u8> {
         self.in_memory_blob.read().clone()
+    }
+
+    /// Registers a host-driver-generated `vkGetPipelineCacheData` blob under its SHA-256 digest
+    /// so a subsequent `vkCreatePipelineCache(pInitialData)` with matching digest restores the
+    /// exact trusted host-generated cache bytes.
+    pub fn register_verified_blob(&self, payload: &[u8]) {
+        if payload.is_empty() || payload.len() > MAX_VERIFIED_GUEST_BLOB_BYTES {
+            return;
+        }
+        let digest = helios_proto::sha256_bytes(payload);
+        let mut cache = self.verified_guest_blobs.write();
+        if cache.entries.contains_key(&digest) {
+            return;
+        }
+        while cache.entries.len() >= MAX_VERIFIED_GUEST_BLOBS
+            || cache.total_bytes.saturating_add(payload.len()) > MAX_VERIFIED_GUEST_BLOB_BYTES
+        {
+            let Some(oldest) = cache.lru.pop_front() else {
+                break;
+            };
+            if let Some(removed) = cache.entries.remove(&oldest) {
+                cache.total_bytes = cache.total_bytes.saturating_sub(removed.len());
+            }
+        }
+        cache.total_bytes = cache.total_bytes.saturating_add(payload.len());
+        cache.entries.insert(digest, payload.to_vec());
+        cache.lru.push_back(digest);
+    }
+
+    /// Looks up a previously host-generated pipeline cache blob by its SHA-256 digest.
+    pub fn lookup_verified_blob(&self, sha256: &[u8; 32]) -> Option<Vec<u8>> {
+        self.verified_guest_blobs.read().entries.get(sha256).cloned()
     }
 
     /// Atomically persists a host-driver-generated `vkGetPipelineCacheData` blob (`tmp -> fsync -> rename`).
@@ -636,5 +683,31 @@ mod tests {
         assert!(cas3.read_initial_data().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pipeline_cas_verified_guest_blob_lookup_matches_exact_sha256() {
+        let part = DriverCachePartition {
+            vendor_id: 0x10DE,
+            device_id: 0x2231,
+            driver_version: 620,
+            pipeline_cache_uuid: [9u8; 16],
+            robustness_mask: 0x3,
+            abi_version: 1,
+        };
+        let cas = PipelineCas::new(&part, None, 1024 * 1024);
+        let blob = b"TRUSTED-HOST-PIPELINE-CACHE-BLOB-V1";
+        let digest = helios_proto::sha256_bytes(blob);
+        assert!(cas.lookup_verified_blob(&digest).is_none());
+
+        cas.register_verified_blob(blob);
+        assert_eq!(
+            cas.lookup_verified_blob(&digest).as_deref(),
+            Some(blob.as_slice())
+        );
+
+        let mut forged = digest;
+        forged[0] ^= 0xFF;
+        assert!(cas.lookup_verified_blob(&forged).is_none());
     }
 }

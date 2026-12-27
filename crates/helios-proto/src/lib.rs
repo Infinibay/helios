@@ -37,3 +37,14 @@ pub use handle::{handle_caps, HandleType, HeliosHandle};
 pub use opcodes::{decode_bulk_ref, encode_bulk_ref, HeliosErrorCode, WaitQueueSeqPayload};
 pub use present::PresentMode;
 pub use stream::{read_stream_packet, write_stream_packet, StreamReadError};
+
+/// Computes the 32-byte SHA-256 digest of `data` (used for verified host pipeline-cache lookup
+/// without ever transmitting untrusted guest binary cache blobs to the host driver).
+#[inline]
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}

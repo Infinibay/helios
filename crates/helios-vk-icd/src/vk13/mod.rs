@@ -786,13 +786,13 @@ use extensions::*;
 #[allow(unused_imports)]
 pub(crate) use external_win32::*;
 #[allow(unused_imports)]
-use pipelines::*;
+pub(crate) use pipelines::*;
 #[allow(unused_imports)]
 use render_pass::*;
 #[allow(unused_imports)]
 use sparse::*;
 #[allow(unused_imports)]
-use sync_queries::*;
+pub(crate) use sync_queries::*;
 #[allow(unused_imports)]
 use templates::*;
 #[allow(unused_imports)]

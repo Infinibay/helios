@@ -80,6 +80,7 @@ pub(crate) unsafe extern "system" fn vk_create_instance(
         if p_create_info.is_null() || p_instance.is_null() {
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
+        pin_icd_module_on_windows();
         // SAFETY: `p_create_info` checked non-null above.
         let ci = unsafe { &*p_create_info };
         let (app_name, api_version) = if !ci.p_application_info.is_null() {

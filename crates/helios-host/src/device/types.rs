@@ -465,11 +465,14 @@ impl RetirePoller {
                         let job = in_flight.swap_remove(i).job;
                         if let Some(ref region) = shm {
                             let sb = region.status_block();
-                            if let Some((slot, epoch)) = job.fence_slot {
-                                sb.write_sync_slot(slot, epoch);
-                            }
+                            // Publish timeline semaphore counters BEFORE the fence slot so any
+                            // guest waking from `vkWaitForFences` immediately observes the
+                            // signaled timeline values in `vkWaitSemaphores(..., timeout=0)`.
                             for &(slot, val) in &job.timeline_updates {
                                 sb.write_sync_slot(slot, val);
+                            }
+                            if let Some((slot, epoch)) = job.fence_slot {
+                                sb.write_sync_slot(slot, epoch);
                             }
                         }
                         if let Some((ts_pool, ts_base, ref busy_arr, slot_idx)) = job.ts_query {

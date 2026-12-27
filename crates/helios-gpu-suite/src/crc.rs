@@ -44,6 +44,102 @@ pub fn crc32_u32(data: &[u32]) -> u32 {
     crc32(bytemuck::cast_slice(data))
 }
 
+/// Compute deterministic IEEE 802.3 CRC32 hash over an arbitrary byte slice.
+#[inline]
+pub fn hash_bytes_crc32(data: &[u8]) -> u32 {
+    crc32(data)
+}
+
+/// Verify an RGBA8/BGRA8 buffer with arbitrary `row_pitch_bytes` matches a solid expected color
+/// within per-channel `tolerance`. Returns the CRC32 over active row bytes on success.
+pub fn verify_rgba8_solid(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    row_pitch_bytes: usize,
+    expected: [u8; 4],
+    tolerance: u8,
+) -> Result<u32, String> {
+    if width == 0 || height == 0 {
+        return Err(format!("invalid dimensions {width}x{height}"));
+    }
+    let row_bytes = (width as usize).saturating_mul(4);
+    let pitch = row_pitch_bytes.max(row_bytes);
+    let required = (height as usize - 1)
+        .saturating_mul(pitch)
+        .saturating_add(row_bytes);
+    if pixels.len() < required {
+        return Err(format!(
+            "pixel buffer too small for {width}x{height} (pitch={pitch}): got {} bytes, need >= {required}",
+            pixels.len()
+        ));
+    }
+
+    let mut crc = 0u32;
+    for y in 0..(height as usize) {
+        let start = y.saturating_mul(pitch);
+        let row = &pixels[start..start + row_bytes];
+        crc = crc32_update(crc, row);
+        for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+            for c in 0..4 {
+                if px[c].abs_diff(expected[c]) > tolerance {
+                    return Err(format!(
+                        "pixel mismatch at ({x},{y}): got {:?}, expected {:?} (tol={tolerance})",
+                        px, expected
+                    ));
+                }
+            }
+        }
+    }
+    Ok(crc)
+}
+
+/// Verify two `u32` slices are equal element-for-element. Returns CRC32 of `actual` on success.
+pub fn verify_u32_slice_eq(actual: &[u32], expected: &[u32]) -> Result<u32, String> {
+    if actual.len() != expected.len() {
+        return Err(format!(
+            "u32 slice length mismatch: got {}, expected {}",
+            actual.len(),
+            expected.len()
+        ));
+    }
+    for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+        if a != e {
+            return Err(format!(
+                "u32 mismatch at index {i}: got 0x{a:08X} ({a}), expected 0x{e:08X} ({e})"
+            ));
+        }
+    }
+    Ok(crc32_u32(actual))
+}
+
+/// Verify two `f32` slices match within `epsilon` per element (rejecting NaN mismatches).
+/// Returns CRC32 of `actual` bytes on success.
+pub fn verify_f32_approx(actual: &[f32], expected: &[f32], epsilon: f32) -> Result<u32, String> {
+    if actual.len() != expected.len() {
+        return Err(format!(
+            "f32 slice length mismatch: got {}, expected {}",
+            actual.len(),
+            expected.len()
+        ));
+    }
+    for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+        let ok = if a == e {
+            true
+        } else if a.is_finite() && e.is_finite() {
+            (a - e).abs() <= epsilon
+        } else {
+            false
+        };
+        if !ok {
+            return Err(format!(
+                "f32 mismatch at index {i}: got {a}, expected {e} (eps={epsilon})"
+            ));
+        }
+    }
+    Ok(crc32(bytemuck::cast_slice(actual)))
+}
+
 /// Summary of an inspected 4-byte-per-pixel (RGBA8 or BGRA8) frame buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameCheck {
@@ -223,5 +319,34 @@ mod tests {
         let c2 = inspect_rgba_frame(&buf2, 2, 2, 16);
         assert_eq!(c1.crc32, c2.crc32);
         assert!(c1.is_valid_non_blank());
+    }
+
+    #[test]
+    fn deterministic_readback_verification_helpers() {
+        assert_eq!(hash_bytes_crc32(b"123456789"), 0xCBF4_3926);
+
+        // Solid RGBA8 with row pitch padding ignored and tolerance check.
+        let mut pitched = vec![0xEEu8; 32];
+        let row0 = [100u8, 150, 200, 255, 101, 149, 200, 255];
+        let row1 = [99u8, 150, 201, 255, 100, 151, 199, 255];
+        pitched[0..8].copy_from_slice(&row0);
+        pitched[16..24].copy_from_slice(&row1);
+        assert!(verify_rgba8_solid(&pitched, 2, 2, 16, [100, 150, 200, 255], 1).is_ok());
+        assert!(verify_rgba8_solid(&pitched, 2, 2, 16, [100, 150, 200, 255], 0).is_err());
+        assert!(verify_rgba8_solid(&pitched[..10], 2, 2, 16, [100, 150, 200, 255], 2).is_err());
+
+        // u32 slice verification.
+        let a = [1u32, 2, 3, 4];
+        let b = [1u32, 2, 99, 4];
+        assert_eq!(verify_u32_slice_eq(&a, &a).unwrap(), crc32_u32(&a));
+        assert!(verify_u32_slice_eq(&a, &b).is_err());
+        assert!(verify_u32_slice_eq(&a, &a[..3]).is_err());
+
+        // f32 approx verification.
+        let fa = [1.0f32, 2.001, -3.5];
+        let fb = [1.0f32, 2.0, -3.5005];
+        assert!(verify_f32_approx(&fa, &fb, 0.01).is_ok());
+        assert!(verify_f32_approx(&fa, &fb, 0.0001).is_err());
+        assert!(verify_f32_approx(&[f32::NAN], &[f32::NAN], 0.01).is_err());
     }
 }

@@ -1,0 +1,2170 @@
+//! Shared OpenGL 4.6 / WGL fixture, loader, constants, and GPU helper primitives.
+//!
+//! Pure Win32 `gdi32.dll` + `opengl32.dll` WGL FFI via `LoadLibraryA`/`LoadLibraryExA`/
+//! `GetProcAddress`/`wglGetProcAddress` with zero external OpenGL crates.
+//!
+//! Preserves Mesa Zink standalone DLL loading (`LOAD_WITH_ALTERED_SEARCH_PATH`,
+//! `DrvSwapBuffers` detection, direct `wglChoosePixelFormat`/`wglSetPixelFormat`/
+//! `wglSwapBuffers` dispatch, and `GALLIUM_DRIVER=zink` env defaults).
+
+#![cfg(windows)]
+#![allow(dead_code)]
+
+use super::{GlVersion, RendererKind};
+use crate::backends::CaseOutcome;
+use crate::watchdog::WatchdogHandle;
+use crate::win32_window::TestWindow;
+use bytemuck::Pod;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::mem::{size_of, transmute};
+use std::ptr;
+use std::sync::OnceLock;
+
+pub type Hmodule = *mut c_void;
+pub type Hdc = *mut c_void;
+pub type Hglrc = *mut c_void;
+pub type Bool = i32;
+pub type Dword = u32;
+pub type Farproc = *const c_void;
+
+pub type GLenum = u32;
+pub type GLboolean = u8;
+pub type GLbitfield = u32;
+pub type GLint = i32;
+pub type GLuint = u32;
+pub type GLsizei = i32;
+pub type GLfloat = f32;
+pub type GLdouble = f64;
+pub type GLsizeiptr = isize;
+pub type GLintptr = isize;
+pub type GLuint64 = u64;
+pub type GLsync = *mut c_void;
+
+const LOAD_WITH_ALTERED_SEARCH_PATH: Dword = 0x0000_0008;
+
+const PFD_DOUBLEBUFFER: u32 = 0x0000_0001;
+const PFD_DRAW_TO_WINDOW: u32 = 0x0000_0004;
+const PFD_SUPPORT_OPENGL: u32 = 0x0000_0020;
+const PFD_TYPE_RGBA: u8 = 0;
+const PFD_MAIN_PLANE: u8 = 0;
+
+const WGL_CONTEXT_MAJOR_VERSION_ARB: i32 = 0x2091;
+const WGL_CONTEXT_MINOR_VERSION_ARB: i32 = 0x2092;
+const WGL_CONTEXT_PROFILE_MASK_ARB: i32 = 0x9126;
+const WGL_CONTEXT_CORE_PROFILE_BIT_ARB: i32 = 0x0000_0001;
+const WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB: i32 = 0x0000_0002;
+
+// ---------------------------------------------------------------------------
+// OpenGL 4.6 Core Constants (verified against Khronos glcorearb.h)
+// ---------------------------------------------------------------------------
+pub const GL_NO_ERROR: GLenum = 0;
+pub const GL_FALSE: GLboolean = 0;
+pub const GL_TRUE: GLboolean = 1;
+pub const GL_NONE: GLenum = 0;
+
+pub const GL_POINTS: GLenum = 0x0000;
+pub const GL_LINES: GLenum = 0x0001;
+pub const GL_TRIANGLES: GLenum = 0x0004;
+pub const GL_TRIANGLE_STRIP: GLenum = 0x0005;
+
+pub const GL_DEPTH_BUFFER_BIT: GLbitfield = 0x0000_0100;
+pub const GL_STENCIL_BUFFER_BIT: GLbitfield = 0x0000_0400;
+pub const GL_COLOR_BUFFER_BIT: GLbitfield = 0x0000_4000;
+
+pub const GL_NEVER: GLenum = 0x0200;
+pub const GL_LESS: GLenum = 0x0201;
+pub const GL_EQUAL: GLenum = 0x0202;
+pub const GL_LEQUAL: GLenum = 0x0203;
+pub const GL_GREATER: GLenum = 0x0204;
+pub const GL_NOTEQUAL: GLenum = 0x0205;
+pub const GL_GEQUAL: GLenum = 0x0206;
+pub const GL_ALWAYS: GLenum = 0x0207;
+
+pub const GL_ZERO: GLenum = 0;
+pub const GL_ONE: GLenum = 1;
+pub const GL_SRC_ALPHA: GLenum = 0x0302;
+pub const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
+pub const GL_FUNC_ADD: GLenum = 0x8006;
+pub const GL_MIN: GLenum = 0x8007;
+pub const GL_MAX: GLenum = 0x8008;
+pub const GL_FUNC_SUBTRACT: GLenum = 0x800A;
+pub const GL_FUNC_REVERSE_SUBTRACT: GLenum = 0x800B;
+
+pub const GL_FRONT: GLenum = 0x0404;
+pub const GL_BACK: GLenum = 0x0405;
+pub const GL_FRONT_AND_BACK: GLenum = 0x0408;
+pub const GL_CW: GLenum = 0x0900;
+pub const GL_CCW: GLenum = 0x0901;
+pub const GL_LINE: GLenum = 0x1B01;
+pub const GL_FILL: GLenum = 0x1B02;
+
+pub const GL_CULL_FACE: GLenum = 0x0B44;
+pub const GL_DEPTH_TEST: GLenum = 0x0B71;
+pub const GL_STENCIL_TEST: GLenum = 0x0B90;
+pub const GL_BLEND: GLenum = 0x0BE2;
+pub const GL_SCISSOR_TEST: GLenum = 0x0C11;
+pub const GL_FRAMEBUFFER_SRGB: GLenum = 0x8DB9;
+pub const GL_RASTERIZER_DISCARD: GLenum = 0x8C89;
+
+pub const GL_UNPACK_ROW_LENGTH: GLenum = 0x0CF2;
+pub const GL_UNPACK_SKIP_ROWS: GLenum = 0x0CF3;
+pub const GL_UNPACK_SKIP_PIXELS: GLenum = 0x0CF4;
+pub const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
+pub const GL_PACK_ROW_LENGTH: GLenum = 0x0D02;
+pub const GL_PACK_SKIP_ROWS: GLenum = 0x0D03;
+pub const GL_PACK_SKIP_PIXELS: GLenum = 0x0D04;
+pub const GL_PACK_ALIGNMENT: GLenum = 0x0D05;
+
+pub const GL_MAX_TEXTURE_SIZE: GLenum = 0x0D33;
+pub const GL_MAX_DRAW_BUFFERS: GLenum = 0x8824;
+pub const GL_MAX_COLOR_ATTACHMENTS: GLenum = 0x8CDF;
+pub const GL_MAX_SAMPLES: GLenum = 0x8D57;
+pub const GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT: GLenum = 0x8A34;
+pub const GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS: GLenum = 0x90EB;
+
+pub const GL_UNSIGNED_BYTE: GLenum = 0x1401;
+pub const GL_UNSIGNED_SHORT: GLenum = 0x1403;
+pub const GL_INT: GLenum = 0x1404;
+pub const GL_UNSIGNED_INT: GLenum = 0x1405;
+pub const GL_FLOAT: GLenum = 0x1406;
+pub const GL_UNSIGNED_INT_2_10_10_10_REV: GLenum = 0x8368;
+pub const GL_UNSIGNED_INT_24_8: GLenum = 0x84FA;
+
+pub const GL_INVERT: GLenum = 0x150A;
+pub const GL_KEEP: GLenum = 0x1E00;
+pub const GL_REPLACE: GLenum = 0x1E01;
+pub const GL_INCR: GLenum = 0x1E02;
+pub const GL_DECR: GLenum = 0x1E03;
+
+pub const GL_DEPTH_COMPONENT: GLenum = 0x1902;
+pub const GL_RED: GLenum = 0x1903;
+pub const GL_RGB: GLenum = 0x1907;
+pub const GL_RGBA: GLenum = 0x1908;
+pub const GL_RG: GLenum = 0x8227;
+pub const GL_RG_INTEGER: GLenum = 0x8228;
+pub const GL_DEPTH_STENCIL: GLenum = 0x84F9;
+pub const GL_RED_INTEGER: GLenum = 0x8D94;
+pub const GL_RGBA_INTEGER: GLenum = 0x8D99;
+
+pub const GL_COLOR: GLenum = 0x1800;
+
+pub const GL_R8: GLint = 0x8229;
+pub const GL_RG8: GLint = 0x822B;
+pub const GL_R16F: GLint = 0x822D;
+pub const GL_R32F: GLint = 0x822E;
+pub const GL_RG16F: GLint = 0x822F;
+pub const GL_R32UI: GLint = 0x8236;
+pub const GL_RGBA8: GLint = 0x8058;
+pub const GL_RGB10_A2: GLint = 0x8059;
+pub const GL_SRGB8_ALPHA8: GLint = 0x8C43;
+pub const GL_R11F_G11F_B10F: GLint = 0x8C3A;
+pub const GL_RGBA32F: GLint = 0x8814;
+pub const GL_RGBA16F: GLint = 0x881A;
+pub const GL_RGBA32UI: GLint = 0x8D70;
+pub const GL_DEPTH24_STENCIL8: GLint = 0x88F0;
+pub const GL_DEPTH_COMPONENT32F: GLint = 0x8CAC;
+
+pub const GL_VENDOR: GLenum = 0x1F00;
+pub const GL_RENDERER: GLenum = 0x1F01;
+pub const GL_VERSION: GLenum = 0x1F02;
+pub const GL_SHADING_LANGUAGE_VERSION: GLenum = 0x8B8C;
+
+pub const GL_TEXTURE_2D: GLenum = 0x0DE1;
+pub const GL_TEXTURE_3D: GLenum = 0x806F;
+pub const GL_TEXTURE_CUBE_MAP: GLenum = 0x8513;
+pub const GL_TEXTURE_CUBE_MAP_POSITIVE_X: GLenum = 0x8515;
+pub const GL_TEXTURE_2D_ARRAY: GLenum = 0x8C1A;
+pub const GL_TEXTURE0: GLenum = 0x84C0;
+
+pub const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
+pub const GL_TEXTURE_MIN_FILTER: GLenum = 0x2801;
+pub const GL_TEXTURE_WRAP_S: GLenum = 0x2802;
+pub const GL_TEXTURE_WRAP_T: GLenum = 0x2803;
+pub const GL_TEXTURE_WRAP_R: GLenum = 0x8072;
+pub const GL_TEXTURE_BASE_LEVEL: GLenum = 0x813C;
+pub const GL_TEXTURE_MAX_LEVEL: GLenum = 0x813D;
+pub const GL_TEXTURE_COMPARE_MODE: GLenum = 0x884C;
+
+pub const GL_NEAREST: GLint = 0x2600;
+pub const GL_LINEAR: GLint = 0x2601;
+pub const GL_NEAREST_MIPMAP_NEAREST: GLint = 0x2700;
+pub const GL_LINEAR_MIPMAP_LINEAR: GLint = 0x2703;
+pub const GL_REPEAT: GLint = 0x2901;
+pub const GL_CLAMP_TO_EDGE: GLint = 0x812F;
+pub const GL_MIRRORED_REPEAT: GLint = 0x8370;
+
+pub const GL_ARRAY_BUFFER: GLenum = 0x8892;
+pub const GL_ELEMENT_ARRAY_BUFFER: GLenum = 0x8893;
+pub const GL_PIXEL_PACK_BUFFER: GLenum = 0x88EB;
+pub const GL_PIXEL_UNPACK_BUFFER: GLenum = 0x88EC;
+pub const GL_UNIFORM_BUFFER: GLenum = 0x8A11;
+pub const GL_TRANSFORM_FEEDBACK_BUFFER: GLenum = 0x8C8E;
+pub const GL_COPY_READ_BUFFER: GLenum = 0x8F36;
+pub const GL_COPY_WRITE_BUFFER: GLenum = 0x8F37;
+pub const GL_DRAW_INDIRECT_BUFFER: GLenum = 0x8F3F;
+pub const GL_SHADER_STORAGE_BUFFER: GLenum = 0x90D2;
+pub const GL_DISPATCH_INDIRECT_BUFFER: GLenum = 0x90EE;
+pub const GL_ATOMIC_COUNTER_BUFFER: GLenum = 0x92C0;
+
+pub const GL_STREAM_DRAW: GLenum = 0x88E0;
+pub const GL_STREAM_READ: GLenum = 0x88E1;
+pub const GL_STATIC_DRAW: GLenum = 0x88E4;
+pub const GL_STATIC_READ: GLenum = 0x88E5;
+pub const GL_DYNAMIC_DRAW: GLenum = 0x88E8;
+pub const GL_DYNAMIC_READ: GLenum = 0x88E9;
+pub const GL_DYNAMIC_COPY: GLenum = 0x88EA;
+
+pub const GL_MAP_READ_BIT: GLbitfield = 0x0001;
+pub const GL_MAP_WRITE_BIT: GLbitfield = 0x0002;
+pub const GL_MAP_INVALIDATE_RANGE_BIT: GLbitfield = 0x0004;
+pub const GL_MAP_INVALIDATE_BUFFER_BIT: GLbitfield = 0x0008;
+pub const GL_MAP_UNSYNCHRONIZED_BIT: GLbitfield = 0x0020;
+pub const GL_MAP_PERSISTENT_BIT: GLbitfield = 0x0040;
+pub const GL_MAP_COHERENT_BIT: GLbitfield = 0x0080;
+pub const GL_DYNAMIC_STORAGE_BIT: GLbitfield = 0x0100;
+
+pub const GL_READ_ONLY: GLenum = 0x88B8;
+pub const GL_WRITE_ONLY: GLenum = 0x88B9;
+pub const GL_READ_WRITE: GLenum = 0x88BA;
+
+pub const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
+pub const GL_VERTEX_SHADER: GLenum = 0x8B31;
+pub const GL_GEOMETRY_SHADER: GLenum = 0x8DD9;
+pub const GL_COMPUTE_SHADER: GLenum = 0x91B9;
+pub const GL_COMPILE_STATUS: GLenum = 0x8B81;
+pub const GL_LINK_STATUS: GLenum = 0x8B82;
+pub const GL_INFO_LOG_LENGTH: GLenum = 0x8B84;
+pub const GL_INTERLEAVED_ATTRIBS: GLenum = 0x8C8C;
+
+pub const GL_READ_FRAMEBUFFER: GLenum = 0x8CA8;
+pub const GL_DRAW_FRAMEBUFFER: GLenum = 0x8CA9;
+pub const GL_FRAMEBUFFER: GLenum = 0x8D40;
+pub const GL_RENDERBUFFER: GLenum = 0x8D41;
+pub const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
+pub const GL_DEPTH_ATTACHMENT: GLenum = 0x8D00;
+pub const GL_STENCIL_ATTACHMENT: GLenum = 0x8D20;
+pub const GL_DEPTH_STENCIL_ATTACHMENT: GLenum = 0x821A;
+pub const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
+
+pub const GL_SYNC_GPU_COMMANDS_COMPLETE: GLenum = 0x9117;
+pub const GL_SYNC_FLUSH_COMMANDS_BIT: GLbitfield = 0x0000_0001;
+pub const GL_ALREADY_SIGNALED: GLenum = 0x911A;
+pub const GL_TIMEOUT_EXPIRED: GLenum = 0x911B;
+pub const GL_CONDITION_SATISFIED: GLenum = 0x911C;
+pub const GL_WAIT_FAILED: GLenum = 0x911D;
+pub const GL_TIMEOUT_IGNORED: GLuint64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+pub const GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT: GLbitfield = 0x0000_0001;
+pub const GL_ELEMENT_ARRAY_BARRIER_BIT: GLbitfield = 0x0000_0002;
+pub const GL_UNIFORM_BARRIER_BIT: GLbitfield = 0x0000_0004;
+pub const GL_TEXTURE_FETCH_BARRIER_BIT: GLbitfield = 0x0000_0008;
+pub const GL_SHADER_IMAGE_ACCESS_BARRIER_BIT: GLbitfield = 0x0000_0020;
+pub const GL_COMMAND_BARRIER_BIT: GLbitfield = 0x0000_0040;
+pub const GL_PIXEL_BUFFER_BARRIER_BIT: GLbitfield = 0x0000_0080;
+pub const GL_TEXTURE_UPDATE_BARRIER_BIT: GLbitfield = 0x0000_0100;
+pub const GL_BUFFER_UPDATE_BARRIER_BIT: GLbitfield = 0x0000_0200;
+pub const GL_FRAMEBUFFER_BARRIER_BIT: GLbitfield = 0x0000_0400;
+pub const GL_TRANSFORM_FEEDBACK_BARRIER_BIT: GLbitfield = 0x0000_0800;
+pub const GL_ATOMIC_COUNTER_BARRIER_BIT: GLbitfield = 0x0000_1000;
+pub const GL_SHADER_STORAGE_BARRIER_BIT: GLbitfield = 0x0000_2000;
+pub const GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT: GLbitfield = 0x0000_4000;
+pub const GL_ALL_BARRIER_BITS: GLbitfield = 0xFFFF_FFFF;
+
+pub const GL_QUERY_RESULT: GLenum = 0x8866;
+pub const GL_QUERY_RESULT_AVAILABLE: GLenum = 0x8867;
+pub const GL_TIME_ELAPSED: GLenum = 0x88BF;
+pub const GL_SAMPLES_PASSED: GLenum = 0x8914;
+pub const GL_ANY_SAMPLES_PASSED: GLenum = 0x8C2F;
+pub const GL_TIMESTAMP: GLenum = 0x8E28;
+
+// ---------------------------------------------------------------------------
+// Win32 / WGL FFI
+// ---------------------------------------------------------------------------
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PixelFormatDescriptor {
+    n_size: u16,
+    n_version: u16,
+    dw_flags: u32,
+    i_pixel_type: u8,
+    c_color_bits: u8,
+    c_red_bits: u8,
+    c_red_shift: u8,
+    c_green_bits: u8,
+    c_green_shift: u8,
+    c_blue_bits: u8,
+    c_blue_shift: u8,
+    c_alpha_bits: u8,
+    c_alpha_shift: u8,
+    c_accum_bits: u8,
+    c_accum_red_bits: u8,
+    c_accum_green_bits: u8,
+    c_accum_blue_bits: u8,
+    c_accum_alpha_bits: u8,
+    c_depth_bits: u8,
+    c_stencil_bits: u8,
+    c_aux_buffers: u8,
+    i_layer_type: u8,
+    b_reserved: u8,
+    dw_layer_mask: u32,
+    dw_visible_mask: u32,
+    dw_damage_mask: u32,
+}
+
+const _: () = assert!(size_of::<PixelFormatDescriptor>() == 40);
+
+impl PixelFormatDescriptor {
+    fn rgba32_double_buffered() -> Self {
+        Self {
+            n_size: size_of::<Self>() as u16,
+            n_version: 1,
+            dw_flags: PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
+            i_pixel_type: PFD_TYPE_RGBA,
+            c_color_bits: 32,
+            c_red_bits: 0,
+            c_red_shift: 0,
+            c_green_bits: 0,
+            c_green_shift: 0,
+            c_blue_bits: 0,
+            c_blue_shift: 0,
+            c_alpha_bits: 8,
+            c_alpha_shift: 0,
+            c_accum_bits: 0,
+            c_accum_red_bits: 0,
+            c_accum_green_bits: 0,
+            c_accum_blue_bits: 0,
+            c_accum_alpha_bits: 0,
+            c_depth_bits: 24,
+            c_stencil_bits: 8,
+            c_aux_buffers: 0,
+            i_layer_type: PFD_MAIN_PLANE,
+            b_reserved: 0,
+            dw_layer_mask: 0,
+            dw_visible_mask: 0,
+            dw_damage_mask: 0,
+        }
+    }
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryA(lp_lib_file_name: *const c_char) -> Hmodule;
+    fn LoadLibraryExA(
+        lp_lib_file_name: *const c_char,
+        h_file: *mut c_void,
+        dw_flags: Dword,
+    ) -> Hmodule;
+    fn GetProcAddress(h_module: Hmodule, lp_proc_name: *const c_char) -> Farproc;
+    fn GetModuleFileNameA(h_module: Hmodule, lp_filename: *mut c_char, n_size: Dword) -> Dword;
+    fn SetEnvironmentVariableA(lp_name: *const c_char, lp_value: *const c_char) -> Bool;
+    fn GetLastError() -> Dword;
+}
+
+// WGL function types
+type FnChoosePixelFormat = unsafe extern "system" fn(Hdc, *const PixelFormatDescriptor) -> i32;
+type FnSetPixelFormat =
+    unsafe extern "system" fn(Hdc, i32, *const PixelFormatDescriptor) -> Bool;
+type FnSwapBuffers = unsafe extern "system" fn(Hdc) -> Bool;
+type FnWglCreateContext = unsafe extern "system" fn(Hdc) -> Hglrc;
+type FnWglDeleteContext = unsafe extern "system" fn(Hglrc) -> Bool;
+type FnWglMakeCurrent = unsafe extern "system" fn(Hdc, Hglrc) -> Bool;
+type FnWglGetProcAddress = unsafe extern "system" fn(*const c_char) -> Farproc;
+type FnWglCreateContextAttribsArb = unsafe extern "system" fn(Hdc, Hglrc, *const i32) -> Hglrc;
+pub type FnWglSwapIntervalExt = unsafe extern "system" fn(i32) -> Bool;
+
+// GL 1.1 core functions exported directly from opengl32.dll
+pub type FnGlGetString = unsafe extern "system" fn(GLenum) -> *const u8;
+pub type FnGlGetError = unsafe extern "system" fn() -> GLenum;
+pub type FnGlGetIntegerv = unsafe extern "system" fn(GLenum, *mut GLint);
+pub type FnGlViewport = unsafe extern "system" fn(GLint, GLint, GLsizei, GLsizei);
+pub type FnGlScissor = unsafe extern "system" fn(GLint, GLint, GLsizei, GLsizei);
+pub type FnGlClearColor = unsafe extern "system" fn(GLfloat, GLfloat, GLfloat, GLfloat);
+pub type FnGlClearDepth = unsafe extern "system" fn(GLdouble);
+pub type FnGlClearStencil = unsafe extern "system" fn(GLint);
+pub type FnGlClear = unsafe extern "system" fn(GLbitfield);
+pub type FnGlDrawArrays = unsafe extern "system" fn(GLenum, GLint, GLsizei);
+pub type FnGlDrawElements = unsafe extern "system" fn(GLenum, GLsizei, GLenum, *const c_void);
+pub type FnGlPixelStorei = unsafe extern "system" fn(GLenum, GLint);
+pub type FnGlReadPixels =
+    unsafe extern "system" fn(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, *mut c_void);
+pub type FnGlFinish = unsafe extern "system" fn();
+pub type FnGlFlush = unsafe extern "system" fn();
+pub type FnGlEnable = unsafe extern "system" fn(GLenum);
+pub type FnGlDisable = unsafe extern "system" fn(GLenum);
+pub type FnGlBlendFunc = unsafe extern "system" fn(GLenum, GLenum);
+pub type FnGlColorMask = unsafe extern "system" fn(GLboolean, GLboolean, GLboolean, GLboolean);
+pub type FnGlDepthFunc = unsafe extern "system" fn(GLenum);
+pub type FnGlDepthMask = unsafe extern "system" fn(GLboolean);
+pub type FnGlStencilFunc = unsafe extern "system" fn(GLenum, GLint, GLuint);
+pub type FnGlStencilOp = unsafe extern "system" fn(GLenum, GLenum, GLenum);
+pub type FnGlStencilMask = unsafe extern "system" fn(GLuint);
+pub type FnGlCullFace = unsafe extern "system" fn(GLenum);
+pub type FnGlFrontFace = unsafe extern "system" fn(GLenum);
+pub type FnGlPolygonMode = unsafe extern "system" fn(GLenum, GLenum);
+pub type FnGlGenTextures = unsafe extern "system" fn(GLsizei, *mut GLuint);
+pub type FnGlDeleteTextures = unsafe extern "system" fn(GLsizei, *const GLuint);
+pub type FnGlBindTexture = unsafe extern "system" fn(GLenum, GLuint);
+pub type FnGlTexImage2D = unsafe extern "system" fn(
+    GLenum,
+    GLint,
+    GLint,
+    GLsizei,
+    GLsizei,
+    GLint,
+    GLenum,
+    GLenum,
+    *const c_void,
+);
+pub type FnGlTexSubImage2D = unsafe extern "system" fn(
+    GLenum,
+    GLint,
+    GLint,
+    GLint,
+    GLsizei,
+    GLsizei,
+    GLenum,
+    GLenum,
+    *const c_void,
+);
+pub type FnGlTexParameteri = unsafe extern "system" fn(GLenum, GLenum, GLint);
+pub type FnGlReadBuffer = unsafe extern "system" fn(GLenum);
+pub type FnGlDrawBuffer = unsafe extern "system" fn(GLenum);
+pub type FnGlBegin = unsafe extern "system" fn(GLenum);
+pub type FnGlEnd = unsafe extern "system" fn();
+pub type FnGlColor3f = unsafe extern "system" fn(GLfloat, GLfloat, GLfloat);
+pub type FnGlVertex2f = unsafe extern "system" fn(GLfloat, GLfloat);
+
+// GL 1.2 - 4.6 extension / core functions loaded via wglGetProcAddress
+pub type FnGlActiveTexture = unsafe extern "system" fn(GLenum);
+pub type FnGlBlendEquation = unsafe extern "system" fn(GLenum);
+pub type FnGlTexImage3D = unsafe extern "system" fn(
+    GLenum,
+    GLint,
+    GLint,
+    GLsizei,
+    GLsizei,
+    GLsizei,
+    GLint,
+    GLenum,
+    GLenum,
+    *const c_void,
+);
+pub type FnGlTexSubImage3D = unsafe extern "system" fn(
+    GLenum,
+    GLint,
+    GLint,
+    GLint,
+    GLint,
+    GLsizei,
+    GLsizei,
+    GLsizei,
+    GLenum,
+    GLenum,
+    *const c_void,
+);
+pub type FnGlGenerateMipmap = unsafe extern "system" fn(GLenum);
+
+pub type FnGlCreateShader = unsafe extern "system" fn(GLenum) -> GLuint;
+pub type FnGlShaderSource =
+    unsafe extern "system" fn(GLuint, GLsizei, *const *const c_char, *const GLint);
+pub type FnGlCompileShader = unsafe extern "system" fn(GLuint);
+pub type FnGlGetShaderiv = unsafe extern "system" fn(GLuint, GLenum, *mut GLint);
+pub type FnGlGetShaderInfoLog =
+    unsafe extern "system" fn(GLuint, GLsizei, *mut GLsizei, *mut c_char);
+pub type FnGlDeleteShader = unsafe extern "system" fn(GLuint);
+pub type FnGlCreateProgram = unsafe extern "system" fn() -> GLuint;
+pub type FnGlAttachShader = unsafe extern "system" fn(GLuint, GLuint);
+pub type FnGlLinkProgram = unsafe extern "system" fn(GLuint);
+pub type FnGlGetProgramiv = unsafe extern "system" fn(GLuint, GLenum, *mut GLint);
+pub type FnGlGetProgramInfoLog =
+    unsafe extern "system" fn(GLuint, GLsizei, *mut GLsizei, *mut c_char);
+pub type FnGlUseProgram = unsafe extern "system" fn(GLuint);
+pub type FnGlDeleteProgram = unsafe extern "system" fn(GLuint);
+pub type FnGlGetUniformLocation = unsafe extern "system" fn(GLuint, *const c_char) -> GLint;
+pub type FnGlUniform1i = unsafe extern "system" fn(GLint, GLint);
+pub type FnGlUniform1ui = unsafe extern "system" fn(GLint, GLuint);
+pub type FnGlUniform1f = unsafe extern "system" fn(GLint, GLfloat);
+pub type FnGlUniform2f = unsafe extern "system" fn(GLint, GLfloat, GLfloat);
+pub type FnGlUniform3f = unsafe extern "system" fn(GLint, GLfloat, GLfloat, GLfloat);
+pub type FnGlUniform4f = unsafe extern "system" fn(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
+pub type FnGlUniform4ui = unsafe extern "system" fn(GLint, GLuint, GLuint, GLuint, GLuint);
+pub type FnGlGetUniformBlockIndex = unsafe extern "system" fn(GLuint, *const c_char) -> GLuint;
+pub type FnGlUniformBlockBinding = unsafe extern "system" fn(GLuint, GLuint, GLuint);
+
+pub type FnGlGenVertexArrays = unsafe extern "system" fn(GLsizei, *mut GLuint);
+pub type FnGlBindVertexArray = unsafe extern "system" fn(GLuint);
+pub type FnGlDeleteVertexArrays = unsafe extern "system" fn(GLsizei, *const GLuint);
+pub type FnGlGenBuffers = unsafe extern "system" fn(GLsizei, *mut GLuint);
+pub type FnGlBindBuffer = unsafe extern "system" fn(GLenum, GLuint);
+pub type FnGlBufferData = unsafe extern "system" fn(GLenum, GLsizeiptr, *const c_void, GLenum);
+pub type FnGlBufferSubData = unsafe extern "system" fn(GLenum, GLintptr, GLsizeiptr, *const c_void);
+pub type FnGlGetBufferSubData = unsafe extern "system" fn(GLenum, GLintptr, GLsizeiptr, *mut c_void);
+pub type FnGlCopyBufferSubData =
+    unsafe extern "system" fn(GLenum, GLenum, GLintptr, GLintptr, GLsizeiptr);
+pub type FnGlMapBufferRange =
+    unsafe extern "system" fn(GLenum, GLintptr, GLsizeiptr, GLbitfield) -> *mut c_void;
+pub type FnGlUnmapBuffer = unsafe extern "system" fn(GLenum) -> GLboolean;
+pub type FnGlDeleteBuffers = unsafe extern "system" fn(GLsizei, *const GLuint);
+pub type FnGlBindBufferBase = unsafe extern "system" fn(GLenum, GLuint, GLuint);
+pub type FnGlBindBufferRange =
+    unsafe extern "system" fn(GLenum, GLuint, GLuint, GLintptr, GLsizeiptr);
+
+pub type FnGlEnableVertexAttribArray = unsafe extern "system" fn(GLuint);
+pub type FnGlDisableVertexAttribArray = unsafe extern "system" fn(GLuint);
+pub type FnGlVertexAttribPointer =
+    unsafe extern "system" fn(GLuint, GLint, GLenum, GLboolean, GLsizei, *const c_void);
+pub type FnGlVertexAttribDivisor = unsafe extern "system" fn(GLuint, GLuint);
+
+pub type FnGlDrawArraysInstanced = unsafe extern "system" fn(GLenum, GLint, GLsizei, GLsizei);
+pub type FnGlDrawElementsInstanced =
+    unsafe extern "system" fn(GLenum, GLsizei, GLenum, *const c_void, GLsizei);
+pub type FnGlDrawElementsBaseVertex =
+    unsafe extern "system" fn(GLenum, GLsizei, GLenum, *const c_void, GLint);
+
+pub type FnGlGenFramebuffers = unsafe extern "system" fn(GLsizei, *mut GLuint);
+pub type FnGlBindFramebuffer = unsafe extern "system" fn(GLenum, GLuint);
+pub type FnGlFramebufferTexture2D =
+    unsafe extern "system" fn(GLenum, GLenum, GLenum, GLuint, GLint);
+pub type FnGlFramebufferRenderbuffer =
+    unsafe extern "system" fn(GLenum, GLenum, GLenum, GLuint);
+pub type FnGlCheckFramebufferStatus = unsafe extern "system" fn(GLenum) -> GLenum;
+pub type FnGlDeleteFramebuffers = unsafe extern "system" fn(GLsizei, *const GLuint);
+pub type FnGlDrawBuffers = unsafe extern "system" fn(GLsizei, *const GLenum);
+pub type FnGlClearBufferfv = unsafe extern "system" fn(GLenum, GLint, *const GLfloat);
+pub type FnGlClearBufferuiv = unsafe extern "system" fn(GLenum, GLint, *const GLuint);
+pub type FnGlBlitFramebuffer = unsafe extern "system" fn(
+    GLint,
+    GLint,
+    GLint,
+    GLint,
+    GLint,
+    GLint,
+    GLint,
+    GLint,
+    GLbitfield,
+    GLenum,
+);
+
+pub type FnGlGenRenderbuffers = unsafe extern "system" fn(GLsizei, *mut GLuint);
+pub type FnGlBindRenderbuffer = unsafe extern "system" fn(GLenum, GLuint);
+pub type FnGlRenderbufferStorage = unsafe extern "system" fn(GLenum, GLenum, GLsizei, GLsizei);
+pub type FnGlRenderbufferStorageMultisample =
+    unsafe extern "system" fn(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+pub type FnGlDeleteRenderbuffers = unsafe extern "system" fn(GLsizei, *const GLuint);
+
+pub type FnGlGenSamplers = unsafe extern "system" fn(GLsizei, *mut GLuint);
+pub type FnGlDeleteSamplers = unsafe extern "system" fn(GLsizei, *const GLuint);
+pub type FnGlBindSampler = unsafe extern "system" fn(GLuint, GLuint);
+pub type FnGlSamplerParameteri = unsafe extern "system" fn(GLuint, GLenum, GLint);
+
+pub type FnGlFenceSync = unsafe extern "system" fn(GLenum, GLbitfield) -> GLsync;
+pub type FnGlClientWaitSync = unsafe extern "system" fn(GLsync, GLbitfield, GLuint64) -> GLenum;
+pub type FnGlWaitSync = unsafe extern "system" fn(GLsync, GLbitfield, GLuint64);
+pub type FnGlDeleteSync = unsafe extern "system" fn(GLsync);
+
+pub type FnGlGenQueries = unsafe extern "system" fn(GLsizei, *mut GLuint);
+pub type FnGlDeleteQueries = unsafe extern "system" fn(GLsizei, *const GLuint);
+pub type FnGlBeginQuery = unsafe extern "system" fn(GLenum, GLuint);
+pub type FnGlEndQuery = unsafe extern "system" fn(GLenum);
+pub type FnGlQueryCounter = unsafe extern "system" fn(GLuint, GLenum);
+pub type FnGlGetQueryObjectuiv = unsafe extern "system" fn(GLuint, GLenum, *mut GLuint);
+pub type FnGlGetQueryObjectui64v = unsafe extern "system" fn(GLuint, GLenum, *mut GLuint64);
+
+pub type FnGlTransformFeedbackVaryings =
+    unsafe extern "system" fn(GLuint, GLsizei, *const *const c_char, GLenum);
+pub type FnGlBeginTransformFeedback = unsafe extern "system" fn(GLenum);
+pub type FnGlEndTransformFeedback = unsafe extern "system" fn();
+
+// GL 4.2 / 4.3 / 4.4 optional procs
+pub type FnGlDispatchCompute = unsafe extern "system" fn(GLuint, GLuint, GLuint);
+pub type FnGlDispatchComputeIndirect = unsafe extern "system" fn(GLintptr);
+pub type FnGlMemoryBarrier = unsafe extern "system" fn(GLbitfield);
+pub type FnGlBindImageTexture =
+    unsafe extern "system" fn(GLuint, GLuint, GLint, GLboolean, GLint, GLenum, GLenum);
+pub type FnGlTexStorage2D = unsafe extern "system" fn(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+pub type FnGlTexStorage3D =
+    unsafe extern "system" fn(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLsizei);
+pub type FnGlDrawArraysIndirect = unsafe extern "system" fn(GLenum, *const c_void);
+pub type FnGlDrawElementsIndirect = unsafe extern "system" fn(GLenum, GLenum, *const c_void);
+pub type FnGlMultiDrawArraysIndirect =
+    unsafe extern "system" fn(GLenum, *const c_void, GLsizei, GLsizei);
+pub type FnGlMultiDrawElementsIndirect =
+    unsafe extern "system" fn(GLenum, GLenum, *const c_void, GLsizei, GLsizei);
+pub type FnGlCopyImageSubData = unsafe extern "system" fn(
+    GLuint,
+    GLenum,
+    GLint,
+    GLint,
+    GLint,
+    GLint,
+    GLuint,
+    GLenum,
+    GLint,
+    GLint,
+    GLint,
+    GLint,
+    GLsizei,
+    GLsizei,
+    GLsizei,
+);
+pub type FnGlClearBufferData =
+    unsafe extern "system" fn(GLenum, GLenum, GLenum, GLenum, *const c_void);
+pub type FnGlClearBufferSubData =
+    unsafe extern "system" fn(GLenum, GLenum, GLintptr, GLsizeiptr, GLenum, GLenum, *const c_void);
+pub type FnGlBufferStorage =
+    unsafe extern "system" fn(GLenum, GLsizeiptr, *const c_void, GLbitfield);
+pub type FnGlClearTexImage =
+    unsafe extern "system" fn(GLuint, GLint, GLenum, GLenum, *const c_void);
+
+/// Process-wide loaded `gdi32.dll` + `opengl32.dll` WGL handles (intentionally kept loaded
+/// for the process lifetime to avoid Mesa DLL unload/reload hazards).
+pub struct WglLib {
+    opengl32_addr: usize,
+    pub dll_path: String,
+    pub is_mesa_standalone: bool,
+    choose_pixel_format: FnChoosePixelFormat,
+    set_pixel_format: FnSetPixelFormat,
+    swap_buffers: FnSwapBuffers,
+    wgl_create_context: FnWglCreateContext,
+    wgl_delete_context: FnWglDeleteContext,
+    wgl_make_current: FnWglMakeCurrent,
+    wgl_get_proc_address: FnWglGetProcAddress,
+    pub gl_get_string: FnGlGetString,
+    pub gl_get_error: FnGlGetError,
+    pub gl_get_integerv: FnGlGetIntegerv,
+    pub gl_viewport: FnGlViewport,
+    pub gl_scissor: FnGlScissor,
+    pub gl_clear_color: FnGlClearColor,
+    pub gl_clear_depth: FnGlClearDepth,
+    pub gl_clear_stencil: FnGlClearStencil,
+    pub gl_clear: FnGlClear,
+    pub gl_draw_arrays: FnGlDrawArrays,
+    pub gl_draw_elements: FnGlDrawElements,
+    pub gl_pixel_storei: FnGlPixelStorei,
+    pub gl_read_pixels: FnGlReadPixels,
+    pub gl_finish: FnGlFinish,
+    pub gl_flush: FnGlFlush,
+    pub gl_enable: FnGlEnable,
+    pub gl_disable: FnGlDisable,
+    pub gl_blend_func: FnGlBlendFunc,
+    pub gl_color_mask: FnGlColorMask,
+    pub gl_depth_func: FnGlDepthFunc,
+    pub gl_depth_mask: FnGlDepthMask,
+    pub gl_stencil_func: FnGlStencilFunc,
+    pub gl_stencil_op: FnGlStencilOp,
+    pub gl_stencil_mask: FnGlStencilMask,
+    pub gl_cull_face: FnGlCullFace,
+    pub gl_front_face: FnGlFrontFace,
+    pub gl_polygon_mode: FnGlPolygonMode,
+    pub gl_gen_textures: FnGlGenTextures,
+    pub gl_delete_textures: FnGlDeleteTextures,
+    pub gl_bind_texture: FnGlBindTexture,
+    pub gl_tex_image_2d: FnGlTexImage2D,
+    pub gl_tex_sub_image_2d: FnGlTexSubImage2D,
+    pub gl_tex_parameteri: FnGlTexParameteri,
+    pub gl_read_buffer: Option<FnGlReadBuffer>,
+    pub gl_draw_buffer: Option<FnGlDrawBuffer>,
+    pub gl_begin: Option<FnGlBegin>,
+    pub gl_end: Option<FnGlEnd>,
+    pub gl_color3f: Option<FnGlColor3f>,
+    pub gl_vertex2f: Option<FnGlVertex2f>,
+}
+
+// SAFETY: Process-wide DLL handles and immutable function pointers are safe to share across threads.
+unsafe impl Send for WglLib {}
+unsafe impl Sync for WglLib {}
+
+static WGL_LIB: OnceLock<Result<WglLib, String>> = OnceLock::new();
+
+fn set_env_if_unset(name: &str, value: &str) {
+    if std::env::var_os(name).is_none() {
+        if let (Ok(k), Ok(v)) = (CString::new(name), CString::new(value)) {
+            unsafe {
+                SetEnvironmentVariableA(k.as_ptr(), v.as_ptr());
+            }
+        }
+    }
+}
+
+fn get_module_path(hmod: Hmodule) -> String {
+    let mut buf = [0u8; 512];
+    let len = unsafe {
+        GetModuleFileNameA(hmod, buf.as_mut_ptr() as *mut c_char, buf.len() as Dword)
+    } as usize;
+    if len == 0 {
+        return "<unknown>".to_string();
+    }
+    String::from_utf8_lossy(&buf[..len.min(buf.len())]).into_owned()
+}
+
+unsafe fn load_sym<T>(hmod: Hmodule, name: &str) -> Result<T, String> {
+    let cname = CString::new(name).map_err(|_| format!("invalid symbol name {name}"))?;
+    let ptr = unsafe { GetProcAddress(hmod, cname.as_ptr()) };
+    if ptr.is_null() {
+        return Err(format!("GetProcAddress({name}) returned null"));
+    }
+    Ok(unsafe { std::mem::transmute_copy::<Farproc, T>(&ptr) })
+}
+
+unsafe fn try_load_sym<T>(hmod: Hmodule, name: &str) -> Option<T> {
+    let cname = CString::new(name).ok()?;
+    let ptr = unsafe { GetProcAddress(hmod, cname.as_ptr()) };
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute_copy::<Farproc, T>(&ptr) })
+    }
+}
+
+fn is_valid_wgl_proc(p: Farproc) -> bool {
+    let addr = p as usize;
+    addr != 0 && addr != 1 && addr != 2 && addr != 3 && addr != usize::MAX
+}
+
+impl WglLib {
+    pub fn get() -> Result<&'static Self, String> {
+        let res = WGL_LIB.get_or_init(Self::load);
+        match res {
+            Ok(lib) => Ok(lib),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    fn load() -> Result<Self, String> {
+        // Ensure Mesa's libgallium_wgl.dll picks Zink over llvmpipe when loaded side-by-side.
+        set_env_if_unset("GALLIUM_DRIVER", "zink");
+        set_env_if_unset("MESA_LOADER_DRIVER_OVERRIDE", "zink");
+        set_env_if_unset("ZINK_DESCRIPTORS", "lazy");
+
+        let gdi_name = c"gdi32.dll";
+        let gdi32 = unsafe { LoadLibraryA(gdi_name.as_ptr()) };
+        if gdi32.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format!("LoadLibraryA(gdi32.dll) failed (err={err})"));
+        }
+
+        // Prefer an opengl32.dll placed alongside our executable (Mesa Zink bundle) with
+        // LOAD_WITH_ALTERED_SEARCH_PATH so libgallium_wgl.dll in the same directory resolves
+        // even if the caller's working directory differs.
+        let mut opengl32: Hmodule = ptr::null_mut();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let local_gl = dir.join("opengl32.dll");
+                if local_gl.is_file() {
+                    if let Ok(cpath) = CString::new(local_gl.to_string_lossy().as_bytes()) {
+                        opengl32 = unsafe {
+                            LoadLibraryExA(
+                                cpath.as_ptr(),
+                                ptr::null_mut(),
+                                LOAD_WITH_ALTERED_SEARCH_PATH,
+                            )
+                        };
+                    }
+                }
+            }
+        }
+        if opengl32.is_null() {
+            let gl_name = c"opengl32.dll";
+            opengl32 = unsafe { LoadLibraryA(gl_name.as_ptr()) };
+        }
+        if opengl32.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format!("LoadLibraryA(opengl32.dll) failed (err={err})"));
+        }
+
+        let dll_path = get_module_path(opengl32);
+        let is_mesa_standalone =
+            unsafe { !GetProcAddress(opengl32, c"DrvSwapBuffers".as_ptr()).is_null() };
+
+        let (choose_pixel_format, set_pixel_format, swap_buffers) = if is_mesa_standalone {
+            let c = unsafe {
+                load_sym::<FnChoosePixelFormat>(opengl32, "wglChoosePixelFormat")
+                    .or_else(|_| load_sym(gdi32, "ChoosePixelFormat"))?
+            };
+            let s = unsafe {
+                load_sym::<FnSetPixelFormat>(opengl32, "wglSetPixelFormat")
+                    .or_else(|_| load_sym(gdi32, "SetPixelFormat"))?
+            };
+            let sw = unsafe {
+                load_sym::<FnSwapBuffers>(opengl32, "wglSwapBuffers")
+                    .or_else(|_| load_sym(gdi32, "SwapBuffers"))?
+            };
+            (c, s, sw)
+        } else {
+            let c = unsafe { load_sym::<FnChoosePixelFormat>(gdi32, "ChoosePixelFormat")? };
+            let s = unsafe { load_sym::<FnSetPixelFormat>(gdi32, "SetPixelFormat")? };
+            let sw = unsafe { load_sym::<FnSwapBuffers>(gdi32, "SwapBuffers")? };
+            (c, s, sw)
+        };
+
+        Ok(Self {
+            opengl32_addr: opengl32 as usize,
+            dll_path,
+            is_mesa_standalone,
+            choose_pixel_format,
+            set_pixel_format,
+            swap_buffers,
+            wgl_create_context: unsafe { load_sym(opengl32, "wglCreateContext")? },
+            wgl_delete_context: unsafe { load_sym(opengl32, "wglDeleteContext")? },
+            wgl_make_current: unsafe { load_sym(opengl32, "wglMakeCurrent")? },
+            wgl_get_proc_address: unsafe { load_sym(opengl32, "wglGetProcAddress")? },
+            gl_get_string: unsafe { load_sym(opengl32, "glGetString")? },
+            gl_get_error: unsafe { load_sym(opengl32, "glGetError")? },
+            gl_get_integerv: unsafe { load_sym(opengl32, "glGetIntegerv")? },
+            gl_viewport: unsafe { load_sym(opengl32, "glViewport")? },
+            gl_scissor: unsafe { load_sym(opengl32, "glScissor")? },
+            gl_clear_color: unsafe { load_sym(opengl32, "glClearColor")? },
+            gl_clear_depth: unsafe { load_sym(opengl32, "glClearDepth")? },
+            gl_clear_stencil: unsafe { load_sym(opengl32, "glClearStencil")? },
+            gl_clear: unsafe { load_sym(opengl32, "glClear")? },
+            gl_draw_arrays: unsafe { load_sym(opengl32, "glDrawArrays")? },
+            gl_draw_elements: unsafe { load_sym(opengl32, "glDrawElements")? },
+            gl_pixel_storei: unsafe { load_sym(opengl32, "glPixelStorei")? },
+            gl_read_pixels: unsafe { load_sym(opengl32, "glReadPixels")? },
+            gl_finish: unsafe { load_sym(opengl32, "glFinish")? },
+            gl_flush: unsafe { load_sym(opengl32, "glFlush")? },
+            gl_enable: unsafe { load_sym(opengl32, "glEnable")? },
+            gl_disable: unsafe { load_sym(opengl32, "glDisable")? },
+            gl_blend_func: unsafe { load_sym(opengl32, "glBlendFunc")? },
+            gl_color_mask: unsafe { load_sym(opengl32, "glColorMask")? },
+            gl_depth_func: unsafe { load_sym(opengl32, "glDepthFunc")? },
+            gl_depth_mask: unsafe { load_sym(opengl32, "glDepthMask")? },
+            gl_stencil_func: unsafe { load_sym(opengl32, "glStencilFunc")? },
+            gl_stencil_op: unsafe { load_sym(opengl32, "glStencilOp")? },
+            gl_stencil_mask: unsafe { load_sym(opengl32, "glStencilMask")? },
+            gl_cull_face: unsafe { load_sym(opengl32, "glCullFace")? },
+            gl_front_face: unsafe { load_sym(opengl32, "glFrontFace")? },
+            gl_polygon_mode: unsafe { load_sym(opengl32, "glPolygonMode")? },
+            gl_gen_textures: unsafe { load_sym(opengl32, "glGenTextures")? },
+            gl_delete_textures: unsafe { load_sym(opengl32, "glDeleteTextures")? },
+            gl_bind_texture: unsafe { load_sym(opengl32, "glBindTexture")? },
+            gl_tex_image_2d: unsafe { load_sym(opengl32, "glTexImage2D")? },
+            gl_tex_sub_image_2d: unsafe { load_sym(opengl32, "glTexSubImage2D")? },
+            gl_tex_parameteri: unsafe { load_sym(opengl32, "glTexParameteri")? },
+            gl_read_buffer: unsafe { try_load_sym(opengl32, "glReadBuffer") },
+            gl_draw_buffer: unsafe { try_load_sym(opengl32, "glDrawBuffer") },
+            gl_begin: unsafe { try_load_sym(opengl32, "glBegin") },
+            gl_end: unsafe { try_load_sym(opengl32, "glEnd") },
+            gl_color3f: unsafe { try_load_sym(opengl32, "glColor3f") },
+            gl_vertex2f: unsafe { try_load_sym(opengl32, "glVertex2f") },
+        })
+    }
+
+    fn opengl32(&self) -> Hmodule {
+        self.opengl32_addr as Hmodule
+    }
+
+    pub fn get_proc_raw(&self, name: &str) -> Option<Farproc> {
+        let cname = CString::new(name).ok()?;
+        let p = unsafe { (self.wgl_get_proc_address)(cname.as_ptr()) };
+        if is_valid_wgl_proc(p) {
+            return Some(p);
+        }
+        let p2 = unsafe { GetProcAddress(self.opengl32(), cname.as_ptr()) };
+        if !p2.is_null() {
+            Some(p2)
+        } else {
+            None
+        }
+    }
+
+    pub unsafe fn get_proc<T>(&self, name: &str) -> Result<T, String> {
+        let p = self
+            .get_proc_raw(name)
+            .ok_or_else(|| format!("missing OpenGL entry point: {name}"))?;
+        Ok(unsafe { std::mem::transmute_copy::<Farproc, T>(&p) })
+    }
+
+    pub unsafe fn try_get_proc<T>(&self, name: &str) -> Option<T> {
+        let p = self.get_proc_raw(name)?;
+        Some(unsafe { std::mem::transmute_copy::<Farproc, T>(&p) })
+    }
+
+    pub fn query_gl_string(&self, name: GLenum) -> String {
+        let ptr = unsafe { (self.gl_get_string)(name) };
+        if ptr.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(ptr as *const c_char) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+
+    pub fn drain_gl_errors(&self) -> Option<GLenum> {
+        let mut first = None;
+        for _ in 0..32 {
+            let err = unsafe { (self.gl_get_error)() };
+            if err == GL_NO_ERROR {
+                break;
+            }
+            if first.is_none() {
+                first = Some(err);
+            }
+        }
+        first
+    }
+}
+
+/// Active WGL context bound to a `TestWindow` HDC, with automatic cleanup on `Drop`.
+pub struct GlContext {
+    pub wgl: &'static WglLib,
+    pub win: TestWindow,
+    hglrc: Hglrc,
+    pub vendor: String,
+    pub renderer: String,
+    pub version_str: String,
+    pub glsl_version: String,
+    pub version: GlVersion,
+    pub profile: &'static str,
+    pub swap_interval_ext: Option<FnWglSwapIntervalExt>,
+}
+
+impl GlContext {
+    pub fn create(
+        title: &str,
+        width: u32,
+        height: u32,
+        fullscreen: bool,
+        wd: &WatchdogHandle,
+    ) -> Result<Self, String> {
+        wd.beat("load_wgl", 0);
+        let wgl = WglLib::get()?;
+
+        wd.beat("create_window", 0);
+        let win = TestWindow::new(title, width, height, fullscreen)?;
+        let hdc = win.hdc();
+
+        wd.beat("set_pixel_format", 0);
+        let pfd = PixelFormatDescriptor::rgba32_double_buffered();
+        let pf = unsafe { (wgl.choose_pixel_format)(hdc, &pfd) };
+        if pf == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format!(
+                "ChoosePixelFormat failed (err={err}, dll={})",
+                wgl.dll_path
+            ));
+        }
+        let set_ok = unsafe { (wgl.set_pixel_format)(hdc, pf, &pfd) };
+        if set_ok == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format!(
+                "SetPixelFormat(pf={pf}) failed (err={err}, dll={})",
+                wgl.dll_path
+            ));
+        }
+
+        wd.beat("create_legacy_context", 0);
+        let legacy_ctx = unsafe { (wgl.wgl_create_context)(hdc) };
+        if legacy_ctx.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format!(
+                "wglCreateContext failed (err={err}, dll={})",
+                wgl.dll_path
+            ));
+        }
+        if unsafe { (wgl.wgl_make_current)(hdc, legacy_ctx) } == 0 {
+            let err = unsafe { GetLastError() };
+            unsafe {
+                (wgl.wgl_delete_context)(legacy_ctx);
+            }
+            return Err(format!("wglMakeCurrent(legacy) failed (err={err})"));
+        }
+
+        // Upgrade to OpenGL 4.6 / 4.5 / 4.3 / 3.3 Core Profile via wglCreateContextAttribsARB.
+        wd.beat("upgrade_core_context", 0);
+        let mut active_ctx = legacy_ctx;
+        let mut profile = "legacy";
+
+        if let Some(raw_fn) = wgl.get_proc_raw("wglCreateContextAttribsARB") {
+            let create_attribs: FnWglCreateContextAttribsArb = unsafe { transmute(raw_fn) };
+            let candidates: &[(i32, i32, i32, &str)] = &[
+                (4, 6, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, "core-4.6"),
+                (4, 5, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, "core-4.5"),
+                (4, 3, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, "core-4.3"),
+                (3, 3, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, "core-3.3"),
+                (4, 6, WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB, "compat-4.6"),
+                (3, 3, WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB, "compat-3.3"),
+            ];
+            for &(maj, min, mask, label) in candidates {
+                let attribs = [
+                    WGL_CONTEXT_MAJOR_VERSION_ARB,
+                    maj,
+                    WGL_CONTEXT_MINOR_VERSION_ARB,
+                    min,
+                    WGL_CONTEXT_PROFILE_MASK_ARB,
+                    mask,
+                    0,
+                ];
+                let upgraded = unsafe { create_attribs(hdc, ptr::null_mut(), attribs.as_ptr()) };
+                if !upgraded.is_null() {
+                    if unsafe { (wgl.wgl_make_current)(hdc, upgraded) } != 0 {
+                        unsafe {
+                            (wgl.wgl_delete_context)(legacy_ctx);
+                        }
+                        active_ctx = upgraded;
+                        profile = label;
+                        break;
+                    } else {
+                        unsafe {
+                            (wgl.wgl_delete_context)(upgraded);
+                        }
+                    }
+                }
+            }
+        }
+
+        wd.beat("query_gl_strings", 0);
+        let vendor = wgl.query_gl_string(GL_VENDOR);
+        let renderer = wgl.query_gl_string(GL_RENDERER);
+        let version_str = wgl.query_gl_string(GL_VERSION);
+        let version = GlVersion::parse(&version_str);
+        let glsl_version = if version.at_least(2, 0) {
+            wgl.query_gl_string(GL_SHADING_LANGUAGE_VERSION)
+        } else {
+            String::new()
+        };
+        let _ = wgl.drain_gl_errors();
+
+        let swap_interval_ext = wgl
+            .get_proc_raw("wglSwapIntervalEXT")
+            .map(|p| unsafe { transmute::<Farproc, FnWglSwapIntervalExt>(p) });
+
+        Ok(Self {
+            wgl,
+            win,
+            hglrc: active_ctx,
+            vendor,
+            renderer,
+            version_str,
+            glsl_version,
+            version,
+            profile,
+            swap_interval_ext,
+        })
+    }
+
+    pub fn make_current(&self) -> Result<(), String> {
+        if unsafe { (self.wgl.wgl_make_current)(self.win.hdc(), self.hglrc) } == 0 {
+            let err = unsafe { GetLastError() };
+            Err(format!("wglMakeCurrent failed (err={err})"))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn swap_buffers(&self) -> Result<(), String> {
+        let ok = unsafe { (self.wgl.swap_buffers)(self.win.hdc()) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            Err(format!("SwapBuffers failed (err={err})"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for GlContext {
+    fn drop(&mut self) {
+        unsafe {
+            (self.wgl.wgl_make_current)(ptr::null_mut(), ptr::null_mut());
+            if !self.hglrc.is_null() {
+                (self.wgl.wgl_delete_context)(self.hglrc);
+                self.hglrc = ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Complete GL 3.3 - 4.6 loaded function pointer table.
+pub struct GlProcs {
+    pub active_texture: FnGlActiveTexture,
+    pub blend_equation: FnGlBlendEquation,
+    pub tex_image_3d: FnGlTexImage3D,
+    pub tex_sub_image_3d: FnGlTexSubImage3D,
+    pub generate_mipmap: FnGlGenerateMipmap,
+
+    pub create_shader: FnGlCreateShader,
+    pub shader_source: FnGlShaderSource,
+    pub compile_shader: FnGlCompileShader,
+    pub get_shaderiv: FnGlGetShaderiv,
+    pub get_shader_info_log: FnGlGetShaderInfoLog,
+    pub delete_shader: FnGlDeleteShader,
+    pub create_program: FnGlCreateProgram,
+    pub attach_shader: FnGlAttachShader,
+    pub link_program: FnGlLinkProgram,
+    pub get_programiv: FnGlGetProgramiv,
+    pub get_program_info_log: FnGlGetProgramInfoLog,
+    pub use_program: FnGlUseProgram,
+    pub delete_program: FnGlDeleteProgram,
+    pub get_uniform_location: FnGlGetUniformLocation,
+    pub uniform1i: FnGlUniform1i,
+    pub uniform1ui: FnGlUniform1ui,
+    pub uniform1f: FnGlUniform1f,
+    pub uniform2f: FnGlUniform2f,
+    pub uniform3f: FnGlUniform3f,
+    pub uniform4f: FnGlUniform4f,
+    pub uniform4ui: FnGlUniform4ui,
+    pub get_uniform_block_index: FnGlGetUniformBlockIndex,
+    pub uniform_block_binding: FnGlUniformBlockBinding,
+
+    pub gen_vertex_arrays: FnGlGenVertexArrays,
+    pub bind_vertex_array: FnGlBindVertexArray,
+    pub delete_vertex_arrays: FnGlDeleteVertexArrays,
+    pub gen_buffers: FnGlGenBuffers,
+    pub bind_buffer: FnGlBindBuffer,
+    pub buffer_data: FnGlBufferData,
+    pub buffer_sub_data: FnGlBufferSubData,
+    pub get_buffer_sub_data: FnGlGetBufferSubData,
+    pub copy_buffer_sub_data: FnGlCopyBufferSubData,
+    pub map_buffer_range: FnGlMapBufferRange,
+    pub unmap_buffer: FnGlUnmapBuffer,
+    pub delete_buffers: FnGlDeleteBuffers,
+    pub bind_buffer_base: FnGlBindBufferBase,
+    pub bind_buffer_range: FnGlBindBufferRange,
+
+    pub enable_vertex_attrib_array: FnGlEnableVertexAttribArray,
+    pub disable_vertex_attrib_array: FnGlDisableVertexAttribArray,
+    pub vertex_attrib_pointer: FnGlVertexAttribPointer,
+    pub vertex_attrib_divisor: FnGlVertexAttribDivisor,
+
+    pub draw_arrays_instanced: FnGlDrawArraysInstanced,
+    pub draw_elements_instanced: FnGlDrawElementsInstanced,
+    pub draw_elements_base_vertex: FnGlDrawElementsBaseVertex,
+
+    pub gen_framebuffers: FnGlGenFramebuffers,
+    pub bind_framebuffer: FnGlBindFramebuffer,
+    pub framebuffer_texture_2d: FnGlFramebufferTexture2D,
+    pub framebuffer_renderbuffer: FnGlFramebufferRenderbuffer,
+    pub check_framebuffer_status: FnGlCheckFramebufferStatus,
+    pub delete_framebuffers: FnGlDeleteFramebuffers,
+    pub draw_buffers: FnGlDrawBuffers,
+    pub clear_bufferfv: FnGlClearBufferfv,
+    pub clear_bufferuiv: FnGlClearBufferuiv,
+    pub blit_framebuffer: FnGlBlitFramebuffer,
+
+    pub gen_renderbuffers: FnGlGenRenderbuffers,
+    pub bind_renderbuffer: FnGlBindRenderbuffer,
+    pub renderbuffer_storage: FnGlRenderbufferStorage,
+    pub renderbuffer_storage_multisample: FnGlRenderbufferStorageMultisample,
+    pub delete_renderbuffers: FnGlDeleteRenderbuffers,
+
+    pub gen_samplers: FnGlGenSamplers,
+    pub delete_samplers: FnGlDeleteSamplers,
+    pub bind_sampler: FnGlBindSampler,
+    pub sampler_parameteri: FnGlSamplerParameteri,
+
+    pub fence_sync: FnGlFenceSync,
+    pub client_wait_sync: FnGlClientWaitSync,
+    pub wait_sync: FnGlWaitSync,
+    pub delete_sync: FnGlDeleteSync,
+
+    pub gen_queries: FnGlGenQueries,
+    pub delete_queries: FnGlDeleteQueries,
+    pub begin_query: FnGlBeginQuery,
+    pub end_query: FnGlEndQuery,
+    pub query_counter: FnGlQueryCounter,
+    pub get_query_objectuiv: FnGlGetQueryObjectuiv,
+    pub get_query_objectui64v: FnGlGetQueryObjectui64v,
+
+    pub transform_feedback_varyings: FnGlTransformFeedbackVaryings,
+    pub begin_transform_feedback: FnGlBeginTransformFeedback,
+    pub end_transform_feedback: FnGlEndTransformFeedback,
+
+    // GL 4.2 / 4.3 / 4.4 optional entry points
+    pub dispatch_compute: Option<FnGlDispatchCompute>,
+    pub dispatch_compute_indirect: Option<FnGlDispatchComputeIndirect>,
+    pub memory_barrier: Option<FnGlMemoryBarrier>,
+    pub bind_image_texture: Option<FnGlBindImageTexture>,
+    pub tex_storage_2d: Option<FnGlTexStorage2D>,
+    pub tex_storage_3d: Option<FnGlTexStorage3D>,
+    pub draw_arrays_indirect: Option<FnGlDrawArraysIndirect>,
+    pub draw_elements_indirect: Option<FnGlDrawElementsIndirect>,
+    pub multi_draw_arrays_indirect: Option<FnGlMultiDrawArraysIndirect>,
+    pub multi_draw_elements_indirect: Option<FnGlMultiDrawElementsIndirect>,
+    pub copy_image_sub_data: Option<FnGlCopyImageSubData>,
+    pub clear_buffer_data: Option<FnGlClearBufferData>,
+    pub clear_buffer_sub_data: Option<FnGlClearBufferSubData>,
+    pub buffer_storage: Option<FnGlBufferStorage>,
+    pub clear_tex_image: Option<FnGlClearTexImage>,
+}
+
+impl GlProcs {
+    pub fn load(wgl: &WglLib) -> Result<Self, String> {
+        unsafe {
+            Ok(Self {
+                active_texture: wgl.get_proc("glActiveTexture")?,
+                blend_equation: wgl.get_proc("glBlendEquation")?,
+                tex_image_3d: wgl.get_proc("glTexImage3D")?,
+                tex_sub_image_3d: wgl.get_proc("glTexSubImage3D")?,
+                generate_mipmap: wgl.get_proc("glGenerateMipmap")?,
+
+                create_shader: wgl.get_proc("glCreateShader")?,
+                shader_source: wgl.get_proc("glShaderSource")?,
+                compile_shader: wgl.get_proc("glCompileShader")?,
+                get_shaderiv: wgl.get_proc("glGetShaderiv")?,
+                get_shader_info_log: wgl.get_proc("glGetShaderInfoLog")?,
+                delete_shader: wgl.get_proc("glDeleteShader")?,
+                create_program: wgl.get_proc("glCreateProgram")?,
+                attach_shader: wgl.get_proc("glAttachShader")?,
+                link_program: wgl.get_proc("glLinkProgram")?,
+                get_programiv: wgl.get_proc("glGetProgramiv")?,
+                get_program_info_log: wgl.get_proc("glGetProgramInfoLog")?,
+                use_program: wgl.get_proc("glUseProgram")?,
+                delete_program: wgl.get_proc("glDeleteProgram")?,
+                get_uniform_location: wgl.get_proc("glGetUniformLocation")?,
+                uniform1i: wgl.get_proc("glUniform1i")?,
+                uniform1ui: wgl.get_proc("glUniform1ui")?,
+                uniform1f: wgl.get_proc("glUniform1f")?,
+                uniform2f: wgl.get_proc("glUniform2f")?,
+                uniform3f: wgl.get_proc("glUniform3f")?,
+                uniform4f: wgl.get_proc("glUniform4f")?,
+                uniform4ui: wgl.get_proc("glUniform4ui")?,
+                get_uniform_block_index: wgl.get_proc("glGetUniformBlockIndex")?,
+                uniform_block_binding: wgl.get_proc("glUniformBlockBinding")?,
+
+                gen_vertex_arrays: wgl.get_proc("glGenVertexArrays")?,
+                bind_vertex_array: wgl.get_proc("glBindVertexArray")?,
+                delete_vertex_arrays: wgl.get_proc("glDeleteVertexArrays")?,
+                gen_buffers: wgl.get_proc("glGenBuffers")?,
+                bind_buffer: wgl.get_proc("glBindBuffer")?,
+                buffer_data: wgl.get_proc("glBufferData")?,
+                buffer_sub_data: wgl.get_proc("glBufferSubData")?,
+                get_buffer_sub_data: wgl.get_proc("glGetBufferSubData")?,
+                copy_buffer_sub_data: wgl.get_proc("glCopyBufferSubData")?,
+                map_buffer_range: wgl.get_proc("glMapBufferRange")?,
+                unmap_buffer: wgl.get_proc("glUnmapBuffer")?,
+                delete_buffers: wgl.get_proc("glDeleteBuffers")?,
+                bind_buffer_base: wgl.get_proc("glBindBufferBase")?,
+                bind_buffer_range: wgl.get_proc("glBindBufferRange")?,
+
+                enable_vertex_attrib_array: wgl.get_proc("glEnableVertexAttribArray")?,
+                disable_vertex_attrib_array: wgl.get_proc("glDisableVertexAttribArray")?,
+                vertex_attrib_pointer: wgl.get_proc("glVertexAttribPointer")?,
+                vertex_attrib_divisor: wgl.get_proc("glVertexAttribDivisor")?,
+
+                draw_arrays_instanced: wgl.get_proc("glDrawArraysInstanced")?,
+                draw_elements_instanced: wgl.get_proc("glDrawElementsInstanced")?,
+                draw_elements_base_vertex: wgl.get_proc("glDrawElementsBaseVertex")?,
+
+                gen_framebuffers: wgl.get_proc("glGenFramebuffers")?,
+                bind_framebuffer: wgl.get_proc("glBindFramebuffer")?,
+                framebuffer_texture_2d: wgl.get_proc("glFramebufferTexture2D")?,
+                framebuffer_renderbuffer: wgl.get_proc("glFramebufferRenderbuffer")?,
+                check_framebuffer_status: wgl.get_proc("glCheckFramebufferStatus")?,
+                delete_framebuffers: wgl.get_proc("glDeleteFramebuffers")?,
+                draw_buffers: wgl.get_proc("glDrawBuffers")?,
+                clear_bufferfv: wgl.get_proc("glClearBufferfv")?,
+                clear_bufferuiv: wgl.get_proc("glClearBufferuiv")?,
+                blit_framebuffer: wgl.get_proc("glBlitFramebuffer")?,
+
+                gen_renderbuffers: wgl.get_proc("glGenRenderbuffers")?,
+                bind_renderbuffer: wgl.get_proc("glBindRenderbuffer")?,
+                renderbuffer_storage: wgl.get_proc("glRenderbufferStorage")?,
+                renderbuffer_storage_multisample: wgl
+                    .get_proc("glRenderbufferStorageMultisample")?,
+                delete_renderbuffers: wgl.get_proc("glDeleteRenderbuffers")?,
+
+                gen_samplers: wgl.get_proc("glGenSamplers")?,
+                delete_samplers: wgl.get_proc("glDeleteSamplers")?,
+                bind_sampler: wgl.get_proc("glBindSampler")?,
+                sampler_parameteri: wgl.get_proc("glSamplerParameteri")?,
+
+                fence_sync: wgl.get_proc("glFenceSync")?,
+                client_wait_sync: wgl.get_proc("glClientWaitSync")?,
+                wait_sync: wgl.get_proc("glWaitSync")?,
+                delete_sync: wgl.get_proc("glDeleteSync")?,
+
+                gen_queries: wgl.get_proc("glGenQueries")?,
+                delete_queries: wgl.get_proc("glDeleteQueries")?,
+                begin_query: wgl.get_proc("glBeginQuery")?,
+                end_query: wgl.get_proc("glEndQuery")?,
+                query_counter: wgl.get_proc("glQueryCounter")?,
+                get_query_objectuiv: wgl.get_proc("glGetQueryObjectuiv")?,
+                get_query_objectui64v: wgl.get_proc("glGetQueryObjectui64v")?,
+
+                transform_feedback_varyings: wgl.get_proc("glTransformFeedbackVaryings")?,
+                begin_transform_feedback: wgl.get_proc("glBeginTransformFeedback")?,
+                end_transform_feedback: wgl.get_proc("glEndTransformFeedback")?,
+
+                dispatch_compute: wgl.try_get_proc("glDispatchCompute"),
+                dispatch_compute_indirect: wgl.try_get_proc("glDispatchComputeIndirect"),
+                memory_barrier: wgl.try_get_proc("glMemoryBarrier"),
+                bind_image_texture: wgl.try_get_proc("glBindImageTexture"),
+                tex_storage_2d: wgl.try_get_proc("glTexStorage2D"),
+                tex_storage_3d: wgl.try_get_proc("glTexStorage3D"),
+                draw_arrays_indirect: wgl.try_get_proc("glDrawArraysIndirect"),
+                draw_elements_indirect: wgl.try_get_proc("glDrawElementsIndirect"),
+                multi_draw_arrays_indirect: wgl.try_get_proc("glMultiDrawArraysIndirect"),
+                multi_draw_elements_indirect: wgl.try_get_proc("glMultiDrawElementsIndirect"),
+                copy_image_sub_data: wgl.try_get_proc("glCopyImageSubData"),
+                clear_buffer_data: wgl.try_get_proc("glClearBufferData"),
+                clear_buffer_sub_data: wgl.try_get_proc("glClearBufferSubData"),
+                buffer_storage: wgl.try_get_proc("glBufferStorage"),
+                clear_tex_image: wgl.try_get_proc("glClearTexImage"),
+            })
+        }
+    }
+
+    pub fn compile_shader(&self, kind: GLenum, source: &str) -> Result<GLuint, String> {
+        let shader = unsafe { (self.create_shader)(kind) };
+        if shader == 0 {
+            return Err(format!("glCreateShader(0x{kind:X}) returned 0"));
+        }
+        let csrc = CString::new(source).map_err(|_| "shader source contains NUL".to_string())?;
+        let ptr = csrc.as_ptr();
+        let len = source.len() as GLint;
+        unsafe {
+            (self.shader_source)(shader, 1, &ptr, &len);
+            (self.compile_shader)(shader);
+        }
+        let mut status: GLint = 0;
+        unsafe {
+            (self.get_shaderiv)(shader, GL_COMPILE_STATUS, &mut status);
+        }
+        if status == 0 {
+            let mut log_len: GLint = 0;
+            unsafe {
+                (self.get_shaderiv)(shader, GL_INFO_LOG_LENGTH, &mut log_len);
+            }
+            let mut buf = vec![0u8; (log_len.max(1) as usize).min(4096)];
+            let mut written: GLsizei = 0;
+            unsafe {
+                (self.get_shader_info_log)(
+                    shader,
+                    buf.len() as GLsizei,
+                    &mut written,
+                    buf.as_mut_ptr() as *mut c_char,
+                );
+                (self.delete_shader)(shader);
+            }
+            let log = String::from_utf8_lossy(&buf[..written.max(0) as usize]);
+            return Err(format!("shader compile failed: {}", log.trim()));
+        }
+        Ok(shader)
+    }
+
+    pub fn link_program(&self, shaders: &[GLuint]) -> Result<GLuint, String> {
+        let prog = unsafe { (self.create_program)() };
+        if prog == 0 {
+            return Err("glCreateProgram returned 0".to_string());
+        }
+        for &s in shaders {
+            unsafe {
+                (self.attach_shader)(prog, s);
+            }
+        }
+        unsafe {
+            (self.link_program)(prog);
+        }
+        let mut status: GLint = 0;
+        unsafe {
+            (self.get_programiv)(prog, GL_LINK_STATUS, &mut status);
+        }
+        if status == 0 {
+            let mut log_len: GLint = 0;
+            unsafe {
+                (self.get_programiv)(prog, GL_INFO_LOG_LENGTH, &mut log_len);
+            }
+            let mut buf = vec![0u8; (log_len.max(1) as usize).min(4096)];
+            let mut written: GLsizei = 0;
+            unsafe {
+                (self.get_program_info_log)(
+                    prog,
+                    buf.len() as GLsizei,
+                    &mut written,
+                    buf.as_mut_ptr() as *mut c_char,
+                );
+                (self.delete_program)(prog);
+            }
+            let log = String::from_utf8_lossy(&buf[..written.max(0) as usize]);
+            return Err(format!("program link failed: {}", log.trim()));
+        }
+        Ok(prog)
+    }
+
+    pub fn build_program(&self, vs_src: &str, fs_src: &str) -> Result<GLuint, String> {
+        let vs = self.compile_shader(GL_VERTEX_SHADER, vs_src)?;
+        let fs = match self.compile_shader(GL_FRAGMENT_SHADER, fs_src) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe {
+                    (self.delete_shader)(vs);
+                }
+                return Err(format!("fragment {e}"));
+            }
+        };
+        let res = self.link_program(&[vs, fs]);
+        unsafe {
+            (self.delete_shader)(vs);
+            (self.delete_shader)(fs);
+        }
+        res
+    }
+
+    pub fn build_vs_gs_fs(
+        &self,
+        vs_src: &str,
+        gs_src: &str,
+        fs_src: &str,
+    ) -> Result<GLuint, String> {
+        let vs = self.compile_shader(GL_VERTEX_SHADER, vs_src)?;
+        let gs = match self.compile_shader(GL_GEOMETRY_SHADER, gs_src) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe {
+                    (self.delete_shader)(vs);
+                }
+                return Err(format!("geometry {e}"));
+            }
+        };
+        let fs = match self.compile_shader(GL_FRAGMENT_SHADER, fs_src) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe {
+                    (self.delete_shader)(vs);
+                    (self.delete_shader)(gs);
+                }
+                return Err(format!("fragment {e}"));
+            }
+        };
+        let res = self.link_program(&[vs, gs, fs]);
+        unsafe {
+            (self.delete_shader)(vs);
+            (self.delete_shader)(gs);
+            (self.delete_shader)(fs);
+        }
+        res
+    }
+
+    pub fn build_compute(&self, cs_src: &str) -> Result<GLuint, String> {
+        let cs = self.compile_shader(GL_COMPUTE_SHADER, cs_src)?;
+        let res = self.link_program(&[cs]);
+        unsafe {
+            (self.delete_shader)(cs);
+        }
+        res
+    }
+
+    pub fn build_tfb_program(&self, vs_src: &str, varyings: &[&str]) -> Result<GLuint, String> {
+        let vs = self.compile_shader(GL_VERTEX_SHADER, vs_src)?;
+        let prog = unsafe { (self.create_program)() };
+        if prog == 0 {
+            unsafe {
+                (self.delete_shader)(vs);
+            }
+            return Err("glCreateProgram returned 0".to_string());
+        }
+        let c_varyings: Result<Vec<CString>, _> = varyings.iter().map(|s| CString::new(*s)).collect();
+        let c_varyings = match c_varyings {
+            Ok(v) => v,
+            Err(_) => {
+                unsafe {
+                    (self.delete_program)(prog);
+                    (self.delete_shader)(vs);
+                }
+                return Err("varying name contains NUL".to_string());
+            }
+        };
+        let ptrs: Vec<*const c_char> = c_varyings.iter().map(|s| s.as_ptr()).collect();
+        unsafe {
+            (self.attach_shader)(prog, vs);
+            (self.transform_feedback_varyings)(
+                prog,
+                ptrs.len() as GLsizei,
+                ptrs.as_ptr(),
+                GL_INTERLEAVED_ATTRIBS,
+            );
+            (self.link_program)(prog);
+            (self.delete_shader)(vs);
+        }
+        let mut status: GLint = 0;
+        unsafe {
+            (self.get_programiv)(prog, GL_LINK_STATUS, &mut status);
+        }
+        if status == 0 {
+            let mut log_len: GLint = 0;
+            unsafe {
+                (self.get_programiv)(prog, GL_INFO_LOG_LENGTH, &mut log_len);
+            }
+            let mut buf = vec![0u8; (log_len.max(1) as usize).min(4096)];
+            let mut written: GLsizei = 0;
+            unsafe {
+                (self.get_program_info_log)(
+                    prog,
+                    buf.len() as GLsizei,
+                    &mut written,
+                    buf.as_mut_ptr() as *mut c_char,
+                );
+                (self.delete_program)(prog);
+            }
+            let log = String::from_utf8_lossy(&buf[..written.max(0) as usize]);
+            return Err(format!("TFB program link failed: {}", log.trim()));
+        }
+        Ok(prog)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared GLSL shaders cached on GlFixture
+// ---------------------------------------------------------------------------
+pub const QUAD_VS_330: &str = r#"#version 330 core
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUv;
+uniform float uZ;
+out vec2 vUv;
+void main() {
+    gl_Position = vec4(aPos, uZ, 1.0);
+    vUv = aUv;
+}
+"#;
+
+pub const SOLID_FS_330: &str = r#"#version 330 core
+uniform vec4 uColor;
+out vec4 FragColor;
+void main() {
+    FragColor = uColor;
+}
+"#;
+
+pub const TEX2D_FS_330: &str = r#"#version 330 core
+in vec2 vUv;
+uniform sampler2D uTex;
+out vec4 FragColor;
+void main() {
+    FragColor = texture(uTex, vUv);
+}
+"#;
+
+pub const TRI_VS_330: &str = r#"#version 330 core
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec3 aColor;
+uniform float uPhase;
+out vec3 vColor;
+void main() {
+    float c = cos(uPhase);
+    float s = sin(uPhase);
+    vec2 p = vec2(aPos.x * c - aPos.y * s, aPos.x * s + aPos.y * c);
+    gl_Position = vec4(p, 0.0, 1.0);
+    vColor = clamp(aColor * (0.65 + 0.35 * sin(uPhase + aPos.x * 2.0)), 0.05, 1.0);
+}
+"#;
+
+pub const TRI_FS_330: &str = r#"#version 330 core
+in vec3 vColor;
+out vec4 FragColor;
+void main() {
+    FragColor = vec4(vColor, 1.0);
+}
+"#;
+
+/// Interleaved `(x, y, r, g, b)` vertices for a large RGB triangle.
+pub const TRI_VERTICES: [f32; 15] = [
+    -0.80, -0.70, 1.0, 0.15, 0.10, // bottom-left
+    0.80, -0.70, 0.10, 1.0, 0.25, // bottom-right
+    0.00, 0.85, 0.15, 0.30, 1.0, // top
+];
+
+/// Full-screen quad vertices: `(x, y, u, v)` x 6 (CCW winding).
+const FULLSCREEN_QUAD_VERTS: [f32; 24] = [
+    -1.0, -1.0, 0.0, 0.0,
+    1.0, -1.0, 1.0, 0.0,
+    1.0, 1.0, 1.0, 1.0,
+    -1.0, -1.0, 0.0, 0.0,
+    1.0, 1.0, 1.0, 1.0,
+    -1.0, 1.0, 0.0, 1.0,
+];
+
+/// Shared OpenGL 4.6 Core fixture created once per `run_tests`.
+pub struct GlFixture {
+    pub ctx: GlContext,
+    pub gl: Option<GlProcs>,
+    pub empty_vao: GLuint,
+    pub quad_vao: GLuint,
+    pub quad_vbo: GLuint,
+    pub prog_solid: GLuint,
+    pub prog_tex2d: GLuint,
+    pub prog_tri: GLuint,
+}
+
+impl GlFixture {
+    pub fn create(wd: &WatchdogHandle) -> Result<Self, String> {
+        let ctx = GlContext::create("Helios GL 4.6 Deep Suite Fixture", 256, 256, false, wd)?;
+        if !ctx.version.at_least(3, 3) {
+            return Ok(Self {
+                ctx,
+                gl: None,
+                empty_vao: 0,
+                quad_vao: 0,
+                quad_vbo: 0,
+                prog_solid: 0,
+                prog_tex2d: 0,
+                prog_tri: 0,
+            });
+        }
+
+        wd.beat("load_gl46_procs", 0);
+        let gl = GlProcs::load(ctx.wgl)?;
+
+        wd.beat("build_shared_gl_resources", 0);
+        let prog_solid = gl.build_program(QUAD_VS_330, SOLID_FS_330)?;
+        let prog_tex2d = gl.build_program(QUAD_VS_330, TEX2D_FS_330)?;
+        let prog_tri = gl.build_program(TRI_VS_330, TRI_FS_330)?;
+
+        let mut empty_vao: GLuint = 0;
+        let mut quad_vao: GLuint = 0;
+        let mut quad_vbo: GLuint = 0;
+        unsafe {
+            (gl.gen_vertex_arrays)(1, &mut empty_vao);
+            (gl.gen_vertex_arrays)(1, &mut quad_vao);
+            (gl.bind_vertex_array)(quad_vao);
+            (gl.gen_buffers)(1, &mut quad_vbo);
+            (gl.bind_buffer)(GL_ARRAY_BUFFER, quad_vbo);
+            (gl.buffer_data)(
+                GL_ARRAY_BUFFER,
+                size_of::<[f32; 24]>() as GLsizeiptr,
+                FULLSCREEN_QUAD_VERTS.as_ptr() as *const c_void,
+                GL_STATIC_DRAW,
+            );
+            let stride = (4 * size_of::<f32>()) as GLsizei;
+            (gl.enable_vertex_attrib_array)(0);
+            (gl.vertex_attrib_pointer)(0, 2, GL_FLOAT, GL_FALSE, stride, ptr::null());
+            (gl.enable_vertex_attrib_array)(1);
+            (gl.vertex_attrib_pointer)(
+                1,
+                2,
+                GL_FLOAT,
+                GL_FALSE,
+                stride,
+                (2 * size_of::<f32>()) as *const c_void,
+            );
+            (gl.bind_vertex_array)(0);
+            (gl.bind_buffer)(GL_ARRAY_BUFFER, 0);
+        }
+
+        let _ = ctx.wgl.drain_gl_errors();
+
+        let fx = Self {
+            ctx,
+            gl: Some(gl),
+            empty_vao,
+            quad_vao,
+            quad_vbo,
+            prog_solid,
+            prog_tex2d,
+            prog_tri,
+        };
+        fx.reset_state();
+        Ok(fx)
+    }
+
+    #[inline]
+    pub fn wgl(&self) -> &'static WglLib {
+        self.ctx.wgl
+    }
+
+    pub fn require_gl(&self, major: u32, minor: u32) -> Result<&GlProcs, CaseOutcome> {
+        if !self.ctx.version.at_least(major, minor) {
+            return Err(CaseOutcome::Skip(format!(
+                "requires GL >= {major}.{minor} (active: GL {}.{} / {})",
+                self.ctx.version.major, self.ctx.version.minor, self.ctx.renderer
+            )));
+        }
+        match self.gl.as_ref() {
+            Some(g) => Ok(g),
+            None => Err(CaseOutcome::Skip(format!(
+                "GL {major}.{minor} entry points unavailable on {}",
+                self.ctx.renderer
+            ))),
+        }
+    }
+
+    pub fn require_compute(&self) -> Result<(&GlProcs, FnGlDispatchCompute, FnGlMemoryBarrier), CaseOutcome> {
+        let gl = self.require_gl(4, 3)?;
+        match (gl.dispatch_compute, gl.memory_barrier) {
+            (Some(dc), Some(mb)) => Ok((gl, dc, mb)),
+            _ => Err(CaseOutcome::Skip(format!(
+                "requires glDispatchCompute + glMemoryBarrier (GL {}.{} / {})",
+                self.ctx.version.major, self.ctx.version.minor, self.ctx.renderer
+            ))),
+        }
+    }
+
+    pub fn renderer_kind(&self) -> RendererKind {
+        super::classify_renderer(&self.ctx.renderer)
+    }
+
+    pub fn get_int(&self, pname: GLenum) -> GLint {
+        let mut val: GLint = 0;
+        unsafe {
+            (self.wgl().gl_get_integerv)(pname, &mut val);
+        }
+        val
+    }
+
+    /// Reset all OpenGL pipeline state, bindings, pixel store modes, and drain errors
+    /// so no test can leak state into the next test.
+    pub fn reset_state(&self) {
+        let w = self.wgl();
+        unsafe {
+            (w.gl_disable)(GL_BLEND);
+            (w.gl_blend_func)(GL_ONE, GL_ZERO);
+            (w.gl_disable)(GL_DEPTH_TEST);
+            (w.gl_depth_func)(GL_LESS);
+            (w.gl_depth_mask)(GL_TRUE);
+            (w.gl_clear_depth)(1.0);
+            (w.gl_disable)(GL_STENCIL_TEST);
+            (w.gl_stencil_func)(GL_ALWAYS, 0, 0xFF);
+            (w.gl_stencil_op)(GL_KEEP, GL_KEEP, GL_KEEP);
+            (w.gl_stencil_mask)(0xFF);
+            (w.gl_clear_stencil)(0);
+            (w.gl_disable)(GL_SCISSOR_TEST);
+            (w.gl_disable)(GL_CULL_FACE);
+            (w.gl_cull_face)(GL_BACK);
+            (w.gl_front_face)(GL_CCW);
+            (w.gl_polygon_mode)(GL_FRONT_AND_BACK, GL_FILL);
+            (w.gl_color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            (w.gl_disable)(GL_FRAMEBUFFER_SRGB);
+            (w.gl_disable)(GL_RASTERIZER_DISCARD);
+            (w.gl_clear_color)(0.0, 0.0, 0.0, 1.0);
+
+            (w.gl_pixel_storei)(GL_PACK_ALIGNMENT, 1);
+            (w.gl_pixel_storei)(GL_PACK_ROW_LENGTH, 0);
+            (w.gl_pixel_storei)(GL_PACK_SKIP_PIXELS, 0);
+            (w.gl_pixel_storei)(GL_PACK_SKIP_ROWS, 0);
+            (w.gl_pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
+            (w.gl_pixel_storei)(GL_UNPACK_ROW_LENGTH, 0);
+            (w.gl_pixel_storei)(GL_UNPACK_SKIP_PIXELS, 0);
+            (w.gl_pixel_storei)(GL_UNPACK_SKIP_ROWS, 0);
+        }
+
+        if let Some(gl) = self.gl.as_ref() {
+            unsafe {
+                (gl.blend_equation)(GL_FUNC_ADD);
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                (gl.bind_renderbuffer)(GL_RENDERBUFFER, 0);
+                (gl.bind_vertex_array)(0);
+                (gl.use_program)(0);
+                for &target in &[
+                    GL_ARRAY_BUFFER,
+                    GL_ELEMENT_ARRAY_BUFFER,
+                    GL_PIXEL_PACK_BUFFER,
+                    GL_PIXEL_UNPACK_BUFFER,
+                    GL_UNIFORM_BUFFER,
+                    GL_COPY_READ_BUFFER,
+                    GL_COPY_WRITE_BUFFER,
+                    GL_TRANSFORM_FEEDBACK_BUFFER,
+                ] {
+                    (gl.bind_buffer)(target, 0);
+                }
+                if self.ctx.version.at_least(4, 3) {
+                    (gl.bind_buffer)(GL_SHADER_STORAGE_BUFFER, 0);
+                    (gl.bind_buffer)(GL_DRAW_INDIRECT_BUFFER, 0);
+                    (gl.bind_buffer)(GL_DISPATCH_INDIRECT_BUFFER, 0);
+                    (gl.bind_buffer)(GL_ATOMIC_COUNTER_BUFFER, 0);
+                }
+                for unit in 0..4u32 {
+                    (gl.active_texture)(GL_TEXTURE0 + unit);
+                    (w.gl_bind_texture)(GL_TEXTURE_2D, 0);
+                    (gl.bind_sampler)(unit, 0);
+                }
+                (gl.active_texture)(GL_TEXTURE0);
+            }
+        }
+        let _ = w.drain_gl_errors();
+    }
+
+    pub fn check_gl_error(&self, stage: &str) -> Result<(), String> {
+        if let Some(err) = self.wgl().drain_gl_errors() {
+            Err(format!("OpenGL error at {stage}: 0x{err:04X}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn uniform_loc(&self, prog: GLuint, name: &str) -> GLint {
+        let Some(gl) = self.gl.as_ref() else {
+            return -1;
+        };
+        let Ok(cname) = CString::new(name) else {
+            return -1;
+        };
+        unsafe { (gl.get_uniform_location)(prog, cname.as_ptr()) }
+    }
+
+    /// Create an FBO with a single `GL_TEXTURE_2D` color attachment of the given format.
+    pub fn create_fbo_format(
+        &self,
+        w: u32,
+        h: u32,
+        internal_fmt: GLint,
+        format: GLenum,
+        ty: GLenum,
+    ) -> Result<(GLuint, GLuint), String> {
+        let gl = self
+            .gl
+            .as_ref()
+            .ok_or_else(|| "GL 3.3 procs not loaded".to_string())?;
+        let wgl = self.wgl();
+        let mut tex: GLuint = 0;
+        let mut fbo: GLuint = 0;
+        unsafe {
+            (wgl.gl_gen_textures)(1, &mut tex);
+            (wgl.gl_bind_texture)(GL_TEXTURE_2D, tex);
+            (wgl.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            (wgl.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            (wgl.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (wgl.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            (wgl.gl_tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                internal_fmt,
+                w as GLsizei,
+                h as GLsizei,
+                0,
+                format,
+                ty,
+                ptr::null(),
+            );
+
+            (gl.gen_framebuffers)(1, &mut fbo);
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+            (gl.framebuffer_texture_2d)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            if let Some(rb) = wgl.gl_read_buffer {
+                rb(GL_COLOR_ATTACHMENT0);
+            }
+            let att = GL_COLOR_ATTACHMENT0;
+            (gl.draw_buffers)(1, &att);
+        }
+        let status = unsafe { (gl.check_framebuffer_status)(GL_FRAMEBUFFER) };
+        if status != GL_FRAMEBUFFER_COMPLETE {
+            unsafe {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                (gl.delete_framebuffers)(1, &fbo);
+                (wgl.gl_delete_textures)(1, &tex);
+            }
+            return Err(format!(
+                "FBO incomplete for internal_fmt=0x{internal_fmt:04X} (status=0x{status:04X})"
+            ));
+        }
+        Ok((fbo, tex))
+    }
+
+    pub fn create_fbo_rgba8(&self, w: u32, h: u32) -> Result<(GLuint, GLuint), String> {
+        self.create_fbo_format(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE)
+    }
+
+    pub fn delete_fbo_tex(&self, fbo: GLuint, tex: GLuint) {
+        if let Some(gl) = self.gl.as_ref() {
+            unsafe {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                if fbo != 0 {
+                    (gl.delete_framebuffers)(1, &fbo);
+                }
+            }
+        }
+        if tex != 0 {
+            unsafe {
+                (self.wgl().gl_delete_textures)(1, &tex);
+            }
+        }
+    }
+
+    pub fn draw_solid_quad(&self, r: f32, g: f32, b: f32, a: f32, z: f32) {
+        if let Some(gl) = self.gl.as_ref() {
+            let loc_color = self.uniform_loc(self.prog_solid, "uColor");
+            let loc_z = self.uniform_loc(self.prog_solid, "uZ");
+            unsafe {
+                (gl.use_program)(self.prog_solid);
+                if loc_color >= 0 {
+                    (gl.uniform4f)(loc_color, r, g, b, a);
+                }
+                if loc_z >= 0 {
+                    (gl.uniform1f)(loc_z, z);
+                }
+                (gl.bind_vertex_array)(self.quad_vao);
+                (self.wgl().gl_draw_arrays)(GL_TRIANGLES, 0, 6);
+            }
+        }
+    }
+
+    pub fn draw_textured_quad(&self, tex: GLuint) {
+        if let Some(gl) = self.gl.as_ref() {
+            let loc_tex = self.uniform_loc(self.prog_tex2d, "uTex");
+            let loc_z = self.uniform_loc(self.prog_tex2d, "uZ");
+            unsafe {
+                (gl.use_program)(self.prog_tex2d);
+                (gl.active_texture)(GL_TEXTURE0);
+                (self.wgl().gl_bind_texture)(GL_TEXTURE_2D, tex);
+                if loc_tex >= 0 {
+                    (gl.uniform1i)(loc_tex, 0);
+                }
+                if loc_z >= 0 {
+                    (gl.uniform1f)(loc_z, 0.0);
+                }
+                (gl.bind_vertex_array)(self.quad_vao);
+                (self.wgl().gl_draw_arrays)(GL_TRIANGLES, 0, 6);
+            }
+        }
+    }
+
+    pub fn read_fbo_rgba8(&self, fbo: GLuint, w: u32, h: u32) -> Vec<u8> {
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        if let Some(gl) = self.gl.as_ref() {
+            unsafe {
+                (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, fbo);
+                if let Some(rb) = self.wgl().gl_read_buffer {
+                    rb(if fbo == 0 { GL_BACK } else { GL_COLOR_ATTACHMENT0 });
+                }
+                (self.wgl().gl_pixel_storei)(GL_PACK_ALIGNMENT, 1);
+                (self.wgl().gl_finish)();
+                (self.wgl().gl_read_pixels)(
+                    0,
+                    0,
+                    w as GLsizei,
+                    h as GLsizei,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    pixels.as_mut_ptr() as *mut c_void,
+                );
+            }
+        }
+        pixels
+    }
+
+    pub fn read_fbo_attachment_rgba8(&self, fbo: GLuint, attachment: GLenum, w: u32, h: u32) -> Vec<u8> {
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        if let Some(gl) = self.gl.as_ref() {
+            unsafe {
+                (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, fbo);
+                if let Some(rb) = self.wgl().gl_read_buffer {
+                    rb(attachment);
+                }
+                (self.wgl().gl_pixel_storei)(GL_PACK_ALIGNMENT, 1);
+                (self.wgl().gl_finish)();
+                (self.wgl().gl_read_pixels)(
+                    0,
+                    0,
+                    w as GLsizei,
+                    h as GLsizei,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    pixels.as_mut_ptr() as *mut c_void,
+                );
+            }
+        }
+        pixels
+    }
+
+    pub fn read_fbo_f32(&self, fbo: GLuint, w: u32, h: u32, format: GLenum, comps: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; (w as usize) * (h as usize) * comps];
+        if let Some(gl) = self.gl.as_ref() {
+            unsafe {
+                (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, fbo);
+                if let Some(rb) = self.wgl().gl_read_buffer {
+                    rb(GL_COLOR_ATTACHMENT0);
+                }
+                (self.wgl().gl_pixel_storei)(GL_PACK_ALIGNMENT, 1);
+                (self.wgl().gl_finish)();
+                (self.wgl().gl_read_pixels)(
+                    0,
+                    0,
+                    w as GLsizei,
+                    h as GLsizei,
+                    format,
+                    GL_FLOAT,
+                    out.as_mut_ptr() as *mut c_void,
+                );
+            }
+        }
+        out
+    }
+
+    pub fn read_fbo_u32(&self, fbo: GLuint, w: u32, h: u32, format: GLenum, comps: usize) -> Vec<u32> {
+        let mut out = vec![0u32; (w as usize) * (h as usize) * comps];
+        if let Some(gl) = self.gl.as_ref() {
+            unsafe {
+                (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, fbo);
+                if let Some(rb) = self.wgl().gl_read_buffer {
+                    rb(GL_COLOR_ATTACHMENT0);
+                }
+                (self.wgl().gl_pixel_storei)(GL_PACK_ALIGNMENT, 1);
+                (self.wgl().gl_finish)();
+                (self.wgl().gl_read_pixels)(
+                    0,
+                    0,
+                    w as GLsizei,
+                    h as GLsizei,
+                    format,
+                    GL_UNSIGNED_INT,
+                    out.as_mut_ptr() as *mut c_void,
+                );
+            }
+        }
+        out
+    }
+
+    pub fn upload_buffer<T: Pod>(&self, target: GLenum, data: &[T], usage: GLenum) -> GLuint {
+        let gl = self.gl.as_ref().expect("GL 3.3 required");
+        let bytes = bytemuck::cast_slice::<T, u8>(data);
+        let mut buf: GLuint = 0;
+        unsafe {
+            (gl.gen_buffers)(1, &mut buf);
+            (gl.bind_buffer)(target, buf);
+            (gl.buffer_data)(
+                target,
+                bytes.len() as GLsizeiptr,
+                bytes.as_ptr() as *const c_void,
+                usage,
+            );
+        }
+        buf
+    }
+
+    pub fn create_empty_buffer(&self, target: GLenum, byte_len: usize, usage: GLenum) -> GLuint {
+        let gl = self.gl.as_ref().expect("GL 3.3 required");
+        let mut buf: GLuint = 0;
+        unsafe {
+            (gl.gen_buffers)(1, &mut buf);
+            (gl.bind_buffer)(target, buf);
+            (gl.buffer_data)(target, byte_len as GLsizeiptr, ptr::null(), usage);
+        }
+        buf
+    }
+
+    pub fn readback_buffer<T: Pod + Default>(&self, target: GLenum, buf: GLuint, count: usize) -> Vec<T> {
+        let gl = self.gl.as_ref().expect("GL 3.3 required");
+        let mut out = vec![T::default(); count];
+        let bytes = bytemuck::cast_slice_mut::<T, u8>(&mut out);
+        unsafe {
+            (gl.bind_buffer)(target, buf);
+            (gl.get_buffer_sub_data)(
+                target,
+                0,
+                bytes.len() as GLsizeiptr,
+                bytes.as_mut_ptr() as *mut c_void,
+            );
+        }
+        out
+    }
+
+    pub fn delete_buffers(&self, bufs: &[GLuint]) {
+        if let Some(gl) = self.gl.as_ref() {
+            if !bufs.is_empty() {
+                unsafe {
+                    (gl.delete_buffers)(bufs.len() as GLsizei, bufs.as_ptr());
+                }
+            }
+        }
+    }
+
+    pub fn delete_textures(&self, texs: &[GLuint]) {
+        if !texs.is_empty() {
+            unsafe {
+                (self.wgl().gl_delete_textures)(texs.len() as GLsizei, texs.as_ptr());
+            }
+        }
+    }
+}
+
+impl Drop for GlFixture {
+    fn drop(&mut self) {
+        if let Some(gl) = self.gl.as_ref() {
+            unsafe {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                (gl.bind_vertex_array)(0);
+                (gl.use_program)(0);
+                if self.prog_solid != 0 {
+                    (gl.delete_program)(self.prog_solid);
+                }
+                if self.prog_tex2d != 0 {
+                    (gl.delete_program)(self.prog_tex2d);
+                }
+                if self.prog_tri != 0 {
+                    (gl.delete_program)(self.prog_tri);
+                }
+                if self.quad_vbo != 0 {
+                    (gl.delete_buffers)(1, &self.quad_vbo);
+                }
+                if self.quad_vao != 0 {
+                    (gl.delete_vertex_arrays)(1, &self.quad_vao);
+                }
+                if self.empty_vao != 0 {
+                    (gl.delete_vertex_arrays)(1, &self.empty_vao);
+                }
+            }
+        }
+    }
+}
+
+/// Helper: draw an animated frame using GL 1.1 fixed-function fallback.
+pub fn draw_gl11_frame(wgl: &WglLib, w: u32, h: u32, phase: f32) {
+    let r = 0.20 + 0.30 * phase.sin().abs();
+    let g = 0.20 + 0.30 * (phase + 1.5).sin().abs();
+    let b = 0.25 + 0.35 * (phase + 3.0).sin().abs();
+    unsafe {
+        (wgl.gl_viewport)(0, 0, w as GLsizei, h as GLsizei);
+        (wgl.gl_clear_color)(r, g, b, 1.0);
+        (wgl.gl_clear)(GL_COLOR_BUFFER_BIT);
+        if let (Some(begin), Some(end), Some(color3f), Some(vertex2f)) =
+            (wgl.gl_begin, wgl.gl_end, wgl.gl_color3f, wgl.gl_vertex2f)
+        {
+            let c = phase.cos();
+            let s = phase.sin();
+            begin(GL_TRIANGLES);
+            color3f(1.0, 0.2, 0.1);
+            vertex2f(-0.75 * c + 0.65 * s, -0.75 * s - 0.65 * c);
+            color3f(0.1, 1.0, 0.2);
+            vertex2f(0.75 * c + 0.65 * s, 0.75 * s - 0.65 * c);
+            color3f(0.2, 0.3, 1.0);
+            vertex2f(-0.80 * s, 0.80 * c);
+            end();
+        }
+    }
+}
+
+/// Convert a `Result<TestMetrics, String>` into `CaseOutcome`, automatically checking GL errors.
+pub fn finish_case(fx: &GlFixture, stage: &str, res: Result<crate::report::TestMetrics, String>) -> CaseOutcome {
+    let err_opt = fx.wgl().drain_gl_errors();
+    fx.reset_state();
+    match res {
+        Ok(metrics) => {
+            if let Some(code) = err_opt {
+                CaseOutcome::Fail {
+                    error: format!("OpenGL error during {stage}: 0x{code:04X}"),
+                    metrics,
+                }
+            } else {
+                CaseOutcome::Pass(metrics)
+            }
+        }
+        Err(error) => CaseOutcome::Fail {
+            error,
+            metrics: crate::report::TestMetrics::default(),
+        },
+    }
+}
+
+/// Sample pixel `(x, y)` from a tightly-packed RGBA8 buffer of width `w`.
+#[inline]
+pub fn sample_rgba8(pixels: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+    let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+    [pixels[idx], pixels[idx + 1], pixels[idx + 2], pixels[idx + 3]]
+}
+
+/// Assert an RGBA8 pixel matches `expected` within per-channel `tol`.
+pub fn check_pixel_rgba8(
+    label: &str,
+    got: [u8; 4],
+    expected: [u8; 4],
+    tol: u8,
+) -> Result<(), String> {
+    for c in 0..4 {
+        if got[c].abs_diff(expected[c]) > tol {
+            return Err(format!(
+                "{label}: pixel mismatch got={got:?} expected={expected:?} (tol={tol})"
+            ));
+        }
+    }
+    Ok(())
+}

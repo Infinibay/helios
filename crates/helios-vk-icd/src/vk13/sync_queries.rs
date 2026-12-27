@@ -335,16 +335,18 @@ pub(crate) unsafe extern "system" fn vk_signal_semaphore(
             value: si.value,
         }
         .encode(&mut w);
-        match dev.transport.send_async_on_queue(
+        match dev.transport.call_sync_on_queue(
             q,
             OP_VK_SIGNAL_SEMAPHORE,
             0,
             dev.context_id,
             w.as_slice(),
         ) {
-            Ok((q_used, seq)) => {
-                dev.handles.lock().stamp_origin(sh, q_used, seq);
-                vk::Result::SUCCESS
+            Ok((_, bytes)) => {
+                let mut r = BinReader::new(&bytes);
+                VkResultResp::decode(&mut r)
+                    .map(|vr| vk::Result::from_raw(vr.vk_result))
+                    .unwrap_or(vk::Result::ERROR_DEVICE_LOST)
             }
             Err(_) => vk::Result::ERROR_DEVICE_LOST,
         }
@@ -430,9 +432,10 @@ pub(crate) unsafe extern "system" fn vk_wait_semaphores(
                     ((first_slot as u64) << 48) | (first_target & 0x0000_FFFF_FFFF_FFFF),
                 );
             }
-            let mut satisfied = || -> bool {
+            let mut eval_satisfied = || -> (bool, bool) {
                 let mut any_ok = false;
                 let mut all_ok = true;
+                let mut all_consumed = true;
                 for ((slot, origin, origin_consumed), &target) in
                     slots.iter_mut().zip(values.iter())
                 {
@@ -442,6 +445,7 @@ pub(crate) unsafe extern "system" fn vk_wait_semaphores(
                             *origin_consumed = true;
                         } else {
                             all_ok = false;
+                            all_consumed = false;
                             continue;
                         }
                     }
@@ -452,13 +456,11 @@ pub(crate) unsafe extern "system" fn vk_wait_semaphores(
                     any_ok |= ok;
                     all_ok &= ok;
                 }
-                if wait_any {
-                    any_ok
-                } else {
-                    all_ok
-                }
+                let ok = if wait_any { any_ok } else { all_ok };
+                (ok, all_consumed)
             };
-            if satisfied() {
+            let (is_ok, mut all_consumed) = eval_satisfied();
+            if is_ok {
                 if crate::memory::GuestMemoryManager::any_host_shadow_active()
                     && dev.memory.lock().has_pending_gpu_readbacks()
                 {
@@ -468,6 +470,35 @@ pub(crate) unsafe extern "system" fn vk_wait_semaphores(
                 return vk::Result::SUCCESS;
             }
             if timeout == 0 {
+                // If any semaphore's prior host-side async command (e.g. `vkCreateSemaphore`
+                // initializing `sync_slot = initial_value`, or a queued submit) has not yet been
+                // consumed by the host SHM worker, wait for those packets to be consumed before
+                // concluding `VK_TIMEOUT` so `timeout == 0` never observes stale/uninitialized slots.
+                let mut wait_spins = 0u32;
+                while !all_consumed {
+                    if dev.transport.is_device_lost() {
+                        return vk::Result::ERROR_DEVICE_LOST;
+                    }
+                    let (ok_now, consumed_now) = eval_satisfied();
+                    if ok_now {
+                        if crate::memory::GuestMemoryManager::any_host_shadow_active()
+                            && dev.memory.lock().has_pending_gpu_readbacks()
+                        {
+                            let q = dev.transport.select_thread_queue();
+                            crate::sync_mapped_shadows_from_host(&dev, q);
+                        }
+                        return vk::Result::SUCCESS;
+                    }
+                    all_consumed = consumed_now;
+                    if !all_consumed {
+                        wait_spins = wait_spins.wrapping_add(1);
+                        if wait_spins < 64 {
+                            std::hint::spin_loop();
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                }
                 return vk::Result::TIMEOUT;
             }
             let start = Instant::now();
@@ -490,7 +521,7 @@ pub(crate) unsafe extern "system" fn vk_wait_semaphores(
                 if dev.transport.is_device_lost() {
                     return vk::Result::ERROR_DEVICE_LOST;
                 }
-                if satisfied() {
+                if eval_satisfied().0 {
                     if crate::memory::GuestMemoryManager::any_host_shadow_active()
                         && dev.memory.lock().has_pending_gpu_readbacks()
                     {
