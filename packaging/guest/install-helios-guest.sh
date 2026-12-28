@@ -271,9 +271,23 @@ if [[ "${NO_DEPS}" -eq 0 && -z "${DESTDIR}" ]]; then
     apt-get install -y -qq --no-install-recommends \
       dkms build-essential "linux-headers-$(uname -r)" 2>/dev/null || true
   elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y -q \
+    DNF_EXTRA_ARGS=()
+    if dnf install --help 2>&1 | grep -q -- '--skip-unavailable'; then
+      DNF_EXTRA_ARGS+=(--skip-unavailable)
+    fi
+    dnf install -y -q "${DNF_EXTRA_ARGS[@]}" \
       vulkan-loader mesa-dri-drivers mesa-vulkan-drivers vulkan-tools \
-      wayland-libs libxcb libX11-xcb || true
+      libwayland-client libxcb libX11-xcb libX11 mesa-libEGL glx-utils egl-utils || true
+    # Best-effort DKMS + kernel-devel so helios_shm.ko (/dev/helios-shm0 Write-Back BAR2)
+    # builds automatically on Fedora/RHEL for full ~20 GB/s COHERENT_SHM throughput.
+    # Pin kernel-devel and kernel-devel-matched to the running kernel (and exclude kernel-core)
+    # so dkms's `(kernel-devel-matched if kernel-core)` rich dependency never pulls a newer
+    # partial kernel-core without kernel-modules (which would break display/vsock/9p on reboot).
+    KVER="$(uname -r)"
+    dnf install -y -q "${DNF_EXTRA_ARGS[@]}" --exclude=kernel-core \
+      dkms gcc make elfutils-libelf-devel "kernel-devel-${KVER}" "kernel-devel-matched-${KVER}" 2>/dev/null || \
+    dnf install -y -q "${DNF_EXTRA_ARGS[@]}" \
+      dkms gcc make elfutils-libelf-devel kernel kernel-devel 2>/dev/null || true
   elif command -v pacman >/dev/null 2>&1; then
     pacman -Sy --noconfirm --needed \
       vulkan-icd-loader mesa vulkan-tools wayland libxcb libx11 || true
@@ -455,6 +469,7 @@ if [[ -z "${DESTDIR}" ]]; then
     cp -r "${KMOD_SRC_DIR}" /usr/src/helios-shm-0.1.0
     dkms remove helios-shm/0.1.0 --all 2>/dev/null || true
     if dkms add -m helios-shm -v 0.1.0 && dkms build -m helios-shm -v 0.1.0 && dkms install -m helios-shm -v 0.1.0; then
+      dkms autoinstall 2>/dev/null || true
       echo "helios_shm" >/etc/modules-load.d/helios-shm.conf
       modprobe helios_shm 2>/dev/null || true
     fi
@@ -468,10 +483,27 @@ if [[ -z "${DESTDIR}" ]]; then
   if command -v ldconfig >/dev/null 2>&1; then
     ldconfig || true
   fi
+  # Ensure SELinux contexts are valid on enforcing systems (Fedora/RHEL) so
+  # systemd (init_t) and user processes can execute/dlopen installed binaries.
+  if command -v restorecon >/dev/null 2>&1; then
+    restorecon -RF \
+      "${LIB_DEST_PATH}" \
+      "${ICD_JSON_PATH}" \
+      "${UDEV_RULE_PATH}" \
+      "${ENV_D_PATH}" \
+      "${PROFILE_PATH}" \
+      "${GL_WRAPPER_PATH}" \
+      2>/dev/null || true
+    [[ -f "${CUDA_DEST_PATH}" ]] && restorecon -RF "${CUDA_DEST_PATH}" "${LIB_DIR}/libcuda.so.1" "${LIB_DIR}/libcuda.so" 2>/dev/null || true
+    [[ -f "${AGENT_DEST_PATH}" ]] && restorecon -RF "${AGENT_DEST_PATH}" 2>/dev/null || true
+    [[ -f "${AGENT_SERVICE_PATH}" ]] && restorecon -RF "${AGENT_SERVICE_PATH}" 2>/dev/null || true
+  fi
   if [[ -f "${AGENT_SERVICE_PATH}" ]] && command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload || true
     systemctl enable helios-guest-agent.service || true
-    systemctl restart helios-guest-agent.service || true
+    if [[ -d /run/systemd/system ]]; then
+      systemctl daemon-reload || true
+      systemctl restart helios-guest-agent.service || true
+    fi
   fi
 fi
 
