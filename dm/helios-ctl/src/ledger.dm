@@ -113,6 +113,19 @@ pub def is_same_or_subpath?(candidate: StrView, root: StrView) -> Bool
   sep == 47_u8 || sep == 92_u8
 end
 
+#[cfg(windows)]
+pub def default_ledger_path -> String
+  if custom = os.env("HELIOS_BINDINGS_FILE")
+    return custom if !custom.empty?
+  end
+  base = match os.env("ProgramData")
+    when Some(v) then if !v.empty? then v else "C:\\ProgramData".to_string end
+    when None    then "C:\\ProgramData".to_string
+  end
+  "#{base}\\Infinibay\\Helios\\bindings.json"
+end
+
+#[cfg(not(windows))]
 pub def default_ledger_path -> String
   if custom = os.env("HELIOS_BINDINGS_FILE")
     return custom if !custom.empty?

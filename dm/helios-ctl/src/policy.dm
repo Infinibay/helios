@@ -30,6 +30,9 @@ pub const API_ALL: UInt32 = 7_u32
 pub const LINK_HARDLINK: UInt32 = 1_u32
 pub const LINK_COPY: UInt32 = 2_u32
 
+pub const DIR_GFX_DIRECTX: UInt32 = 1_u32
+pub const DIR_GFX_VULKAN_ONLY: UInt32 = 2_u32
+
 pub const IMAGE_FILE_MACHINE_I386: UInt16 = 0x014C_u16
 pub const IMAGE_FILE_MACHINE_AMD64: UInt16 = 0x8664_u16
 pub const PE32_OPTIONAL_MAGIC: UInt16 = 0x010B_u16
@@ -161,6 +164,45 @@ end
 pub verified total def ledger_version_valid?(ver: UInt32) -> res: Bool
   ensures res == (ver == 1_u32)
   ver == LEDGER_VERSION
+end
+
+# Proves effective API profile narrowing for recursive discovery: native Vulkan-only
+# directories (`DIR_GFX_VULKAN_ONLY`) bound under `dx`/`dx12`/`dx11` strictly narrow to
+# `API_DXGI` (single `dxgi.dll` for adapter LUID/monitor matching), while `DIR_GFX_DIRECTX`
+# and explicit `dx9`/`gl`/`all` profiles pass through unchanged.
+pub verified total def effective_api_for_dir_kind(
+  requested_api: UInt32,
+  dir_kind: UInt32
+) -> res: UInt32
+  requires requested_api >= 1_u32 && requested_api <= 7_u32
+  requires dir_kind == 1_u32 || dir_kind == 2_u32
+  ensures  res >= 1_u32 && res <= 7_u32
+  ensures  (dir_kind == 2_u32 && (requested_api == 1_u32 || requested_api == 3_u32 || requested_api == 4_u32)) ==> res == 2_u32
+  ensures  (dir_kind == 1_u32) ==> res == requested_api
+
+  if dir_kind == DIR_GFX_VULKAN_ONLY && (requested_api == API_DX || requested_api == API_DX12 || requested_api == API_DX11)
+    API_DXGI
+  else
+    requested_api
+  end
+end
+
+# Proves `with_d3d9` is always cleared when a `DIR_GFX_VULKAN_ONLY` directory narrows to `API_DXGI`.
+pub verified total def effective_with_d3d9_for_dir_kind(
+  requested_api: UInt32,
+  with_d3d9: Bool,
+  dir_kind: UInt32
+) -> res: Bool
+  requires requested_api >= 1_u32 && requested_api <= 7_u32
+  requires dir_kind == 1_u32 || dir_kind == 2_u32
+  ensures  (dir_kind == 2_u32 && (requested_api == 1_u32 || requested_api == 3_u32 || requested_api == 4_u32)) ==> !res
+  ensures  (dir_kind == 1_u32) ==> res == with_d3d9
+
+  if dir_kind == DIR_GFX_VULKAN_ONLY && (requested_api == API_DX || requested_api == API_DX12 || requested_api == API_DX11)
+    false
+  else
+    with_d3d9
+  end
 end
 
 # Single-pass strict filename safety check for DLL/backup names (rejects empty, `/`, `\`, `..`, NUL, leading `.`).

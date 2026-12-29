@@ -7,6 +7,7 @@ description = "Formally verified Helios Guest CUDA Driver API Shim (libcuda.so.1
 [dependencies]
 helios_shm = { path = "../helios-shm" }
 helios_proto = { path = "../helios-proto" }
+helios_guest_agent = { path = "../helios-guest-agent" }
 
 [build]
 opt_level = 3

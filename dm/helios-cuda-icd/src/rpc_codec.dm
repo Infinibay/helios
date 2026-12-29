@@ -203,6 +203,160 @@ pub def encode_launch_kernel_req(
   CudaWirePacket.new(opcode: op.OP_CUDA_LAUNCH_KERNEL, payload: p)
 end
 
+pub def encode_memcpy_dtod_req(
+  ctx_id: UInt64,
+  dst_dptr: UInt64,
+  src_dptr: UInt64,
+  stream_id: Option[UInt64],
+  byte_size: UInt64
+) -> CudaWirePacket
+  opcode = if stream_id.some? then op.OP_CUDA_MEMCPY_DTOD_ASYNC else op.OP_CUDA_MEMCPY_DTOD end
+  mut p = Array[UInt8].with_capacity(40_u64)
+  push_u64!(mut p, ctx_id)
+  push_u64!(mut p, dst_dptr)
+  push_u64!(mut p, src_dptr)
+  if sid = stream_id
+    push_u64!(mut p, sid)
+  end
+  push_u64!(mut p, byte_size)
+  CudaWirePacket.new(opcode: opcode, payload: p)
+end
+
+pub def encode_memset_d8_req(
+  ctx_id: UInt64,
+  dst_dptr: UInt64,
+  value: UInt8,
+  count: UInt64
+) -> CudaWirePacket
+  mut p = Array[UInt8].with_capacity(25_u64)
+  push_u64!(mut p, ctx_id)
+  push_u64!(mut p, dst_dptr)
+  p.push!(value)
+  push_u64!(mut p, count)
+  CudaWirePacket.new(opcode: op.OP_CUDA_MEMSET_D8, payload: p)
+end
+
+pub def encode_memset_d32_req(
+  ctx_id: UInt64,
+  dst_dptr: UInt64,
+  value: UInt32,
+  count: UInt64
+) -> CudaWirePacket
+  mut p = Array[UInt8].with_capacity(28_u64)
+  push_u64!(mut p, ctx_id)
+  push_u64!(mut p, dst_dptr)
+  push_u32!(mut p, value)
+  push_u64!(mut p, count)
+  CudaWirePacket.new(opcode: op.OP_CUDA_MEMSET_D32, payload: p)
+end
+
+pub def encode_module_load_data_req(ctx_id: UInt64, image: Bytes) -> CudaWirePacket
+  mut p = Array[UInt8].with_capacity(12_u64 + image.size)
+  push_u64!(mut p, ctx_id)
+  push_u32!(mut p, image.size.to_u32)
+  i: Size = 0_u64
+  while i < image.size
+    p.push!(image.byte_at(i))
+    i += 1_u64
+  end
+  CudaWirePacket.new(opcode: op.OP_CUDA_MODULE_LOAD_DATA, payload: p)
+end
+
+pub def encode_module_unload_req(ctx_id: UInt64, module_id: UInt64) -> CudaWirePacket
+  mut p = Array[UInt8].with_capacity(16_u64)
+  push_u64!(mut p, ctx_id)
+  push_u64!(mut p, module_id)
+  CudaWirePacket.new(opcode: op.OP_CUDA_MODULE_UNLOAD, payload: p)
+end
+
+pub def encode_module_get_function_req(ctx_id: UInt64, module_id: UInt64, name: StrView) -> CudaWirePacket
+  mut p = Array[UInt8].with_capacity(20_u64 + name.size.to_u64)
+  push_u64!(mut p, ctx_id)
+  push_u64!(mut p, module_id)
+  push_u32!(mut p, name.size.to_u32)
+  i = 0
+  while i < name.size
+    p.push!(name.byte_at(i))
+    i += 1
+  end
+  CudaWirePacket.new(opcode: op.OP_CUDA_MODULE_GET_FUNCTION, payload: p)
+end
+
+pub def encode_func_get_param_info_req(ctx_id: UInt64, func_id: UInt64) -> CudaWirePacket
+  mut p = Array[UInt8].with_capacity(16_u64)
+  push_u64!(mut p, ctx_id)
+  push_u64!(mut p, func_id)
+  CudaWirePacket.new(opcode: op.OP_CUDA_FUNC_GET_PARAM_INFO, payload: p)
+end
+
+pub def encode_stream_create_req(ctx_id: UInt64, flags: UInt32) -> CudaWirePacket
+  mut p = Array[UInt8].with_capacity(12_u64)
+  push_u64!(mut p, ctx_id)
+  push_u32!(mut p, flags)
+  CudaWirePacket.new(opcode: op.OP_CUDA_STREAM_CREATE, payload: p)
+end
+
+pub def encode_stream_handle_req(opcode: UInt16, ctx_id: UInt64, stream_id: UInt64) -> CudaWirePacket
+  mut p = Array[UInt8].with_capacity(16_u64)
+  push_u64!(mut p, ctx_id)
+  push_u64!(mut p, stream_id)
+  CudaWirePacket.new(opcode: opcode, payload: p)
+end
+
+pub def encode_stream_wait_event_req(ctx_id: UInt64, stream_id: UInt64, event_id: UInt64, flags: UInt32) -> CudaWirePacket
+  mut p = Array[UInt8].with_capacity(28_u64)
+  push_u64!(mut p, ctx_id)
+  push_u64!(mut p, stream_id)
+  push_u64!(mut p, event_id)
+  push_u32!(mut p, flags)
+  CudaWirePacket.new(opcode: op.OP_CUDA_STREAM_WAIT_EVENT, payload: p)
+end
+
+pub def encode_event_create_req(ctx_id: UInt64, flags: UInt32) -> CudaWirePacket
+  mut p = Array[UInt8].with_capacity(12_u64)
+  push_u64!(mut p, ctx_id)
+  push_u32!(mut p, flags)
+  CudaWirePacket.new(opcode: op.OP_CUDA_EVENT_CREATE, payload: p)
+end
+
+pub def encode_event_handle_req(opcode: UInt16, ctx_id: UInt64, event_id: UInt64) -> CudaWirePacket
+  mut p = Array[UInt8].with_capacity(16_u64)
+  push_u64!(mut p, ctx_id)
+  push_u64!(mut p, event_id)
+  CudaWirePacket.new(opcode: opcode, payload: p)
+end
+
+pub def encode_event_record_req(ctx_id: UInt64, event_id: UInt64, stream_id: UInt64) -> CudaWirePacket
+  mut p = Array[UInt8].with_capacity(24_u64)
+  push_u64!(mut p, ctx_id)
+  push_u64!(mut p, event_id)
+  push_u64!(mut p, stream_id)
+  CudaWirePacket.new(opcode: op.OP_CUDA_EVENT_RECORD, payload: p)
+end
+
+pub def encode_event_elapsed_time_req(ctx_id: UInt64, start_event_id: UInt64, end_event_id: UInt64) -> CudaWirePacket
+  mut p = Array[UInt8].with_capacity(24_u64)
+  push_u64!(mut p, ctx_id)
+  push_u64!(mut p, start_event_id)
+  push_u64!(mut p, end_event_id)
+  CudaWirePacket.new(opcode: op.OP_CUDA_EVENT_ELAPSED_TIME, payload: p)
+end
+
+pub def encode_ctx_get_limit_req(ctx_id: UInt64, limit: UInt32) -> CudaWirePacket
+  mut p = Array[UInt8].with_capacity(12_u64)
+  push_u64!(mut p, ctx_id)
+  push_u32!(mut p, limit)
+  CudaWirePacket.new(opcode: op.OP_CUDA_CTX_GET_LIMIT, payload: p)
+end
+
+pub def encode_ctx_set_limit_req(ctx_id: UInt64, limit: UInt32, value: UInt64) -> CudaWirePacket
+  mut p = Array[UInt8].with_capacity(20_u64)
+  push_u64!(mut p, ctx_id)
+  push_u32!(mut p, limit)
+  push_u64!(mut p, value)
+  CudaWirePacket.new(opcode: op.OP_CUDA_CTX_SET_LIMIT, payload: p)
+end
+
 # ============================================================================
 # 3. Response Encoders & Decoders (Exact Parity with `helios-proto/src/cuda.rs:704-819`)
 # ============================================================================

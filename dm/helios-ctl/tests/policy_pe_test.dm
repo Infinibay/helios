@@ -107,6 +107,13 @@ def test_policy_kernels_and_path_safety!
   assert(pol.ledger_version_valid?(1_u32))
   assert(!pol.ledger_version_valid?(9_u32))
 
+  test.eq!(pol.effective_api_for_dir_kind(pol.API_DX, pol.DIR_GFX_VULKAN_ONLY), pol.API_DXGI)
+  test.eq!(pol.effective_api_for_dir_kind(pol.API_DX12, pol.DIR_GFX_VULKAN_ONLY), pol.API_DXGI)
+  test.eq!(pol.effective_api_for_dir_kind(pol.API_GL, pol.DIR_GFX_VULKAN_ONLY), pol.API_GL)
+  test.eq!(pol.effective_api_for_dir_kind(pol.API_DX, pol.DIR_GFX_DIRECTX), pol.API_DX)
+  assert(!pol.effective_with_d3d9_for_dir_kind(pol.API_DX, true, pol.DIR_GFX_VULKAN_ONLY))
+  assert(pol.effective_with_d3d9_for_dir_kind(pol.API_DX, true, pol.DIR_GFX_DIRECTX))
+
   assert(pol.path_is_safe_rel_name?("dxgi.dll"))
   assert(!pol.path_is_safe_rel_name?("../dxgi.dll"))
   assert(!pol.path_is_safe_rel_name?(".hidden"))
@@ -153,6 +160,7 @@ def test_pe_parser_x64_x32_and_file_inspection!
   assert(m.verify_pe_rva_section_walk(8_u64, 131072_u64))
   assert(m.verify_ui_d3d9_suppression_policy)
   assert(m.verify_path_and_ledger_bounds(256_u64, 5_u64))
+  assert(m.verify_vulkan_only_narrowing_policy)
   assert(m.run_cli_self_test)
 end
 
