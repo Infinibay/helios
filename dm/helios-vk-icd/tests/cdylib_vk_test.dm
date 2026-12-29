@@ -20,6 +20,7 @@ import helios_proto.codec as pcodec
 import helios_guest_agent.unix_server as ga_unix
 import src.shadow_core as sc
 import src.transport as tr
+import src.vk_session as vks
 import src.cdylib_vk as cvk
 
 const MIB: UInt64 = 1048576_u64
@@ -508,7 +509,18 @@ def test_cdylib_vk_live_shm_broker_and_bulk_arena!
   tr.raw_shm_close!(empty_raw)
 end
 
+def test_amd_intel_nvidia_driver_id_resolution!
+  # Multi-vendor #219 fix: driver_id==0 must map by PCI vendor_id, never coercing AMD/Intel to NVIDIA (4).
+  test.eq!(vks.resolve_driver_id_for_vendor(0_i32, 0x1002_u32), 3_u32) # AMD -> VK_DRIVER_ID_MESA_RADV
+  test.eq!(vks.resolve_driver_id_for_vendor(0_i32, 0x10DE_u32), 4_u32) # NVIDIA -> VK_DRIVER_ID_NVIDIA_PROPRIETARY
+  test.eq!(vks.resolve_driver_id_for_vendor(0_i32, 0x8086_u32), 6_u32) # Intel -> VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA
+  test.eq!(vks.resolve_driver_id_for_vendor(0_i32, 0x1234_u32), 0_u32) # Unknown vendor -> 0
+  test.eq!(vks.resolve_driver_id_for_vendor(7_i32, 0x1002_u32), 7_u32) # Explicit non-zero driver_id preserved
+  test.eq!(vks.resolve_driver_id_for_vendor(12_i32, 0x10DE_u32), 12_u32)
+end
+
 def main -> Int32
+  test_amd_intel_nvidia_driver_id_resolution!
   test_cdylib_vk_exports_and_lifecycle!
   test_cdylib_vk_live_shm_broker_and_bulk_arena!
   0_i32

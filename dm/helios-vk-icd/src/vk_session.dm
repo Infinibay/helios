@@ -43,6 +43,22 @@ pub verified total def pack_device_context_id(
   inst_ctx_id * 256_u64 + device_slot
 end
 
+# Resolves `VkDriverId` without coercing non-NVIDIA vendors (AMD/Intel) to NVIDIA (`4`):
+# preserves any non-zero `driver_id` reported by host, otherwise maps by PCI `vendor_id`
+# (`0x10DE -> 4` NVIDIA proprietary, `0x1002 -> 3` Mesa RADV, `0x8086 -> 6` Intel Mesa, else `0`).
+pub def resolve_driver_id_for_vendor(driver_id: Int32, vendor_id: UInt32) -> UInt32
+  return driver_id.to_u32 if driver_id != 0_i32
+  if vendor_id == 0x10DE_u32
+    4_u32
+  elsif vendor_id == 0x1002_u32
+    3_u32
+  elsif vendor_id == 0x8086_u32
+    6_u32
+  else
+    0_u32
+  end
+end
+
 # ============================================================================
 # 2. Byte-Exact Rust `helios-proto` Vulkan 1.3 Wire Payloads
 # ============================================================================

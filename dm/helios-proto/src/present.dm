@@ -6,6 +6,7 @@
 module HeliosProtoPresent
 
 import std.core.endian as endian
+import std.os.ffi as ffi
 import helios_shm.layout as shm_layout
 import handle as handle
 import codec as codec
@@ -954,8 +955,8 @@ end
 # Fast 32-Bit Pixel RLE Codec (`PIXEL_ENCODING_RLE4`, exact Rust parity)
 # ============================================================================
 
-def rle4_px_at(src: Bytes, idx: Size) -> UInt32
-  endian.read_le_u32(src, idx * 4_u64)
+def rle4_px_ptr(base: RawPtr, idx: Size) -> UInt32
+  Mem.volatile_read_u32(Ffi.ptr_add(base, (idx * 4_u64).to_i64))
 end
 
 pub def compress_pixels_rle4(src: Bytes) -> Option[Array[UInt8]]
@@ -977,51 +978,57 @@ pub def compress_pixels_rle4_with_ratio(src: Bytes, max_num: UInt64, max_den: UI
     n / 8_u64
   end
   mut out = Array[UInt8].with_capacity(cap_hint)
+  src_ptr = src.as_ptr
 
   mut i: Size = 0_u64
   while i < px_count
-    cur = rle4_px_at(src, i)
-    if i + 1_u64 < px_count && rle4_px_at(src, i + 1_u64) == cur
+    cur = rle4_px_ptr(src_ptr, i)
+    if i + 1_u64 < px_count && rle4_px_ptr(src_ptr, i + 1_u64) == cur
       max_end = if i + 65_537_u64 < px_count then i + 65_537_u64 else px_count end
       mut j = i + 2_u64
-      while j < max_end && rle4_px_at(src, j) == cur
+      cur64 = cur.to_u64 | (cur.to_u64 << 32_u64)
+      while j + 2_u64 <= max_end && Mem.volatile_read_u64(Ffi.ptr_add(src_ptr, (j * 4_u64).to_i64)) == cur64
+        j += 2_u64
+      end
+      while j < max_end && rle4_px_ptr(src_ptr, j) == cur
         j += 1_u64
       end
       run = j - i
+      old_len = out.size
       if run <= 128_u64
-        out.push!(0x80_u8 | (run - 2_u64).to_u8)
+        out.resize!(old_len + 5_u64)
+        dst = Ffi.ptr_add(out.as_mut_ptr, old_len.to_i64)
+        Mem.volatile_write_u8(dst, 0x80_u8 | (run - 2_u64).to_u8)
+        Mem.volatile_write_u32(Ffi.ptr_add(dst, 1), cur)
       else
-        out.push!(0xFF_u8)
-        b_ext = endian.write_le_u16((run - 2_u64).to_u16)
-        out.push!(b_ext[0])
-        out.push!(b_ext[1])
+        out.resize!(old_len + 7_u64)
+        dst = Ffi.ptr_add(out.as_mut_ptr, old_len.to_i64)
+        Mem.volatile_write_u8(dst, 0xFF_u8)
+        Mem.volatile_write_u16(Ffi.ptr_add(dst, 1), (run - 2_u64).to_u16)
+        Mem.volatile_write_u32(Ffi.ptr_add(dst, 3), cur)
       end
-      o = i * 4_u64
-      out.push!(src.byte_at(o))
-      out.push!(src.byte_at(o + 1_u64))
-      out.push!(src.byte_at(o + 2_u64))
-      out.push!(src.byte_at(o + 3_u64))
       i = j
     else
       max_end = if i + 128_u64 < px_count then i + 128_u64 else px_count end
       mut j = i + 1_u64
-      while j < max_end
-        if j + 2_u64 < px_count
-          p = rle4_px_at(src, j)
-          if rle4_px_at(src, j + 1_u64) == p && rle4_px_at(src, j + 2_u64) == p
-            break
+      if j + 2_u64 < px_count
+        mut p0 = rle4_px_ptr(src_ptr, j)
+        mut p1 = rle4_px_ptr(src_ptr, j + 1_u64)
+        while j < max_end
+          if j + 2_u64 < px_count
+            p2 = rle4_px_ptr(src_ptr, j + 2_u64)
+            break if p0 == p1 && p1 == p2
+            p0 = p1
+            p1 = p2
           end
+          j += 1_u64
         end
-        j += 1_u64
+      else
+        j = max_end
       end
       lit_len = j - i
       out.push!((lit_len - 1_u64).to_u8)
-      mut k = i * 4_u64
-      end_k = j * 4_u64
-      while k < end_k
-        out.push!(src.byte_at(k))
-        k += 1_u64
-      end
+      out.extend_bytes!(src.slice(i * 4_u64, j * 4_u64))
       i = j
     end
     return None if out.size >= max_out
@@ -1038,35 +1045,33 @@ pub def decompress_pixels_rle4!(encoded: Bytes, mut dst: Array[UInt8], swizzle_r
   dst_len = dst.size
   return false if (dst_len % 4_u64) != 0_u64
   enc_len = encoded.size
+  enc_ptr = encoded.as_ptr
+  dst_ptr = dst.as_mut_ptr
   mut in_pos: Size = 0_u64
   mut out_pos: Size = 0_u64
 
   while in_pos < enc_len
-    tag = encoded.byte_at(in_pos)
+    tag = Mem.volatile_read_u8(Ffi.ptr_add(enc_ptr, in_pos.to_i64))
     in_pos += 1_u64
     if tag < 0x80_u8
       px_cnt = rle4_tag_pixel_count(tag, 0_u16)
       byte_len = px_cnt * 4_u64
       return false if !codec.reader_can_advance?(enc_len, in_pos, byte_len)
       return false if !codec.reader_can_advance?(dst_len, out_pos, byte_len)
-      mut k: Size = 0_u64
-      while k < byte_len
-        b0 = encoded.byte_at(in_pos + k)
-        b1 = encoded.byte_at(in_pos + k + 1_u64)
-        b2 = encoded.byte_at(in_pos + k + 2_u64)
-        b3 = encoded.byte_at(in_pos + k + 3_u64)
-        if swizzle_rb
-          dst[out_pos + k]         = b2
-          dst[out_pos + k + 1_u64] = b1
-          dst[out_pos + k + 2_u64] = b0
-          dst[out_pos + k + 3_u64] = b3
-        else
-          dst[out_pos + k]         = b0
-          dst[out_pos + k + 1_u64] = b1
-          dst[out_pos + k + 2_u64] = b2
-          dst[out_pos + k + 3_u64] = b3
+      if !swizzle_rb
+        trusted(reason: "bounds-checked RLE4 literal run copy into dst") do
+          ffi.memmove!(Ffi.ptr_add(dst_ptr, out_pos.to_i64), Ffi.ptr_add(enc_ptr, in_pos.to_i64), byte_len)
         end
-        k += 4_u64
+      else
+        src_p = Ffi.ptr_add(enc_ptr, in_pos.to_i64)
+        out_p = Ffi.ptr_add(dst_ptr, out_pos.to_i64)
+        mut k: Size = 0_u64
+        while k < byte_len
+          px = Mem.volatile_read_u32(Ffi.ptr_add(src_p, k.to_i64))
+          sw = (px & 0xFF00FF00_u32) | ((px & 0x00FF0000_u32) >> 16_u32) | ((px & 0x000000FF_u32) << 16_u32)
+          Mem.volatile_write_u32(Ffi.ptr_add(out_p, k.to_i64), sw)
+          k += 4_u64
+        end
       end
       in_pos += byte_len
       out_pos += byte_len
@@ -1074,27 +1079,36 @@ pub def decompress_pixels_rle4!(encoded: Bytes, mut dst: Array[UInt8], swizzle_r
       mut ext: UInt16 = 0_u16
       if tag == 0xFF_u8
         return false if !codec.reader_can_advance?(enc_len, in_pos, 2_u64)
-        ext = endian.read_le_u16(encoded, in_pos)
+        ext = Mem.volatile_read_u16(Ffi.ptr_add(enc_ptr, in_pos.to_i64))
         in_pos += 2_u64
       end
       return false if !codec.reader_can_advance?(enc_len, in_pos, 4_u64)
       px_cnt = rle4_tag_pixel_count(tag, ext)
       byte_len = px_cnt * 4_u64
       return false if !codec.reader_can_advance?(dst_len, out_pos, byte_len)
-      p0 = encoded.byte_at(in_pos)
-      p1 = encoded.byte_at(in_pos + 1_u64)
-      p2 = encoded.byte_at(in_pos + 2_u64)
-      p3 = encoded.byte_at(in_pos + 3_u64)
+      raw_px = Mem.volatile_read_u32(Ffi.ptr_add(enc_ptr, in_pos.to_i64))
       in_pos += 4_u64
-      d0 = if swizzle_rb then p2 else p0 end
-      d2 = if swizzle_rb then p0 else p2 end
+      px32 = if swizzle_rb
+        (raw_px & 0xFF00FF00_u32) | ((raw_px & 0x00FF0000_u32) >> 16_u32) | ((raw_px & 0x000000FF_u32) << 16_u32)
+      else
+        raw_px
+      end
+      px64 = px32.to_u64 | (px32.to_u64 << 32_u64)
+      out_p = Ffi.ptr_add(dst_ptr, out_pos.to_i64)
       mut k: Size = 0_u64
-      while k < byte_len
-        dst[out_pos + k]         = d0
-        dst[out_pos + k + 1_u64] = p1
-        dst[out_pos + k + 2_u64] = d2
-        dst[out_pos + k + 3_u64] = p3
-        k += 4_u64
+      while k + 32_u64 <= byte_len
+        Mem.volatile_write_u64(Ffi.ptr_add(out_p, k.to_i64), px64)
+        Mem.volatile_write_u64(Ffi.ptr_add(out_p, (k + 8_u64).to_i64), px64)
+        Mem.volatile_write_u64(Ffi.ptr_add(out_p, (k + 16_u64).to_i64), px64)
+        Mem.volatile_write_u64(Ffi.ptr_add(out_p, (k + 24_u64).to_i64), px64)
+        k += 32_u64
+      end
+      while k + 8_u64 <= byte_len
+        Mem.volatile_write_u64(Ffi.ptr_add(out_p, k.to_i64), px64)
+        k += 8_u64
+      end
+      if k < byte_len
+        Mem.volatile_write_u32(Ffi.ptr_add(out_p, k.to_i64), px32)
       end
       out_pos += byte_len
     end

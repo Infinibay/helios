@@ -99,33 +99,33 @@ echo "[helios-linux-bundle] Using Demantoid compiler: ${DM_BIN}"
 rm -rf "${OUT_DIR}"
 mkdir -p "${OUT_DIR}/bin"
 
-echo "[helios-linux-bundle] Verifying & building Demantoid helios-guest-agent (-O3)..."
+echo "[helios-linux-bundle] Verifying & building Demantoid helios-guest-agent (--verified --no-runtime-contracts -O3 --lto full)..."
 (
   cd "${HELIOS_ROOT}/dm/helios-guest-agent"
   "${DM_BIN}" verify --check-lock specs.lock src/main.dm
-  "${DM_BIN}" build --verified -O3 -o "${OUT_DIR}/bin/helios-guest-agent" src/main.dm
+  "${DM_BIN}" build --verified --no-runtime-contracts -O3 --lto full -o "${OUT_DIR}/bin/helios-guest-agent" src/main.dm
 )
 
-echo "[helios-linux-bundle] Verifying & building Demantoid helios-ctl (-O3)..."
+echo "[helios-linux-bundle] Verifying & building Demantoid helios-ctl (--verified --no-runtime-contracts -O3 --lto full)..."
 (
   cd "${HELIOS_ROOT}/dm/helios-ctl"
   "${DM_BIN}" verify --check-lock specs.lock src/main.dm
-  "${DM_BIN}" build --verified -O3 -o "${OUT_DIR}/bin/helios-ctl" src/main.dm
+  "${DM_BIN}" build --verified --no-runtime-contracts -O3 --lto full -o "${OUT_DIR}/bin/helios-ctl" src/main.dm
 )
 
-echo "[helios-linux-bundle] Verifying & building Demantoid libhelios_vk_icd.so (--shared --verified -O3)..."
+echo "[helios-linux-bundle] Verifying & building Demantoid libhelios_vk_icd.so (--shared --verified --no-runtime-contracts -O3 --lto full)..."
 (
   cd "${HELIOS_ROOT}/dm/helios-vk-icd"
   "${DM_BIN}" verify --check-lock specs.lock src/main.dm
-  "${DM_BIN}" build --shared --verified -O3 -o "${OUT_DIR}/bin/libhelios_vk_icd.so" src/cdylib_vk.dm
+  "${DM_BIN}" build --shared --verified --no-runtime-contracts -O3 --lto full -o "${OUT_DIR}/bin/libhelios_vk_icd.so" src/cdylib_vk.dm
 )
 
 if [[ "${WITH_CUDA}" -eq 1 ]]; then
-  echo "[helios-linux-bundle] Verifying & building Demantoid libhelios_cuda_icd.so (--shared --verified -O3)..."
+  echo "[helios-linux-bundle] Verifying & building Demantoid libhelios_cuda_icd.so (--shared --verified --no-runtime-contracts -O3 --lto full)..."
   (
     cd "${HELIOS_ROOT}/dm/helios-cuda-icd"
     "${DM_BIN}" verify --check-lock specs.lock src/main.dm
-    "${DM_BIN}" build --shared --verified -O3 -o "${OUT_DIR}/bin/libhelios_cuda_icd.so" src/cdylib_cuda.dm
+    "${DM_BIN}" build --shared --verified --no-runtime-contracts -O3 --lto full -o "${OUT_DIR}/bin/libhelios_cuda_icd.so" src/cdylib_cuda.dm
   )
 fi
 

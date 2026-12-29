@@ -134,7 +134,7 @@ def acquire_lock!
   trusted(reason: "atomic CAS spinlock protecting live Vulkan ICD global transport state") do
     p = Mem.addr_of(G_LIVE_VK_LOCK)
     while !Atomic.cas_i32(p, ICD_LOCK_UNLOCKED, ICD_LOCK_LOCKED)
-      # spin briefly
+      Cpu.spin_hint
     end
   end
 end
@@ -158,17 +158,18 @@ end
 def write_cstr_to_ptr(dst: RawPtr, max_bytes: Int64, text: StrView)
   return if Ffi.null?(dst) || max_bytes <= 0
   n = if text.size < max_bytes - 1 then text.size else max_bytes - 1 end
-  src_ptr = text.as_ptr
-  for i in 0...n
-    Mem.volatile_write_u8(Ffi.ptr_add(dst, i), Mem.volatile_read_u8(Ffi.ptr_add(src_ptr, i)))
+  if n > 0
+    trusted(reason: "copy bounded NUL-terminated C string into caller buffer") do
+      ffi.memmove!(dst, text.as_ptr, n.to_u64)
+    end
   end
   Mem.volatile_write_u8(Ffi.ptr_add(dst, n), 0_u8)
 end
 
 def copy_fixed256_to_ptr(dst: RawPtr, src_addr: RawPtr)
   return if Ffi.null?(dst)
-  for i in 0...256
-    Mem.volatile_write_u8(Ffi.ptr_add(dst, i), Mem.volatile_read_u8(Ffi.ptr_add(src_addr, i)))
+  trusted(reason: "copy 256-byte fixed Vulkan string field") do
+    ffi.memmove!(dst, src_addr, 256_u64)
   end
 end
 
@@ -224,7 +225,7 @@ def store_live_snapshot!(s: vks.VkContextSummary)
     Mem.volatile_write_u32(Mem.addr_of(G_SNAP_VENDOR_ID), s.vendor_id)
     Mem.volatile_write_u32(Mem.addr_of(G_SNAP_DEVICE_ID), s.device_id)
     Mem.volatile_write_u32(Mem.addr_of(G_SNAP_DEVICE_TYPE), s.device_type.to_u32)
-    Mem.volatile_write_u32(Mem.addr_of(G_SNAP_DRV_ID), if s.driver_id == 0_i32 then 4_u32 else s.driver_id.to_u32 end)
+    Mem.volatile_write_u32(Mem.addr_of(G_SNAP_DRV_ID), vks.resolve_driver_id_for_vendor(s.driver_id, s.vendor_id))
     Mem.volatile_write_u32(Mem.addr_of(G_HV_MEM_TYPE), s.host_visible_memory_type_index)
     write_cstr_to_ptr(Mem.addr_of(G_SNAP_DEV_NAME), 256, s.device_name)
     write_cstr_to_ptr(Mem.addr_of(G_SNAP_DRV_NAME), 256, if s.driver_name.empty? then "Helios" else s.driver_name end)
@@ -566,9 +567,7 @@ def fill_vk_physical_device_properties(p_props: RawPtr)
   init_default_snapshot_if_needed!
   trusted(reason: "populate VkPhysicalDeviceProperties from cached live GPU snapshot") do
     # Zero the 824-byte struct first so vulkaninfo never sees uninitialized limits
-    for z in 0...824
-      Mem.volatile_write_u8(Ffi.ptr_add(p_props, z), 0_u8)
-    end
+    Mem.volatile_zero(p_props, 824_u64)
     Mem.volatile_write_u32(p_props, Mem.volatile_read_u32(Mem.addr_of(G_SNAP_API_VER)))
     Mem.volatile_write_u32(Ffi.ptr_add(p_props, 4), Mem.volatile_read_u32(Mem.addr_of(G_SNAP_DRV_VER)))
     Mem.volatile_write_u32(Ffi.ptr_add(p_props, 8), Mem.volatile_read_u32(Mem.addr_of(G_SNAP_VENDOR_ID)))
@@ -660,9 +659,7 @@ end
 #[extern_c(no_unwind)]
 def live_vk_get_physical_device_features(_phys: RawPtr, p_features: RawPtr)
   return if Ffi.null?(p_features)
-  for z in 0...220
-    Mem.volatile_write_u8(Ffi.ptr_add(p_features, z), 0_u8)
-  end
+  Mem.volatile_zero(p_features, 220_u64)
   Mem.volatile_write_u32(p_features, 1_u32) # robustBufferAccess
 end
 
@@ -678,9 +675,7 @@ def live_vk_get_physical_device_memory_properties(_phys: RawPtr, p_mem: RawPtr)
   return if Ffi.null?(p_mem)
   init_default_snapshot_if_needed!
   trusted(reason: "populate VkPhysicalDeviceMemoryProperties from cached live GPU snapshot") do
-    for z in 0...520
-      Mem.volatile_write_u8(Ffi.ptr_add(p_mem, z), 0_u8)
-    end
+    Mem.volatile_zero(p_mem, 520_u64)
     mt_cnt = Mem.volatile_read_u32(Mem.addr_of(G_SNAP_MT_COUNT))
     safe_mt = if mt_cnt > 32_u32 then 32_u32 else mt_cnt end
     Mem.volatile_write_u32(p_mem, safe_mt)
@@ -922,9 +917,7 @@ def live_vk_allocate_memory(_dev: RawPtr, p_ai: RawPtr, _p_alloc: RawPtr, p_mem:
     when Some(b) then
       mut buf = b
       raw_p = trusted(reason: "detach CAllocBuf raw pointer for HostShadow table") do buf.into_raw! end
-      for zi in 0...safe_sz.to_i64
-        Mem.volatile_write_u8(Ffi.ptr_add(raw_p, zi), 0_u8)
-      end
+      Mem.volatile_zero(raw_p, safe_sz)
       ffi.ptr_to_u64(raw_p)
     when None    then 0_u64
   end
@@ -1044,8 +1037,11 @@ def live_vk_flush_mapped_memory_ranges(_dev: RawPtr, count: UInt32, p_ranges: Ra
           src_p = trusted(reason: "compute HostShadow flush source pointer") do
             Ffi.ptr_add(ffi.u64_to_ptr(p_u64), m_off.to_i64)
           end
-          for bi in 0...eff_sz.to_i64
-            bytes.push!(Mem.volatile_read_u8(Ffi.ptr_add(src_p, bi)))
+          if eff_sz > 0_u64
+            bytes.resize!(eff_sz.to_size)
+            trusted(reason: "copy mapped HostShadow range into flush RPC payload") do
+              ffi.memmove!(bytes.as_mut_ptr, src_p, eff_sz)
+            end
           end
           match vks.encode_write_memory_range_req(mem_h, m_off, bytes.as_bytes)
             when Ok(wreq) then _ = live_call_rpc!(op.OP_VK_WRITE_MEMORY_RANGE, dev_ctx, wreq.as_bytes)
@@ -1090,8 +1086,10 @@ def live_vk_invalidate_mapped_memory_ranges(_dev: RawPtr, count: UInt32, p_range
                       Ffi.ptr_add(ffi.u64_to_ptr(p_u64), m_off.to_i64)
                     end
                     n_copy = if rr.data.size.to_u64 < eff_sz then rr.data.size.to_i64 else eff_sz.to_i64 end
-                    for bi in 0...n_copy
-                      Mem.volatile_write_u8(Ffi.ptr_add(dst_p, bi), rr.data[bi])
+                    if n_copy > 0
+                      trusted(reason: "copy host readback bytes into mapped HostShadow") do
+                        ffi.memmove!(dst_p, rr.data.as_ptr, n_copy.to_u64)
+                      end
                     end
                   end
                 when Err(_) then

@@ -77,6 +77,7 @@ def lock_cuda!
   trusted(reason: "atomic CAS spinlock protecting live CUDA ICD global transport state") do
     p = Mem.addr_of(G_CUDA_LOCK)
     while !Atomic.cas_i32(p, CUDA_LOCK_UNLOCKED, CUDA_LOCK_LOCKED)
+      Cpu.spin_hint
     end
   end
 end
@@ -91,9 +92,10 @@ def write_cstr_out(dst: RawPtr, max_len: Int32, text: StrView) -> UInt32
   return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(dst) || max_len <= 0_i32
   limit = max_len.to_i64 - 1
   n = if text.size < limit then text.size else limit end
-  src_ptr = text.as_ptr
-  for i in 0...n
-    Mem.volatile_write_u8(Ffi.ptr_add(dst, i), Mem.volatile_read_u8(Ffi.ptr_add(src_ptr, i)))
+  if n > 0
+    trusted(reason: "copy bounded CUDA C string into caller buffer") do
+      ffi.memmove!(dst, text.as_ptr, n.to_u64)
+    end
   end
   Mem.volatile_write_u8(Ffi.ptr_add(dst, n), 0_u8)
   cc.CUDA_SUCCESS
@@ -994,8 +996,9 @@ def do_memcpy_htod!(dst_dptr: UInt64, src_host: RawPtr, byte_count: UInt64, stre
   cid = current_ctx_id
   return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
   mut buf = Array[UInt8].with_capacity(byte_count.to_size)
-  for i in 0...byte_count.to_i64
-    buf.push!(Mem.volatile_read_u8(Ffi.ptr_add(src_host, i)))
+  buf.resize!(byte_count.to_size)
+  trusted(reason: "copy cuMemcpyHtoD host buffer into RPC payload") do
+    ffi.memmove!(buf.as_mut_ptr, src_host, byte_count)
   end
   lock_cuda!
   mut cli = match borrow_live_client
@@ -1049,8 +1052,10 @@ def do_memcpy_dtoh!(dst_host: RawPtr, src_dptr: UInt64, byte_count: UInt64, stre
   match res
     when Ok(bytes) then
       n = if bytes.size.to_u64 < byte_count then bytes.size.to_i64 else byte_count.to_i64 end
-      for i in 0...n
-        Mem.volatile_write_u8(Ffi.ptr_add(dst_host, i), bytes[i])
+      if n > 0
+        trusted(reason: "copy cuMemcpyDtoH response bytes into caller host buffer") do
+          ffi.memmove!(dst_host, bytes.as_ptr, n.to_u64)
+        end
       end
       cc.CUDA_SUCCESS
     when Err(e) then e
@@ -1195,8 +1200,9 @@ def read_module_image_bytes(image: RawPtr) -> Option[Array[UInt8]]
   end
   return None if img_len == 0_u64
   mut out = Array[UInt8].with_capacity(img_len.to_size)
-  for i in 0...img_len.to_i64
-    out.push!(Mem.volatile_read_u8(Ffi.ptr_add(image, i)))
+  out.resize!(img_len.to_size)
+  trusted(reason: "copy cuModuleLoadData image into RPC buffer") do
+    ffi.memmove!(out.as_mut_ptr, image, img_len)
   end
   Some(out)
 end

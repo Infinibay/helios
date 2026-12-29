@@ -541,6 +541,7 @@ pub def wait_for_space(
     spin_delta = if cfg.spin_budget_ns > 9223372036854775807_u64 then 9223372036854775807 else cfg.spin_budget_ns.to_i64 end
     spin_end = if start_ns <= Int64::MAX - spin_delta then start_ns + spin_delta else Int64::MAX end
     spin_until = if has_timeout && overall_deadline < spin_end then overall_deadline else spin_end end
+    Mem.prefetch_read(tail_addr, 3)
     iter: UInt32 = 0_u32
     while true
       used = local_head - Atomic.load_u64_acquire(tail_addr)

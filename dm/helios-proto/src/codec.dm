@@ -187,11 +187,9 @@ impl BinWriter
   end
 
   pub def write_u32!(v: UInt32)
-    b = endian.write_le_u32(v)
-    @buf.push!(b[0])
-    @buf.push!(b[1])
-    @buf.push!(b[2])
-    @buf.push!(b[3])
+    old = @buf.size
+    @buf.resize!(old + 4_u64)
+    Mem.volatile_write_u32(Ffi.ptr_add(@buf.as_mut_ptr, old.to_i64), v)
   end
 
   pub def write_i32!(v: Int32)
@@ -199,12 +197,9 @@ impl BinWriter
   end
 
   pub def write_u64!(v: UInt64)
-    b = endian.write_le_u64(v)
-    i = 0
-    while i < 8
-      @buf.push!(b[i])
-      i += 1
-    end
+    old = @buf.size
+    @buf.resize!(old + 8_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(@buf.as_mut_ptr, old.to_i64), v)
   end
 
   pub def write_i64!(v: Int64)
@@ -221,12 +216,8 @@ impl BinWriter
   end
 
   pub def write_raw_bytes!(data: Bytes)
-    n = data.size
-    i: Size = 0_u64
-    while i < n
-      @buf.push!(data.byte_at(i))
-      i += 1_u64
-    end
+    return if data.size == 0_u64
+    @buf.extend_bytes!(data)
   end
 
   pub def write_bytes!(data: Bytes) -> Result[Unit, ProtoError]

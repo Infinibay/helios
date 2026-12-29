@@ -152,8 +152,8 @@ pub def decompress_lz4_stream_payload(src: Bytes, max_uncompressed: UInt64) -> R
     end
     return Err("lz4 literals out of bounds") if lit_len > src_len - pos
     return Err("lz4 literal output overflow") if out.size.to_u64 + lit_len > expected_len
-    for li in 0...lit_len.to_i64
-      out.push!(src.byte_at((pos + li.to_u64).to_size))
+    if lit_len > 0_u64
+      out.extend_bytes!(src.slice(pos.to_size, (pos + lit_len).to_size))
     end
     pos += lit_len
     break if pos == src_len
@@ -193,17 +193,13 @@ def read_tcp_stream_frame!(stream: net.TcpStream, max_packet_len: UInt32) -> Res
     return Err("invalid stream frame length total=#{total_len} payload=#{payload_len}")
   end
   mut full = Array[UInt8].with_capacity(total_len.to_size)
-  for hi in 0...32
-    full.push!(hdr_raw[hi])
-  end
+  full.extend_bytes!(hdr_raw.as_bytes)
   if payload_len > 0_u64
     body = match stream.read_exact!(payload_len.to_i64)
       when Ok(b)  then b
       when Err(e) then return Err("tcp read payload failed: #{e.message}")
     end
-    for bi in 0...body.size.to_i64
-      full.push!(body[bi])
-    end
+    full.extend_bytes!(body.as_bytes)
   end
   Ok(full)
 end
@@ -664,8 +660,9 @@ pub def raw_shm_call_rpc!(
     end
     ref_fixed = op.encode_bulk_ref(bref)
     mut ref_arr = Array[UInt8].with_capacity(16_u64)
-    for ri in 0...16
-      ref_arr.push!(ref_fixed[ri])
+    ref_arr.resize!(16_u64)
+    trusted(reason: "copy 16-byte BulkArenaRef into ref_arr") do
+      ffi.memmove!(ref_arr.as_mut_ptr, Mem.addr_of(ref_fixed), 16_u64)
     end
     match shm_reg.ring_push_blocking_bytes!(
       mut cmd_tx,
@@ -684,7 +681,8 @@ pub def raw_shm_call_rpc!(
 
   mut rx_buf = Array[UInt8].with_capacity(4096_u64)
   deadline = ostime.monotonic_ns + 15000000000
-  while ostime.monotonic_ns < deadline
+  mut spins: UInt32 = 0_u32
+  while true
     match shm_reg.ring_try_pop_array!(mut comp_rx, mut rx_buf)
       when Ok(pkt_opt) then
         match pkt_opt
@@ -709,9 +707,8 @@ pub def raw_shm_call_rpc!(
                   when Err(_) then return Err("SHM BulkArena H2G read failed")
                 end
               else
-                rep_arr = Array[UInt8].with_capacity(inline_slice.size)
-                for bi in 0...inline_slice.size.to_i64
-                  rep_arr.push!(inline_slice.byte_at(bi))
+                if inline_slice.size > 0_u64
+                  rep_arr.extend_bytes!(inline_slice)
                 end
               end
               if (hdr.flags & op.FLAG_ERROR) != 0_u16
@@ -723,7 +720,14 @@ pub def raw_shm_call_rpc!(
               return Ok(rep_arr)
             end
           when None then
-            sthread.yield_now!
+            spins += 1_u32
+            if spins < 64_u32
+              Cpu.spin_hint
+            else
+              spins = 0_u32
+              break if ostime.monotonic_ns >= deadline
+              sthread.yield_now!
+            end
         end
       when Err(_) then
         return Err("SHM comp_rx ring fault")
@@ -909,8 +913,8 @@ impl VkTcpTransport
       return decompress_lz4_stream_payload(step.payload, pstream.DEFAULT_POST_AUTH_LIMIT.to_u64)
     end
     mut out = Array[UInt8].with_capacity(step.payload.size)
-    for i in 0...step.payload.size.to_i64
-      out.push!(step.payload.byte_at(i))
+    if step.payload.size > 0_u64
+      out.extend_bytes!(step.payload)
     end
     Ok(out)
   end

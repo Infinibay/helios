@@ -165,7 +165,7 @@ echo "[helios-win-bundle] Verifying & cross-compiling Demantoid helios_vk_icd.dl
 (
   cd "${HELIOS_ROOT}/dm/helios-vk-icd"
   "${DM_BIN}" verify --check-lock specs.lock src/main.dm
-  "${DM_BIN}" build -O3 --no-runtime-contracts --target x86_64-pc-windows-gnu -o "${TMP_BUILD}/helios_vk_icd_x64.o" src/icd_abi.dm
+  "${DM_BIN}" build --verified --no-runtime-contracts -O3 --lto full --target x86_64-pc-windows-gnu -o "${TMP_BUILD}/helios_vk_icd_x64.o" src/icd_abi.dm
 )
 write_def_from_dm_exports "${HELIOS_ROOT}/dm/helios-vk-icd/src/icd_abi.dm" "${TMP_BUILD}/vk.def"
 "${MINGW64_CC}" -shared -o "${OUT_DIR}/bin/helios_vk_icd.dll" "${TMP_BUILD}/helios_vk_icd_x64.o" "${TMP_BUILD}/vk.def"
@@ -175,7 +175,7 @@ if [[ "${SKIP_X86}" -eq 0 ]]; then
     echo "[helios-win-bundle] Cross-compiling 32-bit WOW64 Demantoid helios_vk_icd_x86.dll (i686-pc-windows-gnu)..."
     (
       cd "${HELIOS_ROOT}/dm/helios-vk-icd"
-      "${DM_BIN}" build -O3 --no-runtime-contracts --target i686-pc-windows-gnu -o "${TMP_BUILD}/helios_vk_icd_x86.o" src/icd_abi.dm
+      "${DM_BIN}" build --verified --no-runtime-contracts -O3 --lto full --target i686-pc-windows-gnu -o "${TMP_BUILD}/helios_vk_icd_x86.o" src/icd_abi.dm
     )
     "${MINGW32_CC}" -shared -o "${OUT_DIR}/bin/helios_vk_icd_x86.dll" "${TMP_BUILD}/helios_vk_icd_x86.o" "${TMP_BUILD}/vk.def" -Wl,--kill-at
   elif [[ "${STRICT}" -eq 1 ]]; then
@@ -191,7 +191,7 @@ if [[ "${WITH_CUDA}" -eq 1 ]]; then
   (
     cd "${HELIOS_ROOT}/dm/helios-cuda-icd"
     "${DM_BIN}" verify --check-lock specs.lock src/main.dm
-    "${DM_BIN}" build -O3 --no-runtime-contracts --target x86_64-pc-windows-gnu -o "${TMP_BUILD}/helios_cuda_icd_x64.o" src/cuda_abi.dm
+    "${DM_BIN}" build --verified --no-runtime-contracts -O3 --lto full --target x86_64-pc-windows-gnu -o "${TMP_BUILD}/helios_cuda_icd_x64.o" src/cuda_abi.dm
   )
   write_def_from_dm_exports "${HELIOS_ROOT}/dm/helios-cuda-icd/src/cuda_abi.dm" "${TMP_BUILD}/cuda.def"
   "${MINGW64_CC}" -shared -o "${OUT_DIR}/bin/helios_cuda_icd.dll" "${TMP_BUILD}/helios_cuda_icd_x64.o" "${TMP_BUILD}/cuda.def"
@@ -207,7 +207,7 @@ for dm_pkg in helios-guest-agent helios-ctl; do
     (
       cd "${HELIOS_ROOT}/dm/${dm_pkg}"
       "${DM_BIN}" verify --check-lock specs.lock src/main.dm
-      "${DM_BIN}" build --verified -O3 --target x86_64-pc-windows-gnu -o "${TMP_BUILD}/${dm_pkg}.o" src/main.dm
+      "${DM_BIN}" build --verified --no-runtime-contracts -O3 --lto full --target x86_64-pc-windows-gnu -o "${TMP_BUILD}/${dm_pkg}.o" src/main.dm
     )
     "${MINGW64_CC}" -O2 "${TMP_BUILD}/${dm_pkg}.o" "${DM_WIN64_RT_LIB}" -lws2_32 -ladvapi32 -lbcrypt -luserenv -o "${OUT_DIR}/bin/${dm_pkg}.exe"
   elif [[ "${STRICT}" -eq 1 ]]; then

@@ -163,21 +163,32 @@ pub def volatile_copy_out_addr(src_addr: UInt64, dst_addr: UInt64, len: UInt64)
   rem = len
 
   if (src & 7_u64) == 0_u64 && (dst & 7_u64) == 0_u64
-    chunks32 = rem / 32_u64
-    while chunks32 > 0_u64
+    chunks64 = rem / 64_u64
+    while chunks64 > 0_u64
+      if chunks64 > 4_u64
+        Mem.prefetch_read(src + 256_u64, 3)
+      end
       v0 = Mem.volatile_read_u64(src)
       v1 = Mem.volatile_read_u64(src + 8_u64)
       v2 = Mem.volatile_read_u64(src + 16_u64)
       v3 = Mem.volatile_read_u64(src + 24_u64)
+      v4 = Mem.volatile_read_u64(src + 32_u64)
+      v5 = Mem.volatile_read_u64(src + 40_u64)
+      v6 = Mem.volatile_read_u64(src + 48_u64)
+      v7 = Mem.volatile_read_u64(src + 56_u64)
       Mem.volatile_write_u64(dst, v0)
       Mem.volatile_write_u64(dst + 8_u64, v1)
       Mem.volatile_write_u64(dst + 16_u64, v2)
       Mem.volatile_write_u64(dst + 24_u64, v3)
-      src += 32_u64
-      dst += 32_u64
-      chunks32 -= 1_u64
+      Mem.volatile_write_u64(dst + 32_u64, v4)
+      Mem.volatile_write_u64(dst + 40_u64, v5)
+      Mem.volatile_write_u64(dst + 48_u64, v6)
+      Mem.volatile_write_u64(dst + 56_u64, v7)
+      src += 64_u64
+      dst += 64_u64
+      chunks64 -= 1_u64
     end
-    rem = rem & 31_u64
+    rem = rem & 63_u64
 
     qwords = rem / 8_u64
     while qwords > 0_u64
@@ -204,10 +215,27 @@ pub def volatile_copy_in_addr(dst_addr: UInt64, src_addr: UInt64, len: UInt64)
 end
 
 pub def volatile_zero_addr(dst_addr: UInt64, count: UInt64)
-  i: UInt64 = 0_u64
-  while i < count
-    Mem.volatile_write_u8(dst_addr + i, 0_u8)
-    i += 1_u64
+  mut dst = dst_addr
+  mut rem = count
+  if (dst & 7_u64) == 0_u64
+    while rem >= 32_u64
+      Mem.volatile_write_u64(dst, 0_u64)
+      Mem.volatile_write_u64(dst + 8_u64, 0_u64)
+      Mem.volatile_write_u64(dst + 16_u64, 0_u64)
+      Mem.volatile_write_u64(dst + 24_u64, 0_u64)
+      dst += 32_u64
+      rem -= 32_u64
+    end
+    while rem >= 8_u64
+      Mem.volatile_write_u64(dst, 0_u64)
+      dst += 8_u64
+      rem -= 8_u64
+    end
+  end
+  while rem > 0_u64
+    Mem.volatile_write_u8(dst, 0_u8)
+    dst += 1_u64
+    rem -= 1_u64
   end
 end
 

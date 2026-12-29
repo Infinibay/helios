@@ -10,6 +10,7 @@
 
 module HeliosVkIcdMemory
 
+import std.os.ffi as ffi
 import shadow_core as sc
 
 # ============================================================================
@@ -138,19 +139,22 @@ pub def hash_shadow_page_bytes(buf: Array[UInt8], start: UInt64, end_pos: UInt64
 
   len = safe_end - start
   h: UInt64 = 0xCBF29CE484222325_u64 ^ len
+  base_ptr = buf.as_ptr
   i: UInt64 = 0_u64
+  while i + 32_u64 <= len
+    p = Ffi.ptr_add(base_ptr, (start + i).to_i64)
+    w0 = Mem.volatile_read_u64(p)
+    w1 = Mem.volatile_read_u64(Ffi.ptr_add(p, 8))
+    w2 = Mem.volatile_read_u64(Ffi.ptr_add(p, 16))
+    w3 = Mem.volatile_read_u64(Ffi.ptr_add(p, 24))
+    h = rotl64_mem((h ^ w0) * 0x9E3779B97F4A7C15_u64, 27_u64)
+    h = rotl64_mem((h ^ w1) * 0x9E3779B97F4A7C15_u64, 27_u64)
+    h = rotl64_mem((h ^ w2) * 0x9E3779B97F4A7C15_u64, 27_u64)
+    h = rotl64_mem((h ^ w3) * 0x9E3779B97F4A7C15_u64, 27_u64)
+    i += 32_u64
+  end
   while i + 8_u64 <= len
-    base = start + i
-    b0 = buf[base.to_size].to_u64
-    b1 = buf[(base + 1_u64).to_size].to_u64
-    b2 = buf[(base + 2_u64).to_size].to_u64
-    b3 = buf[(base + 3_u64).to_size].to_u64
-    b4 = buf[(base + 4_u64).to_size].to_u64
-    b5 = buf[(base + 5_u64).to_size].to_u64
-    b6 = buf[(base + 6_u64).to_size].to_u64
-    b7 = buf[(base + 7_u64).to_size].to_u64
-    word = b0 | (b1 << 8_u64) | (b2 << 16_u64) | (b3 << 24_u64) |
-           (b4 << 32_u64) | (b5 << 40_u64) | (b6 << 48_u64) | (b7 << 56_u64)
+    word = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (start + i).to_i64))
     h = h ^ word
     h = rotl64_mem(h * 0x9E3779B97F4A7C15_u64, 27_u64)
     i += 8_u64
@@ -160,7 +164,7 @@ pub def hash_shadow_page_bytes(buf: Array[UInt8], start: UInt64, end_pos: UInt64
     tail: UInt64 = 0_u64
     shift: UInt64 = 0_u64
     while i < len
-      tail = tail | (buf[(start + i).to_size].to_u64 << shift)
+      tail = tail | (Mem.volatile_read_u8(Ffi.ptr_add(base_ptr, (start + i).to_i64)).to_u64 << shift)
       shift += 8_u64
       i += 1_u64
     end
@@ -171,16 +175,12 @@ pub def hash_shadow_page_bytes(buf: Array[UInt8], start: UInt64, end_pos: UInt64
 end
 
 pub def compute_zero_page_hashes(buf_len: UInt64) -> Array[UInt64]
-  return Array[UInt8].new.size.to_u64 == 0_u64 ? Array[UInt64].new : Array[UInt64].new if buf_len == 0_u64
+  return Array[UInt64].new if buf_len == 0_u64
   safe_len = if buf_len <= 1073741824_u64 then buf_len else 1073741824_u64 end
   cnt = sc.shadow_block_count(safe_len)
   # Precompute hash of a full 256-byte zero block
   mut full_zero = Array[UInt8].with_capacity(sc.SHADOW_PAGE_SIZE.to_size)
-  z: Size = 0_u64
-  while z < sc.SHADOW_PAGE_SIZE.to_size
-    full_zero.push!(0_u8)
-    z += 1_u64
-  end
+  full_zero.resize!(sc.SHADOW_PAGE_SIZE.to_size, 0_u8)
   full_zero_hash = hash_shadow_page_bytes(full_zero, 0_u64, sc.SHADOW_PAGE_SIZE)
 
   mut hashes = Array[UInt64].with_capacity(cnt.to_size)
@@ -204,10 +204,14 @@ pub def compute_page_hashes(buf: Array[UInt8]) -> Array[UInt64]
   return Array[UInt64].new if buf_len == 0_u64 || buf_len > 1073741824_u64
   cnt = sc.shadow_block_count(buf_len)
   mut hashes = Array[UInt64].with_capacity(cnt.to_size)
+  base_ptr = buf.as_ptr
   i: UInt64 = 0_u64
   while i < cnt
     s = sc.shadow_block_start(i)
     e = sc.shadow_block_end(i, buf_len)
+    if i + 1_u64 < cnt
+      Mem.prefetch_read(Ffi.ptr_add(base_ptr, (s + sc.SHADOW_PAGE_SIZE).to_i64), 3)
+    end
     hashes.push!(hash_shadow_page_bytes(buf, s, e))
     i += 1_u64
   end
@@ -259,18 +263,10 @@ impl ShadowAllocation
   ) -> ShadowAllocation
     safe_sz = if size <= 1073741824_u64 then size else 1073741824_u64 end
     mut data = Array[UInt8].with_capacity(safe_sz.to_size)
-    i: UInt64 = 0_u64
-    while i < safe_sz
-      data.push!(0_u8)
-      i += 1_u64
-    end
+    data.resize!(safe_sz.to_size, 0_u8)
     os_pages = if safe_sz == 0_u64 then 0_u64 else (safe_sz + sc.DEFAULT_OS_PAGE_SIZE - 1_u64) / sc.DEFAULT_OS_PAGE_SIZE end
     mut dirty_os = Array[Bool].with_capacity(os_pages.to_size)
-    p: UInt64 = 0_u64
-    while p < os_pages
-      dirty_os.push!(false)
-      p += 1_u64
-    end
+    dirty_os.resize!(os_pages.to_size, false)
     ShadowAllocation.new(
       mem_handle_raw: mem_handle_raw,
       size: safe_sz,
@@ -303,10 +299,8 @@ impl ShadowAllocation
     len = data.size.to_u64
     return true if len == 0_u64
     return false if offset > @size || len > @size - offset
-    i: UInt64 = 0_u64
-    while i < len
-      @bytes[(offset + i).to_size] = data[i.to_size]
-      i += 1_u64
+    trusted(reason: "bounds-checked ShadowAllocation cpu_write! copy") do
+      ffi.memmove!(Ffi.ptr_add(@bytes.as_mut_ptr, offset.to_i64), data.as_ptr, len)
     end
     first_os = offset / sc.DEFAULT_OS_PAGE_SIZE
     last_os = (offset + len - 1_u64) / sc.DEFAULT_OS_PAGE_SIZE
@@ -322,11 +316,7 @@ impl ShadowAllocation
     mut out = Array[UInt8].new
     return out if len == 0_u64 || offset >= @size
     actual = if len <= @size - offset then len else @size - offset end
-    i: UInt64 = 0_u64
-    while i < actual
-      out.push!(@bytes[(offset + i).to_size])
-      i += 1_u64
-    end
+    out.extend_bytes!(@bytes.as_bytes.slice(offset.to_size, (offset + actual).to_size))
     out
   end
 
@@ -451,10 +441,14 @@ impl ShadowAllocation
       if sc.shadow_should_overwrite_block?(preserve_cpu_dirty, is_cpu_dirty)
         copy_start = if blk_start > offset then blk_start else offset end
         copy_end = if blk_end < end_pos then blk_end else end_pos end
-        pos = copy_start
-        while pos < copy_end
-          @bytes[pos.to_size] = host_data[(pos - offset).to_size]
-          pos += 1_u64
+        if copy_end > copy_start
+          trusted(reason: "bounds-checked HostShadow readback block copy") do
+            ffi.memmove!(
+              Ffi.ptr_add(@bytes.as_mut_ptr, copy_start.to_i64),
+              Ffi.ptr_add(host_data.as_ptr, (copy_start - offset).to_i64),
+              copy_end - copy_start
+            )
+          end
         end
         @page_hashes[blk.to_size] = hash_shadow_page_bytes(@bytes, blk_start, blk_end)
         overwritten += 1_u64

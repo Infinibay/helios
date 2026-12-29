@@ -125,22 +125,19 @@ pub def encode_stream_packet(
 
   total = stream_wire_frame_len(plen)
   crc = if enable_crc then checksum.crc32c(payload) else 0_u32 end
-  hdr = shm_layout.HeliosPacketHeader.new_stream(
-    opcode,
-    flags,
-    seq_id,
-    context_id,
-    plen.to_u32,
-    crc
-  )
-  hdr_bytes = hdr.to_le_bytes
 
   mut out = Array[UInt8].with_capacity(total)
-  for i in 0...32
-    out.push!(hdr_bytes[i])
-  end
-  for j in 0...plen.to_i64
-    out.push!(payload.byte_at(j.to_size))
+  out.resize!(32_u64)
+  dst_ptr = out.as_mut_ptr
+  Mem.volatile_write_u32(dst_ptr, total.to_u32)
+  Mem.volatile_write_u16(Ffi.ptr_add(dst_ptr, 4), opcode)
+  Mem.volatile_write_u16(Ffi.ptr_add(dst_ptr, 6), flags)
+  Mem.volatile_write_u64(Ffi.ptr_add(dst_ptr, 8), seq_id)
+  Mem.volatile_write_u64(Ffi.ptr_add(dst_ptr, 16), context_id)
+  Mem.volatile_write_u32(Ffi.ptr_add(dst_ptr, 24), plen.to_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(dst_ptr, 28), crc)
+  if plen > 0_u64
+    out.extend_bytes!(payload)
   end
   Ok(out)
 end

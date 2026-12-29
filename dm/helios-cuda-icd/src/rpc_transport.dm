@@ -145,21 +145,13 @@ def read_stream_frame!(stream: net.TcpStream, max_packet_len: UInt32) -> Result[
     return Err("invalid stream frame length total=#{total_len} payload=#{payload_len}")
   end
   mut full = Array[UInt8].with_capacity(total_len.to_size)
-  hi: Size = 0_u64
-  while hi < 32_u64
-    full.push!(hdr_raw[hi])
-    hi += 1_u64
-  end
+  full.extend_bytes!(hdr_raw.as_bytes)
   if payload_len > 0_u64
     body = match stream.read_exact!(payload_len.to_i64)
       when Ok(b)  then b
       when Err(e) then return Err("tcp read payload failed: #{e.message}")
     end
-    bi: Size = 0_u64
-    while bi < body.size
-      full.push!(body[bi])
-      bi += 1_u64
-    end
+    full.extend_bytes!(body.as_bytes)
   end
   Ok(full)
 end
@@ -393,8 +385,9 @@ pub def raw_shm_call_cuda_rpc!(
     end
     ref_fixed = op.encode_bulk_ref(bref)
     mut ref_arr = Array[UInt8].with_capacity(16_u64)
-    for ri in 0...16
-      ref_arr.push!(ref_fixed[ri])
+    ref_arr.resize!(16_u64)
+    trusted(reason: "copy 16-byte BulkArenaRef into ref_arr") do
+      ffi.memmove!(ref_arr.as_mut_ptr, Mem.addr_of(ref_fixed), 16_u64)
     end
     match shm_reg.ring_push_blocking_bytes!(mut cmd_tx, pkt.opcode, op.FLAG_SYNC_REPLY | op.FLAG_BULK_REF, seq, 0_u64, ref_arr.as_bytes, true, 15000000000_u64)
       when Ok(_)  then
@@ -404,7 +397,8 @@ pub def raw_shm_call_cuda_rpc!(
 
   mut rx_buf = Array[UInt8].with_capacity(4096_u64)
   deadline = ostime.monotonic_ns + 15000000000
-  while ostime.monotonic_ns < deadline
+  mut spins: UInt32 = 0_u32
+  while true
     match shm_reg.ring_try_pop_array!(mut comp_rx, mut rx_buf)
       when Ok(pkt_opt) then
         match pkt_opt
@@ -435,7 +429,14 @@ pub def raw_shm_call_cuda_rpc!(
               return rpc.decode_resp(inline_slice)
             end
           when None then
-            sthread.yield_now!
+            spins += 1_u32
+            if spins < 64_u32
+              Cpu.spin_hint
+            else
+              spins = 0_u32
+              break if ostime.monotonic_ns >= deadline
+              sthread.yield_now!
+            end
         end
       when Err(_) then
         return Err(cc.CUDA_ERROR_INVALID_VALUE)
@@ -706,7 +707,8 @@ impl CudaTransportClient
       end
       mut rx_buf = Array[UInt8].with_capacity(4096_u64)
       deadline = ostime.monotonic_ns + 5000000000
-      while ostime.monotonic_ns < deadline
+      mut spins: UInt32 = 0_u32
+      while true
         match shm_reg.ring_try_pop_array!(mut ch.comp_rx, mut rx_buf)
           when Ok(pkt_opt) then
             match pkt_opt
@@ -722,7 +724,14 @@ impl CudaTransportClient
                   return rpc.decode_resp(rx_buf.as_bytes.slice(32_u64, rx_buf.size))
                 end
               when None then
-                sthread.yield_now!
+                spins += 1_u32
+                if spins < 64_u32
+                  Cpu.spin_hint
+                else
+                  spins = 0_u32
+                  break if ostime.monotonic_ns >= deadline
+                  sthread.yield_now!
+                end
             end
           when Err(_) then
             @queue_channel = Some(ch)
@@ -892,10 +901,8 @@ impl CudaTransportClient
       r = try call_cuda_rpc!(rpc.encode_memcpy_dtoh_req(ctx_id, dptr, stream_id, step))
       return Err(r.cu_result) if r.cu_result != cc.CUDA_SUCCESS
       return Err(cc.CUDA_ERROR_INVALID_VALUE) if r.data.size != step.to_size
-      i: Size = 0_u64
-      while i < r.data.size
-        out.push!(r.data[i])
-        i += 1_u64
+      if r.data.size > 0_u64
+        out.extend_bytes!(r.data.as_bytes)
       end
       off += step
     end
