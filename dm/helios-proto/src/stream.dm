@@ -1,0 +1,232 @@
+# Helios Protocol — Wire-Compatible Stream Framing (`AF_VSOCK` / `TCP + TLS 1.3`)
+#
+# Wire-compatible with `helios/crates/helios-proto/src/stream.rs`.
+# Uses the unified 32-byte `HeliosPacketHeader` and hardware-accelerated Castagnoli CRC32C.
+# Decoding (`decode_stream_packet_view`) is 100% zero-copy via `view struct StreamFrameView`.
+
+module HeliosProtoStream
+
+import std.core.checksum as checksum
+import std.core.endian as endian
+import helios_shm.layout as shm_layout
+import opcodes as opcodes
+import codec as codec
+
+# ============================================================================
+# Stream Framing Limits
+# ============================================================================
+
+pub const DEFAULT_PRE_AUTH_LIMIT: UInt32 = 16_384_u32
+pub const DEFAULT_POST_AUTH_LIMIT: UInt32 = 67_108_864_u32
+
+# ============================================================================
+# Formally Verified Stream Packet Framing Theorems
+# ============================================================================
+
+pub verified total def stream_encode_allowed?(opcode: UInt16, flags: UInt16, payload_len: UInt64) -> res: Bool
+  ensures res == (opcode != 0_u16 && (flags & 2_u16) == 0_u16 && payload_len <= 67108832)
+
+  opcode != 0_u16 && (flags & 2_u16) == 0_u16 && payload_len <= 67108832_u64
+end
+
+pub verified total def stream_wire_frame_len(payload_len: UInt64) -> res: UInt64
+  requires payload_len <= 67108832
+  ensures  res == 32 + payload_len
+  ensures  res >= 32 && res <= 67108864
+
+  32_u64 + payload_len
+end
+
+pub verified total def stream_slice_in_bounds?(wire_len: UInt64, offset: UInt64, total_len: UInt64) -> res: Bool
+  ensures res == (total_len >= 32 && offset <= wire_len && total_len <= wire_len - offset)
+
+  total_len >= 32_u64 && offset <= wire_len && total_len <= wire_len - offset
+end
+
+# ============================================================================
+# Zero-Copy Decoded Stream Frame View (`view struct StreamFrameView`)
+# ============================================================================
+
+pub view struct StreamFrameView
+  total_len: UInt32
+  opcode: UInt16
+  flags: UInt16
+  seq_id: UInt64
+  context_id: UInt64
+  payload_len: UInt32
+  crc32c: UInt32
+  payload: Bytes
+end
+
+impl StreamFrameView
+  pub def header -> shm_layout.HeliosPacketHeader
+    shm_layout.HeliosPacketHeader.new(
+      total_len: @total_len,
+      opcode: @opcode,
+      flags: @flags,
+      seq_id: @seq_id,
+      context_id: @context_id,
+      payload_len: @payload_len,
+      crc32c: @crc32c
+    )
+  end
+end
+
+pub view struct StreamStepView
+  total_len: UInt32
+  opcode: UInt16
+  flags: UInt16
+  seq_id: UInt64
+  context_id: UInt64
+  payload_len: UInt32
+  crc32c: UInt32
+  payload: Bytes
+  next_offset: Size
+end
+
+impl StreamStepView
+  pub def header -> shm_layout.HeliosPacketHeader
+    shm_layout.HeliosPacketHeader.new(
+      total_len: @total_len,
+      opcode: @opcode,
+      flags: @flags,
+      seq_id: @seq_id,
+      context_id: @context_id,
+      payload_len: @payload_len,
+      crc32c: @crc32c
+    )
+  end
+end
+
+# ============================================================================
+# Stream Packet Encoding & Zero-Copy Decoding
+# ============================================================================
+
+# Encodes one framed packet (`32-byte HeliosPacketHeader` + `payload`).
+# Rejects `OP_NOP_PAD`, `FLAG_BULK_REF`, and packets exceeding `MAX_AUTH_STREAM_PACKET_LEN` (64 MiB).
+pub def encode_stream_packet(
+  opcode: UInt16,
+  flags: UInt16,
+  seq_id: UInt64,
+  context_id: UInt64,
+  payload: Bytes,
+  enable_crc: Bool
+) -> Result[Array[UInt8], codec.ProtoError]
+  if opcode == opcodes.OP_NOP_PAD
+    return Err(codec.ProtoError::StreamFraming(codec.FRAME_ERR_NOP_PAD))
+  end
+  if (flags & opcodes.FLAG_BULK_REF) != 0_u16
+    return Err(codec.ProtoError::StreamFraming(codec.FRAME_ERR_BULK_REF))
+  end
+  plen = payload.size
+  if !stream_encode_allowed?(opcode, flags, plen)
+    return Err(codec.ProtoError::StreamFraming(codec.FRAME_ERR_LENGTH))
+  end
+
+  total = stream_wire_frame_len(plen)
+  crc = if enable_crc then checksum.crc32c(payload) else 0_u32 end
+  hdr = shm_layout.HeliosPacketHeader.new_stream(
+    opcode,
+    flags,
+    seq_id,
+    context_id,
+    plen.to_u32,
+    crc
+  )
+  hdr_bytes = hdr.to_le_bytes
+
+  mut out = Array[UInt8].with_capacity(total)
+  i = 0
+  while i < 32
+    out.push!(hdr_bytes[i])
+    i += 1
+  end
+  j: Size = 0_u64
+  while j < plen
+    out.push!(payload.byte_at(j))
+    j += 1_u64
+  end
+  Ok(out)
+end
+
+# Zero-copy decodes and validates one framed packet starting at `offset` in `wire`.
+# Pass `max_packet_len = DEFAULT_PRE_AUTH_LIMIT` (16 KiB) before authentication and
+# `DEFAULT_POST_AUTH_LIMIT` (64 MiB) after authentication.
+pub def decode_stream_packet_at(
+  wire: Bytes,
+  offset: Size,
+  max_packet_len: UInt32,
+  enforce_crc: Bool
+) -> Result[StreamStepView, codec.ProtoError]
+  rem = codec.reader_remaining(wire.size, offset)
+  if rem < 32_u64
+    return Err(codec.ProtoError::UnexpectedEof(32_u64, rem))
+  end
+
+  total_len = endian.read_le_u32(wire, offset)
+  opcode = endian.read_le_u16(wire, offset + 4_u64)
+  flags = endian.read_le_u16(wire, offset + 6_u64)
+  seq_id = endian.read_le_u64(wire, offset + 8_u64)
+  context_id = endian.read_le_u64(wire, offset + 16_u64)
+  payload_len = endian.read_le_u32(wire, offset + 24_u64)
+  hdr_crc = endian.read_le_u32(wire, offset + 28_u64)
+
+  if opcode == opcodes.OP_NOP_PAD
+    return Err(codec.ProtoError::StreamFraming(codec.FRAME_ERR_NOP_PAD))
+  end
+  if (flags & opcodes.FLAG_BULK_REF) != 0_u16
+    return Err(codec.ProtoError::StreamFraming(codec.FRAME_ERR_BULK_REF))
+  end
+
+  total_u64 = total_len.to_u64
+  plen_u64 = payload_len.to_u64
+  if !opcodes.stream_header_valid?(total_u64, plen_u64, opcode, flags, max_packet_len.to_u64)
+    return Err(codec.ProtoError::StreamFraming(codec.FRAME_ERR_LENGTH))
+  end
+
+  if !stream_slice_in_bounds?(wire.size, offset, total_u64)
+    return Err(codec.ProtoError::UnexpectedEof(total_u64, rem))
+  end
+
+  payload_start = offset + 32_u64
+  payload_end = offset + total_u64
+  payload = wire[payload_start...payload_end]
+
+  if hdr_crc != 0_u32 || enforce_crc
+    actual = checksum.crc32c(payload)
+    if actual != hdr_crc
+      return Err(codec.ProtoError::StreamFraming(codec.FRAME_ERR_CRC_MISMATCH))
+    end
+  end
+
+  Ok(StreamStepView.new(
+    total_len: total_len,
+    opcode: opcode,
+    flags: flags,
+    seq_id: seq_id,
+    context_id: context_id,
+    payload_len: payload_len,
+    crc32c: hdr_crc,
+    payload: payload,
+    next_offset: payload_end
+  ))
+end
+
+# Zero-copy decodes one framed packet at offset 0 of `wire`.
+pub def decode_stream_packet_view(
+  wire: Bytes,
+  max_packet_len: UInt32,
+  enforce_crc: Bool
+) -> Result[StreamFrameView, codec.ProtoError]
+  step = try decode_stream_packet_at(wire, 0_u64, max_packet_len, enforce_crc)
+  Ok(StreamFrameView.new(
+    total_len: step.total_len,
+    opcode: step.opcode,
+    flags: step.flags,
+    seq_id: step.seq_id,
+    context_id: step.context_id,
+    payload_len: step.payload_len,
+    crc32c: step.crc32c,
+    payload: step.payload
+  ))
+end

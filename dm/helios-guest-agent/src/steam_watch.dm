@@ -1,0 +1,328 @@
+# Helios Guest Agent — Steam Library Auto-Bind Metadata Fingerprinter
+#
+# Faithfully ports `helios/crates/helios-guest-agent/src/broker/steam_watch.rs`:
+# parses `libraryfolders.vdf` (modern `"path"` and legacy numeric keys with `//` comments),
+# fingerprints `appmanifest_*.acf` metadata & `common/*` game folders, and resolves
+# sibling `helios-ctl.exe`.
+
+module HeliosGuestAgentSteamWatch
+
+import std.io.fs as fs
+import std.io.path as path
+
+pub const ENV_AUTO_BIND_STEAM: StrView = "HELIOS_AUTO_BIND_STEAM"
+
+def is_ws?(b: UInt8) -> Bool
+  b == 32_u8 || b == 9_u8 || b == 10_u8 || b == 13_u8
+end
+
+def trim_ws(s: StrView) -> StrView
+  n = s.size
+  lo = 0
+  while lo < n && is_ws?(s.byte_at(lo))
+    lo += 1
+  end
+  hi = n
+  while hi > lo && is_ws?(s.byte_at(hi - 1))
+    hi -= 1
+  end
+  s.slice(lo, hi)
+end
+
+def ascii_lower(s: StrView) -> String
+  n = s.size
+  out = String.with_capacity(n)
+  i = 0
+  while i < n
+    b = s.byte_at(i)
+    if b >= 65_u8 && b <= 90_u8
+      out.push_byte!(b + 32_u8)
+    else
+      out.push_byte!(b)
+    end
+    i += 1
+  end
+  out
+end
+
+def all_ascii_digits?(s: StrView) -> Bool
+  n = s.size
+  return false if n == 0
+  i = 0
+  while i < n
+    b = s.byte_at(i)
+    return false if b < 48_u8 || b > 57_u8
+    i += 1
+  end
+  true
+end
+
+def contains_path_sep?(s: StrView) -> Bool
+  n = s.size
+  i = 0
+  while i < n
+    b = s.byte_at(i)
+    return true if b == 47_u8 || b == 92_u8
+    i += 1
+  end
+  false
+end
+
+def strip_vdf_comment(line: StrView) -> StrView
+  n = line.size
+  i = 0
+  while i + 1 < n
+    if line.byte_at(i) == 47_u8 && line.byte_at(i + 1) == 47_u8
+      return line.slice(0, i)
+    end
+    i += 1
+  end
+  line
+end
+
+# Returns `true` unless `HELIOS_AUTO_BIND_STEAM` explicitly disables auto-binding (`0`/`false`/`off`/`no`).
+pub def is_auto_bind_enabled?(env_val: Option[StrView]) -> Bool
+  match env_val
+    when None then true
+    when Some(raw) then
+      low = ascii_lower(trim_ws(raw))
+      !(low == "0" || low == "false" || low == "off" || low == "no")
+  end
+end
+
+# Parses double-quoted tokens from a single VDF line with `\\` and `\"` unescaping.
+pub def parse_quoted_strings(line: StrView) -> Array[String]
+  out = Array[String].new
+  n = line.size
+  i = 0
+  while i < n
+    if line.byte_at(i) != 34_u8 # '"'
+      i += 1
+      next
+    end
+    i += 1
+    sb = String.new
+    while i < n
+      b = line.byte_at(i)
+      if b == 92_u8 && i + 1 < n # '\\'
+        nxt = line.byte_at(i + 1)
+        if nxt == 92_u8 || nxt == 34_u8
+          sb.push_byte!(nxt)
+          i += 2
+          next
+        end
+      end
+      if b == 34_u8
+        i += 1
+        break
+      end
+      sb.push_byte!(b)
+      i += 1
+    end
+    out.push!(take sb)
+  end
+  out
+end
+
+# Minimal path extractor for `libraryfolders.vdf` (matches `"path" "..."` and legacy `"1" "..."`).
+pub def extract_vdf_paths(text: StrView) -> Array[String]
+  out = Array[String].new
+  n = text.size
+  start = 0
+  i = 0
+  while i <= n
+    at_end = i == n
+    is_nl = if at_end then true else text.byte_at(i) == 10_u8 end
+    if is_nl
+      trimmed = trim_ws(strip_vdf_comment(text.slice(start, i)))
+      quoted = parse_quoted_strings(trimmed)
+      if quoted.size.to_i64 >= 2
+        key = quoted[0]
+        val = quoted[1]
+        is_path_key = ascii_lower(key) == "path" || all_ascii_digits?(key)
+        if is_path_key && contains_path_sep?(val)
+          out.push!(val.to_string)
+        end
+      end
+      start = i + 1
+    end
+    i += 1
+  end
+  out
+end
+
+def str_lt?(a: StrView, b: StrView) -> Bool
+  na = a.size
+  nb = b.size
+  lim = if na < nb then na else nb end
+  i = 0
+  while i < lim
+    ba = a.byte_at(i)
+    bb = b.byte_at(i)
+    return ba < bb if ba != bb
+    i += 1
+  end
+  na < nb
+end
+
+def sort_strings!(mut arr: Array[String])
+  n = arr.size.to_i64
+  i = 1
+  while i < n
+    j = i
+    while j > 0 && str_lt?(arr[j], arr[j - 1])
+      tmp = arr[j - 1].clone
+      arr[j - 1] = arr[j].clone
+      arr[j] = take tmp
+      j -= 1
+    end
+    i += 1
+  end
+end
+
+def arr_contains_str?(arr: Array[String], s: StrView) -> Bool
+  n = arr.size.to_i64
+  i = 0
+  while i < n
+    return true if arr[i] == s
+    i += 1
+  end
+  false
+end
+
+# Computes a fast deterministic metadata fingerprint of `steamapps` (`libraryfolders.vdf`,
+# `appmanifest_*.acf` mtime/size, and `common/*` game directory names). Returns `None` if
+# no Steam `steamapps` directories exist yet.
+pub def compute_steam_fingerprint(steam_roots: Array[String]) -> Option[String]
+  parts = Array[String].new
+  libs = Array[String].new
+
+  rn = steam_roots.size.to_i64
+  ri = 0
+  while ri < rn
+    root = steam_roots[ri]
+    if fs.is_dir?(root) && !arr_contains_str?(libs, root)
+      libs.push!(root.to_string)
+    end
+    subs = ["steamapps", "SteamApps", "config"]
+    si = 0
+    while si < 3
+      sub_dir = path.join(root, subs[si])
+      vdf = path.join(sub_dir, "libraryfolders.vdf")
+      match fs.read_string(vdf)
+        when Ok(text) then
+          extras = extract_vdf_paths(text)
+          en = extras.size.to_i64
+          ei = 0
+          while ei < en
+            ex = extras[ei]
+            if fs.is_dir?(ex) && !arr_contains_str?(libs, ex)
+              libs.push!(ex.to_string)
+            end
+            ei += 1
+          end
+        when Err(_) then
+      end
+      si += 1
+    end
+    ri += 1
+  end
+
+  ln = libs.size.to_i64
+  li = 0
+  while li < ln
+    lib = libs[li]
+    c1 = path.join(lib, "steamapps")
+    c2 = path.join(lib, "SteamApps")
+    steamapps_opt: Option[String] = if fs.is_dir?(c1)
+      Some(c1)
+    elsif fs.is_dir?(c2)
+      Some(c2)
+    else
+      None
+    end
+    if sa = steamapps_opt
+      parts.push!("lib:#{ascii_lower(sa)}")
+      match fs.read_dir(sa)
+        when Ok(entries) then
+          manifests = Array[String].new
+          en = entries.size.to_i64
+          ei = 0
+          while ei < en
+            ename = ascii_lower(entries[ei].name)
+            is_manifest = ename == "libraryfolders.vdf" ||
+                          (ename.starts_with?("appmanifest_") && ename.ends_with?(".acf"))
+            if is_manifest
+              secs: Int64 = 0
+              flens: Int64 = 0
+              match fs.stat(entries[ei].path)
+                when Ok(m) then
+                  secs = m.modified_ms / 1000
+                  flens = m.size
+                when Err(_) then
+              end
+              manifests.push!("#{ename}:#{secs}:#{flens}")
+            end
+            ei += 1
+          end
+          sort_strings!(mut manifests)
+          mn = manifests.size.to_i64
+          mi = 0
+          while mi < mn
+            parts.push!(manifests[mi].clone)
+            mi += 1
+          end
+        when Err(_) then
+      end
+
+      common = path.join(sa, "common")
+      match fs.read_dir(common)
+        when Ok(entries) then
+          games = Array[String].new
+          en = entries.size.to_i64
+          ei = 0
+          while ei < en
+            if entries[ei].is_dir?
+              games.push!("game:#{ascii_lower(entries[ei].name)}")
+            end
+            ei += 1
+          end
+          sort_strings!(mut games)
+          gn = games.size.to_i64
+          gi = 0
+          while gi < gn
+            parts.push!(games[gi].clone)
+            gi += 1
+          end
+        when Err(_) then
+      end
+    end
+    li += 1
+  end
+
+  return None if parts.empty?
+  joined = String.new
+  pn = parts.size.to_i64
+  pi = 0
+  while pi < pn
+    if pi > 0
+      joined.push_byte!(124_u8) # '|'
+    end
+    joined.push_str!(parts[pi])
+    pi += 1
+  end
+  Some(joined)
+end
+
+# Resolves sibling `helios-ctl.exe` next to the running `helios-guest-agent.exe`.
+pub def sibling_helios_ctl(current_exe: StrView) -> Option[String]
+  return None if current_exe.empty?
+  dir = path.dirname(current_exe)
+  return None if dir.empty?
+  ctl = path.join(dir, "helios-ctl.exe")
+  if fs.is_file?(ctl)
+    Some(ctl)
+  else
+    None
+  end
+end
