@@ -8,22 +8,20 @@ Unattended guest installers, Khronos Vulkan ICD manifests, and Windows bundle to
 - `helios_icd_windows.json` / `helios_icd_windows_x86.json` — Windows Khronos Vulkan 1.3 ICD manifests (`x64` and WOW64 `x86`).
 - `install-helios-guest.sh` — Unattended Linux installer (supports `DESTDIR`, `--uninstall`, non-root `ivshmem-plain` udev rule, and Mesa Zink OpenGL 4.6 environment).
 - `install-helios-guest.ps1` — Unattended Windows 10/11 PowerShell installer (WHQL-signed `virtio-win` `ivshmem.sys`/`viosock.sys` via `pnputil`, x64 + WOW64 registry registration, `helios-ctl.exe` per-app binder/launcher, and DXVK/VKD3D-Proton/Zink layout without modifying `System32`).
+- `build-linux-bundle.sh` — Builds and stages the Demantoid-first Linux guest bundle (`helios-guest-agent`, `helios-ctl` via `dm build --verified -O3`, `libhelios_vk_icd.so`, optional `libhelios_cuda_icd.so`, `install-helios-guest.sh`, `helios_icd.json`, `helios-shm-kmod/`).
 - `build-windows-bundle.sh` — Cross-compiles and stages the Windows guest bundle (`helios_vk_icd*.dll`, `helios-guest-agent.exe`, `helios-ctl.exe`, scripts, manifests, and optional DXVK/VKD3D/Zink/VulkanRT runtimes).
 
 ## Linux Quick Start
 
 ```bash
-# Build release ICD on Linux
-cargo build --release -p helios-vk-icd
+# Build Demantoid-first Linux guest bundle (helios-guest-agent, helios-ctl, libhelios_vk_icd.so)
+./packaging/guest/build-linux-bundle.sh --out /tmp/helios-linux-bundle --with-cuda
 
 # Live install (adds non-root ivshmem udev rule + Mesa Zink OpenGL 4.6 env)
-sudo ./packaging/guest/install-helios-guest.sh \
-  --lib ./target/release/libhelios_vk_icd.so \
-  --user "$USER"
+sudo /tmp/helios-linux-bundle/install-helios-guest.sh --user "$USER"
 
 # Staged packaging / smoke test (no root required)
-DESTDIR=/tmp/helios-stage ./packaging/guest/install-helios-guest.sh \
-  --lib ./target/release/libhelios_vk_icd.so --no-deps
+DESTDIR=/tmp/helios-stage /tmp/helios-linux-bundle/install-helios-guest.sh --no-deps
 
 # Uninstall
 sudo ./packaging/guest/install-helios-guest.sh --uninstall

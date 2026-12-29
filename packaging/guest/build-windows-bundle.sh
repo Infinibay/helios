@@ -101,8 +101,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-echo "[helios-win-bundle] Cross-compiling 64-bit Windows binaries (x86_64-pc-windows-gnu)..."
-CARGO_PKGS=(-p helios-vk-icd -p helios-guest-agent -p helios-ctl)
+echo "[helios-win-bundle] Cross-compiling 64-bit Windows ICD binaries (x86_64-pc-windows-gnu)..."
+CARGO_PKGS=(-p helios-vk-icd)
 if [[ "${WITH_CUDA}" -eq 1 ]]; then
   CARGO_PKGS+=(-p helios-cuda-icd)
 fi
@@ -134,8 +134,29 @@ X64_DIR="${HELIOS_ROOT}/target/x86_64-pc-windows-gnu/release"
 X86_DIR="${HELIOS_ROOT}/target/i686-pc-windows-gnu/release"
 
 cp -f "${X64_DIR}/helios_vk_icd.dll" "${OUT_DIR}/bin/helios_vk_icd.dll"
-cp -f "${X64_DIR}/helios-guest-agent.exe" "${OUT_DIR}/bin/helios-guest-agent.exe"
-cp -f "${X64_DIR}/helios-ctl.exe" "${OUT_DIR}/bin/helios-ctl.exe"
+
+# Stage Demantoid-built Windows binaries (helios-guest-agent.exe / helios-ctl.exe) when present
+# or cross-compiled via Demantoid Win64 toolchain (`DM_WIN64_RT_LIB` + `DM_BIN`).
+DM_BIN_RESOLVED="${DM_BIN:-$(command -v dm 2>/dev/null || true)}"
+if [[ -z "${DM_BIN_RESOLVED}" && -x "${HELIOS_ROOT}/../../Demantoid/target/release/dm" ]]; then
+  DM_BIN_RESOLVED="${HELIOS_ROOT}/../../Demantoid/target/release/dm"
+fi
+for dm_pkg in helios-guest-agent helios-ctl; do
+  if [[ -f "${RUNTIMES_DIR}/bin/${dm_pkg}.exe" ]]; then
+    cp -f "${RUNTIMES_DIR}/bin/${dm_pkg}.exe" "${OUT_DIR}/bin/${dm_pkg}.exe"
+  elif [[ -n "${DM_BIN_RESOLVED}" && -n "${DM_WIN64_RT_LIB:-}" && -f "${DM_WIN64_RT_LIB}" && -x "$(command -v "${MINGW64_CC:-x86_64-w64-mingw32-gcc}" 2>/dev/null || true)" ]]; then
+    echo "[helios-win-bundle] Cross-compiling Demantoid ${dm_pkg}.exe (x86_64-pc-windows-gnu)..."
+    TMP_OBJ="${OUT_DIR}/bin/${dm_pkg}.obj"
+    (cd "${HELIOS_ROOT}/dm/${dm_pkg}" && "${DM_BIN_RESOLVED}" build --verified -O3 --target x86_64-pc-windows-gnu -o "${TMP_OBJ}" src/main.dm)
+    "${MINGW64_CC:-x86_64-w64-mingw32-gcc}" -O2 "${TMP_OBJ}" "${DM_WIN64_RT_LIB}" -lws2_32 -ladvapi32 -lbcrypt -luserenv -o "${OUT_DIR}/bin/${dm_pkg}.exe"
+    rm -f "${TMP_OBJ}"
+  elif [[ "${STRICT}" -eq 1 ]]; then
+    echo "ERROR: missing ${dm_pkg}.exe (provide ${RUNTIMES_DIR}/bin/${dm_pkg}.exe or set DM_WIN64_RT_LIB for Demantoid Win64 linking)" >&2
+    exit 1
+  else
+    echo "[helios-win-bundle] WARN: skipping ${dm_pkg}.exe (Demantoid Win64 runtime not configured; stage via --runtimes-dir or DM_WIN64_RT_LIB)."
+  fi
+done
 
 if [[ "${WITH_CUDA}" -eq 1 && -f "${X64_DIR}/helios_cuda_icd.dll" ]]; then
   cp -f "${X64_DIR}/helios_cuda_icd.dll" "${OUT_DIR}/bin/helios_cuda_icd.dll"

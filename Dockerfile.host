@@ -1,19 +1,26 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1-slim-trixie AS builder
+ARG DM_TOOLCHAIN_IMAGE=infinibay-dm-toolchain:local
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+FROM ${DM_TOOLCHAIN_IMAGE} AS builder
+
+# Ensure Vulkan loader link library (`libvulkan.so`) is installed for
+# `extern_spec("vkexec", link: "vulkan")` in helios-host.
+RUN if [ ! -e /usr/lib/x86_64-linux-gnu/libvulkan.so ] && [ ! -e /usr/lib/aarch64-linux-gnu/libvulkan.so ]; then \
+      apt-get update && apt-get install -y --no-install-recommends libvulkan-dev && rm -rf /var/lib/apt/lists/*; \
+    fi
 
 WORKDIR /src
 
-# Copy workspace manifests and crate sources only (excludes target/ and .git/).
-COPY Cargo.toml Cargo.lock ./
-COPY crates ./crates
+# Copy only the verified pure-Demantoid packages required to build helios-host.
+COPY dm/helios-shm ./dm/helios-shm
+COPY dm/helios-proto ./dm/helios-proto
+COPY dm/helios-host ./dm/helios-host
 
-RUN cargo build --release --locked -p helios-host
+RUN mkdir -p /out && \
+    cd /src/dm/helios-host && \
+    dm verify --check-lock specs.lock src/main.dm && \
+    dm build --verified -O3 -o /out/helios-host src/main.dm
 
 FROM debian:trixie-slim AS runtime
 
@@ -33,7 +40,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chmod 0750 /dev/shm/helios /run/helios \
     && chmod 0755 /var/cache/helios
 
-COPY --from=builder /src/target/release/helios-host /usr/local/bin/helios-host
+COPY --from=builder /out/helios-host /usr/local/bin/helios-host
 
 ENV HELIOS_CONTROL_BIND="127.0.0.1:9454" \
     HELIOS_TCP_BIND="127.0.0.1:9456" \
@@ -41,8 +48,7 @@ ENV HELIOS_CONTROL_BIND="127.0.0.1:9454" \
     HELIOS_SHM_DIR="/dev/shm/helios" \
     HELIOS_PRESENT_SOCK="/run/helios/present.sock" \
     HELIOS_PIPELINE_CACHE_DIR="/var/cache/helios" \
-    HELIOS_SANDBOX_MODE="in-process" \
-    RUST_LOG="info"
+    HELIOS_SANDBOX_MODE="in-process"
 
 EXPOSE 9454 9456
 

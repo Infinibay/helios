@@ -226,6 +226,7 @@ require_root_if_live
 # Locate libhelios_vk_icd.so if not explicitly provided
 if [[ -z "${LIB_SRC}" ]]; then
   for candidate in \
+    "${SCRIPT_DIR}/bin/libhelios_vk_icd.so" \
     "${SCRIPT_DIR}/libhelios_vk_icd.so" \
     "${SCRIPT_DIR}/../../target/release/libhelios_vk_icd.so" \
     "${SCRIPT_DIR}/../../target/debug/libhelios_vk_icd.so"; do
@@ -237,13 +238,14 @@ if [[ -z "${LIB_SRC}" ]]; then
 fi
 
 if [[ -z "${LIB_SRC}" || ! -f "${LIB_SRC}" ]]; then
-  echo "ERROR: libhelios_vk_icd.so not found. Build with 'cargo build --release -p helios-vk-icd' or pass --lib <path>." >&2
+  echo "ERROR: libhelios_vk_icd.so not found. Build with './helios/packaging/guest/build-linux-bundle.sh' or pass --lib <path>." >&2
   exit 1
 fi
 
 # Auto-detect optional helios-guest-agent binary for multi-process SHM queue brokering
 if [[ -z "${AGENT_SRC}" ]]; then
   for candidate in \
+    "${SCRIPT_DIR}/bin/helios-guest-agent" \
     "${SCRIPT_DIR}/helios-guest-agent" \
     "${SCRIPT_DIR}/../../target/release/helios-guest-agent" \
     "${SCRIPT_DIR}/../../target/debug/helios-guest-agent"; do
@@ -257,6 +259,7 @@ fi
 # Auto-detect optional libhelios_cuda_icd.so guest CUDA Driver API shim
 if [[ -z "${CUDA_LIB_SRC}" ]]; then
   for candidate in \
+    "${SCRIPT_DIR}/bin/libhelios_cuda_icd.so" \
     "${SCRIPT_DIR}/libhelios_cuda_icd.so" \
     "${SCRIPT_DIR}/../../target/release/libhelios_cuda_icd.so" \
     "${SCRIPT_DIR}/../../target/debug/libhelios_cuda_icd.so"; do
