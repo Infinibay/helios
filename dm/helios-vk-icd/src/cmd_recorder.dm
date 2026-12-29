@@ -1,0 +1,446 @@
+# Helios Vulkan 1.3 ICD — Local HCMD Command Recorder & Exact GPU Write-Range Tracker
+#
+# Faithfully ports `helios/crates/helios-vk-icd/src/cmd_recorder/{mod.rs, transfer.rs}`:
+# - Reuses `helios_proto.cmd_stream.CmdStreamWriter` (zero duplicate wire structs!)
+# - Formally verified Vulkan command buffer lifecycle state machine
+# - Tracks exact `GpuWriteRange`s for transfers (`copy_buffer`, `fill_buffer`, `update_buffer`,
+#   `copy_query_pool_results`) and bound `STORAGE_BUFFER` / `STORAGE_TEXEL_BUFFER` descriptors
+# - Gates `vkCmdWriteTimestamp2` strictly on `queue_supports_timestamps?` (`GRAPHICS | COMPUTE`)
+# - Splices secondary HCMD streams inline and merges secondary GPU write ranges
+
+module HeliosVkIcdCmdRecorder
+
+import std.core.endian as endian
+import helios_proto.cmd_stream as cs
+import helios_proto.handle as hp
+import shadow_core as sc
+import memory as mem
+
+# ============================================================================
+# 1. Formally Verified Vulkan Command Buffer Lifecycle State Machine
+# ============================================================================
+
+pub const CMD_STATE_INITIAL: UInt32 = 0_u32
+pub const CMD_STATE_RECORDING: UInt32 = 1_u32
+pub const CMD_STATE_EXECUTABLE: UInt32 = 2_u32
+pub const CMD_STATE_PENDING: UInt32 = 3_u32
+pub const CMD_STATE_INVALID: UInt32 = 4_u32
+
+# Enforces valid Vulkan 1.3 command buffer lifecycle transitions (Spec §6.1):
+#   Initial -> Recording
+#   Recording -> Executable | Initial (reset) | Invalid
+#   Executable -> Pending | Initial (reset) | Recording (implicit reset) | Invalid
+#   Pending -> Executable (completion) | Invalid
+#   Invalid -> Initial (reset)
+pub verified total def cmd_lifecycle_transition_valid?(
+  from_state: UInt32,
+  to_state: UInt32
+) -> res: Bool
+  ensures from_state > 4_u32 || to_state > 4_u32 ==> !res
+  ensures (from_state == 0_u32 && to_state == 2_u32) ==> !res
+  ensures (from_state == 0_u32 && to_state == 3_u32) ==> !res
+  ensures (from_state == 1_u32 && to_state == 3_u32) ==> !res
+
+  return false if from_state > 4_u32 || to_state > 4_u32
+  if from_state == CMD_STATE_INITIAL
+    to_state == CMD_STATE_RECORDING || to_state == CMD_STATE_INITIAL
+  elsif from_state == CMD_STATE_RECORDING
+    to_state == CMD_STATE_EXECUTABLE || to_state == CMD_STATE_INITIAL || to_state == CMD_STATE_INVALID
+  elsif from_state == CMD_STATE_EXECUTABLE
+    to_state == CMD_STATE_PENDING || to_state == CMD_STATE_INITIAL || to_state == CMD_STATE_RECORDING || to_state == CMD_STATE_INVALID
+  elsif from_state == CMD_STATE_PENDING
+    to_state == CMD_STATE_EXECUTABLE || to_state == CMD_STATE_INVALID
+  else
+    to_state == CMD_STATE_INITIAL
+  end
+end
+
+# ============================================================================
+# 2. Exact GPU Write-Range & Storage Descriptor Tracking
+# ============================================================================
+
+pub struct GpuWriteRange
+  mem_handle_raw: UInt64
+  offset: UInt64
+  size: UInt64
+end
+
+pub struct StorageDescriptorRange
+  set_handle_raw: UInt64
+  binding: UInt32
+  mem_handle_raw: UInt64
+  offset: UInt64
+  size: UInt64
+end
+
+def push_u32_le!(mut out: Array[UInt8], v: UInt32)
+  b = endian.write_le_u32(v)
+  out.push!(b[0]); out.push!(b[1]); out.push!(b[2]); out.push!(b[3])
+end
+
+def push_u64_le!(mut out: Array[UInt8], v: UInt64)
+  b = endian.write_le_u64(v)
+  out.push!(b[0]); out.push!(b[1]); out.push!(b[2]); out.push!(b[3])
+  out.push!(b[4]); out.push!(b[5]); out.push!(b[6]); out.push!(b[7])
+end
+
+# ============================================================================
+# 3. `CmdRecorder` — Guest-Side Local HCMD Batch Recorder
+# ============================================================================
+
+pub struct CmdRecorder
+  state: UInt32
+  is_secondary: Bool
+  queue_flags: UInt32
+  writer: cs.CmdStreamWriter
+  gpu_write_ranges: Array[GpuWriteRange]
+  storage_descriptors: Array[StorageDescriptorRange]
+  timestamps_skipped: UInt64
+end
+
+impl CmdRecorder
+  pub def create(is_secondary: Bool, queue_flags: UInt32) -> CmdRecorder
+    init_flags = if is_secondary then cs.HCMD_FLAG_SECONDARY else 0_u16 end
+    CmdRecorder.new(
+      state: CMD_STATE_INITIAL,
+      is_secondary: is_secondary,
+      queue_flags: queue_flags,
+      writer: cs.CmdStreamWriter.create(init_flags),
+      gpu_write_ranges: Array[GpuWriteRange].new,
+      storage_descriptors: Array[StorageDescriptorRange].new,
+      timestamps_skipped: 0_u64
+    )
+  end
+
+  pub def state -> UInt32 = @state
+  pub def cmd_count -> UInt32 = @writer.cmd_count
+  pub def byte_len -> Size = @writer.byte_len
+  pub def flags -> UInt16 = @writer.flags
+  pub def gpu_write_range_count -> UInt64 = @gpu_write_ranges.size.to_u64
+  pub def storage_descriptor_count -> UInt64 = @storage_descriptors.size.to_u64
+  pub def timestamps_skipped -> UInt64 = @timestamps_skipped
+
+  pub def gpu_write_range_at(idx: Size) -> Option[GpuWriteRange]
+    return None if idx >= @gpu_write_ranges.size
+    Some(@gpu_write_ranges[idx])
+  end
+
+  pub def transition!(to_state: UInt32) -> Bool
+    return false if !cmd_lifecycle_transition_valid?(@state, to_state)
+    @state = to_state
+    true
+  end
+
+  pub def begin!(extra_flags: UInt16) -> Bool
+    return false if !transition!(CMD_STATE_RECORDING)
+    base_flags = if @is_secondary then cs.HCMD_FLAG_SECONDARY else 0_u16 end
+    @writer.reset!(base_flags | extra_flags)
+    @gpu_write_ranges.clear!
+    @storage_descriptors.clear!
+    @timestamps_skipped = 0_u64
+    true
+  end
+
+  pub def reset! -> Bool
+    return false if !transition!(CMD_STATE_INITIAL)
+    base_flags = if @is_secondary then cs.HCMD_FLAG_SECONDARY else 0_u16 end
+    @writer.reset!(base_flags)
+    @gpu_write_ranges.clear!
+    @storage_descriptors.clear!
+    @timestamps_skipped = 0_u64
+    true
+  end
+
+  pub def record_gpu_write!(mem_handle_raw: UInt64, offset: UInt64, size: UInt64)
+    return if mem_handle_raw == 0_u64 || size == 0_u64
+    @gpu_write_ranges.push!(GpuWriteRange.new(
+      mem_handle_raw: mem_handle_raw,
+      offset: offset,
+      size: size
+    ))
+  end
+
+  # Tracks a `STORAGE_BUFFER` or `STORAGE_TEXEL_BUFFER` descriptor bound for shader writes.
+  pub def bind_storage_descriptor_range!(
+    set_handle_raw: UInt64,
+    binding: UInt32,
+    mem_handle_raw: UInt64,
+    offset: UInt64,
+    size: UInt64
+  )
+    return if mem_handle_raw == 0_u64 || size == 0_u64
+    @storage_descriptors.push!(StorageDescriptorRange.new(
+      set_handle_raw: set_handle_raw,
+      binding: binding,
+      mem_handle_raw: mem_handle_raw,
+      offset: offset,
+      size: size
+    ))
+  end
+
+  def mark_bound_storage_descriptors_written!
+    i: Size = 0_u64
+    while i < @storage_descriptors.size
+      d = @storage_descriptors[i]
+      record_gpu_write!(d.mem_handle_raw, d.offset, d.size)
+      i += 1_u64
+    end
+  end
+
+  pub def bind_pipeline!(bind_point: UInt32, pipeline_handle: UInt64) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    args = cs.CmdBindPipelineArgs.new(
+      pipeline: hp.HeliosHandle.from_raw(pipeline_handle),
+      bind_point: bind_point,
+      _pad: 0_u32
+    )
+    @writer.push_bind_pipeline!(0_u16, args)
+    true
+  end
+
+  pub def draw!(
+    vertex_count: UInt32,
+    instance_count: UInt32,
+    first_vertex: UInt32,
+    first_instance: UInt32
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    args = cs.CmdDrawArgs.new(
+      vertex_count: vertex_count,
+      instance_count: instance_count,
+      first_vertex: first_vertex,
+      first_instance: first_instance
+    )
+    @writer.push_draw!(0_u16, args)
+    mark_bound_storage_descriptors_written!
+    true
+  end
+
+  pub def draw_indexed!(
+    index_count: UInt32,
+    instance_count: UInt32,
+    first_index: UInt32,
+    vertex_offset: Int32,
+    first_instance: UInt32
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    args = cs.CmdDrawIndexedArgs.new(
+      index_count: index_count,
+      instance_count: instance_count,
+      first_index: first_index,
+      vertex_offset: vertex_offset,
+      first_instance: first_instance,
+      _pad: 0_u32
+    )
+    @writer.push_draw_indexed!(0_u16, args)
+    mark_bound_storage_descriptors_written!
+    true
+  end
+
+  pub def dispatch!(group_x: UInt32, group_y: UInt32, group_z: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    args = cs.CmdDispatchArgs.new(
+      group_count_x: group_x,
+      group_count_y: group_y,
+      group_count_z: group_z,
+      _pad: 0_u32
+    )
+    @writer.push_dispatch!(0_u16, args)
+    mark_bound_storage_descriptors_written!
+    true
+  end
+
+  pub def copy_buffer!(
+    src_buf: UInt64,
+    dst_buf: UInt64,
+    dst_mem_raw: UInt64,
+    src_off: UInt64,
+    dst_off: UInt64,
+    copy_size: UInt64
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    mut payload = Array[UInt8].with_capacity(48_u64)
+    push_u64_le!(mut payload, src_buf)
+    push_u64_le!(mut payload, dst_buf)
+    push_u32_le!(mut payload, 1_u32)
+    push_u32_le!(mut payload, 0_u32)
+    push_u64_le!(mut payload, src_off)
+    push_u64_le!(mut payload, dst_off)
+    push_u64_le!(mut payload, copy_size)
+    @writer.push_raw_record!(cs.CMD_OP_COPY_BUFFER2, 0_u16, payload.as_bytes)
+    record_gpu_write!(dst_mem_raw, dst_off, copy_size)
+    true
+  end
+
+  pub def fill_buffer!(
+    dst_buf: UInt64,
+    dst_mem_raw: UInt64,
+    dst_off: UInt64,
+    fill_size: UInt64,
+    data: UInt32
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    mut payload = Array[UInt8].with_capacity(32_u64)
+    push_u64_le!(mut payload, dst_buf)
+    push_u64_le!(mut payload, dst_off)
+    push_u64_le!(mut payload, fill_size)
+    push_u32_le!(mut payload, data)
+    push_u32_le!(mut payload, 0_u32)
+    @writer.push_raw_record!(cs.CMD_OP_FILL_BUFFER, 0_u16, payload.as_bytes)
+    record_gpu_write!(dst_mem_raw, dst_off, fill_size)
+    true
+  end
+
+  pub def update_buffer!(
+    dst_buf: UInt64,
+    dst_mem_raw: UInt64,
+    dst_off: UInt64,
+    data: Array[UInt8]
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    # Vulkan spec limit: vkCmdUpdateBuffer <= 65536 bytes, multiple of 4
+    return false if data.size > 65536_u64 || (data.size % 4_u64) != 0_u64
+    mut payload = Array[UInt8].with_capacity(24_u64 + data.size)
+    push_u64_le!(mut payload, dst_buf)
+    push_u64_le!(mut payload, dst_off)
+    push_u32_le!(mut payload, data.size.to_u32)
+    push_u32_le!(mut payload, 0_u32)
+    i: Size = 0_u64
+    while i < data.size
+      payload.push!(data[i])
+      i += 1_u64
+    end
+    @writer.push_raw_record!(cs.CMD_OP_UPDATE_BUFFER, 0_u16, payload.as_bytes)
+    record_gpu_write!(dst_mem_raw, dst_off, data.size.to_u64)
+    true
+  end
+
+  pub def copy_query_pool_results!(
+    query_pool: UInt64,
+    first_query: UInt32,
+    query_count: UInt32,
+    dst_buf: UInt64,
+    dst_mem_raw: UInt64,
+    dst_off: UInt64,
+    stride: UInt64,
+    flags: UInt32
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    mut payload = Array[UInt8].with_capacity(48_u64)
+    push_u64_le!(mut payload, query_pool)
+    push_u32_le!(mut payload, first_query)
+    push_u32_le!(mut payload, query_count)
+    push_u64_le!(mut payload, dst_buf)
+    push_u64_le!(mut payload, dst_off)
+    push_u64_le!(mut payload, stride)
+    push_u32_le!(mut payload, flags)
+    push_u32_le!(mut payload, 0_u32)
+    @writer.push_raw_record!(cs.CMD_OP_COPY_QUERY_POOL_RESULTS, 0_u16, payload.as_bytes)
+    write_bytes = if query_count > 0_u32 && stride > 0_u64
+      query_count.to_u64 * stride
+    else
+      query_count.to_u64 * 8_u64
+    end
+    record_gpu_write!(dst_mem_raw, dst_off, write_bytes)
+    true
+  end
+
+  # Gated on `sc.queue_supports_timestamps?(@queue_flags)` (`GRAPHICS | COMPUTE`).
+  # On transfer-only queues, skips emitting the HCMD record and increments `timestamps_skipped`!
+  pub def write_timestamp2!(stage_mask: UInt64, query_pool: UInt64, query: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    if !sc.queue_supports_timestamps?(@queue_flags.to_u64)
+      @timestamps_skipped += 1_u64
+      return false
+    end
+    mut payload = Array[UInt8].with_capacity(24_u64)
+    push_u64_le!(mut payload, stage_mask)
+    push_u64_le!(mut payload, query_pool)
+    push_u32_le!(mut payload, query)
+    push_u32_le!(mut payload, 0_u32)
+    @writer.push_raw_record!(cs.CMD_OP_WRITE_TIMESTAMP2, 0_u16, payload.as_bytes)
+    true
+  end
+
+  pub def begin_rendering!(
+    flags: UInt32,
+    area_x: Int32,
+    area_y: Int32,
+    area_w: UInt32,
+    area_h: UInt32,
+    layer_count: UInt32
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    @writer.mark_flag!(cs.HCMD_FLAG_DYNAMIC_RENDERING)
+    mut payload = Array[UInt8].with_capacity(24_u64)
+    push_u32_le!(mut payload, flags)
+    push_u32_le!(mut payload, area_x.to_u32)
+    push_u32_le!(mut payload, area_y.to_u32)
+    push_u32_le!(mut payload, area_w)
+    push_u32_le!(mut payload, area_h)
+    push_u32_le!(mut payload, layer_count)
+    @writer.push_raw_record!(cs.CMD_OP_BEGIN_RENDERING, 0_u16, payload.as_bytes)
+    true
+  end
+
+  pub def end_rendering! -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    empty = Array[UInt8].new
+    @writer.push_raw_record!(cs.CMD_OP_END_RENDERING, 0_u16, empty.as_bytes)
+    true
+  end
+
+  pub def set_viewports!(vps: Array[cs.CmdViewportPod]) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    @writer.push_viewports!(0_u16, vps)
+    true
+  end
+
+  pub def splice_secondary!(
+    secondary_hcmd: Bytes,
+    secondary_writes: Array[GpuWriteRange]
+  ) -> Result[Unit, String]
+    return Err("recorder not in Recording state") if @state != CMD_STATE_RECORDING
+    return Err("cannot execute secondary inside secondary") if @is_secondary
+    match @writer.splice_secondary!(secondary_hcmd)
+      when Ok(_) then
+        i: Size = 0_u64
+        while i < secondary_writes.size
+          w = secondary_writes[i]
+          record_gpu_write!(w.mem_handle_raw, w.offset, w.size)
+          i += 1_u64
+        end
+        Ok(Unit)
+      when Err(_) then
+        Err("invalid secondary HCMD stream")
+    end
+  end
+
+  # Transitions Recording -> Executable and returns a copy of the finalized HCMD byte buffer.
+  pub def end_recording! -> Result[Array[UInt8], String]
+    return Err("command buffer not recording") if @state != CMD_STATE_RECORDING
+    return Err("lifecycle transition rejected") if !transition!(CMD_STATE_EXECUTABLE)
+    finalized = @writer.finish!
+    mut out = Array[UInt8].with_capacity(finalized.size)
+    i: Size = 0_u64
+    while i < finalized.size
+      out.push!(finalized.byte_at(i))
+      i += 1_u64
+    end
+    Ok(out)
+  end
+
+  # Applies all recorded exact GPU write ranges to the guest `GuestMemoryManager`.
+  pub def apply_recorded_writes_to_memory!(mut mgr: mem.GuestMemoryManager) -> UInt64
+    applied: UInt64 = 0_u64
+    i: Size = 0_u64
+    while i < @gpu_write_ranges.size
+      w = @gpu_write_ranges[i]
+      if mgr.mark_shadow_gpu_written!(w.mem_handle_raw, w.offset, w.size)
+        applied += 1_u64
+      end
+      i += 1_u64
+    end
+    applied
+  end
+end
