@@ -1,22 +1,38 @@
-# Helios Vulkan 1.3 ICD — Guest-Agent Broker `SCM_RIGHTS` Client & SHM Transport
+# Helios Vulkan 1.3 ICD — Guest-Agent Broker `SCM_RIGHTS` SHM & Live TCP Stream Transport
 #
-# Connects to `helios-guest-agent`'s Unix socket (`/run/helios/guest-broker.sock`), receives
-# the 32-byte `BrokerLeaseReply` + `SCM_RIGHTS` BAR2 FD, maps the shared SHM region via
-# `helios_shm.region.ShmRegion.from_raw_fd`, attaches `ShmGuestSession.attach_existing`,
-# takes the leased `GuestQueueChannel`, and performs 16-byte on-demand sub-slab chunk
-# ACQUIRE/RELEASE RPCs (with clean `OverflowVsock` fallback when queues are saturated).
+# Provides both production guest transports in 100% pure Demantoid:
+# 1. `BrokerClientSession`: Connects to `helios-guest-agent`'s Unix socket
+#    (`/run/helios/guest-broker.sock`), receives the 32-byte `BrokerLeaseReply` + `SCM_RIGHTS`
+#    BAR2 FD, attaches `ShmGuestSession.attach_existing`, takes the leased `GuestQueueChannel`,
+#    and performs 16-byte on-demand sub-slab chunk ACQUIRE/RELEASE RPCs (with `OverflowVsock` fallback).
+# 2. `VkTcpTransport`: Connects directly to `helios-host` over TCP (`HELIOS_HOST_ADDR`, default
+#    `127.0.0.1:9456`), completes HMAC-SHA256 `OP_CTRL_AUTH_HELLO` handshake (accepting both
+#    `OP_CTRL_AUTH_ACK` and echoed `OP_CTRL_AUTH_HELLO` replies), and exchanges Castagnoli CRC32C
+#    framed Vulkan 1.3 + WSI RPC packets (`helios_proto.stream`).
 
 module HeliosVkIcdTransport
 
 import std.net as net
+import std.os as os
+import std.os.time as ostime
+import std.core.endian as endian
 import helios_shm.layout as shm_layout
 import helios_shm.region as shm_reg
+import helios_proto.opcodes as op
+import helios_proto.codec as pcodec
+import helios_proto.auth as pauth
+import helios_proto.stream as pstream
 import helios_guest_agent.protocol as ga_proto
 import helios_guest_agent.unix_server as ga_unix
 
+pub const TRANSPORT_DISCONNECTED: UInt32 = 0_u32
 pub const TRANSPORT_SHM_LEASED: UInt32 = 1_u32
 pub const TRANSPORT_OVERFLOW_VSOCK: UInt32 = 2_u32
-pub const TRANSPORT_DISCONNECTED: UInt32 = 0_u32
+pub const TRANSPORT_TCP_STREAM: UInt32 = 3_u32
+
+pub const DEFAULT_VK_TCP_HOST: StrView = "127.0.0.1"
+pub const DEFAULT_VK_TCP_PORT: Int64 = 9456
+pub const DEFAULT_VK_TCP_TIMEOUT_MS: Int64 = 15000
 
 pub struct ChunkLeaseGrant
   slab_id: UInt16
@@ -24,6 +40,159 @@ pub struct ChunkLeaseGrant
   base_offset: UInt32
   size_bytes: UInt64
 end
+
+pub struct HostPortParsed
+  host: String
+  port: Int64
+end
+
+pub def parse_host_port(addr: StrView) -> Result[HostPortParsed, String]
+  return Err("empty host:port address") if addr.empty?
+  colon: Int64 = -1
+  i = addr.size - 1
+  while i >= 0
+    if addr.byte_at(i) == 58_u8
+      colon = i
+      break
+    end
+    i -= 1
+  end
+  return Err("missing ':' separator in #{addr}") if colon <= 0 || colon + 1 >= addr.size
+  host = addr.slice(0, colon)
+  port_s = addr.slice(colon + 1, addr.size)
+  mut port: Int64 = 0
+  for k in 0...port_s.size
+    b = port_s.byte_at(k)
+    return Err("invalid port digit in #{addr}") if b < 48_u8 || b > 57_u8
+    port = port * 10 + (b - 48_u8).to_i64
+    return Err("port out of range in #{addr}") if port > 65535
+  end
+  return Err("port must be >= 1 in #{addr}") if port <= 0
+  Ok(HostPortParsed.new(host: host.to_string, port: port))
+end
+
+# Encodes an authenticated `OP_CTRL_AUTH_HELLO` stream frame (HMAC-SHA256 + CRC32C)
+# wire-compatible with live `helios-host` `StreamRunner`.
+pub def encode_vk_auth_hello_frame(
+  secret: StrView,
+  vm_id: StrView,
+  jti: StrView,
+  expires_unix_s: UInt64,
+  seq_id: UInt64
+) -> Result[Array[UInt8], String]
+  sig_hex = pauth.sign_auth_ticket(secret.as_bytes, vm_id, jti, expires_unix_s)
+  req_feats = op.FEAT_COHERENT_SHM | op.FEAT_TIMELINE_SLOTS | op.FEAT_BULK_ARENA | op.FEAT_ZERO_COPY_PRESENT
+  hello = pauth.AuthHelloReq.new(
+    client_kind: pauth.ClientKind::GpuGuest,
+    protocol_version: op.HELIOS_PROTO_VERSION,
+    vm_id: vm_id.to_string,
+    jti: jti.to_string,
+    expires_unix_s: expires_unix_s,
+    ticket_hmac_hex: sig_hex,
+    requested_features: req_feats
+  )
+  mut bw = pcodec.BinWriter.with_capacity(256_u64)
+  match hello.encode(mut bw)
+    when Ok(_)  then
+    when Err(_) then return Err("failed to encode AuthHelloReq")
+  end
+  match pstream.encode_stream_packet(
+    op.OP_CTRL_AUTH_HELLO,
+    op.FLAG_SYNC_REPLY,
+    seq_id,
+    0_u64,
+    bw.as_bytes,
+    true
+  )
+    when Ok(f)  then Ok(f)
+    when Err(_) then Err("failed to frame OP_CTRL_AUTH_HELLO")
+  end
+end
+
+# Decompresses a `FLAG_COMPRESSED` (0x0020) Helios LZ4-block stream payload (4-byte LE
+# uncompressed length prefix + LZ4 block), matching `helios-proto/src/vulkan/stream_compress.rs`.
+pub def decompress_lz4_stream_payload(src: Bytes, max_uncompressed: UInt64) -> Result[Array[UInt8], String]
+  return Err("lz4 payload shorter than 4 bytes") if src.size < 4_u64
+  expected_len = endian.read_le_u32(src, 0_u64).to_u64
+  return Err("lz4 uncompressed length #{expected_len} exceeds cap #{max_uncompressed}") if expected_len > max_uncompressed
+  mut out = Array[UInt8].with_capacity(expected_len.to_size)
+  pos: UInt64 = 4_u64
+  src_len = src.size.to_u64
+  while pos < src_len
+    token = src.byte_at(pos.to_size)
+    pos += 1_u64
+    mut lit_len = (token >> 4_u8).to_u64
+    if lit_len == 15_u64
+      while true
+        return Err("lz4 truncated literal ext length") if pos >= src_len
+        b = src.byte_at(pos.to_size)
+        pos += 1_u64
+        lit_len += b.to_u64
+        return Err("lz4 literal length overflow") if lit_len > expected_len
+        break if b != 255_u8
+      end
+    end
+    return Err("lz4 literals out of bounds") if lit_len > src_len - pos
+    return Err("lz4 literal output overflow") if out.size.to_u64 + lit_len > expected_len
+    for li in 0...lit_len.to_i64
+      out.push!(src.byte_at((pos + li.to_u64).to_size))
+    end
+    pos += lit_len
+    break if pos == src_len
+    return Err("lz4 truncated match offset") if pos + 2_u64 > src_len
+    off = src.byte_at(pos.to_size).to_u64 | (src.byte_at((pos + 1_u64).to_size).to_u64 << 8_u64)
+    pos += 2_u64
+    return Err("lz4 invalid match offset #{off}") if off == 0_u64 || off > out.size.to_u64
+    mut match_len = (token & 0x0F_u8).to_u64 + 4_u64
+    if (token & 0x0F_u8) == 15_u8
+      while true
+        return Err("lz4 truncated match ext length") if pos >= src_len
+        b = src.byte_at(pos.to_size)
+        pos += 1_u64
+        match_len += b.to_u64
+        return Err("lz4 match length overflow") if match_len > expected_len
+        break if b != 255_u8
+      end
+    end
+    return Err("lz4 match output overflow") if out.size.to_u64 + match_len > expected_len
+    start = out.size.to_u64 - off
+    for mi in 0...match_len.to_i64
+      out.push!(out[(start + mi.to_u64).to_size])
+    end
+  end
+  return Err("lz4 decoded length #{out.size} != expected #{expected_len}") if out.size.to_u64 != expected_len
+  Ok(out)
+end
+
+def read_tcp_stream_frame!(stream: net.TcpStream, max_packet_len: UInt32) -> Result[Array[UInt8], String]
+  hdr_raw = match stream.read_exact!(32)
+    when Ok(h)  then h
+    when Err(e) then return Err("tcp read header failed: #{e.message}")
+  end
+  total_len = endian.read_le_u32(hdr_raw.as_bytes, 0_u64).to_u64
+  payload_len = endian.read_le_u32(hdr_raw.as_bytes, 24_u64).to_u64
+  if total_len < 32_u64 || total_len != 32_u64 + payload_len || total_len > max_packet_len.to_u64
+    return Err("invalid stream frame length total=#{total_len} payload=#{payload_len}")
+  end
+  mut full = Array[UInt8].with_capacity(total_len.to_size)
+  for hi in 0...32
+    full.push!(hdr_raw[hi])
+  end
+  if payload_len > 0_u64
+    body = match stream.read_exact!(payload_len.to_i64)
+      when Ok(b)  then b
+      when Err(e) then return Err("tcp read payload failed: #{e.message}")
+    end
+    for bi in 0...body.size.to_i64
+      full.push!(body[bi])
+    end
+  end
+  Ok(full)
+end
+
+# ============================================================================
+# 1. Guest-Agent SHM Broker Client (`SCM_RIGHTS` + `GuestQueueChannel`)
+# ============================================================================
 
 pub struct BrokerClientSession
   kind: UInt32
@@ -38,9 +207,6 @@ pub struct BrokerClientSession
 end
 
 impl BrokerClientSession
-  # Connects to `helios-guest-agent` Unix broker, receives `BrokerLeaseReply` + optional
-  # `SCM_RIGHTS` BAR2 FD, and attaches the leased SHM queue channel (or falls back cleanly
-  # to `TRANSPORT_OVERFLOW_VSOCK` when broker reports `BROKER_STATUS_OVERFLOW_VSOCK`).
   pub def connect(socket_path: StrView) -> Result[BrokerClientSession, String]
     stream = match net.UnixStream.connect(socket_path)
       when Ok(s)  then s
@@ -126,7 +292,6 @@ impl BrokerClientSession
   pub def queue_count -> UInt32 = @queue_count
   pub def shm_len -> UInt64 = @shm_len
 
-  # Requests an on-demand 8/16/32 MiB sub-slab chunk from `helios-guest-agent` via 16B `HLBC` RPC.
   pub def request_chunk!(min_bytes: UInt64) -> Result[ChunkLeaseGrant, String]
     return Err("not connected on SHM transport") if @kind != TRANSPORT_SHM_LEASED
     fd = match @broker_stream
@@ -160,7 +325,6 @@ impl BrokerClientSession
     ))
   end
 
-  # Returns a previously acquired sub-slab chunk to `helios-guest-agent` via 16B `HLBC` RPC.
   pub def release_chunk!(slab_id: UInt16, chunk_count: UInt16, base_offset: UInt32) -> Result[Unit, String]
     return Err("not connected on SHM transport") if @kind != TRANSPORT_SHM_LEASED
     fd = match @broker_stream
@@ -185,7 +349,6 @@ impl BrokerClientSession
     Ok(Unit)
   end
 
-  # Pushes an inline packet onto the leased `GuestQueueChannel` cmd ring.
   pub def send_ring_packet!(opcode: UInt16, seq: UInt64, context_id: UInt64, payload: Bytes) -> Result[Bool, String]
     return Err("no SHM queue channel") if @kind != TRANSPORT_SHM_LEASED
     mut ch = match @queue_channel
@@ -200,7 +363,6 @@ impl BrokerClientSession
     end
   end
 
-  # Non-blocking poll of the leased `GuestQueueChannel` comp ring.
   pub def poll_ring_reply!(mut out_buf: Array[UInt8]) -> Result[Option[shm_layout.HeliosPacketHeader], String]
     return Ok(None) if @kind != TRANSPORT_SHM_LEASED
     mut ch = match @queue_channel
@@ -221,6 +383,186 @@ impl BrokerClientSession
       s.close!
     end
     @broker_stream = None
+    @kind = TRANSPORT_DISCONNECTED
+  end
+end
+
+# ============================================================================
+# 2. Live TCP Stream Transport (`HELIOS_HOST_ADDR` + HMAC-SHA256 + CRC32C)
+# ============================================================================
+
+pub struct VkTcpTransport
+  kind: UInt32
+  tcp_stream: Option[net.TcpStream]
+  next_seq_id: UInt64
+  active_features: UInt64
+end
+
+impl VkTcpTransport
+  pub def connect_tcp(
+    host: StrView,
+    port: Int64,
+    vm_id: StrView,
+    secret: StrView
+  ) -> Result[VkTcpTransport, String]
+    stream = match net.TcpStream.connect_timeout(host, port, DEFAULT_VK_TCP_TIMEOUT_MS)
+      when Ok(s)  then s
+      when Err(e) then return Err("tcp connect #{host}:#{port} failed: #{e.message}")
+    end
+    _ = stream.set_nodelay!(true)
+    _ = stream.set_timeouts!(DEFAULT_VK_TCP_TIMEOUT_MS, DEFAULT_VK_TCP_TIMEOUT_MS)
+
+    now_s = ostime.now_secs.to_u64
+    mono_ns = ostime.monotonic_ns.to_u64
+    expires_s = now_s + 300_u64
+    jti = "vk-dm-#{os.pid}-#{mono_ns}"
+    frame = match encode_vk_auth_hello_frame(secret, vm_id, jti, expires_s, 1_u64)
+      when Ok(f)  then f
+      when Err(e) then
+        stream.close!
+        return Err(e)
+    end
+    match stream.write_all!(frame.as_bytes)
+      when Ok(_)  then
+      when Err(e) then
+        stream.close!
+        return Err("failed to send OP_CTRL_AUTH_HELLO: #{e.message}")
+    end
+
+    resp_raw = match read_tcp_stream_frame!(stream, pstream.DEFAULT_PRE_AUTH_LIMIT)
+      when Ok(b)  then b
+      when Err(e) then
+        stream.close!
+        return Err("failed to read OP_CTRL_AUTH_ACK: #{e}")
+    end
+    step = match pstream.decode_stream_packet_view(resp_raw.as_bytes, pstream.DEFAULT_PRE_AUTH_LIMIT, false)
+      when Ok(s)  then s
+      when Err(_) then
+        stream.close!
+        return Err("failed to decode OP_CTRL_AUTH_ACK frame")
+    end
+    # Production Rust `helios-host` StreamRunner echoes `OP_CTRL_AUTH_HELLO` on AuthAckResp replies;
+    # accept both `OP_CTRL_AUTH_ACK` (0x0002) and `OP_CTRL_AUTH_HELLO` (0x0001).
+    if step.opcode != op.OP_CTRL_AUTH_ACK && step.opcode != op.OP_CTRL_AUTH_HELLO
+      stream.close!
+      return Err("expected OP_CTRL_AUTH_ACK/OP_CTRL_AUTH_HELLO, got opcode=#{step.opcode}")
+    end
+    mut br = pcodec.BinReader.new(step.payload)
+    ack = match pauth.AuthAckResp.decode(mut br)
+      when Ok(a)  then a
+      when Err(_) then
+        stream.close!
+        return Err("failed to decode AuthAckResp")
+    end
+    if !ack.accepted
+      stream.close!
+      return Err("helios-host auth rejected (code=#{ack.error_code}): #{ack.message}")
+    end
+
+    Ok(VkTcpTransport.new(
+      kind: TRANSPORT_TCP_STREAM,
+      tcp_stream: Some(stream),
+      next_seq_id: 2_u64,
+      active_features: ack.active_features
+    ))
+  end
+
+  pub def connect_from_env -> Result[VkTcpTransport, String]
+    addr_s = match os.env("HELIOS_HOST_ADDR")
+      when Some(v) then if v.empty? then "127.0.0.1:9456" else v end
+      when None    then "127.0.0.1:9456"
+    end
+    hp = match parse_host_port(addr_s)
+      when Ok(p)  then p
+      when Err(e) then return Err(e)
+    end
+    vm_id = match os.env("HELIOS_VM_ID")
+      when Some(v) then if v.empty? then "helios-vk-icd-dm" else v end
+      when None    then "helios-vk-icd-dm"
+    end
+    secret = match os.env("HELIOS_AUTH_SECRET")
+      when Some(v) then if v.empty? then "helios-dev-secret" else v end
+      when None    then "helios-dev-secret"
+    end
+    connect_tcp(hp.host, hp.port, vm_id, secret)
+  end
+
+  pub def kind -> UInt32 = @kind
+  pub def is_connected? -> Bool = @kind == TRANSPORT_TCP_STREAM && @tcp_stream.some?
+  pub def active_features -> UInt64 = @active_features
+  pub def next_seq_id -> UInt64 = @next_seq_id
+
+  # Sends a synchronous Vulkan RPC packet over TCP and returns the verified reply payload bytes.
+  pub def call_rpc!(opcode: UInt16, context_id: UInt64, payload: Bytes) -> Result[Array[UInt8], String]
+    stream = match @tcp_stream
+      when Some(s) then s
+      when None    then return Err("VkTcpTransport not connected")
+    end
+    seq_id = @next_seq_id
+    @next_seq_id += 1_u64
+    frame = match pstream.encode_stream_packet(
+      opcode,
+      op.FLAG_SYNC_REPLY,
+      seq_id,
+      context_id,
+      payload,
+      true
+    )
+      when Ok(f)  then f
+      when Err(_) then return Err("encode_stream_packet failed for opcode=#{opcode}")
+    end
+    match stream.write_all!(frame.as_bytes)
+      when Ok(_)  then
+      when Err(e) then return Err("tcp write failed for opcode=#{opcode}: #{e.message}")
+    end
+    resp_raw = match read_tcp_stream_frame!(stream, pstream.DEFAULT_POST_AUTH_LIMIT)
+      when Ok(b)  then b
+      when Err(e) then return Err("tcp read reply failed for opcode=#{opcode}: #{e}")
+    end
+    step = match pstream.decode_stream_packet_view(resp_raw.as_bytes, pstream.DEFAULT_POST_AUTH_LIMIT, false)
+      when Ok(s)  then s
+      when Err(_) then return Err("decode_stream_packet_view failed for opcode=#{opcode}")
+    end
+    if (step.flags & op.FLAG_COMPRESSED) != 0_u16
+      return decompress_lz4_stream_payload(step.payload, pstream.DEFAULT_POST_AUTH_LIMIT.to_u64)
+    end
+    mut out = Array[UInt8].with_capacity(step.payload.size)
+    for i in 0...step.payload.size.to_i64
+      out.push!(step.payload.byte_at(i))
+    end
+    Ok(out)
+  end
+
+  # Sends a fire-and-forget async Vulkan RPC packet over TCP (flags = 0).
+  pub def send_async!(opcode: UInt16, context_id: UInt64, payload: Bytes) -> Result[UInt64, String]
+    stream = match @tcp_stream
+      when Some(s) then s
+      when None    then return Err("VkTcpTransport not connected")
+    end
+    seq_id = @next_seq_id
+    @next_seq_id += 1_u64
+    frame = match pstream.encode_stream_packet(
+      opcode,
+      0_u16,
+      seq_id,
+      context_id,
+      payload,
+      true
+    )
+      when Ok(f)  then f
+      when Err(_) then return Err("encode_stream_packet failed for async opcode=#{opcode}")
+    end
+    match stream.write_all!(frame.as_bytes)
+      when Ok(_)  then Ok(seq_id)
+      when Err(e) then Err("tcp async write failed for opcode=#{opcode}: #{e.message}")
+    end
+  end
+
+  pub def close!
+    if s = @tcp_stream
+      s.close!
+    end
+    @tcp_stream = None
     @kind = TRANSPORT_DISCONNECTED
   end
 end

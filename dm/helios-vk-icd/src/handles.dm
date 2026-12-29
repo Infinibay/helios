@@ -38,6 +38,26 @@ pub verified total def sync_slot_in_range?(slot: UInt64, start: UInt64, stop: UI
   slot >= start && slot < stop
 end
 
+# Proves exact count of valid sync slots in `[start, stop)` within `0..384` via verified loop.
+pub verified total def count_valid_sync_slots(start: UInt64, stop: UInt64) -> res: UInt64
+  requires start <= stop && stop <= 384_u64
+  ensures  res == stop - start
+
+  cnt: UInt64 = 0_u64
+  i = start
+  while i < stop
+    invariant i >= start && i <= stop && stop <= 384_u64
+    invariant cnt == i - start
+    decreases stop - i
+
+    if sync_slot_in_range?(i, start, stop)
+      cnt += 1_u64
+    end
+    i += 1_u64
+  end
+  cnt
+end
+
 # ============================================================================
 # 2. Device Slot Allocator (C1 Fix: Strictly 1..=255, Slot 0 Reserved Invalid)
 # ============================================================================

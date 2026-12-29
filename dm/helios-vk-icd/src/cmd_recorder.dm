@@ -55,6 +55,35 @@ pub verified total def cmd_lifecycle_transition_valid?(
   end
 end
 
+# Proves that `cycles` repeated command-buffer record/submit/complete/reset cycles strictly
+# preserve valid Vulkan 1.3 lifecycle transitions and terminate back in `CMD_STATE_INITIAL`.
+pub verified total def verify_cmd_lifecycle_cycles(cycles: UInt64) -> res: Bool
+  requires cycles <= 256_u64
+  ensures  res
+
+  cur: UInt32 = CMD_STATE_INITIAL
+  ok = true
+  i: UInt64 = 0_u64
+  while i < cycles
+    invariant i <= cycles
+    invariant cur == CMD_STATE_INITIAL
+    invariant ok
+    decreases cycles - i
+
+    step1 = cmd_lifecycle_transition_valid?(cur, CMD_STATE_RECORDING)
+    step2 = cmd_lifecycle_transition_valid?(CMD_STATE_RECORDING, CMD_STATE_EXECUTABLE)
+    step3 = cmd_lifecycle_transition_valid?(CMD_STATE_EXECUTABLE, CMD_STATE_PENDING)
+    step4 = cmd_lifecycle_transition_valid?(CMD_STATE_PENDING, CMD_STATE_EXECUTABLE)
+    step5 = cmd_lifecycle_transition_valid?(CMD_STATE_EXECUTABLE, CMD_STATE_INITIAL)
+    if !(step1 && step2 && step3 && step4 && step5)
+      ok = false
+    end
+    cur = CMD_STATE_INITIAL
+    i += 1_u64
+  end
+  ok && cur == CMD_STATE_INITIAL
+end
+
 # ============================================================================
 # 2. Exact GPU Write-Range & Storage Descriptor Tracking
 # ============================================================================

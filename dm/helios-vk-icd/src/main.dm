@@ -1,21 +1,24 @@
-# Helios Vulkan 1.3 ICD — Root Entrypoint & Cross-Module Formal Composition Theorems
+# Helios Vulkan 1.3 ICD — Root Entrypoint, Live RTX Probe & Formal Composition Theorems
 #
-# Ties together all 6 `helios-vk-icd` modules:
+# Ties together all 7 `helios-vk-icd` modules:
 #   - `shadow_core`  (`no_alloc`, formally verified 256B `HostShadow` coherency & Xid-109 proofs)
-#   - `icd_abi`      (`no_alloc`, exported Khronos C-ABI entrypoints for Linux `.so` & Windows `.o`)
+#   - `icd_abi`      (`no_alloc`, full 396-symbol Vulkan 1.3 + WSI + DXVK/VKD3D C-ABI dispatch)
 #   - `handles`      (generational handle table, C1 1..=255 device slots, H3 fence epoch, 0..384 sync slots)
 #   - `memory`       (256B `ShadowAllocation`, `SuperSlabBuddy`, `SubPageBin`, `SharedShmPool`, `GuestMemoryManager`)
 #   - `cmd_recorder` (local HCMD batch recording via `helios_proto.cmd_stream`, exact GPU write ranges, timestamp gating)
-#   - `transport`    (`helios-guest-agent` Unix broker `SCM_RIGHTS` client + SHM queue channel + dynamic chunk RPC)
+#   - `transport`    (`helios-guest-agent` Unix broker `SCM_RIGHTS` SHM + live TCP HMAC-SHA256/CRC32C transport)
+#   - `vk_session`   (unified live Vulkan 1.3 + WSI RPC dispatcher enforcing 5-phase HostShadow submit order)
 
 module HeliosVkIcdMain
 
+import std.os as os
 import shadow_core as sc
 import icd_abi as abi
 import handles as h
 import memory as mem
 import cmd_recorder as cmd
 import transport as tr
+import vk_session as vks
 
 # ============================================================================
 # Cross-Module Formally Verified Composition Theorems (locked in `specs.lock`)
@@ -155,20 +158,36 @@ pub verified total def verify_icd_version_and_cmd_lifecycle -> res: Bool
   ver_ok && api_ok && lc_ok && ts_ok
 end
 
+# Theorem 6: Proves canonical O(1) device context routing `(inst_ctx << 8) | device_slot`
+# round-trips both instance context ID and C1 device slot without collision for all valid slots `1..=255`.
+pub verified total def verify_vk_ctx_routing_composition(
+  inst_ctx_id: UInt64,
+  device_slot: UInt64
+) -> res: Bool
+  requires inst_ctx_id <= 0x00FFFFFFFFFFFFFF_u64
+  requires device_slot >= 1_u64 && device_slot <= 255_u64
+  ensures  res
+
+  packed = vks.pack_device_context_id(inst_ctx_id, device_slot)
+  sc.device_slot_valid?(packed % 256_u64) && (packed / 256_u64) == inst_ctx_id && (packed % 256_u64) == device_slot
+end
+
 # ============================================================================
-# Native Self-Check Entrypoint
+# Native Self-Check & `--live-probe` Entrypoint
 # ============================================================================
 
-#[cfg(not(test))]
-def main -> Int32
+pub def run_self_check -> Int32
   ok1 = verify_shadow_non_clobber_composition(2048_u64, 3_u64)
   ok2 = verify_shadow_gap_and_os_page_safety(4096_u64, 1_u64)
   ok3 = verify_submit_order_and_fence_epochs(1_u64, 16_u64)
   ok4 = verify_buddy_and_tier2_bounds(65536_u64, 15_u64)
   ok5 = verify_icd_version_and_cmd_lifecycle
+  ok6 = verify_vk_ctx_routing_composition(7_u64, 3_u64)
 
-  # Quick runtime sanity on ABI dispatch + HCMD + HostShadow
+  # Quick runtime sanity on full Vulkan 1.3 + WSI + DXVK/VKD3D ABI dispatch + HCMD + HostShadow
   proc_k = abi.resolve_instance_proc_kind(true, "vkQueueSubmit2")
+  wsi_k = abi.resolve_device_proc_kind("vkQueuePresentKHR")
+  vk13_k = abi.resolve_device_proc_kind("vkCmdBeginRendering")
   mut mgr = mem.GuestMemoryManager.create
   _ = mgr.allocate_shadow!(1_u64, 4096_u64, true, true)
   mut rec = cmd.CmdRecorder.create(false, sc.VK_QUEUE_GRAPHICS_BIT)
@@ -183,13 +202,52 @@ def main -> Int32
     when Some(s) then s == 1_u8
     when None    then false
   end
-  tr_const_ok = tr.TRANSPORT_SHM_LEASED == 1_u32
+  tr_const_ok = tr.TRANSPORT_SHM_LEASED == 1_u32 && tr.TRANSPORT_TCP_STREAM == 3_u32
 
-  if ok1 && ok2 && ok3 && ok4 && ok5 && proc_k == abi.PROC_QUEUE_SUBMIT2 && hcmd_ok && slot_ok && tr_const_ok
-    puts("helios-vk-icd 0.1.0-dm self-check PASS (vk=1.3.296, shadow=256B, xid109_guard=verified)")
+  if ok1 && ok2 && ok3 && ok4 && ok5 && ok6 &&
+     proc_k == abi.PROC_QUEUE_SUBMIT2 &&
+     wsi_k == abi.PROC_WSI_DEVICE &&
+     vk13_k == abi.PROC_VK13_DYNAMIC_STATE &&
+     hcmd_ok && slot_ok && tr_const_ok
+    puts("helios-vk-icd 0.1.0-dm self-check PASS (vk=1.3.296, symbols=#{abi.HELIOS_VK_DISPATCH_SYMBOL_COUNT}, shadow=256B, xid109_guard=verified)")
     0_i32
   else
     puts("helios-vk-icd 0.1.0-dm self-check FAIL")
     1_i32
   end
+end
+
+pub def run_live_probe -> Int32
+  mut sess = match vks.VkLiveSession.connect_from_env
+    when Ok(s)  then s
+    when Err(e) then
+      puts("helios-vk-icd live-probe FAIL (connect): #{e}")
+      return 1_i32
+  end
+  res = sess.run_live_rtx_probe!
+  sess.close!
+  match res
+    when Ok(r) then
+      if r.gpu_fill_verified && r.xid109_cpu_dirty_preserved
+        puts("helios-vk-icd live-probe PASS (gpu='#{r.device_name}', api=#{r.api_version}, ctx=#{r.context_id}, slot=#{r.device_slot}, hv_type=#{r.host_visible_mem_type}, flushed=#{r.flushed_ranges}, gpu_fill=0xCAFEBABE, xid109_guard=preserved)")
+        0_i32
+      else
+        puts("helios-vk-icd live-probe FAIL (gpu='#{r.device_name}', gpu_fill=#{r.gpu_fill_verified}, xid109=#{r.xid109_cpu_dirty_preserved})")
+        1_i32
+      end
+    when Err(e) then
+      puts("helios-vk-icd live-probe FAIL: #{e}")
+      1_i32
+  end
+end
+
+#[cfg(not(test))]
+def main -> Int32
+  argv = os.args
+  for i in 1...argv.size.to_i64
+    if argv[i] == "--live-probe"
+      return run_live_probe
+    end
+  end
+  run_self_check
 end

@@ -293,7 +293,7 @@ impl ShadowBlockStateTable
 
     written: UInt64 = 0_u64
     i = first_blk
-    while i < end_blk
+    while i < end_blk && i < 64_u64
       invariant i >= first_blk && i <= end_blk && end_blk <= @block_count
       invariant @block_count <= 64_u64
       invariant @cpu_dirty_count <= @block_count
@@ -311,6 +311,63 @@ impl ShadowBlockStateTable
       i += 1_u64
     end
     written
+  end
+
+  # Marks all blocks in `[first_blk, end_blk)` CPU-dirty, proving conservation and
+  # loop invariant `forall k in first_blk...i: @states[k] == 1_u8`.
+  pub verified total def mark_range_cpu_dirty!(
+    first_blk: UInt64,
+    end_blk: UInt64
+  ) -> res: UInt64
+    requires first_blk <= end_blk && end_blk <= @block_count
+    ensures  res <= end_blk - first_blk
+
+    newly_dirty: UInt64 = 0_u64
+    i = first_blk
+    while i < end_blk && i < 64_u64
+      invariant i >= first_blk && i <= end_blk && end_blk <= @block_count
+      invariant @block_count <= 64_u64
+      invariant @cpu_dirty_count <= @block_count
+      invariant @clean_count <= @block_count
+      invariant @cpu_dirty_count + @clean_count == @block_count
+      invariant newly_dirty <= i - first_blk
+      invariant forall k in first_blk...i: @states[k] == 1_u8
+      decreases end_blk - i
+
+      if @states[i] == 0_u8 && @clean_count > 0_u64
+        @states[i] = 1_u8
+        @clean_count -= 1_u64
+        @cpu_dirty_count += 1_u64
+        newly_dirty += 1_u64
+      else
+        @states[i] = 1_u8
+      end
+      i += 1_u64
+    end
+    newly_dirty
+  end
+
+  # Counts CPU-dirty blocks in `[first_blk, end_blk)` with verified upper bound `<= end_blk - first_blk`.
+  pub verified total def count_dirty_in_range(
+    first_blk: UInt64,
+    end_blk: UInt64
+  ) -> res: UInt64
+    requires first_blk <= end_blk && end_blk <= @block_count
+    ensures  res <= end_blk - first_blk
+
+    cnt: UInt64 = 0_u64
+    i = first_blk
+    while i < end_blk && i < 64_u64
+      invariant i >= first_blk && i <= end_blk && end_blk <= @block_count
+      invariant cnt <= i - first_blk
+      decreases end_blk - i
+
+      if @states[i] == 1_u8
+        cnt += 1_u64
+      end
+      i += 1_u64
+    end
+    cnt
   end
 end
 
