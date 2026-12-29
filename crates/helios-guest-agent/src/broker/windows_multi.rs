@@ -91,10 +91,11 @@ fn maybe_reattach_on_host_restart(
             let prev_epoch = *current_epoch;
             *current_epoch = new_epoch;
             *total_slabs_out = new_slabs;
-            mgr.lock()
+            let new_gen = mgr
+                .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .reset_geometry(new_queues, new_slabs, eff_slab_sz);
-            broker_gen.fetch_add(1, Ordering::Release);
+            broker_gen.store(new_gen, Ordering::Release);
             let total_chunks =
                 new_slabs * ((eff_slab_sz / SUB_SLAB_CHUNK_SIZE).clamp(1, 16) as u32);
             log::warn!(
@@ -183,7 +184,22 @@ pub(super) fn run_multiprocess(
 
         thread::spawn(move || {
             let (client_pid, client_exe) = query_pipe_client_process(pipe);
-            let (guard, reply) = LeaseGuard::acquire_ondemand(mgr_clone.clone());
+            let Some((mut guard, reply)) =
+                LeaseGuard::acquire_ondemand_for_generation(mgr_clone.clone(), my_gen)
+            else {
+                disconnect_and_close_pipe(pipe);
+                return;
+            };
+            if mgr_clone
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation()
+                != my_gen
+            {
+                disconnect_and_close_pipe(pipe);
+                drop(guard);
+                return;
+            }
             if guard.is_some() {
                 log::info!(
                     "helios-guest-agent: pid={} exe={} granted multi-process helios_shm.sys SHM lease: queue={} (on-demand 8 MiB chunks enabled={})",
@@ -205,7 +221,7 @@ pub(super) fn run_multiprocess(
                 return;
             }
 
-            if let Some(ref g) = guard {
+            if let Some(ref mut g) = guard {
                 let lease_id = g.lease_id();
                 let mut buf = [0u8; BrokerChunkReq::SIZE];
                 let mut host_restarted = false;
@@ -233,18 +249,28 @@ pub(super) fn run_multiprocess(
                 disconnect_and_close_pipe(pipe);
 
                 if !host_restarted && gen_clone.load(Ordering::Acquire) == my_gen {
-                    reclaim_queues_for_epoch(
+                    let failed_queues = reclaim_queues_for_epoch(
                         &region_keepalive,
                         reply.queue_start,
                         reply.queue_count,
                         Some(my_epoch),
                     );
-                    log::info!(
-                        "helios-guest-agent: pid={} exe={} reclaimed SHM queue {} and dynamic chunks on disconnect",
-                        client_pid.unwrap_or(0),
-                        client_exe.as_deref().unwrap_or("<unknown>"),
-                        reply.queue_start,
-                    );
+                    if !failed_queues.is_empty() {
+                        g.quarantine_queue();
+                        log::warn!(
+                            "helios-guest-agent: pid={} exe={} quarantined SHM queue(s) {:?} after failed/timed-out reclaim",
+                            client_pid.unwrap_or(0),
+                            client_exe.as_deref().unwrap_or("<unknown>"),
+                            failed_queues,
+                        );
+                    } else {
+                        log::info!(
+                            "helios-guest-agent: pid={} exe={} reclaimed SHM queue {} and dynamic chunks on disconnect",
+                            client_pid.unwrap_or(0),
+                            client_exe.as_deref().unwrap_or("<unknown>"),
+                            reply.queue_start,
+                        );
+                    }
                 }
             } else {
                 disconnect_and_close_pipe(pipe);

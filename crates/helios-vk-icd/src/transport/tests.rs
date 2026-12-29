@@ -674,20 +674,23 @@ fn generic_ondemand_chunk_callbacks_roundtrip_acquire_and_release() {
 
     let (client_end, mut server_end) = UnixStream::pair().expect("UnixStream::pair");
     let srv = std::thread::spawn(move || {
-        // 1. Expect ACQUIRE for 8 MiB
+        // 1. Expect ACQUIRE for 8 MiB with monotonic non-zero req_id in upper 16 bits
         let mut req = [0u8; 16];
         server_end.read_exact(&mut req).expect("read acquire");
         assert_eq!(&req[0..4], &BROKER_CHUNK_MAGIC);
-        assert_eq!(
-            u32::from_le_bytes([req[4], req[5], req[6], req[7]]),
-            BROKER_CHUNK_OP_ACQUIRE
-        );
+        let op_word = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
+        assert_eq!(op_word & 0xFF, BROKER_CHUNK_OP_ACQUIRE);
+        let acq_req_id = (op_word >> 16) as u16;
+        assert_ne!(acq_req_id, 0);
         let min_bytes = u32::from_le_bytes([req[8], req[9], req[10], req[11]]);
         assert_eq!(min_bytes, 8 * 1024 * 1024);
 
         let mut resp = [0u8; 16];
         resp[0..4].copy_from_slice(&BROKER_CHUNK_MAGIC);
-        resp[4..8].copy_from_slice(&BROKER_CHUNK_STATUS_GRANTED.to_le_bytes());
+        let acq_status_word = (BROKER_CHUNK_STATUS_GRANTED & 0xFF)
+            | ((BROKER_CHUNK_OP_ACQUIRE & 0xFF) << 8)
+            | ((acq_req_id as u32) << 16);
+        resp[4..8].copy_from_slice(&acq_status_word.to_le_bytes());
         resp[8..10].copy_from_slice(&2u16.to_le_bytes()); // slab_id = 2
         resp[10..12].copy_from_slice(&1u16.to_le_bytes()); // chunk_count = 1 (8 MiB)
         resp[12..16].copy_from_slice(&(8 * 1024 * 1024u32).to_le_bytes()); // base_offset = 8 MiB
@@ -696,23 +699,172 @@ fn generic_ondemand_chunk_callbacks_roundtrip_acquire_and_release() {
         // 2. Expect RELEASE for (slab_id=2, chunk_count=1, base_offset=8 MiB)
         server_end.read_exact(&mut req).expect("read release");
         assert_eq!(&req[0..4], &BROKER_CHUNK_MAGIC);
-        assert_eq!(
-            u32::from_le_bytes([req[4], req[5], req[6], req[7]]),
-            BROKER_CHUNK_OP_RELEASE
-        );
+        let rel_op_word = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
+        assert_eq!(rel_op_word & 0xFF, BROKER_CHUNK_OP_RELEASE);
+        let rel_req_id = (rel_op_word >> 16) as u16;
+        assert_ne!(rel_req_id, 0);
+        assert_ne!(rel_req_id, acq_req_id);
         let arg0 = u32::from_le_bytes([req[8], req[9], req[10], req[11]]);
         assert_eq!(arg0 & 0xFFFF, 2);
         assert_eq!((arg0 >> 16) & 0xFFFF, 1);
         let base_off = u32::from_le_bytes([req[12], req[13], req[14], req[15]]);
         assert_eq!(base_off, 8 * 1024 * 1024);
+        let rel_status_word = (BROKER_CHUNK_STATUS_GRANTED & 0xFF)
+            | ((BROKER_CHUNK_OP_RELEASE & 0xFF) << 8)
+            | ((rel_req_id as u32) << 16);
+        resp[4..8].copy_from_slice(&rel_status_word.to_le_bytes());
         server_end.write_all(&resp).expect("write release resp");
     });
 
-    let (acq, rel) = connect::build_ondemand_chunk_callbacks(Arc::new(Mutex::new(client_end)));
+    let (acq, rel) =
+        connect::build_ondemand_chunk_callbacks(Arc::new(Mutex::new(Some(client_end))));
     let granted = acq(8 * 1024 * 1024).expect("chunk granted");
     assert_eq!(granted, (2, 8 * 1024 * 1024, 8 * 1024 * 1024));
     rel(2, 8 * 1024 * 1024, 8 * 1024 * 1024);
     srv.join().unwrap();
+}
+
+#[test]
+fn chunk_broker_stream_poisons_and_closes_on_mismatch_or_io_error() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    // 1. Mismatched echoed req_id immediately poisons and closes the broker stream (`*guard = None`).
+    let (client_end, mut server_end) = UnixStream::pair().expect("UnixStream::pair");
+    let srv = std::thread::spawn(move || {
+        let mut req = [0u8; 16];
+        server_end.read_exact(&mut req).expect("read acquire");
+        let op_word = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
+        let wrong_req_id = ((op_word >> 16) as u16).wrapping_add(1);
+        let mut resp = [0u8; 16];
+        resp[0..4].copy_from_slice(&BROKER_CHUNK_MAGIC);
+        let bad_status = (BROKER_CHUNK_STATUS_GRANTED & 0xFF)
+            | ((BROKER_CHUNK_OP_ACQUIRE & 0xFF) << 8)
+            | ((wrong_req_id as u32) << 16);
+        resp[4..8].copy_from_slice(&bad_status.to_le_bytes());
+        resp[10..12].copy_from_slice(&1u16.to_le_bytes());
+        server_end.write_all(&resp).expect("write bad resp");
+    });
+    let stream_arc = Arc::new(Mutex::new(Some(client_end)));
+    let (acq, _rel) = connect::build_ondemand_chunk_callbacks(Arc::clone(&stream_arc));
+    assert!(acq(8 * 1024 * 1024).is_none());
+    assert!(
+        stream_arc.lock().is_none(),
+        "broker stream must be closed/poisoned on req_id mismatch"
+    );
+    // Subsequent call short-circuits cleanly without touching any socket.
+    assert!(acq(8 * 1024 * 1024).is_none());
+    srv.join().unwrap();
+
+    // 2. I/O EOF immediately poisons and closes the broker stream.
+    let (client_end2, server_end2) = UnixStream::pair().expect("UnixStream::pair");
+    drop(server_end2);
+    let stream_arc2 = Arc::new(Mutex::new(Some(client_end2)));
+    let (acq2, _rel2) = connect::build_ondemand_chunk_callbacks(Arc::clone(&stream_arc2));
+    assert!(acq2(8 * 1024 * 1024).is_none());
+    assert!(
+        stream_arc2.lock().is_none(),
+        "broker stream must be closed/poisoned on I/O error"
+    );
+}
+
+#[test]
+fn canonical_shm_lock_path_matches_guest_agent() {
+    assert_eq!(
+        connect::resolve_standalone_shm_lock_path(None, true),
+        std::path::PathBuf::from("/run/helios/helios-shm-owner.lock")
+    );
+    assert_eq!(
+        connect::resolve_standalone_shm_lock_path(None, false),
+        std::env::temp_dir().join("helios-shm-owner.lock")
+    );
+    assert_eq!(
+        connect::resolve_standalone_shm_lock_path(Some("/custom/lock"), true),
+        std::path::PathBuf::from("/custom/lock")
+    );
+}
+
+#[test]
+fn push_shm_packet_poisons_device_lost_after_partial_bulk_write_fails() {
+    let mut cfg = ShmLayoutConfig::compact_for_testing(1);
+    cfg.total_shm_size = 16 * 1024 * 1024;
+    cfg.host_features = FEAT_BULK_ARENA;
+    let region = ShmRegion::create_memfd("helios-poison-bulk-test", cfg.total_shm_size).unwrap();
+    let guest_region = region.clone();
+    let host = ShmHostSession::init(region, cfg).unwrap();
+
+    let host_thread = thread::spawn(move || {
+        let _ = host
+            .wait_guest_handshake(Duration::from_secs(3))
+            .expect("handshake");
+        host
+    });
+    let mut guest = ShmGuestSession::attach(
+        guest_region,
+        FEAT_BULK_ARENA,
+        1,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let host = host_thread.join().unwrap();
+    let mut ch = guest.take_queue_channel(0, None).unwrap();
+    let device_lost = AtomicBool::new(false);
+
+    // Fill the small command ring completely (first 512 B packets, then empty 0 B packets) so not
+    // even a 48 B `BulkArenaRef` packet fits without blocking, then transition host to
+    // `HOST_STATE_SHUTDOWN` so `push_ring_checked` fails right after `write_bulk_checked` advances
+    // `g2h.head`!
+    let mut seq = 1u64;
+    let inline_pad = [0u8; 512];
+    while ch
+        .cmd_tx
+        .try_push(
+            helios_proto::opcodes::OP_VK_WRITE_MEMORY_RANGE,
+            0,
+            seq,
+            1,
+            &inline_pad,
+        )
+        .unwrap()
+    {
+        seq += 1;
+    }
+    while ch
+        .cmd_tx
+        .try_push(
+            helios_proto::opcodes::OP_VK_WRITE_MEMORY_RANGE,
+            0,
+            seq,
+            1,
+            &[],
+        )
+        .unwrap()
+    {
+        seq += 1;
+    }
+    let bumper = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        host.mark_shutdown();
+        host
+    });
+    let max_inline = ch.cmd_tx.max_inline_packet_bytes() as usize;
+    let big_payload = vec![0x5Au8; max_inline + 4096];
+    let res = rpc::push_shm_packet(
+        &guest,
+        &device_lost,
+        &mut ch,
+        helios_proto::opcodes::OP_VK_WRITE_MEMORY_RANGE,
+        0,
+        seq,
+        1,
+        &big_payload,
+    );
+    let _host = bumper.join().unwrap();
+    assert!(res.is_err(), "push_shm_packet must fail when ring push fails");
+    assert!(
+        device_lost.load(Ordering::Acquire),
+        "local_device_lost must be poisoned whenever push_ring_checked fails after g2h.head advanced"
+    );
 }
 
 #[test]

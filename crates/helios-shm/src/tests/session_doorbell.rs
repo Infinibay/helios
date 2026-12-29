@@ -437,3 +437,74 @@ fn adaptive_host_doorbell_active_vs_idle_decay() {
         adapted.max_poll_sleep_us
     );
 }
+
+#[test]
+fn spin_poll_ring_publishes_head_and_tail_with_wc_store_fence_ordering() {
+    // Exercises `RingProducer::try_push` and `RingConsumer::try_pop` (including OP_NOP_PAD
+    // wrap-around and `resync_drop_pending`) strictly under `DoorbellMode::SpinPoll`, where
+    // `notify_consumer_if_sleeping` / `notify_producer_if_waiting` emit NO SeqCst fence and
+    // WC BAR2 visibility relies on the trailing `wc_store_fence()` after head/tail stores.
+    let region = test_region(4 * 1024 * 1024);
+    let mut cfg = ShmLayoutConfig::compact_for_testing(1);
+    cfg.host_features = FEAT_BULK_ARENA;
+    let mut host = ShmHostSession::init(region.clone(), cfg).expect("host init");
+    let guest_region = region.clone();
+
+    let ht = thread::spawn(move || {
+        let _ = host
+            .wait_guest_handshake(Duration::from_secs(3))
+            .expect("handshake");
+        let mut hq = host.take_queue_channel(0, None).expect("host q0");
+        let spin_cfg = DoorbellConfig {
+            mode: DoorbellMode::SpinPoll,
+            spin_budget_ns: 50_000,
+            yield_iters: 8,
+            max_poll_sleep_us: 100,
+        };
+        hq.cmd_rx.set_doorbell_config(spin_cfg);
+
+        // Pop enough 4 KiB packets to wrap the 64 KiB compact ring multiple times (triggering
+        // `OP_NOP_PAD` tail advancement + normal packet tail advancement).
+        let mut buf = Vec::new();
+        for i in 1..=40u64 {
+            let hdr = hq
+                .cmd_rx
+                .pop_blocking(&mut buf, Some(Duration::from_secs(2)))
+                .expect("pop ok")
+                .expect("packet present");
+            assert_eq!(hdr.seq_id, i);
+            assert_eq!(hdr.payload_len, 4096);
+            assert!(buf[HeliosPacketHeader::SIZE..].iter().all(|&b| b == (i as u8)));
+            hq.comp_tx
+                .push_blocking(hdr.opcode, 0, i, 1, &[i as u8; 16], Some(Duration::from_secs(2)))
+                .expect("comp push");
+        }
+        hq.cmd_rx.resync_drop_pending();
+    });
+
+    let mut guest = ShmGuestSession::attach(
+        guest_region,
+        FEAT_BULK_ARENA,
+        1,
+        Duration::from_secs(3),
+    )
+    .expect("guest attach");
+    let mut gq = guest.take_queue_channel(0, None).expect("guest q0");
+    let mut reply_buf = Vec::new();
+    for i in 1..=40u64 {
+        let payload = vec![i as u8; 4096];
+        let seq = gq.cmd_tx.alloc_seq();
+        assert_eq!(seq, i);
+        gq.cmd_tx
+            .push_blocking(0x0002, 0, seq, 1, &payload, Some(Duration::from_secs(2)))
+            .expect("cmd push");
+        let rhdr = gq
+            .comp_rx
+            .pop_blocking(&mut reply_buf, Some(Duration::from_secs(2)))
+            .expect("comp pop ok")
+            .expect("comp present");
+        assert_eq!(rhdr.seq_id, i);
+        assert_eq!(&reply_buf[HeliosPacketHeader::SIZE..], &[i as u8; 16]);
+    }
+    ht.join().expect("host thread join");
+}

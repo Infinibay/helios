@@ -11,6 +11,7 @@ pub(super) struct ProbedProperties {
     pub as_props: vk::PhysicalDeviceAccelerationStructurePropertiesKHR<'static>,
     pub rt_pipe_props: vk::PhysicalDeviceRayTracingPipelinePropertiesKHR<'static>,
     pub pci_bus_info: Option<(u32, u32, u32, u32)>,
+    pub dynamic_primitive_topology_unrestricted: bool,
     pub descriptor_indexing_limits: DescriptorIndexingLimitsSnapshot,
     pub sparse_properties: SparsePropertiesSnapshot,
     pub subgroup_properties: SubgroupPropertiesSnapshot,
@@ -46,6 +47,7 @@ pub(super) fn probe_device_properties(
         && has_pipeline_library
         && host_extensions.contains("VK_KHR_ray_tracing_pipeline");
     let has_pci_bus_info = host_extensions.contains("VK_EXT_pci_bus_info");
+    let has_eds3 = host_extensions.contains("VK_EXT_extended_dynamic_state3");
 
     // Query extended properties2 chain.
     let mut id_props = vk::PhysicalDeviceIDProperties::default();
@@ -62,6 +64,7 @@ pub(super) fn probe_device_properties(
     let mut as_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
     let mut rt_pipe_props = vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default();
     let mut pci_bus_props = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+    let mut eds3_props = vk::PhysicalDeviceExtendedDynamicState3PropertiesEXT::default();
 
     let mut props2 = vk::PhysicalDeviceProperties2::default()
         .push_next(&mut id_props)
@@ -103,6 +106,9 @@ pub(super) fn probe_device_properties(
     if has_pci_bus_info {
         props2 = props2.push_next(&mut pci_bus_props);
     }
+    if has_eds3 {
+        props2 = props2.push_next(&mut eds3_props);
+    }
     // SAFETY: All structs in the `p_next` chain live on the stack for the duration of the call.
     unsafe {
         instance.get_physical_device_properties2(pdev, &mut props2);
@@ -117,6 +123,8 @@ pub(super) fn probe_device_properties(
     } else {
         None
     };
+    let dynamic_primitive_topology_unrestricted =
+        has_eds3 && eds3_props.dynamic_primitive_topology_unrestricted != 0;
 
     // Query supported fragment shading rate table once at probe time for Class A zero-RTT guest queries.
     let mut fsr_supported_rates = Vec::new();
@@ -399,6 +407,7 @@ pub(super) fn probe_device_properties(
         as_props,
         rt_pipe_props,
         pci_bus_info,
+        dynamic_primitive_topology_unrestricted,
         descriptor_indexing_limits,
         sparse_properties,
         subgroup_properties,

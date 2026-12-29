@@ -218,6 +218,11 @@ pub(crate) unsafe extern "system" fn vk_destroy_device(
         }
         // SAFETY: `raw` was allocated via `Box::into_raw` in `vk_create_device`.
         let dev = unsafe { Box::from_raw(raw) };
+        // Ensure all prior async commands striped onto sibling queues are consumed before
+        // tearing down the logical device on queue 0.
+        dev.inner
+            .transport
+            .barrier_all_queues_on(0, dev.inner.context_id);
         let mut w = BinWriter::with_capacity(16);
         DestroyHandleReq {
             handle: dev.inner.device_handle,

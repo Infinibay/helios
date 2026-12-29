@@ -143,10 +143,7 @@ impl VmSession {
             op::OP_CTRL_CREATE_CONTEXT | op::OP_VK_CREATE_INSTANCE => {
                 let _ = CreateContextReq::decode(&mut r);
                 let ctx_id = self.next_context_id.fetch_add(1, Ordering::Relaxed);
-                let caps = self
-                    .services
-                    .vk_instance
-                    .select_gpu(self.services.cfg.gpu_index);
+                let caps = self.services.vk_instance.select_gpu(self.gpu_index);
                 let coherent_size = self.shm_attachment.as_ref().map_or(0, |(_, _, sz)| *sz);
                 let coherent_ok =
                     caps.supports_external_memory_host && coherent_size >= 16 * 1024 * 1024;
@@ -270,10 +267,7 @@ impl VmSession {
                         "bad GetSparseImageFormatPropsReq",
                     );
                 };
-                let caps = self
-                    .services
-                    .vk_instance
-                    .select_gpu(self.services.cfg.gpu_index);
+                let caps = self.services.vk_instance.select_gpu(self.gpu_index);
                 let instance = self.services.vk_instance.instance();
                 // SAFETY: `caps.physical_device` belongs to `instance`.
                 let props = unsafe {
@@ -308,10 +302,7 @@ impl VmSession {
                 }
             }
             op::OP_VK_GET_CALIBRATEABLE_TIME_DOMAINS => {
-                let caps = self
-                    .services
-                    .vk_instance
-                    .select_gpu(self.services.cfg.gpu_index);
+                let caps = self.services.vk_instance.select_gpu(self.gpu_index);
                 let entry = self.services.vk_instance.entry();
                 let instance = self.services.vk_instance.instance();
                 let resp = if caps
@@ -408,7 +399,7 @@ impl VmSession {
                     self.vm_id.clone(),
                     dev_slot,
                     Arc::clone(&self.services.vk_instance),
-                    self.services.cfg.gpu_index,
+                    self.gpu_index,
                     self.services.cfg.sandbox_mode,
                     self.services.cfg.multi_tenant,
                     req.request_bda,

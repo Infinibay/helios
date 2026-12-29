@@ -99,9 +99,10 @@ pub(super) fn select_host_memory_types(
     (dl, hc)
 }
 
-/// Maps a host `VkMemoryRequirements::memoryTypeBits` mask onto Helios's synthetic guest memory
-/// type bitmask (`0 = DEVICE_LOCAL`, `1 = COHERENT_SHM` or `HOST_COHERENT`, `2 = HOST_CACHED`,
-/// `3 = fallback HOST_CACHED` when SHM is cached).
+/// Maps a host `VkMemoryRequirements::memoryTypeBits` mask onto Helios's canonical 4-type
+/// synthetic guest memory type bitmask (`0 = DEVICE_LOCAL` on Heap 0, `1 = COHERENT_SHM` or
+/// `HOST_COHERENT` on Heap 1, `2 = HOST_CACHED` on Heap 1, `3 = fallback HOST_COHERENT` on
+/// 4 GiB Heap 2).
 pub(crate) fn map_host_bits_to_guest_bits(
     host_bits: u32,
     host_device_local_mem_type: u32,
@@ -125,26 +126,50 @@ pub(crate) fn map_host_bits_to_guest_bits(
             }
         }
         if hc_ok {
-            if coherent_shm_cached {
-                guest_bits |= 1 << 3;
-            } else {
-                guest_bits |= 1 << 2;
-            }
+            // Always map non-SHM host-visible fallback to Type 3 (Heap 2) even when SHM is
+            // uncached, so `VkImage` / non-SHM bindings never route into Heap 1 (`COHERENT_SHM`).
+            guest_bits |= 1 << 3;
         }
     } else if hc_ok {
-        guest_bits |= (1 << 1) | (1 << 2);
+        guest_bits |= (1 << 1) | (1 << 2) | (1 << 3);
     }
     if guest_bits == 0 {
-        // Never advertise 0 (violates Vulkan spec); fall back to DEVICE_LOCAL + non-SHM staging
-        // so VkImage allocations are never steered onto COHERENT_SHM type 2 when SHM is cached!
-        let fallback_staging_type = if coherent_shm_mem_type.is_some() && coherent_shm_cached {
-            3
-        } else {
-            2
-        };
-        guest_bits = (1 << 0) | (1 << fallback_staging_type);
+        // Never advertise 0 (violates Vulkan spec); fall back to DEVICE_LOCAL (Type 0) +
+        // non-SHM Heap 2 staging (Type 3) so VkImage allocations are never steered onto Heap 1.
+        guest_bits = (1 << 0) | (1 << 3);
     }
     guest_bits
+}
+
+/// Combines native and external (`VK_EXT_external_memory_host`) host memory type bits into guest
+/// memory type bits without clearing `shm_mt` from `native_bits` before checking `hc_ok`.
+///
+/// On AMD RADV / Intel ANV (and some NVIDIA configs), `coherent_shm_mem_type` often aliases
+/// `host_visible_cached_mem_type`; clearing `shm_mt` from `native_bits` when BDA is disallowed on
+/// SHM would otherwise strip the sole host-visible memory type from BDA buffers.
+pub(crate) fn map_buffer_probe_bits_to_guest(
+    native_bits: u32,
+    ext_bits: u32,
+    host_device_local_mem_type: u32,
+    host_visible_cached_mem_type: u32,
+    coherent_shm_mem_type: Option<u32>,
+    coherent_shm_cached: bool,
+    allow_shm_for_usage: bool,
+) -> u32 {
+    let allow_shm = coherent_shm_mem_type
+        .is_some_and(|shm_mt| allow_shm_for_usage && (ext_bits & (1u32 << shm_mt)) != 0);
+    let host_bits = match coherent_shm_mem_type {
+        Some(shm_mt) if allow_shm => native_bits | (1u32 << shm_mt),
+        _ => native_bits,
+    };
+    map_host_bits_to_guest_bits(
+        host_bits,
+        host_device_local_mem_type,
+        host_visible_cached_mem_type,
+        coherent_shm_mem_type,
+        coherent_shm_cached,
+        allow_shm,
+    )
 }
 
 /// Probes canonical buffer usage classes at BOTH `size = 1` AND `size = 4097` (Spec 03 §2.1.3 & F12),
@@ -263,17 +288,9 @@ pub(super) fn probe_buffer_memory_req_table(
         let linear_ok = gran_1 <= size_gran && gran_4097 <= expected_4097;
 
         let native_bits = n1.memory_type_bits & n4097.memory_type_bits;
-        let combined_host_bits = if let Some(shm_mt) = coherent_shm_mem_type {
-            let mut b = native_bits & !(1u32 << shm_mt);
-            if (!is_bda || coherent_shm_bda) && (ext_bits & (1u32 << shm_mt)) != 0 {
-                b |= 1u32 << shm_mt;
-            }
-            b
-        } else {
-            native_bits
-        };
-        let mem_bits = map_host_bits_to_guest_bits(
-            combined_host_bits,
+        let mem_bits = map_buffer_probe_bits_to_guest(
+            native_bits,
+            ext_bits,
             host_device_local_mem_type,
             host_visible_cached_mem_type,
             coherent_shm_mem_type,

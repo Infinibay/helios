@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 /// waits for the host completion ack (up to a bounded timeout), and drains/resyncs `comp_rx`
 /// and `bulk_rx` before the broker returns the queue range to the free pool.
 ///
+/// Returns the list of queue IDs whose `take_queue_channel`, `push_blocking`, or
+/// `OP_CTRL_DESTROY_CONTEXT` ack failed or timed out while the host session was still live
+/// (callers MUST quarantine those queues instead of returning them to `free_queues`).
+///
 /// When `expected_epoch` is `Some(epoch)`, skips reclaiming if `helios-host` has already restarted
 /// under a different `session_epoch` or shut down, preventing stale disconnect traffic from
 /// landing in a newly initialized host session's queues.
@@ -17,21 +21,23 @@ pub fn reclaim_queues_for_epoch(
     queue_start: u32,
     queue_count: u32,
     expected_epoch: Option<u64>,
-) {
+) -> Vec<u32> {
+    let mut quarantined = Vec::new();
     let Ok(mut sess) = ShmGuestSession::attach_existing(region.clone()) else {
-        return;
+        return quarantined;
     };
     if let Some(exp) = expected_epoch {
         if sess.attached_session_epoch() != exp || sess.is_host_session_stale() {
-            return;
+            return quarantined;
         }
     }
     let mut rx_buf = Vec::with_capacity(256);
     for q in queue_start..queue_start.saturating_add(queue_count) {
         if sess.is_host_session_stale() {
-            return;
+            return quarantined;
         }
         let Ok(mut ch) = sess.take_queue_channel(q, None) else {
+            quarantined.push(q);
             continue;
         };
         // Drop any unread completions/bulk slices left behind by a crashed client first.
@@ -51,30 +57,44 @@ pub fn reclaim_queues_for_epoch(
                 &[],
                 Some(Duration::from_millis(250)),
             )
-            .is_ok()
+            .is_err()
         {
-            let deadline = Instant::now() + Duration::from_millis(500);
-            loop {
-                if sess.is_host_session_stale() {
-                    return;
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                match ch
-                    .comp_rx
-                    .pop_blocking(&mut rx_buf, Some(remaining.min(Duration::from_millis(25))))
-                {
-                    Ok(Some(hdr)) => {
-                        if hdr.seq_id == seq {
-                            break;
-                        }
-                    }
-                    Ok(None) => continue,
-                    Err(_) => break,
-                }
+            if !sess.is_host_session_stale() {
+                quarantined.push(q);
             }
+            continue;
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut acked = false;
+        loop {
+            if sess.is_host_session_stale() {
+                return quarantined;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match ch
+                .comp_rx
+                .pop_blocking(&mut rx_buf, Some(remaining.min(Duration::from_millis(25))))
+            {
+                Ok(Some(hdr)) => {
+                    if hdr.seq_id == seq {
+                        acked = true;
+                        break;
+                    }
+                }
+                Ok(None) => continue,
+                Err(_) => break,
+            }
+        }
+
+        if !acked {
+            if !sess.is_host_session_stale() {
+                quarantined.push(q);
+            }
+            continue;
         }
 
         // Ensure `comp_rx` and `bulk_rx` are cleanly resynced before handing the queue to a new client.
@@ -83,11 +103,16 @@ pub fn reclaim_queues_for_epoch(
             bulk_rx.resync_drop_pending();
         }
     }
+    quarantined
 }
 
 #[allow(dead_code)]
-pub fn reclaim_queues_on_disconnect(region: &ShmRegion, queue_start: u32, queue_count: u32) {
-    reclaim_queues_for_epoch(region, queue_start, queue_count, None);
+pub fn reclaim_queues_on_disconnect(
+    region: &ShmRegion,
+    queue_start: u32,
+    queue_count: u32,
+) -> Vec<u32> {
+    reclaim_queues_for_epoch(region, queue_start, queue_count, None)
 }
 
 /// Wire magic matching `helios-vk-icd/src/transport.rs` (`*b"HLBR"`).
@@ -125,7 +150,10 @@ pub(crate) fn handle_chunk_request(
     lease_id: u64,
     req: BrokerChunkReq,
 ) -> BrokerChunkResp {
-    match req.op {
+    let opcode = req.opcode();
+    let echoed_op = opcode as u8;
+    let req_id = req.req_id();
+    match opcode {
         BROKER_CHUNK_OP_ACQUIRE => {
             let min_bytes = (req.arg0 as u64).max(1);
             let granted = mgr
@@ -136,6 +164,8 @@ pub(crate) fn handle_chunk_request(
                 Some((slab_id, base_offset, chunk_count)) => BrokerChunkResp {
                     magic: BROKER_CHUNK_MAGIC,
                     status: BROKER_CHUNK_STATUS_GRANTED,
+                    op: echoed_op,
+                    req_id,
                     slab_id,
                     chunk_count,
                     base_offset,
@@ -143,6 +173,8 @@ pub(crate) fn handle_chunk_request(
                 None => BrokerChunkResp {
                     magic: BROKER_CHUNK_MAGIC,
                     status: BROKER_CHUNK_STATUS_EXHAUSTED,
+                    op: echoed_op,
+                    req_id,
                     slab_id: 0,
                     chunk_count: 0,
                     base_offset: 0,
@@ -166,6 +198,8 @@ pub(crate) fn handle_chunk_request(
                 } else {
                     BROKER_CHUNK_STATUS_EXHAUSTED
                 },
+                op: echoed_op,
+                req_id,
                 slab_id,
                 chunk_count,
                 base_offset,
@@ -174,6 +208,8 @@ pub(crate) fn handle_chunk_request(
         _ => BrokerChunkResp {
             magic: BROKER_CHUNK_MAGIC,
             status: BROKER_CHUNK_STATUS_EXHAUSTED,
+            op: echoed_op,
+            req_id,
             slab_id: 0,
             chunk_count: 0,
             base_offset: 0,

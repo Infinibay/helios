@@ -416,11 +416,13 @@ impl RingProducer {
             prod_seq_a.store(seq_id, Ordering::Relaxed);
         }
         // Flush x86 Write-Combining buffers (e.g. PCIe BAR2 `resource2_wc` COHERENT_SHM + ring
-        // payload writes) before publishing `head_a`; `notify_consumer_if_sleeping` follows with a
-        // SeqCst fence that immediately drains `head_a` itself.
+        // payload writes) before publishing `head_a`, and flush again immediately after storing
+        // `head_a` so `SpinPoll` mode (where `notify_consumer_if_sleeping` emits no SeqCst fence)
+        // never stalls with `head_a` trapped inside x86 WC fill buffers.
         crate::wc_store_fence();
         // Single Release publish orders all ring writes and `prod_seq` before consumer Acquire load.
         head_a.store(new_head, Ordering::Release);
+        crate::wc_store_fence();
 
         notify_consumer_if_sleeping(
             cons_state_a,
@@ -599,6 +601,7 @@ impl RingConsumer {
         };
         self.local_tail = aligned_head;
         tail_a.store(aligned_head, Ordering::Release);
+        crate::wc_store_fence();
         notify_producer_if_waiting(
             prod_state_a,
             self.doorbell_cfg.mode,
@@ -701,6 +704,7 @@ impl RingConsumer {
                 }
                 self.local_tail = self.local_tail.wrapping_add(total_len as u64);
                 tail_a.store(self.local_tail, Ordering::Release);
+                crate::wc_store_fence();
                 notify_producer_if_waiting(
                     prod_state_a,
                     self.doorbell_cfg.mode,
@@ -737,9 +741,11 @@ impl RingConsumer {
             }
 
             // Advance and publish tail BEFORE downstream decoding so producer can reuse ring space
-            // while host operates exclusively on `out_buf`.
+            // while host operates exclusively on `out_buf`. Flush WC store buffers immediately so
+            // `SpinPoll` mode never leaves `tail_a` trapped in x86 WC fill buffers.
             self.local_tail = self.local_tail.wrapping_add(total_u64);
             tail_a.store(self.local_tail, Ordering::Release);
+            crate::wc_store_fence();
             notify_producer_if_waiting(
                 prod_state_a,
                 self.doorbell_cfg.mode,

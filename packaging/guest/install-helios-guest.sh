@@ -197,6 +197,16 @@ do_uninstall() {
   for u in "${KMS_SYS_UNITS[@]}"; do
     rm -f "${DESTDIR}/etc/systemd/system/${u}.d/10-helios-kms.conf"
   done
+  if [[ -z "${DESTDIR}" ]]; then
+    if command -v modprobe >/dev/null 2>&1; then
+      modprobe -r helios_shm 2>/dev/null || true
+    fi
+    if command -v dkms >/dev/null 2>&1; then
+      dkms remove helios-shm/0.1.0 --all 2>/dev/null || true
+    fi
+  fi
+  rm -rf "${DESTDIR}/usr/src/helios-shm-0.1.0"
+  rm -f "${DESTDIR}/etc/modules-load.d/helios-shm.conf"
   if [[ -z "${DESTDIR}" ]] && command -v udevadm >/dev/null 2>&1; then
     udevadm control --reload-rules || true
   fi

@@ -168,10 +168,11 @@ fn maybe_reattach_on_host_restart(
             let prev_epoch = *current_epoch;
             *current_epoch = new_epoch;
             *total_slabs_out = new_slabs;
-            mgr.lock()
+            let new_gen = mgr
+                .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .reset_geometry(new_queues, new_slabs, eff_slab_sz);
-            broker_gen.fetch_add(1, Ordering::Release);
+            broker_gen.store(new_gen, Ordering::Release);
             let total_chunks =
                 new_slabs * ((eff_slab_sz / SUB_SLAB_CHUNK_SIZE).clamp(1, 16) as u32);
             log::warn!(
@@ -252,7 +253,23 @@ pub fn serve_region_with_slab_size(
                 let slabs_enabled = total_slabs > 0;
                 thread::spawn(move || {
                     let _region = region_keepalive;
-                    let (guard, reply) = LeaseGuard::acquire_ondemand(mgr_clone.clone());
+                    let Some((mut guard, reply)) =
+                        LeaseGuard::acquire_ondemand_for_generation(mgr_clone.clone(), my_gen)
+                    else {
+                        log::warn!(
+                            "helios-guest-agent aborted stale lease reply across host-restart generation change"
+                        );
+                        return;
+                    };
+                    if mgr_clone
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .generation()
+                        != my_gen
+                    {
+                        drop(guard);
+                        return;
+                    }
                     let fd_opt = if guard.is_some() { bar2_fd } else { None };
                     if guard.is_some() {
                         log::info!(
@@ -269,7 +286,7 @@ pub fn serve_region_with_slab_size(
                         log::warn!("broker send_lease_reply failed: {e}");
                         return;
                     }
-                    if let Some(ref g) = guard {
+                    if let Some(ref mut g) = guard {
                         let lease_id = g.lease_id();
                         // Serve on-demand 8/16/32 MiB chunk acquire/release RPCs until the
                         // client closes its socket, exits/crashes (EOF), or `helios-host` restarts.
@@ -310,16 +327,24 @@ pub fn serve_region_with_slab_size(
                             // and CUDA resources owned by this queue (even if the client crashed
                             // or was SIGKILL'd!), wait for ack, and drain/resync rings BEFORE
                             // returning `queue_start` and all chunks to the free pool.
-                            reclaim_queues_for_epoch(
+                            let failed_queues = reclaim_queues_for_epoch(
                                 &_region,
                                 reply.queue_start,
                                 reply.queue_count,
                                 Some(my_epoch),
                             );
-                            log::info!(
+                            if !failed_queues.is_empty() {
+                                g.quarantine_queue();
+                                log::warn!(
+                                    "helios-guest-agent quarantined SHM queue(s) {:?} after failed/timed-out reclaim",
+                                    failed_queues,
+                                );
+                            } else {
+                                log::info!(
                                     "helios-guest-agent reclaimed SHM queue {} and dynamic chunks on client disconnect",
                                     reply.queue_start,
                                 );
+                            }
                         }
                     }
                     drop(guard);

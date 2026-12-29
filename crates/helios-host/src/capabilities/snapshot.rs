@@ -147,17 +147,25 @@ impl HostGpuCapabilities {
                 heap_index: 1,
             },
         ];
-        if coherent_shm_cached || !coherent_shm_enabled {
-            // Type 2: HOST_VISIBLE | HOST_COHERENT | HOST_CACHED
-            memory_types.push(MemoryTypeSnapshot {
-                property_flags: (vk::MemoryPropertyFlags::HOST_VISIBLE
+        // Always emit the canonical 4-type guest memory layout so `map_host_bits_to_guest_bits`
+        // and `snapshot.rs` stay 100% consistent across NVIDIA, AMD RADV, and Intel ANV:
+        //   Type 0 = Heap 0 (`DEVICE_LOCAL` VRAM)
+        //   Type 1 = Heap 1 (`HOST_VISIBLE | HOST_COHERENT`, `COHERENT_SHM` primary)
+        //   Type 2 = Heap 1 (`HOST_VISIBLE | HOST_COHERENT [| HOST_CACHED]`)
+        //   Type 3 = Heap 2 (`HOST_VISIBLE | HOST_COHERENT`, 4 GiB non-SHM fallback staging)
+        memory_types.push(MemoryTypeSnapshot {
+            property_flags: if coherent_shm_cached || !coherent_shm_enabled {
+                (vk::MemoryPropertyFlags::HOST_VISIBLE
                     | vk::MemoryPropertyFlags::HOST_COHERENT
                     | vk::MemoryPropertyFlags::HOST_CACHED)
-                    .as_raw(),
-                heap_index: 1,
-            });
-        }
-        // Type 3 (or 2 if uncached): Host fallback staging heap (for linear images / overflow).
+                    .as_raw()
+            } else {
+                (vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
+                    .as_raw()
+            },
+            heap_index: 1,
+        });
+        // Type 3: Host fallback staging heap (for linear images / BDA / SHM overflow).
         memory_types.push(MemoryTypeSnapshot {
             property_flags: (vk::MemoryPropertyFlags::HOST_VISIBLE
                 | vk::MemoryPropertyFlags::HOST_COHERENT)
@@ -255,6 +263,7 @@ impl HostGpuCapabilities {
             ray_tracing: rt_snap,
             sparse_image_format_properties: self.sparse_image_format_properties.clone(),
             calibrateable_time_domains: self.calibrateable_time_domains.clone(),
+            dynamic_primitive_topology_unrestricted: self.dynamic_primitive_topology_unrestricted,
         }
     }
 }
@@ -607,10 +616,9 @@ fn pack_features13_bits(f: &SupportedVulkan13Features) -> u32 {
             f.descriptor_binding_inline_uniform_block_update_after_bind,
             f13_bit::DESCRIPTOR_BINDING_INLINE_UNIFORM_BLOCK_UPDATE_AFTER_BIND,
         ),
-        (
-            f.pipeline_creation_cache_control,
-            f13_bit::PIPELINE_CREATION_CACHE_CONTROL,
-        ),
+        // pipelineCreationCacheControl intentionally false: Helios creates pipelines asynchronously
+        // with zero RTT, so synchronous `FAIL_ON_PIPELINE_COMPILE_REQUIRED` probes are not advertised.
+        (false, f13_bit::PIPELINE_CREATION_CACHE_CONTROL),
         (f.private_data, f13_bit::PRIVATE_DATA),
         (
             f.shader_demote_to_helper_invocation,

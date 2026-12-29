@@ -130,6 +130,7 @@ impl TransportClient {
                 fg.set_stage(flight_recorder::STAGE_SEND);
                 push_shm_packet(
                     &shm.session,
+                    &self.local_device_lost,
                     &mut ch,
                     opcode,
                     flags,
@@ -239,6 +240,7 @@ impl TransportClient {
                 fg.set_stage(flight_recorder::STAGE_SEND);
                 push_shm_packet(
                     &shm.session,
+                    &self.local_device_lost,
                     &mut ch,
                     opcode,
                     flags,
@@ -310,6 +312,7 @@ impl TransportClient {
                             let ack_seq = ch.cmd_tx.alloc_seq();
                             let _ = push_shm_packet(
                                 &shm.session,
+                                &self.local_device_lost,
                                 &mut ch,
                                 OP_EVT_VRAM_PRESSURE_ACK,
                                 0,
@@ -454,8 +457,10 @@ fn write_bulk_checked(
     }
 }
 
-fn push_shm_packet(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_shm_packet(
     session: &ShmGuestSession,
+    local_device_lost: &AtomicBool,
     ch: &mut GuestQueueChannel,
     opcode: u16,
     flags: u16,
@@ -464,6 +469,7 @@ fn push_shm_packet(
     payload: &[u8],
 ) -> Result<(), TransportError> {
     if session.is_host_session_stale() {
+        local_device_lost.store(true, Ordering::Release);
         return Err(TransportError::DeviceLost);
     }
     let max_inline = ch.cmd_tx.max_inline_packet_bytes() as usize;
@@ -493,7 +499,7 @@ fn push_shm_packet(
     if payload.len() <= max_slice {
         let bulk_ref = write_bulk_checked(session, bulk_tx, payload)?;
         let ref_bytes = encode_bulk_ref(&bulk_ref);
-        return push_ring_checked(
+        if let Err(e) = push_ring_checked(
             session,
             &mut ch.cmd_tx,
             opcode,
@@ -501,21 +507,38 @@ fn push_shm_packet(
             seq,
             context_id,
             &ref_bytes,
-        );
+        ) {
+            // `g2h` bulk arena head already advanced for `bulk_ref`; poison the transport as
+            // DeviceLost so no future packet can desynchronize bulk arena consumer cursors.
+            local_device_lost.store(true, Ordering::Release);
+            return Err(e);
+        }
+        return Ok(());
     }
     let chunk_size = (max_slice / 2).clamp(4096, 512 * 1024);
     let mut off = 0usize;
+    let mut committed_any = false;
     while off < payload.len() {
         let end = (off + chunk_size).min(payload.len());
         let is_last = end == payload.len();
-        let bulk_ref = write_bulk_checked(session, bulk_tx, &payload[off..end])?;
+        let bulk_ref = match write_bulk_checked(session, bulk_tx, &payload[off..end]) {
+            Ok(r) => r,
+            Err(e) => {
+                if committed_any {
+                    // Earlier fragments were already committed to `g2h` bulk arena + cmd ring.
+                    local_device_lost.store(true, Ordering::Release);
+                }
+                return Err(e);
+            }
+        };
+        committed_any = true;
         let ref_bytes = encode_bulk_ref(&bulk_ref);
         let chunk_flags = if is_last {
             flags | FLAG_BULK_REF
         } else {
             (flags & !FLAG_SYNC_REPLY) | FLAG_BULK_REF | helios_shm::layout::FLAG_MORE_FRAGMENTS
         };
-        push_ring_checked(
+        if let Err(e) = push_ring_checked(
             session,
             &mut ch.cmd_tx,
             opcode,
@@ -523,7 +546,11 @@ fn push_shm_packet(
             seq,
             context_id,
             &ref_bytes,
-        )?;
+        ) {
+            // `g2h` bulk arena head already advanced; poison transport immediately.
+            local_device_lost.store(true, Ordering::Release);
+            return Err(e);
+        }
         off = end;
     }
     Ok(())

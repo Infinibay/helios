@@ -6,6 +6,21 @@ use crate::*;
 // Memory Management (`COHERENT_SHM` zero-copy + shadow fallback)
 // ---------------------------------------------------------------------------
 
+/// Returns `true` when `memory_type_index` is eligible for `COHERENT_SHM` sub-allocation.
+///
+/// Strictly requires an exact match against `coherent_memory_type_index` and excludes any
+/// `DEVICE_LOCAL` memory type so unified-heap iGPUs/APUs (Intel ANV, AMD APU) never hijack
+/// `DEVICE_LOCAL` allocations into `COHERENT_SHM`.
+#[inline]
+pub(crate) fn is_memory_type_eligible_for_shm(
+    memory_type_index: u32,
+    coherent_memory_type_index: u32,
+    req_flags: vk::MemoryPropertyFlags,
+) -> bool {
+    !req_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        && memory_type_index == coherent_memory_type_index
+}
+
 pub(crate) unsafe extern "system" fn vk_allocate_memory(
     device: vk::Device,
     p_allocate_info: *const vk::MemoryAllocateInfo<'_>,
@@ -67,36 +82,24 @@ pub(crate) unsafe extern "system" fn vk_allocate_memory(
         };
         let allow_shm_fastpath = !is_dedicated && (!wants_bda || shm_supports_bda);
 
-        let host_visible = dev
+        let req_flags = dev
             .snapshot
             .memory_types
             .get(ai.memory_type_index as usize)
-            .map(|m| {
-                vk::MemoryPropertyFlags::from_raw(m.property_flags)
-                    .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
-            })
-            .unwrap_or(false);
+            .map(|m| vk::MemoryPropertyFlags::from_raw(m.property_flags))
+            .unwrap_or_else(vk::MemoryPropertyFlags::empty);
+        let host_visible = req_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
 
         // Fast path: `COHERENT_SHM` sub-allocation inside pre-imported super-slabs (0 host allocs!).
-        // Route ANY `HOST_VISIBLE` memory type on the `COHERENT_SHM` heap (e.g. both Type 1
-        // uncached and Type 2 cached) into `COHERENT_SHM` so DXVK/VKD3D/Zink staging buffers
-        // hit zero-copy BAR2 memory (H8 fix).
+        // Restrict strictly to `coherent_memory_type_index()` (never `DEVICE_LOCAL`) so Intel ANV
+        // unified-heap / AMD APU `DEVICE_LOCAL` allocations are never hijacked into `COHERENT_SHM`.
         let shm_suballoc = if allow_shm_fastpath {
             let mut mem = dev.memory.lock();
-            let coherent_heap_idx = dev
-                .snapshot
-                .memory_types
-                .get(mem.coherent_memory_type_index() as usize)
-                .map(|m| m.heap_index);
-            let req_heap_idx = dev
-                .snapshot
-                .memory_types
-                .get(ai.memory_type_index as usize)
-                .map(|m| m.heap_index);
-            let eligible_for_shm = ai.memory_type_index == mem.coherent_memory_type_index()
-                || (host_visible
-                    && coherent_heap_idx.is_some()
-                    && req_heap_idx == coherent_heap_idx);
+            let eligible_for_shm = is_memory_type_eligible_for_shm(
+                ai.memory_type_index,
+                mem.coherent_memory_type_index(),
+                req_flags,
+            );
             if mem.is_coherent_shm_active() && eligible_for_shm {
                 let res = mem.try_alloc_shm(mem_h, ai.allocation_size, |q| {
                     dev.transport.consumed_cmd_seq(q)

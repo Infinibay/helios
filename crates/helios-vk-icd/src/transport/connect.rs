@@ -211,29 +211,29 @@ impl TransportClient {
                 return Ok(client);
             }
 
-            // 2. Standalone unbrokered SHM: enforce exclusive `ShmOwnerLock` (`flock`) so two
-            // guest processes can NEVER race on the same SPSC `cmd_head` (Spec 02 §7.2).
+            // 2. Standalone unbrokered SHM: refuse fallback whenever the broker socket exists on
+            // disk, and enforce the canonical `/run/helios/helios-shm-owner.lock` (`flock`) matching
+            // `helios-guest-agent` so two guest processes can NEVER race on the same SPSC `cmd_head`.
+            let broker_sock = std::env::var("HELIOS_BROKER_SOCK")
+                .unwrap_or_else(|_| "/run/helios/guest-broker.sock".to_owned());
+            if std::path::Path::new(&broker_sock).exists() {
+                return Err(TransportError::ShmBusyOverflow);
+            }
             let path = discover_shm_path().ok_or(TransportError::Unavailable)?;
-            let lock_path = std::env::var("HELIOS_SHM_LOCK_PATH")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| {
-                    let p = path.clone();
-                    let name = p
-                        .file_name()
-                        .map(|n| format!("{}.helios.lock", n.to_string_lossy()))
-                        .unwrap_or_else(|| "helios-shm.lock".to_owned());
-                    let run_dir = PathBuf::from("/run/helios");
-                    if run_dir.exists() {
-                        run_dir.join(name)
-                    } else {
-                        std::env::temp_dir().join(name)
-                    }
-                });
+            let env_lock = std::env::var("HELIOS_SHM_LOCK_PATH").ok();
+            let lock_path = resolve_standalone_shm_lock_path(
+                env_lock.as_deref(),
+                std::path::Path::new("/run/helios").exists(),
+            );
             let owner_lock = match ShmOwnerLock::try_acquire(&lock_path) {
                 Ok(Some(lock)) => Some(lock),
                 Ok(None) => return Err(TransportError::ShmBusyOverflow),
                 Err(_) => {
-                    // If lock directory isn't writable, fall back to temp dir lock.
+                    // Never bypass an existing canonical lock file (e.g. owned by root broker)
+                    // into `/tmp`; only fall back to temp_dir when the canonical lock does not exist.
+                    if lock_path.exists() {
+                        return Err(TransportError::ShmBusyOverflow);
+                    }
                     let fallback = std::env::temp_dir().join("helios-shm-owner.lock");
                     match ShmOwnerLock::try_acquire(&fallback)? {
                         Some(lock) => Some(lock),
@@ -536,6 +536,21 @@ fn wrap_tcp_with_tls(
 }
 
 #[cfg(unix)]
+pub(super) fn resolve_standalone_shm_lock_path(
+    env_override: Option<&str>,
+    run_dir_exists: bool,
+) -> PathBuf {
+    if let Some(ov) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(ov);
+    }
+    if run_dir_exists {
+        PathBuf::from("/run/helios").join("helios-shm-owner.lock")
+    } else {
+        std::env::temp_dir().join("helios-shm-owner.lock")
+    }
+}
+
+#[cfg(unix)]
 fn discover_shm_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("HELIOS_SHM_PATH") {
         let pb = PathBuf::from(p);
@@ -581,6 +596,7 @@ fn try_connect_unix_broker(
         .unwrap_or_else(|_| "/run/helios/guest-broker.sock".to_owned());
     let stream = UnixStream::connect(&sock_path).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
     let mut reply_buf = [0u8; core::mem::size_of::<BrokerLeaseReply>()];
     let mut iov = libc::iovec {
@@ -651,7 +667,7 @@ fn try_connect_unix_broker(
         Ok(region) => Some(Ok((
             region,
             lease,
-            BrokerKeepalive(std::sync::Arc::new(Mutex::new(stream))),
+            BrokerKeepalive(std::sync::Arc::new(Mutex::new(Some(stream)))),
         ))),
         Err(e) => Some(Err(TransportError::Shm(e))),
     }
@@ -677,38 +693,70 @@ fn try_query_windows_broker() -> Option<Result<(BrokerLeaseReply, BrokerKeepaliv
     }
     Some(Ok((
         lease,
-        BrokerKeepalive(std::sync::Arc::new(Mutex::new(pipe))),
+        BrokerKeepalive(std::sync::Arc::new(Mutex::new(Some(pipe)))),
     )))
 }
 
 /// Builds the on-demand 8/16/32 MiB `COHERENT_SHM` chunk acquire/release callbacks over any
 /// persistent bidirectional broker stream (Linux `UnixStream` or Windows Named Pipe `File`).
+///
+/// Packs a monotonic non-zero `req_id` into bits `16..32` of the request opcode word, validates
+/// the echoed opcode + `req_id` in the reply's status word, and immediately poisons/closes the
+/// stream (`*st = None`) on any I/O error, timeout, or framing/correlation mismatch so subsequent
+/// chunk RPCs never read shifted/stale bytes off a desynchronized stream.
 #[cfg(any(unix, target_os = "windows"))]
 pub(super) fn build_ondemand_chunk_callbacks<S: Read + Write + Send + 'static>(
-    stream: std::sync::Arc<Mutex<S>>,
+    stream: std::sync::Arc<Mutex<Option<S>>>,
 ) -> (
     crate::memory::ShmChunkAcquirer,
     crate::memory::ShmChunkReleaser,
 ) {
+    use std::sync::atomic::AtomicU16;
+    let next_req_id = std::sync::Arc::new(AtomicU16::new(1));
+    let alloc_req_id = |ctr: &AtomicU16| -> u16 {
+        loop {
+            let cur = ctr.fetch_add(1, Ordering::Relaxed);
+            if cur != 0 {
+                return cur;
+            }
+        }
+    };
     let sock_acq = std::sync::Arc::clone(&stream);
+    let id_acq = std::sync::Arc::clone(&next_req_id);
     let sock_rel = stream;
+    let id_rel = next_req_id;
     let acq: crate::memory::ShmChunkAcquirer = std::sync::Arc::new(move |min_bytes: u64| {
-        let mut st = sock_acq.lock();
+        let mut guard = sock_acq.lock();
+        let Some(st) = guard.as_mut() else {
+            return None;
+        };
+        let req_id = alloc_req_id(&id_acq);
+        let op_word = (BROKER_CHUNK_OP_ACQUIRE & 0xFF) | ((req_id as u32) << 16);
         let mut req = [0u8; 16];
         req[0..4].copy_from_slice(&BROKER_CHUNK_MAGIC);
-        req[4..8].copy_from_slice(&BROKER_CHUNK_OP_ACQUIRE.to_le_bytes());
+        req[4..8].copy_from_slice(&op_word.to_le_bytes());
         req[8..12].copy_from_slice(&(min_bytes.min(u32::MAX as u64) as u32).to_le_bytes());
         if st.write_all(&req).is_err() || st.flush().is_err() {
+            *guard = None;
             return None;
         }
         let mut resp = [0u8; 16];
         if st.read_exact(&mut resp).is_err() {
+            *guard = None;
             return None;
         }
         if resp[0..4] != BROKER_CHUNK_MAGIC {
+            *guard = None;
             return None;
         }
-        let status = u32::from_le_bytes([resp[4], resp[5], resp[6], resp[7]]);
+        let status_word = u32::from_le_bytes([resp[4], resp[5], resp[6], resp[7]]);
+        let status = status_word & 0xFF;
+        let echoed_op = (status_word >> 8) & 0xFF;
+        let echoed_req_id = ((status_word >> 16) & 0xFFFF) as u16;
+        if echoed_op != (BROKER_CHUNK_OP_ACQUIRE & 0xFF) || echoed_req_id != req_id {
+            *guard = None;
+            return None;
+        }
         if status != BROKER_CHUNK_STATUS_GRANTED {
             return None;
         }
@@ -724,16 +772,32 @@ pub(super) fn build_ondemand_chunk_callbacks<S: Read + Write + Send + 'static>(
             if chunk_count == 0 {
                 return;
             }
-            let mut st = sock_rel.lock();
+            let mut guard = sock_rel.lock();
+            let Some(st) = guard.as_mut() else {
+                return;
+            };
+            let req_id = alloc_req_id(&id_rel);
+            let op_word = (BROKER_CHUNK_OP_RELEASE & 0xFF) | ((req_id as u32) << 16);
             let mut req = [0u8; 16];
             req[0..4].copy_from_slice(&BROKER_CHUNK_MAGIC);
-            req[4..8].copy_from_slice(&BROKER_CHUNK_OP_RELEASE.to_le_bytes());
+            req[4..8].copy_from_slice(&op_word.to_le_bytes());
             let arg0 = (slab_id as u32) | ((chunk_count as u32) << 16);
             req[8..12].copy_from_slice(&arg0.to_le_bytes());
             req[12..16].copy_from_slice(&(base_offset as u32).to_le_bytes());
-            if st.write_all(&req).is_ok() && st.flush().is_ok() {
-                let mut resp = [0u8; 16];
-                let _ = st.read_exact(&mut resp);
+            if st.write_all(&req).is_err() || st.flush().is_err() {
+                *guard = None;
+                return;
+            }
+            let mut resp = [0u8; 16];
+            if st.read_exact(&mut resp).is_err() || resp[0..4] != BROKER_CHUNK_MAGIC {
+                *guard = None;
+                return;
+            }
+            let status_word = u32::from_le_bytes([resp[4], resp[5], resp[6], resp[7]]);
+            let echoed_op = (status_word >> 8) & 0xFF;
+            let echoed_req_id = ((status_word >> 16) & 0xFFFF) as u16;
+            if echoed_op != (BROKER_CHUNK_OP_RELEASE & 0xFF) || echoed_req_id != req_id {
+                *guard = None;
             }
         });
     (acq, rel)

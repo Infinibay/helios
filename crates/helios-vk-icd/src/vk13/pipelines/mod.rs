@@ -10,6 +10,32 @@ use super::*;
 // Pipeline Layouts, Pipeline Caches, Graphics & Compute Pipelines
 // ---------------------------------------------------------------------------
 
+/// Strips flags that cannot be honored across Helios's zero-RTT async pipeline creation RPC:
+/// - `DERIVATIVE`: `basePipelineHandle` is not forwarded across RPC.
+/// - `FAIL_ON_PIPELINE_COMPILE_REQUIRED` / `EARLY_RETURN_ON_FAILURE`: Helios advertises
+///   `pipelineCreationCacheControl = VK_FALSE`, and strips these flags as defense-in-depth so a
+///   non-conformant caller never triggers a host-side cache-miss error that poisons the async handle.
+#[inline]
+pub(crate) fn sanitize_pipeline_create_flags(
+    flags: vk::PipelineCreateFlags,
+) -> vk::PipelineCreateFlags {
+    flags
+        & !(vk::PipelineCreateFlags::DERIVATIVE
+            | vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED
+            | vk::PipelineCreateFlags::EARLY_RETURN_ON_FAILURE)
+}
+
+/// 64-bit (`VK_KHR_maintenance5`) counterpart to [`sanitize_pipeline_create_flags`].
+#[inline]
+pub(crate) fn sanitize_pipeline_create_flags2(
+    flags: vk::PipelineCreateFlags2KHR,
+) -> vk::PipelineCreateFlags2KHR {
+    flags
+        & !(vk::PipelineCreateFlags2KHR::DERIVATIVE
+            | vk::PipelineCreateFlags2KHR::FAIL_ON_PIPELINE_COMPILE_REQUIRED
+            | vk::PipelineCreateFlags2KHR::EARLY_RETURN_ON_FAILURE)
+}
+
 pub(crate) unsafe extern "system" fn vk_create_pipeline_layout(
     device: vk::Device,
     p_create_info: *const vk::PipelineLayoutCreateInfo<'_>,
@@ -366,13 +392,13 @@ pub(crate) unsafe extern "system" fn vk_create_compute_pipelines(
             let layout = HeliosHandle(ci.layout.as_raw());
             deps.push(stage.module);
             deps.push(layout);
-            let clean_flags = ci.flags & !vk::PipelineCreateFlags::DERIVATIVE;
+            let clean_flags = sanitize_pipeline_create_flags(ci.flags);
             let flags2 = unsafe {
                 find_pnext_const::<vk::PipelineCreateFlags2CreateInfoKHR<'_>>(
                     ci.p_next,
                     vk::StructureType::PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR,
                 )
-                .map(|f2| (f2.flags & !vk::PipelineCreateFlags2KHR::DERIVATIVE).as_raw())
+                .map(|f2| sanitize_pipeline_create_flags2(f2.flags).as_raw())
                 .unwrap_or(0)
             };
             descs.push(ComputePipelineDesc {

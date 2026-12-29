@@ -108,26 +108,44 @@ pub(crate) fn primary_ctx_lock() -> &'static Mutex<()> {
     PRIMARY_CTX_LOCK.get_or_init(|| Mutex::new(()))
 }
 
+fn rpc_call_on_transport(
+    transport: &TransportClient,
+    req: &CudaRpcReq,
+) -> Result<CudaRpcResp, CuResult> {
+    let mut w = BinWriter::with_capacity(64);
+    req.encode(&mut w).map_err(|_| CUDA_ERROR_INVALID_VALUE)?;
+    let (_, resp_bytes) = transport
+        .call_sync_on_queue(0, req.opcode(), 0, 0, w.as_slice())
+        .map_err(|_| CUDA_ERROR_NO_DEVICE)?;
+    let mut r = BinReader::new(&resp_bytes);
+    CudaRpcResp::decode(&mut r).map_err(|_| CUDA_ERROR_INVALID_VALUE)
+}
+
 /// Injects an explicit [`TransportClient`] (used by unit and integration tests).
 pub fn init_with_transport(transport: Arc<TransportClient>) -> CuResult {
-    let mut guard = state_lock().lock();
-    *guard = Some(CudaClientState {
-        transport,
-        initialized: true,
-        ctx_ordinals: HashMap::new(),
-        primary_ctxs: HashMap::new(),
-        primary_ctx_flags: HashMap::new(),
-        default_ctx: 0,
-        func_params: HashMap::new(),
-        module_funcs: HashMap::new(),
-        host_allocs: HashMap::new(),
-    });
-    drop(guard);
-    match rpc_call(&CudaRpcReq::Init { flags: 0 }) {
+    let rc = match rpc_call_on_transport(&transport, &CudaRpcReq::Init { flags: 0 }) {
         Ok(CudaRpcResp::Status { cu_result }) => cu_result,
-        Ok(_) => CUDA_SUCCESS,
+        Ok(_) => CUDA_ERROR_INVALID_VALUE,
         Err(rc) => rc,
+    };
+    let mut guard = state_lock().lock();
+    if rc == CUDA_SUCCESS {
+        *guard = Some(CudaClientState {
+            transport,
+            initialized: true,
+            ctx_ordinals: HashMap::new(),
+            primary_ctxs: HashMap::new(),
+            primary_ctx_flags: HashMap::new(),
+            default_ctx: 0,
+            func_params: HashMap::new(),
+            module_funcs: HashMap::new(),
+            host_allocs: HashMap::new(),
+        });
+    } else {
+        // Release the transport / SHM queue lease on any failed Init (e.g. AMD/Intel hosts).
+        *guard = None;
     }
+    rc
 }
 
 /// Clears global state and thread-local context stack (for deterministic tests).
@@ -158,15 +176,31 @@ pub(crate) fn ensure_connected_and_init(flags: u32) -> CuResult {
     if flags != 0 {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    {
-        let mut guard = state_lock().lock();
-        if guard.is_none() {
+    let transport = {
+        let guard = state_lock().lock();
+        if let Some(ref st) = *guard {
+            Arc::clone(&st.transport)
+        } else {
+            drop(guard);
             let Ok(transport) = TransportClient::connect_auto() else {
                 return CUDA_ERROR_NO_DEVICE;
             };
+            Arc::new(transport)
+        }
+    };
+    let rc = match rpc_call_on_transport(&transport, &CudaRpcReq::Init { flags }) {
+        Ok(CudaRpcResp::Status { cu_result }) => cu_result,
+        Ok(_) => CUDA_ERROR_INVALID_VALUE,
+        Err(rc) => rc,
+    };
+    let mut guard = state_lock().lock();
+    if rc == CUDA_SUCCESS {
+        if let Some(ref mut st) = *guard {
+            st.initialized = true;
+        } else {
             *guard = Some(CudaClientState {
-                transport: Arc::new(transport),
-                initialized: false,
+                transport,
+                initialized: true,
                 ctx_ordinals: HashMap::new(),
                 primary_ctxs: HashMap::new(),
                 primary_ctx_flags: HashMap::new(),
@@ -176,19 +210,12 @@ pub(crate) fn ensure_connected_and_init(flags: u32) -> CuResult {
                 host_allocs: HashMap::new(),
             });
         }
+    } else {
+        // Clear global state on any non-CUDA_SUCCESS Init so AMD/Intel hosts never retain an
+        // idle SHM queue lease from `helios-guest-agent`.
+        *guard = None;
     }
-    match rpc_call(&CudaRpcReq::Init { flags }) {
-        Ok(CudaRpcResp::Status { cu_result }) => {
-            if cu_result == CUDA_SUCCESS {
-                if let Some(ref mut st) = *state_lock().lock() {
-                    st.initialized = true;
-                }
-            }
-            cu_result
-        }
-        Ok(_) => CUDA_ERROR_INVALID_VALUE,
-        Err(rc) => rc,
-    }
+    rc
 }
 
 pub(crate) fn active_transport() -> Result<Arc<TransportClient>, CuResult> {
@@ -196,6 +223,9 @@ pub(crate) fn active_transport() -> Result<Arc<TransportClient>, CuResult> {
     let Some(ref st) = *guard else {
         return Err(CUDA_ERROR_NOT_INITIALIZED);
     };
+    if !st.initialized {
+        return Err(CUDA_ERROR_NOT_INITIALIZED);
+    }
     Ok(Arc::clone(&st.transport))
 }
 
@@ -208,6 +238,16 @@ pub(crate) fn max_transfer_chunk(transport: &TransportClient) -> usize {
 }
 
 pub(crate) fn current_ctx_id() -> Result<u64, CuResult> {
+    let (initialized, default_ctx) = {
+        let guard = state_lock().lock();
+        let Some(ref st) = *guard else {
+            return Err(CUDA_ERROR_NOT_INITIALIZED);
+        };
+        (st.initialized, st.default_ctx)
+    };
+    if !initialized {
+        return Err(CUDA_ERROR_NOT_INITIALIZED);
+    }
     let (from_tls, unbound) = THREAD_CTX.with(|s| {
         let st = s.borrow();
         (st.stack.last().copied(), st.explicitly_unbound)
@@ -220,12 +260,8 @@ pub(crate) fn current_ctx_id() -> Result<u64, CuResult> {
     if unbound {
         return Err(CUDA_ERROR_INVALID_HANDLE);
     }
-    let guard = state_lock().lock();
-    let Some(ref st) = *guard else {
-        return Err(CUDA_ERROR_NOT_INITIALIZED);
-    };
-    if st.default_ctx != 0 {
-        Ok(st.default_ctx)
+    if default_ctx != 0 {
+        Ok(default_ctx)
     } else {
         Err(CUDA_ERROR_INVALID_HANDLE)
     }
@@ -233,13 +269,7 @@ pub(crate) fn current_ctx_id() -> Result<u64, CuResult> {
 
 pub(crate) fn rpc_call(req: &CudaRpcReq) -> Result<CudaRpcResp, CuResult> {
     let transport = active_transport()?;
-    let mut w = BinWriter::with_capacity(64);
-    req.encode(&mut w).map_err(|_| CUDA_ERROR_INVALID_VALUE)?;
-    let (_, resp_bytes) = transport
-        .call_sync_on_queue(0, req.opcode(), 0, 0, w.as_slice())
-        .map_err(|_| CUDA_ERROR_NO_DEVICE)?;
-    let mut r = BinReader::new(&resp_bytes);
-    CudaRpcResp::decode(&mut r).map_err(|_| CUDA_ERROR_INVALID_VALUE)
+    rpc_call_on_transport(&transport, req)
 }
 
 pub(crate) fn rpc_call_with_timeout(

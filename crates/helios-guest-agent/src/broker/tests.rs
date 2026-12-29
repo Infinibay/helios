@@ -234,17 +234,21 @@ fn ondemand_subslab_chunks_acquire_coalesce_release_and_reclaim() {
         .unwrap();
     assert_eq!(full, (0, 0, 4));
 
-    // Verify 16-byte wire codec round-trips cleanly.
+    // Verify 16-byte wire codec round-trips cleanly (including packed op + req_id echo).
     let req = BrokerChunkReq {
         magic: BROKER_CHUNK_MAGIC,
-        op: BROKER_CHUNK_OP_ACQUIRE,
+        op: BROKER_CHUNK_OP_ACQUIRE | (7u32 << 16),
         arg0: 8 * 1024 * 1024,
         arg1: 0,
     };
     assert_eq!(BrokerChunkReq::from_le_bytes(&req.to_le_bytes()), req);
+    assert_eq!(req.opcode(), BROKER_CHUNK_OP_ACQUIRE);
+    assert_eq!(req.req_id(), 7);
     let resp = BrokerChunkResp {
         magic: BROKER_CHUNK_MAGIC,
         status: BROKER_CHUNK_STATUS_GRANTED,
+        op: BROKER_CHUNK_OP_ACQUIRE as u8,
+        req_id: 7,
         slab_id: 2,
         chunk_count: 1,
         base_offset: 8 * 1024 * 1024,
@@ -380,18 +384,20 @@ fn shared_chunk_request_dispatcher_handles_acquire_release_and_exhaustion() {
     assert_eq!(reply.slab_start, BROKER_ONDEMAND_SLAB_MARKER);
     assert_eq!(reply.slab_count, 0);
 
-    // Acquire 1 × 8 MiB chunk.
+    // Acquire 1 × 8 MiB chunk with req_id = 42 and verify echoed op + req_id.
     let acq = handle_chunk_request(
         &mgr,
         guard.lease_id(),
         BrokerChunkReq {
             magic: BROKER_CHUNK_MAGIC,
-            op: BROKER_CHUNK_OP_ACQUIRE,
+            op: BROKER_CHUNK_OP_ACQUIRE | (42u32 << 16),
             arg0: 8 * 1024 * 1024,
             arg1: 0,
         },
     );
     assert_eq!(acq.status, BROKER_CHUNK_STATUS_GRANTED);
+    assert_eq!(acq.op, BROKER_CHUNK_OP_ACQUIRE as u8);
+    assert_eq!(acq.req_id, 42);
     assert_eq!(acq.slab_id, 0);
     assert_eq!(acq.chunk_count, 1);
     assert_eq!(acq.base_offset, 0);
@@ -402,12 +408,14 @@ fn shared_chunk_request_dispatcher_handles_acquire_release_and_exhaustion() {
         guard.lease_id(),
         BrokerChunkReq {
             magic: BROKER_CHUNK_MAGIC,
-            op: BROKER_CHUNK_OP_ACQUIRE,
+            op: BROKER_CHUNK_OP_ACQUIRE | (43u32 << 16),
             arg0: 16 * 1024 * 1024,
             arg1: 0,
         },
     );
     assert_eq!(exh.status, BROKER_CHUNK_STATUS_EXHAUSTED);
+    assert_eq!(exh.op, BROKER_CHUNK_OP_ACQUIRE as u8);
+    assert_eq!(exh.req_id, 43);
 
     // Release first 8 MiB chunk -> full 16 MiB acquire now succeeds!
     let rel = handle_chunk_request(
@@ -415,12 +423,14 @@ fn shared_chunk_request_dispatcher_handles_acquire_release_and_exhaustion() {
         guard.lease_id(),
         BrokerChunkReq {
             magic: BROKER_CHUNK_MAGIC,
-            op: BROKER_CHUNK_OP_RELEASE,
+            op: BROKER_CHUNK_OP_RELEASE | (44u32 << 16),
             arg0: (acq.slab_id as u32) | ((acq.chunk_count as u32) << 16),
             arg1: acq.base_offset,
         },
     );
     assert_eq!(rel.status, BROKER_CHUNK_STATUS_GRANTED);
+    assert_eq!(rel.op, BROKER_CHUNK_OP_RELEASE as u8);
+    assert_eq!(rel.req_id, 44);
 
     let full = handle_chunk_request(
         &mgr,
@@ -555,4 +565,106 @@ fn lease_manager_best_fit_preserves_pristine_slabs_and_supports_16_and_32_chunk_
             .acquire_chunk(g4.lease_id(), 256 * MIB),
         Some((0, 0, 32))
     );
+}
+
+#[test]
+fn acquire_ondemand_for_generation_aborts_across_host_restart() {
+    let mgr = Arc::new(Mutex::new(LeaseManager::new_with_slab_size(
+        2,
+        1,
+        32 * 1024 * 1024,
+        64 * 1024 * 1024,
+    )));
+    let gen1 = mgr.lock().unwrap().generation();
+    let (g1, r1) = LeaseGuard::acquire_ondemand_for_generation(mgr.clone(), gen1)
+        .expect("matching generation succeeds");
+    assert!(g1.is_some());
+    assert_eq!(r1.queue_start, 0);
+
+    // Simulate a host restart bumping generation atomically inside `reset_geometry`.
+    let gen2 = mgr.lock().unwrap().reset_geometry(2, 1, 32 * 1024 * 1024);
+    assert!(gen2 > gen1);
+
+    // Stale client worker attempting to acquire under `gen1` MUST be rejected under the lock
+    // without allocating any queue or polluting `active_count()`.
+    assert!(LeaseGuard::acquire_ondemand_for_generation(mgr.clone(), gen1).is_none());
+    assert_eq!(mgr.lock().unwrap().active_count(), 0);
+
+    // Fresh client worker observing `gen2` acquires queue 0 cleanly without double-leasing.
+    let (g2, r2) = LeaseGuard::acquire_ondemand_for_generation(mgr.clone(), gen2)
+        .expect("fresh generation succeeds");
+    assert!(g2.is_some());
+    assert_eq!(r2.queue_start, 0);
+    assert_eq!(mgr.lock().unwrap().active_count(), 1);
+    drop(g1);
+    assert_eq!(mgr.lock().unwrap().active_count(), 1);
+    drop(g2);
+    assert_eq!(mgr.lock().unwrap().active_count(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reclaim_queues_for_epoch_quarantines_unacked_queues_until_host_restart() {
+    use helios_shm::layout::{ShmLayoutConfig, FEAT_MULTI_QUEUE};
+    use helios_shm::region::{ShmGuestSession, ShmHostSession, ShmRegion};
+    use std::time::Duration;
+
+    let mut cfg = ShmLayoutConfig::compact_for_testing(1);
+    cfg.total_shm_size = 16 * 1024 * 1024;
+    cfg.host_features = FEAT_MULTI_QUEUE;
+    let total_shm_size = cfg.total_shm_size;
+    let region = ShmRegion::create_memfd("helios-quarantine-test", total_shm_size).unwrap();
+    let guest_region = region.clone();
+
+    let host = ShmHostSession::init(region, cfg).unwrap();
+    let host_epoch = host.session_epoch();
+    let handshake = std::thread::spawn(move || {
+        host.wait_guest_handshake(Duration::from_secs(3)).unwrap();
+        host
+    });
+    let _guest = ShmGuestSession::attach(
+        guest_region.clone(),
+        FEAT_MULTI_QUEUE,
+        1,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let _host = handshake.join().unwrap();
+    // Host is alive (epoch matches) but no worker thread replies to `OP_CTRL_DESTROY_CONTEXT`!
+    let mgr = Arc::new(Mutex::new(LeaseManager::new_with_slab_size(
+        1,
+        0,
+        32 * 1024 * 1024,
+        total_shm_size as u64,
+    )));
+    let (guard, reply) = LeaseGuard::acquire_ondemand(mgr.clone());
+    let mut guard = guard.expect("queue 0 leased");
+    assert_eq!(reply.queue_start, 0);
+
+    let failed = reclaim_queues_for_epoch(
+        &guest_region,
+        reply.queue_start,
+        reply.queue_count,
+        Some(host_epoch),
+    );
+    assert_eq!(failed, vec![0], "unacked queue 0 must be quarantined");
+    guard.quarantine_queue();
+    drop(guard);
+
+    // Queue 0 MUST stay quarantined and NOT be returned to `free_queues`!
+    {
+        let m = mgr.lock().unwrap();
+        assert_eq!(m.quarantined_queues(), &[0]);
+        assert_eq!(m.active_count(), 0);
+    }
+    let (next_guard, next_reply) = LeaseGuard::acquire_ondemand(mgr.clone());
+    assert!(next_guard.is_none());
+    assert_eq!(next_reply.status, BROKER_STATUS_OVERFLOW_VSOCK);
+
+    // Host restart (`reset_geometry`) clears quarantine and restores queue 0.
+    mgr.lock().unwrap().reset_geometry(1, 0, 32 * 1024 * 1024);
+    assert!(mgr.lock().unwrap().quarantined_queues().is_empty());
+    let (fresh_guard, fresh_reply) = LeaseGuard::acquire_ondemand(mgr.clone());
+    assert!(fresh_guard.is_some());
+    assert_eq!(fresh_reply.queue_start, 0);
 }

@@ -13,7 +13,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release -p helios-host
+RUN cargo build --release --locked -p helios-host
 
 FROM debian:trixie-slim AS runtime
 

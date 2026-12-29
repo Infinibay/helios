@@ -176,6 +176,8 @@ pub struct PhysicalDeviceSnapshot {
     pub ray_tracing: crate::vulkan::ray_tracing::RayTracingSnapshot,
     pub sparse_image_format_properties: Vec<SparseImageFormatEntry>,
     pub calibrateable_time_domains: Vec<i32>,
+    /// Host `VkPhysicalDeviceExtendedDynamicState3PropertiesEXT::dynamicPrimitiveTopologyUnrestricted`.
+    pub dynamic_primitive_topology_unrestricted: bool,
 }
 
 impl PhysicalDeviceSnapshot {
@@ -266,6 +268,7 @@ impl PhysicalDeviceSnapshot {
             w.write_i32(d);
             Ok(())
         })?;
+        w.write_bool(self.dynamic_primitive_topology_unrestricted);
         Ok(())
     }
 
@@ -409,6 +412,11 @@ impl PhysicalDeviceSnapshot {
                 r.read_vec_capped(32, |r| r.read_i32())?
             } else {
                 Vec::new()
+            },
+            dynamic_primitive_topology_unrestricted: if r.remaining() > 0 {
+                r.read_bool()?
+            } else {
+                false
             },
         })
     }

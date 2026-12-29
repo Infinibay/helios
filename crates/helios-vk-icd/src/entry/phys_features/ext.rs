@@ -15,13 +15,19 @@ pub(super) unsafe fn fill_extension_features(
         vk::FALSE
     };
     let _ = bda_flag;
+    let has_ext = |name: &str| {
+        pd.snapshot
+            .supported_extensions
+            .iter()
+            .any(|e| e.name == name)
+    };
     // SAFETY: Caller guarantees `p_next` is a valid mutable Vulkan `pNext` chain.
     unsafe {
         if let Some(eds1) = find_pnext_mut::<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'_>>(
             p_next,
             vk::StructureType::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT,
         ) {
-            eds1.extended_dynamic_state = vk::TRUE;
+            eds1.extended_dynamic_state = b(has_ext("VK_EXT_extended_dynamic_state"));
         }
         if let Some(eds2) = find_pnext_mut::<vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT<'_>>(
             p_next,
@@ -168,12 +174,6 @@ pub(super) unsafe fn fill_extension_features(
         ) {
             m5.maintenance5 = b(ef.maintenance5);
         }
-        let has_ext = |name: &str| {
-            pd.snapshot
-                .supported_extensions
-                .iter()
-                .any(|e| e.name == name)
-        };
         if let Some(vad_khr) =
             find_pnext_mut::<vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR<'_>>(
                 p_next,

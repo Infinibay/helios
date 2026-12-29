@@ -200,14 +200,15 @@ pub(crate) unsafe extern "system" fn vk_create_graphics_pipelines(
                 }
             }
 
-            // Strip DERIVATIVE_BIT since basePipelineHandle is not forwarded across RPC.
-            let clean_flags = ci.flags & !vk::PipelineCreateFlags::DERIVATIVE;
+            // Strip DERIVATIVE_BIT (basePipelineHandle not forwarded) and cache-control fail bits
+            // (Helios advertises `pipelineCreationCacheControl = VK_FALSE` for async creation).
+            let clean_flags = super::sanitize_pipeline_create_flags(ci.flags);
             let flags2 = unsafe {
                 find_pnext_const::<vk::PipelineCreateFlags2CreateInfoKHR<'_>>(
                     ci.p_next,
                     vk::StructureType::PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR,
                 )
-                .map(|f2| (f2.flags & !vk::PipelineCreateFlags2KHR::DERIVATIVE).as_raw())
+                .map(|f2| super::sanitize_pipeline_create_flags2(f2.flags).as_raw())
                 .unwrap_or(0)
             };
             let has_vertex_input_state = !ci.p_vertex_input_state.is_null();

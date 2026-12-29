@@ -241,9 +241,20 @@ pub struct HostServices {
     pub active_stream_conns: Arc<AtomicUsize>,
     /// Active per-VM SHM diagnostic flight recorders (`GET /v1/vms/:id/shm-diag`).
     pub shm_diags: RwLock<HashMap<String, Arc<VmShmDiagHandle>>>,
+    /// Per-VM assigned host GPU index (populated via HTTP Control API `register_vm`).
+    pub vm_gpu_map: Mutex<HashMap<String, u32>>,
 }
 
 impl HostServices {
+    /// Returns the assigned host GPU index for `vm_id`, falling back to `self.cfg.gpu_index`.
+    pub fn vm_gpu_index(&self, vm_id: &str) -> u32 {
+        self.vm_gpu_map
+            .lock()
+            .get(vm_id)
+            .copied()
+            .unwrap_or(self.cfg.gpu_index)
+    }
+
     pub fn new(mut cfg: HostConfig) -> Result<Arc<Self>, String> {
         let vk_instance = Arc::new(HostVulkanInstance::new()?);
         if !cfg.gpu_index_explicit {
@@ -271,6 +282,7 @@ impl HostServices {
             vsock_cid_map: Mutex::new(HashMap::new()),
             active_stream_conns: Arc::new(AtomicUsize::new(0)),
             shm_diags: RwLock::new(HashMap::new()),
+            vm_gpu_map: Mutex::new(HashMap::new()),
         }))
     }
 }

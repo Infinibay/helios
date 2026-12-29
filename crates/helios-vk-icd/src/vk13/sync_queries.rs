@@ -81,7 +81,7 @@ pub(crate) unsafe extern "system" fn vk_reset_query_pool(
         };
         let qp_h = HeliosHandle(query_pool.as_raw());
         let q = dev.transport.select_thread_queue();
-        ensure_deps_on_queue(&dev, q, &[qp_h]);
+        dev.transport.barrier_all_queues_on(q, dev.context_id);
         let mut w = BinWriter::with_capacity(16);
         ResetQueryPoolReq {
             query_pool_handle: qp_h,
@@ -121,7 +121,7 @@ pub(crate) unsafe extern "system" fn vk_get_query_pool_results(
         }
         let qp_h = HeliosHandle(query_pool.as_raw());
         let q = dev.transport.select_thread_queue();
-        ensure_deps_on_queue(&dev, q, &[qp_h]);
+        dev.transport.barrier_all_queues_on(q, dev.context_id);
         let mut w = BinWriter::with_capacity(40);
         GetQueryPoolResultsReq {
             query_pool_handle: qp_h,
@@ -227,7 +227,7 @@ pub(crate) unsafe extern "system" fn vk_set_event(
         };
         let ev_h = HeliosHandle(event.as_raw());
         let q = dev.transport.select_thread_queue();
-        ensure_deps_on_queue(&dev, q, &[ev_h]);
+        dev.transport.barrier_all_queues_on(q, dev.context_id);
         let mut w = BinWriter::with_capacity(16);
         SetEventReq { event_handle: ev_h }.encode(&mut w);
         match dev
@@ -254,7 +254,7 @@ pub(crate) unsafe extern "system" fn vk_reset_event(
         };
         let ev_h = HeliosHandle(event.as_raw());
         let q = dev.transport.select_thread_queue();
-        ensure_deps_on_queue(&dev, q, &[ev_h]);
+        dev.transport.barrier_all_queues_on(q, dev.context_id);
         let mut w = BinWriter::with_capacity(16);
         ResetEventReq { event_handle: ev_h }.encode(&mut w);
         match dev.transport.send_async_on_queue(
@@ -284,7 +284,7 @@ pub(crate) unsafe extern "system" fn vk_get_event_status(
         };
         let ev_h = HeliosHandle(event.as_raw());
         let q = dev.transport.select_thread_queue();
-        ensure_deps_on_queue(&dev, q, &[ev_h]);
+        dev.transport.barrier_all_queues_on(q, dev.context_id);
         let mut w = BinWriter::with_capacity(16);
         GetEventStatusReq { event_handle: ev_h }.encode(&mut w);
         match dev.transport.call_sync_on_queue(

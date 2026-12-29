@@ -138,10 +138,10 @@ const BROKER_CHUNK_STATUS_GRANTED: u32 = 0;
 const SUB_SLAB_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 
 #[cfg(unix)]
-struct BrokerKeepalive(std::sync::Arc<Mutex<std::os::unix::net::UnixStream>>);
+struct BrokerKeepalive(std::sync::Arc<Mutex<Option<std::os::unix::net::UnixStream>>>);
 
 #[cfg(target_os = "windows")]
-struct BrokerKeepalive(std::sync::Arc<Mutex<std::fs::File>>);
+struct BrokerKeepalive(std::sync::Arc<Mutex<Option<std::fs::File>>>);
 
 #[cfg(not(any(unix, target_os = "windows")))]
 struct BrokerKeepalive;

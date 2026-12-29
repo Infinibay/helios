@@ -449,3 +449,59 @@ fn multi_queue_client_shares_device_across_authenticated_queues_while_isolating_
         Some((dev_b_ctx, 1))
     );
 }
+
+#[test]
+fn vm_session_uses_per_vm_gpu_index_and_snapshot_propagates_eds3_and_pcc() {
+    use helios_proto::vulkan::f13_bit;
+
+    let services = HostServices::new(HostConfig {
+        cache_root: None,
+        present_sock_path: None,
+        ..HostConfig::default()
+    })
+    .expect("HostServices init");
+    let gpu_count = services.vk_instance.gpus().len() as u32;
+    let target_gpu = gpu_count.saturating_sub(1);
+    services
+        .vm_gpu_map
+        .lock()
+        .insert("vm-per-gpu".to_owned(), target_gpu);
+
+    let sess = VmSession::new("vm-per-gpu", Arc::clone(&services), None);
+    assert_eq!(sess.gpu_index(), target_gpu);
+
+    let mut w_ctx = BinWriter::new();
+    CreateContextReq {
+        app_name: "per-vm-gpu-test".to_owned(),
+        api_version: ash::vk::API_VERSION_1_3,
+    }
+    .encode(&mut w_ctx)
+    .unwrap();
+    let (flags, resp_bytes) = sess
+        .handle_packet(
+            op::OP_CTRL_CREATE_CONTEXT,
+            FLAG_SYNC_REPLY,
+            1,
+            0,
+            w_ctx.as_slice(),
+            None,
+            None,
+        )
+        .reply
+        .unwrap();
+    assert_eq!(flags & FLAG_ERROR, 0);
+    let resp = CreateContextResp::decode(&mut BinReader::new(&resp_bytes)).unwrap();
+    let host_gpu = services.vk_instance.select_gpu(target_gpu);
+    assert_eq!(
+        resp.snapshot.dynamic_primitive_topology_unrestricted,
+        host_gpu.dynamic_primitive_topology_unrestricted
+    );
+    // 4-type guest memory layout invariant: Type 3 is always Heap 2 fallback.
+    assert_eq!(resp.snapshot.memory_types.len(), 4);
+    assert_eq!(resp.snapshot.memory_types[3].heap_index, 2);
+    // pipelineCreationCacheControl must be advertised as false for async pipeline creation.
+    assert_eq!(
+        resp.snapshot.features13_bits & f13_bit::PIPELINE_CREATION_CACHE_CONTROL,
+        0
+    );
+}

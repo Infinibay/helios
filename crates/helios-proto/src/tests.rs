@@ -621,3 +621,36 @@ fn full_vulkan_1_3_graphics_descriptors_renderpass_and_cuda_roundtrip() {
     // Suppress unused warnings for extra handles
     assert!(!h_img.is_null() && !h_dsl.is_null());
 }
+
+#[test]
+fn physical_device_snapshot_dynamic_primitive_topology_unrestricted_roundtrip_and_compat_default() {
+    let snap_true = PhysicalDeviceSnapshot {
+        dynamic_primitive_topology_unrestricted: true,
+        ..Default::default()
+    };
+    let mut w = BinWriter::new();
+    snap_true.encode(&mut w).unwrap();
+    let encoded_true = w.into_vec();
+    let mut r = BinReader::new(&encoded_true);
+    let dec_true = PhysicalDeviceSnapshot::decode(&mut r).unwrap();
+    assert!(dec_true.dynamic_primitive_topology_unrestricted);
+    r.ensure_eof().unwrap();
+
+    let snap_false = PhysicalDeviceSnapshot {
+        dynamic_primitive_topology_unrestricted: false,
+        ..Default::default()
+    };
+    let mut w2 = BinWriter::new();
+    snap_false.encode(&mut w2).unwrap();
+    let encoded_false = w2.into_vec();
+    let mut r2 = BinReader::new(&encoded_false);
+    let dec_false = PhysicalDeviceSnapshot::decode(&mut r2).unwrap();
+    assert!(!dec_false.dynamic_primitive_topology_unrestricted);
+    r2.ensure_eof().unwrap();
+
+    // Backward-compatibility: legacy host snapshot missing the trailing bool MUST default to false.
+    let legacy_bytes = &encoded_true[..encoded_true.len() - 1];
+    let mut r_legacy = BinReader::new(legacy_bytes);
+    let dec_legacy = PhysicalDeviceSnapshot::decode(&mut r_legacy).unwrap();
+    assert!(!dec_legacy.dynamic_primitive_topology_unrestricted);
+}

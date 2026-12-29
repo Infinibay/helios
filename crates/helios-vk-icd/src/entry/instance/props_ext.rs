@@ -186,7 +186,8 @@ pub(super) unsafe fn fill_extension_properties(pd: &IcdPhysicalDevice, p_next: *
             p_next,
             vk::StructureType::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT,
         ) {
-            eds3.dynamic_primitive_topology_unrestricted = vk::TRUE;
+            eds3.dynamic_primitive_topology_unrestricted =
+                vk::Bool32::from(pd.snapshot.dynamic_primitive_topology_unrestricted);
         }
         if let Some(pd_push) = find_pnext_mut::<vk::PhysicalDevicePushDescriptorPropertiesKHR<'_>>(
             p_next,

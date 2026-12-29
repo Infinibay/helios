@@ -119,6 +119,7 @@ pub(super) fn probe_physical_device(
         physical_device: pdev,
         gpu_index,
         pci_bus_info: p.pci_bus_info,
+        dynamic_primitive_topology_unrestricted: p.dynamic_primitive_topology_unrestricted,
         vendor,
         api_version: base_props.api_version,
         driver_version: base_props.driver_version,

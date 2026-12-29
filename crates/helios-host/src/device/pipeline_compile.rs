@@ -51,10 +51,13 @@ pub(super) fn compile_compute_pipeline_raw(
         stage_ci = stage_ci.push_next(&mut req_sg_ci);
     }
 
-    // Strip DERIVATIVE_BIT since basePipelineHandle is not forwarded across RPC.
-    let flags =
-        vk::PipelineCreateFlags::from_raw(desc.flags) & !vk::PipelineCreateFlags::DERIVATIVE;
-    let flags2_raw = desc.flags2 & !(vk::PipelineCreateFlags::DERIVATIVE.as_raw() as u64);
+    // Strip DERIVATIVE_BIT (basePipelineHandle not forwarded) and cache-control fail bits
+    // (Helios advertises `pipelineCreationCacheControl = VK_FALSE` for async pipeline creation).
+    let stripped_flags = vk::PipelineCreateFlags::DERIVATIVE
+        | vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED
+        | vk::PipelineCreateFlags::EARLY_RETURN_ON_FAILURE;
+    let flags = vk::PipelineCreateFlags::from_raw(desc.flags) & !stripped_flags;
+    let flags2_raw = desc.flags2 & !(stripped_flags.as_raw() as u64);
     let mut flags2_ci = vk::PipelineCreateFlags2CreateInfoKHR::default()
         .flags(vk::PipelineCreateFlags2KHR::from_raw(flags2_raw));
     let mut cp_ci = vk::ComputePipelineCreateInfo::default()
@@ -442,10 +445,13 @@ pub(super) fn compile_graphics_pipeline_raw(
         .depth_attachment_format(vk::Format::from_raw(desc.rendering_depth_format))
         .stencil_attachment_format(vk::Format::from_raw(desc.rendering_stencil_format));
 
-    // Strip DERIVATIVE_BIT since basePipelineHandle is not forwarded across RPC.
-    let flags =
-        vk::PipelineCreateFlags::from_raw(desc.flags) & !vk::PipelineCreateFlags::DERIVATIVE;
-    let flags2_raw = desc.flags2 & !(vk::PipelineCreateFlags::DERIVATIVE.as_raw() as u64);
+    // Strip DERIVATIVE_BIT (basePipelineHandle not forwarded) and cache-control fail bits
+    // (Helios advertises `pipelineCreationCacheControl = VK_FALSE` for async pipeline creation).
+    let stripped_flags = vk::PipelineCreateFlags::DERIVATIVE
+        | vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED
+        | vk::PipelineCreateFlags::EARLY_RETURN_ON_FAILURE;
+    let flags = vk::PipelineCreateFlags::from_raw(desc.flags) & !stripped_flags;
+    let flags2_raw = desc.flags2 & !(stripped_flags.as_raw() as u64);
     let mut flags2_ci = vk::PipelineCreateFlags2CreateInfoKHR::default()
         .flags(vk::PipelineCreateFlags2KHR::from_raw(flags2_raw));
     let mut fsr_ci = vk::PipelineFragmentShadingRateStateCreateInfoKHR::default()

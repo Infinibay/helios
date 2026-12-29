@@ -59,8 +59,10 @@ pub struct LeaseManager {
     shm_len: u64,
     has_slabs: bool,
     chunks_per_slab: u8,
+    generation: u64,
     next_lease_id: u64,
     free_queues: Vec<u32>,
+    quarantined_queues: Vec<u32>,
     free_slabs: Vec<u32>,
     /// Per-slab bitmask of free `SUB_SLAB_CHUNK_SIZE` (8 MiB) chunks (`bit c == 1` => free).
     slab_chunk_free: Vec<u32>,
@@ -85,12 +87,26 @@ impl LeaseManager {
             shm_len,
             has_slabs: total_slabs > 0,
             chunks_per_slab,
+            generation: 1,
             next_lease_id: 1,
             free_queues: (0..total_queues).rev().collect(),
+            quarantined_queues: Vec::new(),
             free_slabs: (0..total_slabs).rev().collect(),
             slab_chunk_free: vec![full_mask; total_slabs as usize],
             active: HashMap::new(),
         }
+    }
+
+    /// Monotonic host-epoch generation incremented atomically inside `reset_geometry`.
+    #[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Queues quarantined in the current host epoch after a failed/timed-out crash reclaim.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn quarantined_queues(&self) -> &[u32] {
+        &self.quarantined_queues
     }
 
     /// Attempts to grant a disjoint SPSC SHM queue (plus a disjoint `COHERENT_SHM` super-slab
@@ -164,6 +180,19 @@ impl LeaseManager {
             shm_len: self.shm_len,
         };
         (Some(lease_id), reply)
+    }
+
+    /// Atomically verifies `self.generation == expected_generation` under the same lock as
+    /// `acquire_ondemand()`, returning `None` if `helios-host` restarted and bumped the generation.
+    #[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
+    pub fn acquire_ondemand_for_generation(
+        &mut self,
+        expected_generation: u64,
+    ) -> Option<(Option<u64>, BrokerLeaseReply)> {
+        if self.generation != expected_generation {
+            return None;
+        }
+        Some(self.acquire_ondemand())
     }
 
     /// Dynamically leases a naturally-aligned power-of-two run of `SUB_SLAB_CHUNK_SIZE` (8 MiB)
@@ -255,10 +284,24 @@ impl LeaseManager {
     }
 
     /// Reclaims a lease (queue + static slab + ALL dynamic chunks) on client disconnect/crash.
+    #[allow(dead_code)]
     pub fn release(&mut self, lease_id: u64) {
+        self.release_with_quarantine(lease_id, false);
+    }
+
+    /// Reclaims a lease on client disconnect/crash; when `quarantine_queue` is `true`, the queue
+    /// is quarantined (NOT returned to `free_queues`) until the next `helios-host` restart so no
+    /// future client can collide with an un-reclaimed host context or corrupted SPSC ring.
+    pub fn release_with_quarantine(&mut self, lease_id: u64, quarantine_queue: bool) {
         if let Some(lease) = self.active.remove(&lease_id) {
-            self.free_queues.push(lease.queue_id);
-            self.free_queues.sort_unstable_by(|a, b| b.cmp(a));
+            if quarantine_queue {
+                if !self.quarantined_queues.contains(&lease.queue_id) {
+                    self.quarantined_queues.push(lease.queue_id);
+                }
+            } else {
+                self.free_queues.push(lease.queue_id);
+                self.free_queues.sort_unstable_by(|a, b| b.cmp(a));
+            }
             if let Some(s) = lease.slab_id {
                 self.free_slabs.push(s);
                 self.free_slabs.sort_unstable_by(|a, b| b.cmp(a));
@@ -275,19 +318,27 @@ impl LeaseManager {
         }
     }
 
-    /// Resets all queues, slabs, and active leases after a `helios-host` restart while keeping
-    /// `next_lease_id` strictly monotonic so late `Drop` of stale `LeaseGuard`s from the previous
-    /// host epoch cannot accidentally release a new epoch's leases!
-    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
-    pub fn reset_geometry(&mut self, total_queues: u32, total_slabs: u32, super_slab_size: u64) {
+    /// Resets all queues, slabs, and active leases after a `helios-host` restart while bumping
+    /// `generation` atomically under `mgr.lock()` and keeping `next_lease_id` strictly monotonic
+    /// so late `Drop` of stale `LeaseGuard`s from the previous host epoch cannot release new leases.
+    #[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
+    pub fn reset_geometry(
+        &mut self,
+        total_queues: u32,
+        total_slabs: u32,
+        super_slab_size: u64,
+    ) -> u64 {
         let chunks_per_slab = ((super_slab_size / SUB_SLAB_CHUNK_SIZE).clamp(1, 32)) as u8;
         let full_mask = chunk_bits_mask(chunks_per_slab);
+        self.generation = self.generation.saturating_add(1);
         self.has_slabs = total_slabs > 0;
         self.chunks_per_slab = chunks_per_slab;
         self.free_queues = (0..total_queues).rev().collect();
+        self.quarantined_queues.clear();
         self.free_slabs = (0..total_slabs).rev().collect();
         self.slab_chunk_free = vec![full_mask; total_slabs as usize];
         self.active.clear();
+        self.generation
     }
 
     #[cfg(test)]
@@ -300,27 +351,61 @@ impl LeaseManager {
 pub struct LeaseGuard {
     mgr: Arc<Mutex<LeaseManager>>,
     lease_id: u64,
+    quarantine_queue: bool,
 }
 
 impl LeaseGuard {
     #[allow(dead_code)]
     pub fn acquire(mgr: Arc<Mutex<LeaseManager>>) -> (Option<Self>, BrokerLeaseReply) {
         let (id_opt, reply) = mgr.lock().unwrap_or_else(|e| e.into_inner()).acquire();
-        let guard = id_opt.map(|lease_id| Self { mgr, lease_id });
+        let guard = id_opt.map(|lease_id| Self {
+            mgr,
+            lease_id,
+            quarantine_queue: false,
+        });
         (guard, reply)
     }
 
-    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn acquire_ondemand(mgr: Arc<Mutex<LeaseManager>>) -> (Option<Self>, BrokerLeaseReply) {
         let (id_opt, reply) = mgr
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .acquire_ondemand();
-        let guard = id_opt.map(|lease_id| Self { mgr, lease_id });
+        let guard = id_opt.map(|lease_id| Self {
+            mgr,
+            lease_id,
+            quarantine_queue: false,
+        });
         (guard, reply)
     }
 
-    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+    /// Acquires an on-demand lease iff `LeaseManager::generation()` still equals `expected_generation`
+    /// under the same `mgr.lock()` critical section; returns `None` on host-restart generation mismatch.
+    #[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
+    pub fn acquire_ondemand_for_generation(
+        mgr: Arc<Mutex<LeaseManager>>,
+        expected_generation: u64,
+    ) -> Option<(Option<Self>, BrokerLeaseReply)> {
+        let (id_opt, reply) = mgr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .acquire_ondemand_for_generation(expected_generation)?;
+        let guard = id_opt.map(|lease_id| Self {
+            mgr,
+            lease_id,
+            quarantine_queue: false,
+        });
+        Some((guard, reply))
+    }
+
+    /// Marks this lease's queue as quarantined so `Drop` will NOT return it to `free_queues`.
+    #[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
+    pub fn quarantine_queue(&mut self) {
+        self.quarantine_queue = true;
+    }
+
+    #[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
     pub fn lease_id(&self) -> u64 {
         self.lease_id
     }
@@ -329,6 +414,6 @@ impl LeaseGuard {
 impl Drop for LeaseGuard {
     fn drop(&mut self) {
         let mut g = self.mgr.lock().unwrap_or_else(|e| e.into_inner());
-        g.release(self.lease_id);
+        g.release_with_quarantine(self.lease_id, self.quarantine_queue);
     }
 }

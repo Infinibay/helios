@@ -292,6 +292,8 @@ pub struct HostGpuCapabilities {
     pub gpu_index: u32,
     /// PCI bus address `(domain, bus, device, function)` from `VK_EXT_pci_bus_info`, when exposed.
     pub pci_bus_info: Option<(u32, u32, u32, u32)>,
+    /// Probed `VkPhysicalDeviceExtendedDynamicState3PropertiesEXT::dynamicPrimitiveTopologyUnrestricted`.
+    pub dynamic_primitive_topology_unrestricted: bool,
     pub vendor: GpuVendor,
     pub api_version: u32,
     pub driver_version: u32,
@@ -465,6 +467,22 @@ impl HostVulkanInstance {
             .unwrap_or_else(|| &self.gpus[0])
     }
 
+    /// Resolves a per-VM `gpu_index`: matches `pci_bus` first (if provided), then explicit
+    /// `gpu_index` (if provided), then `default_index`.
+    pub fn resolve_gpu_index(
+        &self,
+        pci_bus: Option<&str>,
+        gpu_index: Option<u32>,
+        default_index: u32,
+    ) -> Result<u32, String> {
+        let entries: Vec<(u32, Option<(u32, u32, u32, u32)>)> = self
+            .gpus
+            .iter()
+            .map(|g| (g.gpu_index, g.pci_bus_info))
+            .collect();
+        resolve_gpu_index_from_slice(&entries, pci_bus, gpu_index, default_index)
+    }
+
     /// Queries live free device-local VRAM bytes for `gpu` via `VK_EXT_memory_budget`
     /// (multi-vendor; falls back to total `device_local_vram_bytes` when unsupported).
     pub fn query_gpu_free_vram_bytes(&self, gpu: &HostGpuCapabilities) -> u64 {
@@ -544,6 +562,73 @@ impl Drop for HostVulkanInstance {
             self.instance.destroy_instance(None);
         }
     }
+}
+
+/// Formats a PCI bus tuple `(domain, bus, device, function)` as `"0000:41:00.0"`.
+pub fn format_pci_bus(pci: (u32, u32, u32, u32)) -> String {
+    format!("{:04x}:{:02x}:{:02x}.{}", pci.0, pci.1, pci.2, pci.3)
+}
+
+/// Parses a PCI BDF string (`"0000:41:00.0"` or `"41:00.0"`) into `(domain, bus, device, func)`.
+pub fn parse_pci_bus_str(raw: &str) -> Option<(u32, u32, u32, u32)> {
+    let s = raw.trim();
+    let (head, func_str) = s.rsplit_once('.')?;
+    let func = u32::from_str_radix(func_str, 16).ok()?;
+    let parts: Vec<&str> = head.split(':').collect();
+    match parts.as_slice() {
+        [bus_s, dev_s] => {
+            let bus = u32::from_str_radix(bus_s, 16).ok()?;
+            let dev = u32::from_str_radix(dev_s, 16).ok()?;
+            Some((0, bus, dev, func))
+        }
+        [dom_s, bus_s, dev_s] => {
+            let dom = u32::from_str_radix(dom_s, 16).ok()?;
+            let bus = u32::from_str_radix(bus_s, 16).ok()?;
+            let dev = u32::from_str_radix(dev_s, 16).ok()?;
+            Some((dom, bus, dev, func))
+        }
+        _ => None,
+    }
+}
+
+/// Pure multi-GPU resolver: matches `pci_bus` first, then explicit `gpu_index`, then `default_index`.
+pub(crate) fn resolve_gpu_index_from_slice(
+    gpus: &[(u32, Option<(u32, u32, u32, u32)>)],
+    pci_bus: Option<&str>,
+    gpu_index: Option<u32>,
+    default_index: u32,
+) -> Result<u32, String> {
+    if let Some(raw) = pci_bus.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(target) = parse_pci_bus_str(raw) {
+            if let Some(&(idx, _)) = gpus.iter().find(|&&(_, pci)| pci == Some(target)) {
+                return Ok(idx);
+            }
+        }
+        if let Some(idx) = gpu_index {
+            if gpus.iter().any(|&(g, _)| g == idx) {
+                return Ok(idx);
+            }
+            return Err(format!(
+                "pci_bus '{raw}' not found and gpu_index {idx} out of range (gpus={})",
+                gpus.len()
+            ));
+        }
+        return Err(format!("no host GPU matched pci_bus '{raw}'"));
+    }
+    if let Some(idx) = gpu_index {
+        if gpus.iter().any(|&(g, _)| g == idx) {
+            return Ok(idx);
+        }
+        return Err(format!(
+            "gpu_index {idx} out of range (gpus={})",
+            gpus.len()
+        ));
+    }
+    Ok(gpus
+        .iter()
+        .find(|&&(g, _)| g == default_index)
+        .or_else(|| gpus.first())
+        .map_or(0, |&(g, _)| g))
 }
 
 /// Deterministic physical-device sort key: hardware class first (discrete -> integrated -> virtual
@@ -627,5 +712,37 @@ mod tests {
             ]),
             0
         );
+    }
+
+    #[test]
+    fn resolve_gpu_index_matches_pci_bus_then_explicit_then_default() {
+        assert_eq!(parse_pci_bus_str("0000:41:00.0"), Some((0, 0x41, 0, 0)));
+        assert_eq!(parse_pci_bus_str("41:00.0"), Some((0, 0x41, 0, 0)));
+        assert_eq!(parse_pci_bus_str("0001:0a:1f.3"), Some((1, 0x0a, 0x1f, 3)));
+        assert_eq!(parse_pci_bus_str("not-a-pci-bus"), None);
+        assert_eq!(format_pci_bus((0, 0x41, 0, 0)), "0000:41:00.0");
+
+        let gpus = [
+            (0, Some((0, 0x21, 0, 0))),
+            (1, Some((0, 0x41, 0, 0))),
+            (2, None),
+        ];
+        // PCI bus match wins over explicit gpu_index and default.
+        assert_eq!(
+            resolve_gpu_index_from_slice(&gpus, Some("0000:41:00.0"), Some(0), 0),
+            Ok(1)
+        );
+        assert_eq!(
+            resolve_gpu_index_from_slice(&gpus, Some("21:00.0"), None, 1),
+            Ok(0)
+        );
+        // Explicit gpu_index used when pci_bus is omitted.
+        assert_eq!(resolve_gpu_index_from_slice(&gpus, None, Some(2), 0), Ok(2));
+        // Default used when both are omitted.
+        assert_eq!(resolve_gpu_index_from_slice(&gpus, None, None, 1), Ok(1));
+        // Unknown pci_bus without fallback gpu_index returns Err.
+        assert!(resolve_gpu_index_from_slice(&gpus, Some("0000:99:00.0"), None, 0).is_err());
+        // Out-of-range explicit gpu_index returns Err.
+        assert!(resolve_gpu_index_from_slice(&gpus, None, Some(5), 0).is_err());
     }
 }

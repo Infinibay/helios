@@ -90,9 +90,20 @@ fn alloc_host_pinned(pp: *mut *mut c_void, byte_size: usize) -> CuResult {
     if ptr.is_null() {
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    if let Some(ref mut st) = *state_lock().lock() {
-        st.host_allocs.insert(ptr as usize, layout);
-    } else {
+    let stored = {
+        let mut guard = state_lock().lock();
+        if let Some(ref mut st) = *guard {
+            if st.initialized {
+                st.host_allocs.insert(ptr as usize, layout);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if !stored {
         // SAFETY: `ptr` was just allocated with `layout`.
         unsafe {
             alloc::dealloc(ptr, layout);
@@ -145,6 +156,9 @@ pub unsafe extern "system" fn cuMemFreeHost(p: *mut c_void) -> CuResult {
             let Some(ref mut st) = *guard else {
                 return CUDA_ERROR_NOT_INITIALIZED;
             };
+            if !st.initialized {
+                return CUDA_ERROR_NOT_INITIALIZED;
+            }
             st.host_allocs.remove(&(p as usize))
         };
         let Some(layout) = layout else {

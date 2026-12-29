@@ -52,6 +52,7 @@ pub const RECLAIM_QUEUE_CONTEXT_ID: u64 = u64::MAX;
 /// `AtomicBool` shutdown flag) so concurrent queues never deadlock or block the SHM heartbeat.
 pub struct VmSession {
     vm_id: String,
+    gpu_index: u32,
     services: Arc<HostServices>,
     authenticated: AtomicBool,
     /// True ONLY for hypervisor-bound per-VM `ivshmem-plain` / registered `AF_VSOCK` sessions,
@@ -83,6 +84,17 @@ impl VmSession {
         shm_attachment: Option<(ShmRegion, u64, u64)>,
     ) -> Self {
         let vm_id = vm_id.into();
+        let gpu_index = services.vm_gpu_index(&vm_id);
+        Self::new_with_gpu(vm_id, services, shm_attachment, gpu_index)
+    }
+
+    pub fn new_with_gpu(
+        vm_id: impl Into<String>,
+        services: Arc<HostServices>,
+        shm_attachment: Option<(ShmRegion, u64, u64)>,
+        gpu_index: u32,
+    ) -> Self {
+        let vm_id = vm_id.into();
         let snap = services.vram_ledger.attach_session(
             vm_id.clone(),
             services.cfg.vram_soft_limit_bytes,
@@ -93,9 +105,10 @@ impl VmSession {
             mirror_snapshot(reg.status_block(), &snap);
         }
         let assigned_gpu = {
-            let g = services.vk_instance.select_gpu(services.cfg.gpu_index);
+            let g = services.vk_instance.select_gpu(gpu_index);
             Some((g.gpu_index, g.device_uuid))
         };
+        let effective_gpu_index = assigned_gpu.map_or(gpu_index, |(idx, _)| idx);
         let cuda = CudaSessionDispatcher::with_assigned_gpu(
             vm_id.clone(),
             Arc::clone(&services.vram_ledger),
@@ -103,6 +116,7 @@ impl VmSession {
         );
         Self {
             vm_id,
+            gpu_index: effective_gpu_index,
             services,
             authenticated: AtomicBool::new(false),
             shm_hypervisor_bound: AtomicBool::new(false),
@@ -127,6 +141,10 @@ impl VmSession {
 
     pub fn vm_id(&self) -> &str {
         &self.vm_id
+    }
+
+    pub fn gpu_index(&self) -> u32 {
+        self.gpu_index
     }
 
     pub fn is_authenticated(&self) -> bool {

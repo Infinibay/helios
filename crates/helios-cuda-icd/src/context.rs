@@ -327,6 +327,9 @@ pub unsafe extern "system" fn cuDevicePrimaryCtxRetain(
             let Some(ref mut st) = *guard else {
                 return CUDA_ERROR_NOT_INITIALIZED;
             };
+            if !st.initialized {
+                return CUDA_ERROR_NOT_INITIALIZED;
+            }
             if let Some((ctx_id, refcnt)) = st.primary_ctxs.get_mut(&dev) {
                 *refcnt = refcnt.saturating_add(1);
                 let cid = *ctx_id;
@@ -374,6 +377,9 @@ pub unsafe extern "system" fn cuDevicePrimaryCtxRelease_v2(dev: CuDevice) -> CuR
             let Some(ref mut st) = *guard else {
                 return CUDA_ERROR_NOT_INITIALIZED;
             };
+            if !st.initialized {
+                return CUDA_ERROR_NOT_INITIALIZED;
+            }
             if let Some((ctx_id, refcnt)) = st.primary_ctxs.get_mut(&dev) {
                 *refcnt = refcnt.saturating_sub(1);
                 if *refcnt == 0 {
@@ -415,6 +421,9 @@ pub unsafe extern "system" fn cuDevicePrimaryCtxGetState(
         let Some(ref st) = *guard else {
             return CUDA_ERROR_NOT_INITIALIZED;
         };
+        if !st.initialized {
+            return CUDA_ERROR_NOT_INITIALIZED;
+        }
         let fl = st.primary_ctx_flags.get(&dev).copied().unwrap_or(0);
         let is_active = i32::from(st.primary_ctxs.contains_key(&dev));
         // SAFETY: Both pointers checked non-null above.
@@ -437,6 +446,9 @@ pub unsafe extern "system" fn cuDevicePrimaryCtxSetFlags_v2(
         let Some(ref mut st) = *guard else {
             return CUDA_ERROR_NOT_INITIALIZED;
         };
+        if !st.initialized {
+            return CUDA_ERROR_NOT_INITIALIZED;
+        }
         st.primary_ctx_flags.insert(dev, flags);
         CUDA_SUCCESS
     })
@@ -457,6 +469,9 @@ pub unsafe extern "system" fn cuDevicePrimaryCtxReset_v2(dev: CuDevice) -> CuRes
             let Some(ref mut st) = *guard else {
                 return CUDA_ERROR_NOT_INITIALIZED;
             };
+            if !st.initialized {
+                return CUDA_ERROR_NOT_INITIALIZED;
+            }
             st.primary_ctx_flags.remove(&dev);
             st.primary_ctxs.remove(&dev).map(|(cid, _)| cid)
         };

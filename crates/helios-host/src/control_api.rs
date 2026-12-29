@@ -31,6 +31,10 @@ pub struct RegisterVmRequest {
     pub vram_hard_mb: Option<u64>,
     #[serde(default)]
     pub queues: Option<u32>,
+    #[serde(default)]
+    pub gpu_index: Option<u32>,
+    #[serde(default)]
+    pub pci_bus: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,6 +55,7 @@ struct HealthResponse {
 #[derive(Debug, Serialize)]
 struct GpuInfoResponse {
     gpu_index: u32,
+    pci_bus: Option<String>,
     device_name: String,
     vendor: String,
     vendor_id: u32,
@@ -69,6 +74,7 @@ pub struct VmInfoResponse {
     shm_path: String,
     shm_size_mib: u64,
     vsock_cid: Option<u32>,
+    gpu_index: u32,
     mode: &'static str,
     pid: Option<u32>,
     vram_used_bytes: u64,
@@ -91,6 +97,7 @@ struct RegisteredVm {
     shm_path: PathBuf,
     shm_size_mib: u64,
     vsock_cid: Option<u32>,
+    gpu_index: u32,
     worker: VmWorkerHandle,
 }
 
@@ -168,6 +175,14 @@ impl VmRegistry {
         if req.shm_path.trim().is_empty() {
             return Err((400, "shm_path must not be empty".into()));
         }
+        let resolved_gpu_index = services
+            .vk_instance
+            .resolve_gpu_index(
+                req.pci_bus.as_deref(),
+                req.gpu_index,
+                services.cfg.gpu_index,
+            )
+            .map_err(|e| (400, e))?;
 
         // Idempotent re-registration: capture any existing `vsock_cid` before stopping the
         // previous worker so callers that omit `vsock_cid` on re-register don't silently break
@@ -201,6 +216,10 @@ impl VmRegistry {
         services
             .vram_ledger
             .register_vm(vm_id.clone(), soft_bytes, hard_bytes);
+        services
+            .vm_gpu_map
+            .lock()
+            .insert(vm_id.clone(), resolved_gpu_index);
         if let Some(cid) = effective_vsock_cid {
             services.vsock_cid_map.lock().insert(cid, vm_id.clone());
         }
@@ -241,7 +260,7 @@ impl VmRegistry {
                     .arg("--sandbox-mode")
                     .arg("process-per-vm")
                     .arg("--gpu-index")
-                    .arg(services.cfg.gpu_index.to_string())
+                    .arg(resolved_gpu_index.to_string())
                     .arg("--vram-soft-mib")
                     .arg((soft_bytes / (1024 * 1024)).to_string())
                     .arg("--vram-hard-mib")
@@ -289,6 +308,7 @@ impl VmRegistry {
                 shm_path,
                 shm_size_mib,
                 vsock_cid: effective_vsock_cid,
+                gpu_index: resolved_gpu_index,
                 worker,
             },
         );
@@ -304,6 +324,7 @@ impl VmRegistry {
             }
             entry.shutdown();
         }
+        services.vm_gpu_map.lock().remove(vm_id);
         services.vram_ledger.unregister_vm(vm_id);
         services.scheduler.unregister_vm(vm_id);
         existed
@@ -320,6 +341,7 @@ impl VmRegistry {
                     shm_path: entry.shm_path.display().to_string(),
                     shm_size_mib: entry.shm_size_mib,
                     vsock_cid: entry.vsock_cid,
+                    gpu_index: entry.gpu_index,
                     mode: entry.mode_str(),
                     pid: entry.pid(),
                     vram_used_bytes: snap.map_or(0, |s| s.used_bytes),
@@ -338,6 +360,7 @@ impl VmRegistry {
                 services.vsock_cid_map.lock().remove(&cid);
             }
             entry.shutdown();
+            services.vm_gpu_map.lock().remove(&vm_id);
             services.vram_ledger.unregister_vm(&vm_id);
             services.scheduler.unregister_vm(&vm_id);
         }
@@ -451,6 +474,7 @@ fn handle_http_conn(mut stream: TcpStream, services: Arc<HostServices>, registry
             .iter()
             .map(|g| GpuInfoResponse {
                 gpu_index: g.gpu_index,
+                pci_bus: g.pci_bus_info.map(crate::capabilities::format_pci_bus),
                 device_name: g.device_name.clone(),
                 vendor: format!("{:?}", g.vendor),
                 vendor_id: g.vendor_id,
@@ -539,6 +563,7 @@ fn handle_http_conn(mut stream: TcpStream, services: Arc<HostServices>, registry
                                 "status": "registered",
                                 "vm_id": vm_id,
                                 "shm_path": shm_path_echo,
+                                "gpu_index": services.vm_gpu_index(vm_id),
                                 "sandbox_mode": match services.cfg.sandbox_mode {
                                     SandboxMode::InProcess => "in-process",
                                     SandboxMode::ProcessPerVm => "process-per-vm",
@@ -686,4 +711,27 @@ fn write_json<T: Serialize>(stream: &mut TcpStream, status: u16, value: &T) {
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(&body);
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_vm_request_backward_compat_and_gpu_fields_deserialize() {
+        // Legacy callers omitting gpu_index / pci_bus continue to deserialize cleanly.
+        let legacy: RegisterVmRequest =
+            serde_json::from_str(r#"{"shm_path":"/dev/shm/helios/vm1.shm"}"#).unwrap();
+        assert_eq!(legacy.shm_path, "/dev/shm/helios/vm1.shm");
+        assert_eq!(legacy.gpu_index, None);
+        assert_eq!(legacy.pci_bus, None);
+
+        // Multi-GPU callers specifying gpu_index and/or pci_bus deserialize both fields.
+        let multi: RegisterVmRequest = serde_json::from_str(
+            r#"{"shm_path":"/dev/shm/helios/vm2.shm","gpu_index":1,"pci_bus":"0000:41:00.0"}"#,
+        )
+        .unwrap();
+        assert_eq!(multi.gpu_index, Some(1));
+        assert_eq!(multi.pci_bus.as_deref(), Some("0000:41:00.0"));
+    }
 }

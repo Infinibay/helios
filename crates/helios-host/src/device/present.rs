@@ -2,6 +2,25 @@
 
 use super::*;
 
+/// Returns `true` when zero-copy HPRS swapchain export should be attempted.
+///
+/// Gated strictly on `GpuVendor::Nvidia` until a non-CUDA HPRS encoder sink exists, so AMD RADV
+/// and Intel ANV hosts immediately report `direct_present_capable = false` and use zero-drop
+/// `ReadbackShm`.
+#[inline]
+pub(crate) fn should_want_direct_export(
+    present_mode: PresentMode,
+    allow_direct_export: bool,
+    vendor: crate::capabilities::GpuVendor,
+    supports_external_memory_fd: bool,
+    present_ipc_connected: bool,
+) -> bool {
+    (present_mode == PresentMode::DirectZeroCopy || allow_direct_export)
+        && vendor == crate::capabilities::GpuVendor::Nvidia
+        && supports_external_memory_fd
+        && present_ipc_connected
+}
+
 impl VmVkDevice {
     // -----------------------------------------------------------------------
     // WSI & Zero-Copy Present (`0x0801..=0x0805`)
@@ -90,10 +109,13 @@ impl VmVkDevice {
             | vk::ImageUsageFlags::TRANSFER_DST
             | vk::ImageUsageFlags::COLOR_ATTACHMENT;
         let img_flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
-        let want_export = (req.helios_present_mode == PresentMode::DirectZeroCopy
-            || req.allow_direct_export)
-            && self.caps.supports_external_memory_fd
-            && self.present_ipc.is_connected();
+        let want_export = should_want_direct_export(
+            req.helios_present_mode,
+            req.allow_direct_export,
+            self.caps.vendor,
+            self.caps.supports_external_memory_fd,
+            self.present_ipc.is_connected(),
+        );
         let want_dma_buf = want_export
             && self.caps.vendor != crate::capabilities::GpuVendor::Nvidia
             && self.caps.supports_external_memory_dma_buf;

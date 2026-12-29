@@ -32,6 +32,14 @@ pub(crate) fn compute_host_encode_us(host_submit_ns: u64, now_ns: u64) -> u32 {
     (now_ns.saturating_sub(host_submit_ns).min(100_000_000) / 1000) as u32
 }
 
+/// Returns `true` when `helios-host` must host-signal `timeline_sem` to at least `encode_done_val`
+/// because `infinigpu-host` did NOT accept the slot for GPU/NVENC timeline signaling (e.g.
+/// `PRESENT_ACK_STATUS_FALLBACK_STAGING`, error ack, or IPC disconnect).
+#[inline]
+pub(crate) fn should_host_signal_timeline_after_ack(ack_status: Option<u16>) -> bool {
+    ack_status != Some(PRESENT_ACK_STATUS_OK)
+}
+
 impl VmVkDevice {
     /// Host-signals a swapchain timeline semaphore to at least `target` when its current counter
     /// is behind, ensuring external CUDA waiters (`infinigpu-host`) and `RetirePoller` unblock
@@ -237,8 +245,10 @@ impl VmVkDevice {
                         req.guest_submit_ns,
                     );
                     let host_submit_ns = monotonic_ns();
+                    let mut ack_status = None;
                     // H1: Inspect `PresentAck` for live pacing telemetry and staging fallback downgrade!
                     if let Ok(Some(ack)) = self.present_ipc.send_present_slot(&msg) {
+                        ack_status = Some(ack.status);
                         let now_ns = monotonic_ns();
                         let complete_ns = if ack.encode_complete_ns != 0 {
                             ack.encode_complete_ns
@@ -268,6 +278,11 @@ impl VmVkDevice {
                             }
                         }
                     }
+                    if should_host_signal_timeline_after_ack(ack_status) {
+                        self.signal_timeline_semaphore_to_at_least(timeline_sem, encode_done_val);
+                    }
+                } else {
+                    self.signal_timeline_semaphore_to_at_least(timeline_sem, encode_done_val);
                 }
             }
             PresentMode::ReadbackShm => {
@@ -682,6 +697,9 @@ impl VmVkDevice {
                     };
                 }
             }
+        }
+        if should_host_signal_timeline_after_ack(ack_opt.map(|a| a.status)) {
+            self.signal_timeline_semaphore_to_at_least(meta.timeline_sem, meta.encode_done_val);
         }
 
         if let Ok(sc) = self.swapchains.get_mut(req.swapchain_handle) {

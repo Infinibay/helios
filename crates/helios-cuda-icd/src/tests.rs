@@ -5,7 +5,10 @@ use helios_shm::layout::{
     FEAT_BULK_ARENA, FEAT_COHERENT_SHM, FEAT_MULTI_QUEUE, FEAT_TIMELINE_SLOTS,
 };
 use helios_shm::{ShmGuestSession, ShmHostSession, ShmLayoutConfig, ShmRegion};
+use std::sync::Mutex as StdMutex;
 use std::thread;
+
+static CUDA_GLOBAL_STATE_TEST_LOCK: StdMutex<()> = StdMutex::new(());
 
 #[test]
 fn elf64_cubin_and_fatbin_length_parsing() {
@@ -96,6 +99,8 @@ fn get_proc_address_v1_vs_v2_and_ctx_unbinding() {
 
 #[test]
 fn cuda_shim_roundtrip_over_shm() {
+    let _serial = CUDA_GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_client_state();
     let host_region = ShmRegion::create_memfd("helios-cuda-test", 64 * 1024 * 1024).unwrap();
     let guest_region = host_region.clone();
     let mut host =
@@ -208,5 +213,166 @@ fn cuda_shim_roundtrip_over_shm() {
     }
 
     server.join().unwrap();
+    reset_client_state();
+}
+
+#[test]
+fn failed_init_releases_transport_lease_and_uninitialized_state_is_rejected() {
+    let _serial = CUDA_GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_client_state();
+
+    let host_region = ShmRegion::create_memfd("helios-cuda-fail-init", 32 * 1024 * 1024).unwrap();
+    let guest_region = host_region.clone();
+    let mut host =
+        ShmHostSession::init(host_region, ShmLayoutConfig::compact_for_testing(1)).unwrap();
+
+    let server = thread::spawn(move || {
+        while host.poll_guest_handshake().is_none() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut ch = host.take_queue_channel(0, None).unwrap();
+        let mut buf = Vec::new();
+        let hdr = ch
+            .cmd_rx
+            .pop_blocking(&mut buf, Some(Duration::from_secs(2)))
+            .unwrap()
+            .unwrap();
+        // Simulate AMD/Intel host rejecting CUDA init with CUDA_ERROR_NO_DEVICE (100).
+        let resp = CudaRpcResp::Status {
+            cu_result: CUDA_ERROR_NO_DEVICE,
+        };
+        let mut w = BinWriter::new();
+        resp.encode(&mut w).unwrap();
+        ch.comp_tx
+            .push_blocking(
+                hdr.opcode,
+                0,
+                hdr.seq_id,
+                hdr.context_id,
+                w.as_slice(),
+                None,
+            )
+            .unwrap();
+        ch.cmd_rx.publish_consumed_seq(hdr.seq_id);
+    });
+
+    let guest = ShmGuestSession::attach(
+        guest_region,
+        FEAT_COHERENT_SHM | FEAT_BULK_ARENA | FEAT_MULTI_QUEUE | FEAT_TIMELINE_SLOTS,
+        1,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let transport = Arc::new(TransportClient::from_shm_session(guest).unwrap());
+    assert_eq!(
+        init_with_transport(Arc::clone(&transport)),
+        CUDA_ERROR_NO_DEVICE
+    );
+    server.join().unwrap();
+
+    // Global state MUST be cleared so the SHM broker lease is immediately released!
+    assert!(state_lock().lock().is_none());
+    assert_eq!(
+        Arc::strong_count(&transport),
+        1,
+        "failed Init must not retain Arc<TransportClient> in global state"
+    );
+
+    // Even if an uninitialized ClientState somehow exists, entrypoints MUST reject it with
+    // CUDA_ERROR_NOT_INITIALIZED instead of issuing RPCs or allocating host memory.
+    {
+        let mut guard = state_lock().lock();
+        *guard = Some(CudaClientState {
+            transport: Arc::clone(&transport),
+            initialized: false,
+            ctx_ordinals: HashMap::new(),
+            primary_ctxs: HashMap::new(),
+            primary_ctx_flags: HashMap::new(),
+            default_ctx: 0,
+            func_params: HashMap::new(),
+            module_funcs: HashMap::new(),
+            host_allocs: HashMap::new(),
+        });
+    }
+    assert!(matches!(active_transport(), Err(CUDA_ERROR_NOT_INITIALIZED)));
+    unsafe {
+        let mut ptr_out: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            cuMemAllocHost_v2(&mut ptr_out, 64),
+            CUDA_ERROR_NOT_INITIALIZED
+        );
+        let mut pctx: CuContext = std::ptr::null_mut();
+        assert_eq!(
+            cuDevicePrimaryCtxRetain(&mut pctx, 0),
+            CUDA_ERROR_NOT_INITIALIZED
+        );
+        let mut flags = 0u32;
+        let mut active = 0i32;
+        assert_eq!(
+            cuDevicePrimaryCtxGetState(0, &mut flags, &mut active),
+            CUDA_ERROR_NOT_INITIALIZED
+        );
+    }
+    reset_client_state();
+}
+
+#[test]
+fn launch_kernel_without_param_layout_returns_not_supported_instead_of_oob() {
+    let _serial = CUDA_GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_client_state();
+
+    let host_region = ShmRegion::create_memfd("helios-cuda-launch-oob", 32 * 1024 * 1024).unwrap();
+    let guest_region = host_region.clone();
+    let host =
+        ShmHostSession::init(host_region, ShmLayoutConfig::compact_for_testing(1)).unwrap();
+    let handshake = thread::spawn(move || {
+        while host.poll_guest_handshake().is_none() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        host
+    });
+    let guest = ShmGuestSession::attach(
+        guest_region,
+        FEAT_BULK_ARENA | FEAT_MULTI_QUEUE,
+        1,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let _host = handshake.join().unwrap();
+    let transport = Arc::new(TransportClient::from_shm_session(guest).unwrap());
+    {
+        let mut guard = state_lock().lock();
+        *guard = Some(CudaClientState {
+            transport,
+            initialized: true,
+            ctx_ordinals: HashMap::new(),
+            primary_ctxs: HashMap::new(),
+            primary_ctx_flags: HashMap::new(),
+            default_ctx: 1,
+            func_params: HashMap::new(), // deliberately NO param layout for function 99!
+            module_funcs: HashMap::new(),
+            host_allocs: HashMap::new(),
+        });
+    }
+    // Single-element array WITHOUT a trailing NULL sentinel (valid CUDA API contract):
+    // old code would scan out of bounds reading past `arg_ptrs[0]`!
+    let mut arg0: u64 = 0x1234_5678;
+    let mut arg_ptrs: [*mut c_void; 1] = [(&mut arg0 as *mut u64).cast()];
+    let rc = unsafe {
+        cuLaunchKernel(
+            handle_from_id(99),
+            1,
+            1,
+            1,
+            32,
+            1,
+            1,
+            0,
+            std::ptr::null_mut(),
+            arg_ptrs.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, CUDA_ERROR_NOT_SUPPORTED);
     reset_client_state();
 }

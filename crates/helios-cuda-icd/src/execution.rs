@@ -237,18 +237,10 @@ pub unsafe extern "system" fn cuLaunchKernel(
                     params.push(bytes.to_vec());
                 }
             } else {
-                // Fallback when host CUDA driver lacks `cuFuncGetParamInfo` (< CUDA 12.3):
-                // pack each non-null pointer entry as an 8-byte value up to 64 args.
-                for i in 0..64usize {
-                    // SAFETY: Caller provides valid `kernel_params` array.
-                    let arg_ptr = unsafe { *kernel_params.add(i) };
-                    if arg_ptr.is_null() {
-                        break;
-                    }
-                    // SAFETY: Fallback 8-byte scalar/pointer copy.
-                    let bytes = unsafe { std::slice::from_raw_parts(arg_ptr.cast::<u8>(), 8) };
-                    params.push(bytes.to_vec());
-                }
+                // `kernelParams` is NOT NULL-terminated in the CUDA Driver API; without exact
+                // parameter layout metadata from `cuFuncGetParamInfo`, scanning `kernel_params`
+                // risks out-of-bounds memory reads / SIGSEGV.
+                return CUDA_ERROR_NOT_SUPPORTED;
             }
         }
         match rpc_call(&CudaRpcReq::LaunchKernel {
