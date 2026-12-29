@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Build and stage a self-contained Helios Linux guest bundle (Demantoid-first) containing:
+# Build and stage a 100% pure-Demantoid Helios Linux guest bundle (ZERO Cargo) containing:
 #   - bin/helios-guest-agent      (Demantoid verified -O3 ELF64)
 #   - bin/helios-ctl              (Demantoid verified -O3 ELF64)
-#   - bin/libhelios_vk_icd.so     (Demantoid --shared cdylib when available, else Cargo fallback)
-#   - bin/libhelios_cuda_icd.so   (optional --with-cuda; Demantoid --shared or Cargo fallback)
+#   - bin/libhelios_vk_icd.so     (Demantoid --shared --verified -O3 ELF64, 7 Khronos vk* exports)
+#   - bin/libhelios_cuda_icd.so   (optional --with-cuda; Demantoid --shared --verified -O3, 85 cu* exports)
 #   - install-helios-guest.sh, helios_icd.json, helios-shm-kmod/, README.md, SHA256SUMS.txt
 #
 # Usage:
 #   ./helios/packaging/guest/build-linux-bundle.sh \
 #     [--out /tmp/helios-linux-bundle] \
 #     [--dm /path/to/dm] \
-#     [--with-cuda] [--tar /tmp/helios-linux-bundle.tar.gz]
+#     [--with-cuda] [--tar /tmp/helios-guest-linux.tar.gz]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -113,40 +113,20 @@ echo "[helios-linux-bundle] Verifying & building Demantoid helios-ctl (-O3)..."
   "${DM_BIN}" build --verified -O3 -o "${OUT_DIR}/bin/helios-ctl" src/main.dm
 )
 
-DM_SUPPORTS_SHARED=0
-if ! "${DM_BIN}" build --shared 2>&1 | grep -q 'unknown option'; then
-  DM_SUPPORTS_SHARED=1
-fi
-
-if [[ "${DM_SUPPORTS_SHARED}" -eq 1 && -f "${HELIOS_ROOT}/dm/helios-vk-icd/src/cdylib_vk.dm" ]]; then
-  echo "[helios-linux-bundle] Building Demantoid libhelios_vk_icd.so (--shared --verified -O3)..."
-  (
-    cd "${HELIOS_ROOT}/dm/helios-vk-icd"
-    "${DM_BIN}" verify --check-lock specs.lock src/main.dm
-    "${DM_BIN}" build --shared --verified -O3 -o "${OUT_DIR}/bin/libhelios_vk_icd.so" src/cdylib_vk.dm
-  )
-elif [[ -f "${HELIOS_ROOT}/crates/helios-vk-icd/Cargo.toml" ]]; then
-  echo "[helios-linux-bundle] Building libhelios_vk_icd.so via Cargo fallback..."
-  cargo build --release --manifest-path "${HELIOS_ROOT}/Cargo.toml" -p helios-vk-icd
-  cp -f "${HELIOS_ROOT}/target/release/libhelios_vk_icd.so" "${OUT_DIR}/bin/libhelios_vk_icd.so"
-else
-  echo "ERROR: neither Demantoid cdylib_vk.dm (--shared) nor Rust helios-vk-icd crate available." >&2
-  exit 1
-fi
+echo "[helios-linux-bundle] Verifying & building Demantoid libhelios_vk_icd.so (--shared --verified -O3)..."
+(
+  cd "${HELIOS_ROOT}/dm/helios-vk-icd"
+  "${DM_BIN}" verify --check-lock specs.lock src/main.dm
+  "${DM_BIN}" build --shared --verified -O3 -o "${OUT_DIR}/bin/libhelios_vk_icd.so" src/cdylib_vk.dm
+)
 
 if [[ "${WITH_CUDA}" -eq 1 ]]; then
-  if [[ "${DM_SUPPORTS_SHARED}" -eq 1 && -f "${HELIOS_ROOT}/dm/helios-cuda-icd/src/cdylib_cuda.dm" ]]; then
-    echo "[helios-linux-bundle] Building Demantoid libhelios_cuda_icd.so (--shared --verified -O3)..."
-    (
-      cd "${HELIOS_ROOT}/dm/helios-cuda-icd"
-      "${DM_BIN}" verify --check-lock specs.lock src/main.dm
-      "${DM_BIN}" build --shared --verified -O3 -o "${OUT_DIR}/bin/libhelios_cuda_icd.so" src/cdylib_cuda.dm
-    )
-  elif [[ -f "${HELIOS_ROOT}/crates/helios-cuda-icd/Cargo.toml" ]]; then
-    echo "[helios-linux-bundle] Building libhelios_cuda_icd.so via Cargo fallback..."
-    cargo build --release --manifest-path "${HELIOS_ROOT}/Cargo.toml" -p helios-cuda-icd
-    cp -f "${HELIOS_ROOT}/target/release/libhelios_cuda_icd.so" "${OUT_DIR}/bin/libhelios_cuda_icd.so"
-  fi
+  echo "[helios-linux-bundle] Verifying & building Demantoid libhelios_cuda_icd.so (--shared --verified -O3)..."
+  (
+    cd "${HELIOS_ROOT}/dm/helios-cuda-icd"
+    "${DM_BIN}" verify --check-lock specs.lock src/main.dm
+    "${DM_BIN}" build --shared --verified -O3 -o "${OUT_DIR}/bin/libhelios_cuda_icd.so" src/cdylib_cuda.dm
+  )
 fi
 
 cp -f "${SCRIPT_DIR}/install-helios-guest.sh" "${OUT_DIR}/install-helios-guest.sh"
