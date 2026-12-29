@@ -6,6 +6,7 @@ module HeliosHostMain
 import std.os as os
 import std.net as net
 import std.sync.mutex as sync_mu
+import std.sync.thread as sthread
 import config as cfg
 import slab as slab
 import vram_ledger as ledger
@@ -432,6 +433,32 @@ def main -> Int32
 
   puts "helios-host listening on http://#{bind_host}:#{bind_port} and tcp://#{tcp_host}:#{tcp_port} (gpus=#{gpu_n})"
   task_scope do |scope|
+    # Background SHM supervisor: spawns one dedicated SHM poller thread per registered VM
+    _t_shm = scope.spawn do
+      task_scope do |shm_scope|
+        while true
+          pending_opt = shared_reg.lock! do |mut reg|
+            reg.take_pending_shm_worker!
+          end
+          match take pending_opt
+            when Some(pw)
+              _w = shm_scope.spawn(take pw) do |w_job|
+                w_vm = w_job.vm_id.clone
+                w_gpu = w_job.gpu_index
+                _ = xport.serve_vm_shm_session_locked!(
+                  w_vm,
+                  take w_job.host_sess,
+                  w_gpu,
+                  mut shared_reg
+                )
+              end
+            when None
+              sthread.sleep_ns(5_000_000) # 5 ms
+          end
+        end
+      end
+    end
+
     _t_tcp = scope.spawn(take tcp_listener) do |mut tl|
       task_scope do |tcp_scope|
         while true

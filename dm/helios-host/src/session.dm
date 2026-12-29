@@ -921,7 +921,8 @@ impl VmSession
         when Ok(v)  then v
         when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "malformed AuthHelloReq")
       end
-      expected = if @shm_hypervisor_bound then Some(@vm_id.clone) else None end
+      # Hypervisor-bound SHM already isolates the backing BAR2 file to this VM; accept any valid guest vm_id idempotently.
+      expected = if @shm_hypervisor_bound && !is_shm_queue then Some(@vm_id.clone) else None end
       match svc.auth_mgr.verify_hello!(req, expected, now_unix_s, @shm_hypervisor_bound)
         when AuthVerdict::Accepted(feats)
           @authenticated = true
@@ -1032,7 +1033,7 @@ impl VmSession
         when Ok(v)  then v
         when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "malformed AuthHelloReq")
       end
-      expected = if @shm_hypervisor_bound then Some(@vm_id.clone) else None end
+      expected = if @shm_hypervisor_bound && !is_shm_queue then Some(@vm_id.clone) else None end
       match auth_mgr.verify_hello!(req, expected, now_unix_s, @shm_hypervisor_bound)
         when AuthVerdict::Accepted(feats)
           @authenticated = true

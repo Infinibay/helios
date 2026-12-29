@@ -308,6 +308,322 @@ pub def pump_shm_queue_burst!(
   Ok(stats)
 end
 
+# Concurrent-safe SHM queue burst pump backed by shared `Locked[VmRegistry]`:
+# pops queued packets lock-free and acquires `locked_reg.lock!` ONLY around `dispatch_with_services!`.
+pub def pump_shm_queue_burst_locked!(
+  mut ch: shm_region.HostQueueChannel,
+  region: shm_region.ShmRegion,
+  queue_count: UInt32,
+  max_burst: UInt64,
+  mut vm_sess: sess.VmSession,
+  mut locked_reg: sync_mu.Locked[api.VmRegistry]
+) -> Result[ShmPumpStats, String]
+  sb_view = region.status_block
+
+  mut stats = ShmPumpStats.new(
+    packets_processed: 0_u64,
+    replies_sent: 0_u64,
+    events_sent: 0_u64,
+    bulk_rx_packets: 0_u64,
+    bulk_tx_packets: 0_u64
+  )
+
+  qid = ch.queue_id.to_u16
+  owner_group_id = ch.queue_id.to_u64 + 1_u64
+  max_inline_bytes = ch.cmd_rx.max_inline_packet_bytes
+
+  mut rx_buf = Array[UInt8].with_capacity(4096_u64)
+  mut bulk_buf = Array[UInt8].new
+  mut burst: UInt64 = 0_u64
+  limit = if max_burst > SHM_MAX_BURST_PACKETS then SHM_MAX_BURST_PACKETS else max_burst end
+
+  while burst < limit
+    pkt_opt = match shm_region.ring_try_pop_array!(mut ch.cmd_rx, mut rx_buf)
+      when Ok(opt) then opt
+      when Err(_)  then return Err("SHM queue #{qid} ring fault")
+    end
+    pkt_hdr = match pkt_opt
+      when Some(h) then h
+      when None    then break
+    end
+
+    stats.packets_processed += 1_u64
+    burst += 1_u64
+
+    raw_payload_end = 32_u64 + pkt_hdr.payload_len.to_u64
+    if raw_payload_end > rx_buf.size.to_u64
+      return Err("SHM queue #{qid} truncated packet payload")
+    end
+    inline_payload = rx_buf.as_bytes[32_u64...raw_payload_end]
+
+    if pkt_hdr.opcode == op.OP_CTRL_WAIT_QUEUE_SEQ
+      match op.WaitQueueSeqPayload.from_le_bytes(inline_payload)
+        when Some(wreq)
+          if wait_queue_seq_target_valid?(qid, wreq.target_queue, queue_count)
+            _ = wait_for_queue_consumed_seq(region, wreq.target_queue, wreq.target_seq, WAIT_QUEUE_SEQ_TIMEOUT_NS)
+          end
+        when None then ()
+      end
+      ch.cmd_rx.publish_consumed_seq!(pkt_hdr.seq_id)
+      next
+    end
+
+    mut is_bulk = false
+    if (pkt_hdr.flags & op.FLAG_BULK_REF) != 0_u16
+      bulk_ref = match op.decode_bulk_ref(inline_payload)
+        when Some(br) then br
+        when None     then return Err("SHM queue #{qid} invalid BulkArenaRef")
+      end
+      match take ch.bulk_rx
+        when Some(brx0)
+          mut brx = brx0
+          match shm_region.arena_read_copy_out_array!(mut brx, bulk_ref, mut bulk_buf)
+            when Ok(_)
+              is_bulk = true
+              stats.bulk_rx_packets += 1_u64
+            when Err(_)
+              ch.bulk_rx = Some(take brx)
+              return Err("SHM queue #{qid} BulkArena G2H read fault")
+          end
+          ch.bulk_rx = Some(take brx)
+        when None
+          return Err("SHM queue #{qid} received FLAG_BULK_REF without BulkArena")
+      end
+    end
+
+    effective_payload = if is_bulk then bulk_buf.as_bytes else inline_payload end
+    now_unix_s = ostime.now_secs.to_u64
+    now_mono_ns = Clock.monotonic_ns.to_u64
+
+    outcome = locked_reg.lock! do |mut reg|
+      vm_sess.dispatch_with_services!(
+        pkt_hdr.opcode,
+        pkt_hdr.context_id,
+        owner_group_id,
+        true,
+        effective_payload,
+        now_unix_s,
+        now_mono_ns,
+        mut reg.services,
+        Some(sb_view)
+      )
+    end
+
+    match outcome.async_event
+      when Some(evt)
+        _ = shm_region.ring_try_push_bytes!(
+          mut ch.comp_tx,
+          evt.opcode,
+          op.FLAG_ASYNC_EVENT,
+          0_u64,
+          pkt_hdr.context_id,
+          evt.payload.as_bytes
+        )
+        stats.events_sent += 1_u64
+      when None then ()
+    end
+
+    if (pkt_hdr.flags & op.FLAG_SYNC_REPLY) != 0_u16 && outcome.has_reply
+      rep_bytes = outcome.reply_payload.as_bytes
+      if max_inline_bytes >= 32_u64 && shm_reply_fits_inline?(rep_bytes.size, max_inline_bytes)
+        match shm_region.ring_try_push_bytes!(
+          mut ch.comp_tx,
+          pkt_hdr.opcode,
+          outcome.reply_flags,
+          pkt_hdr.seq_id,
+          pkt_hdr.context_id,
+          rep_bytes
+        )
+          when Ok(_)  then stats.replies_sent += 1_u64
+          when Err(_) then return Err("SHM queue #{qid} CompRing push failed")
+        end
+      else
+        match take ch.bulk_tx
+          when Some(btx0)
+            mut btx = btx0
+            bref_opt = match shm_region.arena_try_write_bytes!(mut btx, rep_bytes)
+              when Ok(opt) then opt
+              when Err(_)
+                ch.bulk_tx = Some(take btx)
+                return Err("SHM queue #{qid} BulkArena H2G write failed")
+            end
+            bref = match bref_opt
+              when Some(r) then r
+              when None
+                ch.bulk_tx = Some(take btx)
+                return Err("SHM queue #{qid} BulkArena H2G full")
+            end
+            ch.bulk_tx = Some(take btx)
+            ref_fixed = op.encode_bulk_ref(bref)
+            mut ref_arr = Array[UInt8].with_capacity(16_u64)
+            for ri in 0...16
+              ref_arr.push!(ref_fixed[ri])
+            end
+            match shm_region.ring_try_push_bytes!(
+              mut ch.comp_tx,
+              pkt_hdr.opcode,
+              outcome.reply_flags | op.FLAG_BULK_REF,
+              pkt_hdr.seq_id,
+              pkt_hdr.context_id,
+              ref_arr.as_bytes
+            )
+              when Ok(_)
+                stats.replies_sent += 1_u64
+                stats.bulk_tx_packets += 1_u64
+              when Err(_)
+                return Err("SHM queue #{qid} CompRing bulk ref push failed")
+            end
+          when None
+            return Err("SHM queue #{qid} reply exceeds inline cap without BulkArena")
+        end
+      end
+    end
+    ch.cmd_rx.publish_consumed_seq!(pkt_hdr.seq_id)
+  end
+
+  Ok(stats)
+end
+
+# Runs the dedicated per-VM live SHM poller loop until `DELETE /v1/vms/<id>` signals stop:
+# - Negotiates `HOST_STATE_READY -> HOST_STATE_ACTIVE` on guest attach/re-attach
+# - Pumps all `queue_count` SPSC command/completion rings + G2H/H2G BulkArenas
+# - Refreshes `StatusBlock` heartbeat and `VmRegistry` SHM diagnostics (`GET /shm-diag`)
+# - Cleanly marks `HOST_STATE_SHUTDOWN` and tears down Vulkan/CUDA/VRAM state on exit.
+pub def serve_vm_shm_session_locked!(
+  vm_id: StrView,
+  take host_sess_in: shm_region.ShmHostSession,
+  gpu_index: UInt32,
+  mut locked_reg: sync_mu.Locked[api.VmRegistry]
+) -> Result[ShmPumpStats, String]
+  mut host_sess = take host_sess_in
+  epoch = host_sess.session_epoch
+  q_cnt = host_sess.geometry.queue_count
+  has_heap = host_sess.coherent_heap_raw.some?
+  region = host_sess.clone_region
+  sb_view = host_sess.status_block
+
+  early_stop = locked_reg.lock! do |reg|
+    reg.shm_worker_should_stop?(vm_id, epoch)
+  end
+  if early_stop
+    host_sess.mark_shutdown!
+    locked_reg.lock! do |mut reg|
+      reg.mark_shm_worker_exited!(vm_id, epoch)
+    end
+    return Ok(ShmPumpStats.new(packets_processed: 0_u64, replies_sent: 0_u64, events_sent: 0_u64, bulk_rx_packets: 0_u64, bulk_tx_packets: 0_u64))
+  end
+
+  bda_allowed = locked_reg.lock! do |reg|
+    reg.host_cfg.bda_allowed?
+  end
+  cuda_ok = locked_reg.lock! do |reg|
+    reg.cuda_available
+  end
+  has_real_gpus = locked_reg.lock! do |reg|
+    reg.gpu_count > 0_u64
+  end
+  present_sock = locked_reg.lock! do |reg|
+    match reg.host_cfg.present_sock
+      when Some(p) then Some(p.clone)
+      when None    then None
+    end
+  end
+
+  mut vm_sess = sess.VmSession.create(vm_id, bda_allowed, has_heap, cuda_ok)
+  vm_sess.set_shm_hypervisor_bound!(true)
+  vm_sess.attach_present_ipc!(take present_sock)
+  if has_real_gpus
+    match vm_sess.enable_real_vulkan!(Some(gpu_index))
+      when Ok(_)  then ()
+      when Err(_) then _ = vm_sess.enable_real_vulkan!(None)
+    end
+  end
+
+  mut channels = Array[shm_region.HostQueueChannel].with_capacity(q_cnt.to_u64)
+  for qi in 0_u32...q_cnt
+    match host_sess.take_queue_channel!(qi)
+      when Ok(ch) then channels.push!(take ch)
+      when Err(_) then break
+    end
+  end
+
+  locked_reg.lock! do |mut reg|
+    reg.services.drr.attach_session!(vm_id)
+  end
+
+  mut totals = ShmPumpStats.new(
+    packets_processed: 0_u64,
+    replies_sent: 0_u64,
+    events_sent: 0_u64,
+    bulk_rx_packets: 0_u64,
+    bulk_tx_packets: 0_u64
+  )
+  mut idle_iters: UInt32 = 0_u32
+  mut last_diag_ns: Int64 = 0
+
+  while true
+    now_ns = Clock.monotonic_ns
+    hs = host_sess.superblock.load_host_state
+    gs = host_sess.superblock.load_guest_state
+    if hs == shm_c.HOST_STATE_READY || gs == shm_c.GUEST_STATE_NEGOTIATING
+      _ = host_sess.poll_guest_handshake
+    end
+
+    mut round_pkts: UInt64 = 0_u64
+    for ci in 0_u64...channels.size.to_u64
+      match pump_shm_queue_burst_locked!(
+        mut channels[ci],
+        region,
+        q_cnt,
+        SHM_MAX_BURST_PACKETS,
+        mut vm_sess,
+        mut locked_reg
+      )
+        when Ok(st)
+          round_pkts += st.packets_processed
+          totals.packets_processed += st.packets_processed
+          totals.replies_sent += st.replies_sent
+          totals.events_sent += st.events_sent
+          totals.bulk_rx_packets += st.bulk_rx_packets
+          totals.bulk_tx_packets += st.bulk_tx_packets
+        when Err(_) then ()
+      end
+    end
+
+    if round_pkts > 0_u64 || (now_ns - last_diag_ns) >= 50_000_000
+      sb_view.store_heartbeat_ns!(now_ns.to_u64)
+      diag = api.read_shm_diag_from_views(vm_id, host_sess.superblock, sb_view)
+      should_stop = locked_reg.lock! do |mut reg|
+        if reg.shm_worker_should_stop?(vm_id, epoch)
+          true
+        else
+          reg.set_shm_diag!(diag)
+          false
+        end
+      end
+      last_diag_ns = now_ns
+      break if should_stop
+    end
+
+    if round_pkts > 0_u64
+      idle_iters = 0_u32
+    elsif idle_iters < 32_u32
+      sthread.yield_now!
+      idle_iters += 1_u32
+    else
+      sthread.sleep_ns(1_000_000) # 1 ms idle poll
+    end
+  end
+
+  host_sess.mark_shutdown!
+  locked_reg.lock! do |mut reg|
+    vm_sess.teardown!(mut reg.services.vram_ledger, Some(sb_view))
+    reg.services.drr.detach_session!(vm_id)
+    reg.mark_shm_worker_exited!(vm_id, epoch)
+  end
+  Ok(totals)
+end
+
 # ============================================================================
 # 3. Wire-Compatible TCP Stream Connection Runner (`serve_tcp_stream_session!`)
 # ============================================================================

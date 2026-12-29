@@ -15,6 +15,7 @@ module HeliosHostControlApi
 
 import std.crypto as crypto
 import std.data.json as json
+import std.io.fs as fs
 import std.net as net
 import std.os as os
 import std.sync.mutex as sync_mu
@@ -25,7 +26,9 @@ import cache as cache
 import gpu_backend as gpu
 import session as sess
 import helios_shm.constants as shm_c
+import helios_shm.geometry as shm_geom
 import helios_shm.layout as shm_layout
+import helios_shm.region as shm_region
 
 # ============================================================================
 # 1. Constants & Verified HTTP / Secret / Route Kernels
@@ -272,11 +275,88 @@ pub struct RegisterVmParams
   drr_weight: UInt32
 end
 
+pub struct PendingShmWorker
+  vm_id: String
+  shm_path: String
+  gpu_index: UInt32
+  queue_count: UInt32
+  session_epoch: UInt64
+  host_sess: shm_region.ShmHostSession
+end
+
+struct ActiveShmWorker
+  vm_id: String
+  session_epoch: UInt64
+  stop_requested: Bool
+end
+
+def parent_dir_of(path: StrView) -> StrView
+  mut last_slash: Int64 = -1
+  for i in 0...path.size
+    if path.byte_at(i) == 47_u8
+      last_slash = i
+    end
+  end
+  if last_slash <= 0 then "" else path.slice(0, last_slash) end
+end
+
+# Computes a valid `ShmLayoutConfig` for any clamped `(shm_bytes, queue_count)` with unique
+# `session_epoch`, scaling per-queue rings/bulk arena cleanly so `COHERENT_SHM` always fits.
+pub def build_shm_layout_config(shm_bytes: UInt64, queue_count: UInt32) -> shm_geom.ShmLayoutConfig
+  q_cnt = cfg.clamp_queue_count(queue_count)
+  feats = shm_c.FEAT_COHERENT_SHM |
+          shm_c.FEAT_MULTI_QUEUE |
+          shm_c.FEAT_ZERO_COPY_PRESENT |
+          shm_c.FEAT_VRAM_PRESSURE |
+          shm_c.FEAT_TIMELINE_SLOTS |
+          shm_c.FEAT_CUDA_PROXY |
+          shm_c.FEAT_BULK_ARENA
+  epoch = shm_region.generate_unique_session_epoch
+  q_u64 = q_cnt.to_u64
+
+  # Select largest ring + bulk tier that leaves headroom for COHERENT_SHM heap
+  mut cmd_cap = shm_c.DEFAULT_CMD_RING_CAP   # 2 MiB
+  mut comp_cap = shm_c.DEFAULT_COMP_RING_CAP # 256 KiB
+  mut bulk_per_q = shm_c.DEFAULT_BULK_PER_QUEUE # 8 MiB
+  mut coh_align = shm_c.HUGE_PAGE_SIZE.to_u32
+
+  if shm_bytes < 16_777_216_u64 || (q_u64 * (cmd_cap + comp_cap + bulk_per_q) + 16_777_216_u64) > shm_bytes
+    bulk_per_q = 2_097_152_u64 # 2 MiB
+  end
+  if (q_u64 * (cmd_cap + comp_cap + bulk_per_q) + 8_388_608_u64) > shm_bytes
+    cmd_cap = 262_144_u64      # 256 KiB
+    comp_cap = 65_536_u64      # 64 KiB
+    bulk_per_q = 524_288_u64   # 512 KiB
+    coh_align = shm_c.PAGE_SIZE.to_u32
+  end
+  if (q_u64 * (cmd_cap + comp_cap + bulk_per_q) + 4_194_304_u64) > shm_bytes
+    cmd_cap = shm_c.MIN_RING_CAPACITY
+    comp_cap = shm_c.MIN_RING_CAPACITY
+    bulk_per_q = 262_144_u64   # 256 KiB
+    coh_align = shm_c.PAGE_SIZE.to_u32
+  end
+
+  shm_geom.ShmLayoutConfig.new(
+    total_shm_size: shm_bytes,
+    queue_count: q_cnt,
+    cmd_ring_capacity: cmd_cap,
+    comp_ring_capacity: comp_cap,
+    bulk_per_queue_bytes: bulk_per_q,
+    coherent_heap_align: coh_align,
+    host_features: feats,
+    doorbell_mode: shm_c.DOORBELL_MODE_SPIN_POLL,
+    spin_budget_ns: shm_c.DEFAULT_SPIN_BUDGET_NS,
+    session_epoch: epoch
+  )
+end
+
 pub struct VmRegistry
   host_cfg: cfg.HostConfig
   gpus: Array[gpu.HostGpuInfo]
   vms: Array[RegisteredVm]
   diags: Array[ShmDiagRecord]
+  pending_shm_workers: Array[PendingShmWorker]
+  active_shm_workers: Array[ActiveShmWorker]
   services: sess.HostServices
   active_stream_conns: UInt64
   cuda_available: Bool
@@ -311,6 +391,8 @@ impl VmRegistry
       gpus: take gpus,
       vms: Array[RegisteredVm].new,
       diags: Array[ShmDiagRecord].new,
+      pending_shm_workers: Array[PendingShmWorker].new,
+      active_shm_workers: Array[ActiveShmWorker].new,
       services: sess.HostServices.create(auth_sec, total_vram, reserve),
       active_stream_conns: 0_u64,
       cuda_available: any_cuda
@@ -370,7 +452,113 @@ impl VmRegistry
     None
   end
 
-  # Idempotent VM registration: preserves existing `vsock_cid` when re-registered without a new CID.
+  def has_active_shm_worker?(vm_id: StrView) -> Bool
+    for i in 0_u64...@active_shm_workers.size.to_u64
+      if @active_shm_workers[i].vm_id == vm_id && !@active_shm_workers[i].stop_requested
+        return true
+      end
+    end
+    false
+  end
+
+  # Pops the next formatted `PendingShmWorker` for the SHM supervisor thread to spawn.
+  pub def take_pending_shm_worker! -> Option[PendingShmWorker]
+    return None if @pending_shm_workers.empty?
+    @pending_shm_workers.pop!
+  end
+
+  # Returns true once `DELETE /v1/vms/<id>` has requested shutdown of `(vm_id, session_epoch)`.
+  pub def shm_worker_should_stop?(vm_id: StrView, session_epoch: UInt64) -> Bool
+    for i in 0_u64...@active_shm_workers.size.to_u64
+      if @active_shm_workers[i].vm_id == vm_id && @active_shm_workers[i].session_epoch == session_epoch
+        return @active_shm_workers[i].stop_requested
+      end
+    end
+    true
+  end
+
+  # Removes the tracking entry once a per-VM SHM poller thread has finished teardown.
+  pub def mark_shm_worker_exited!(vm_id: StrView, session_epoch: UInt64)
+    for i in 0_u64...@active_shm_workers.size.to_u64
+      if @active_shm_workers[i].vm_id == vm_id && @active_shm_workers[i].session_epoch == session_epoch
+        last = @active_shm_workers.size.to_u64 - 1_u64
+        if i != last
+          @active_shm_workers[i] = ActiveShmWorker.new(
+            vm_id: @active_shm_workers[last].vm_id.clone,
+            session_epoch: @active_shm_workers[last].session_epoch,
+            stop_requested: @active_shm_workers[last].stop_requested
+          )
+        end
+        _ = @active_shm_workers.pop!
+        return
+      end
+    end
+  end
+
+  # Formats the backing SHM file (`"HLOS"` superblock + queues + BulkArena + StatusBlock)
+  # synchronously (preserving existing inode/mmap when size already matches so Hyperion's
+  # IVSHMEM BAR2 mapping stays live!) and queues a `PendingShmWorker` for background polling.
+  def provision_vm_shm!(
+    vm_id: StrView,
+    shm_path: StrView,
+    shm_mib: UInt64,
+    q_cnt: UInt32,
+    gpu_index: UInt32
+  ) -> Result[Unit, String]
+    return Ok(Unit) if has_active_shm_worker?(vm_id)
+
+    parent = parent_dir_of(shm_path)
+    if !parent.empty?
+      _ = fs.mkdir_all(parent, 0o750_i32)
+    end
+
+    shm_bytes = cfg.shm_mib_to_bytes(shm_mib)
+    # Prefer in-place open when Hyperion/backend pre-created a matching-size SHM file (no O_TRUNC!).
+    mut region_opt: Option[shm_region.ShmRegion] = None
+    match shm_region.ShmRegion.open_file(shm_path)
+      when Ok(existing)
+        if existing.len == shm_bytes
+          region_opt = Some(take existing)
+        end
+      when Err(_) then ()
+    end
+
+    region = match take region_opt
+      when Some(r) then r
+      when None
+        match shm_region.ShmRegion.create_file(shm_path, shm_bytes)
+          when Ok(r)  then r
+          when Err(_) then return Err("failed to create/map SHM backing file at #{shm_path}")
+        end
+    end
+
+    layout_cfg = build_shm_layout_config(shm_bytes, q_cnt)
+    host_sess = match shm_region.ShmHostSession.init(take region, layout_cfg)
+      when Ok(s)  then s
+      when Err(_) then return Err("failed to format HLOS SHM superblock at #{shm_path}")
+    end
+
+    epoch = host_sess.session_epoch
+    # Populate initial SHM diagnostics immediately so GET /v1/vms/<id>/shm-diag returns 200 OK!
+    set_shm_diag!(read_shm_diag_from_views(vm_id, host_sess.superblock, host_sess.status_block))
+    @active_shm_workers.push!(ActiveShmWorker.new(
+      vm_id: vm_id.to_string,
+      session_epoch: epoch,
+      stop_requested: false
+    ))
+    @pending_shm_workers.push!(PendingShmWorker.new(
+      vm_id: vm_id.to_string,
+      shm_path: shm_path.to_string,
+      gpu_index: gpu_index,
+      queue_count: q_cnt,
+      session_epoch: epoch,
+      host_sess: take host_sess
+    ))
+    Ok(Unit)
+  end
+
+  # Idempotent VM registration: preserves existing `vsock_cid` when re-registered without a new CID,
+  # synchronously formats the `"HLOS"` SHM region, and queues a live SHM poller worker.
   pub def register_vm!(vm_id: StrView, params: RegisterVmParams) -> Result[RegisteredVm, String]
     if !cfg.is_valid_vm_id?(vm_id)
       return Err("invalid vm_id")
@@ -399,14 +587,6 @@ impl VmRegistry
       return Err("invalid shm_path")
     end
 
-    @services.vram_ledger.register_vm!(ledger.VmVramPolicy.new(
-      vm_id: vm_id.to_string,
-      hard_limit_bytes: hard_bytes,
-      soft_limit_bytes: soft_bytes,
-      overcommit_allowed: false
-    ))
-    @services.drr.register_vm!(vm_id, weight)
-
     match find_vm_idx(vm_id)
       when Some(idx)
         # Preserve existing vsock_cid when re-register omits it (parity with control_api.rs)
@@ -418,11 +598,39 @@ impl VmRegistry
         @vms[idx].vram_hard_mib = hard_mib
         @vms[idx].vram_soft_mib = soft_mib
         @vms[idx].drr_weight = weight
+        @services.vram_ledger.register_vm!(ledger.VmVramPolicy.new(
+          vm_id: vm_id.to_string,
+          hard_limit_bytes: hard_bytes,
+          soft_limit_bytes: soft_bytes,
+          overcommit_allowed: false
+        ))
+        @services.drr.register_vm!(vm_id, weight)
+        if !has_active_shm_worker?(vm_id)
+          shm_p_existing = @vms[idx].shm_path.clone
+          shm_m_existing = @vms[idx].shm_size_mib
+          q_existing = @vms[idx].queue_count
+          gpu_existing = @vms[idx].gpu_index
+          match provision_vm_shm!(vm_id, shm_p_existing, shm_m_existing, q_existing, gpu_existing)
+            when Ok(_)    then ()
+            when Err(msg) then return Err(msg)
+          end
+        end
         return Ok(@vms[idx].clone)
       when None
         if !vm_registry_can_add?(@vms.size.to_u64)
           return Err("max registered VMs reached")
         end
+        match provision_vm_shm!(vm_id, resolved_shm, shm_mib, q_cnt, selected_gpu)
+          when Ok(_)    then ()
+          when Err(msg) then return Err(msg)
+        end
+        @services.vram_ledger.register_vm!(ledger.VmVramPolicy.new(
+          vm_id: vm_id.to_string,
+          hard_limit_bytes: hard_bytes,
+          soft_limit_bytes: soft_bytes,
+          overcommit_allowed: false
+        ))
+        @services.drr.register_vm!(vm_id, weight)
         entry = RegisteredVm.new(
           vm_id: vm_id.to_string,
           shm_path: take resolved_shm,
@@ -471,6 +679,18 @@ impl VmRegistry
         _ = @vms.pop!
         _ = @services.vram_ledger.unregister_vm!(vm_id)
         _ = @services.drr.unregister_vm!(vm_id)
+        # Signal any active SHM poller worker for this VM to shut down cleanly
+        for wi in 0_u64...@active_shm_workers.size.to_u64
+          if @active_shm_workers[wi].vm_id == vm_id
+            @active_shm_workers[wi].stop_requested = true
+          end
+        end
+        # Mark any not-yet-spawned pending SHM session as shut down
+        for pi in 0_u64...@pending_shm_workers.size.to_u64
+          if @pending_shm_workers[pi].vm_id == vm_id
+            @pending_shm_workers[pi].host_sess.mark_shutdown!
+          end
+        end
         # Remove diag entry if present
         for di in 0_u64...@diags.size.to_u64
           if @diags[di].vm_id == vm_id

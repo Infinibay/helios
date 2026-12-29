@@ -4,8 +4,11 @@ module HeliosHostControlTransportTest
 
 import std.test as t
 import std.net as net
+import std.io.fs as fs
+import std.os as os
 import std.os.time as ostime
 import std.sync.mutex as sync_mu
+import std.sync.thread as sthread
 import config as cfg
 import control_api as api
 import transport as xport
@@ -14,6 +17,7 @@ import vram_ledger as ledger
 import scheduler as sched
 import cache as cache
 import gpu_backend as gpu
+import helios_shm.constants as shm_c
 import helios_shm.geometry as shm_geom
 import helios_shm.region as shm_region
 import helios_proto.opcodes as op
@@ -24,6 +28,7 @@ import helios_proto.stream as pstream
 def test_control_api_routes_auth_and_idempotency
   mut host_cfg = cfg.HostConfig.defaults
   host_cfg.control_secret = "ctrl-secret-42"
+  host_cfg.shm_dir = "/tmp/helios-unit-shm-ctrl-#{os.pid}"
   gpus = gpu.probe_host_gpus
   mut reg = api.VmRegistry.create(take host_cfg, take gpus)
 
@@ -122,6 +127,8 @@ def test_control_api_routes_auth_and_idempotency
   t.eq!(r_del1.status, 200_u16)
   r_del2 = api.handle_http_request!(mut reg, api.HttpRequest.new(method: "DELETE", path: "/v1/vms/win11", secret_header: Some("ctrl-secret-42"), body: ""))
   t.eq!(r_del2.status, 404_u16)
+  _ = shm_region.unlink_file("/tmp/helios-unit-shm-ctrl-#{os.pid}/helios-win11.shm")
+  _ = fs.rmdir("/tmp/helios-unit-shm-ctrl-#{os.pid}")
 
   # Wire HTTP parser check
   raw_http = "POST /v1/vms/test/register HTTP/1.1\r\nHost: localhost\r\nX-Helios-Secret: ctrl-secret-42\r\n\r\n{\"queue_count\":2}"
@@ -204,7 +211,9 @@ def test_live_http_loopback_server
   assert(resp2.contains?("[]"))
 
   # Live sequential loopback VM lifecycle: POST register -> GET /v1/vms -> POST vram-policy -> DELETE
-  reg_body = "{\"shm_path\":\"/dev/shm/helios-dm-vm-1.shm\",\"shm_size_mib\":256,\"queues\":4,\"vsock_cid\":9999,\"vram_hard_mb\":4096,\"vram_soft_mb\":3072}"
+  dm_vm_shm = "/tmp/helios-dm-vm-1-#{os.pid}.shm"
+  _ = shm_region.unlink_file(dm_vm_shm)
+  reg_body = "{\"shm_path\":\"#{dm_vm_shm}\",\"shm_size_mib\":64,\"queues\":4,\"vsock_cid\":9999,\"vram_hard_mb\":4096,\"vram_soft_mb\":3072}"
   mut c_reg = match net.TcpStream.connect("127.0.0.1", port)
     when Ok(c) then c
     when Err(_) then assert(false); return
@@ -239,7 +248,7 @@ def test_live_http_loopback_server
   end
   resp_list = match c_list.read_all_str! when Ok(s) then s when Err(_) then "" end
   assert(resp_list.contains?("\"vm_id\":\"dm-vm-1\""))
-  assert(resp_list.contains?("\"shm_path\":\"/dev/shm/helios-dm-vm-1.shm\""))
+  assert(resp_list.contains?("\"shm_path\":\"#{dm_vm_shm}\""))
   assert(resp_list.contains?("\"vsock_cid\":9999"))
 
   pol_body = "{\"vram_hard_mb\":2048,\"vram_soft_mb\":1024}"
@@ -300,6 +309,7 @@ def test_live_http_loopback_server
     when Err(_) then ""
   end
   assert(resp3.contains?("413 Payload Too Large"))
+  _ = shm_region.unlink_file(dm_vm_shm)
 end
 
 def test_live_shm_pump_end_to_end
@@ -705,11 +715,209 @@ def test_live_tcp_stream_session_end_to_end
   t.eq!(step2.payload.size, 6_u64)
 end
 
+# Live end-to-end SHM integration test (#195/#196):
+# POST /v1/vms/<id>/register (formats HLOS superblock in-place on pre-existing zeroed file AND
+# populates GET /shm-diag immediately) -> background serve_vm_shm_session_locked! poller ->
+# ShmGuestSession.attach + attach_existing -> GET /v1/vms/<id>/shm-diag (HOST_STATE_ACTIVE) ->
+# OP_CTRL_PING + hypervisor-bound OP_CTRL_AUTH_HELLO (generic guest vm_id) + OP_VK_CREATE_INSTANCE
+# (PhysicalDeviceSnapshot) over live SHM rings -> DELETE /v1/vms/<id> (HOST_STATE_SHUTDOWN & clean exit).
+def test_live_register_shm_poller_end_to_end
+  # Direct unit checks for build_shm_layout_config across compact & default tiers
+  l_64 = api.build_shm_layout_config(67_108_864_u64, 4_u32)
+  assert(shm_geom.ComputedShmGeometry.compute(l_64).ok?)
+  l_256 = api.build_shm_layout_config(268_435_456_u64, 12_u32)
+  assert(shm_geom.ComputedShmGeometry.compute(l_256).ok?)
+  l_64_32q = api.build_shm_layout_config(67_108_864_u64, 32_u32)
+  assert(shm_geom.ComputedShmGeometry.compute(l_64_32q).ok?)
+
+  shm_path = "/tmp/helios-live-shm-e2e-#{os.pid}.shm"
+  _ = shm_region.unlink_file(shm_path)
+
+  # Pre-create a zeroed 64 MiB SHM file (simulating Hyperion/backend pre-creating BAR2 backing)
+  pre_reg = match shm_region.ShmRegion.create_file(shm_path, 67_108_864_u64)
+    when Ok(r)  then r
+    when Err(_) then assert(false); return ()
+  end
+  # Verify pre-created file starts zeroed (magic_u32 == 0)
+  t.eq!(pre_reg.superblock.magic_u32, 0_u32)
+
+  mut host_cfg = cfg.HostConfig.defaults
+  host_cfg.control_secret = "shm-e2e-sec"
+  host_cfg.present_sock = None
+  mut reg0 = api.VmRegistry.create(take host_cfg, Array[gpu.HostGpuInfo].new)
+
+  # 1. POST /v1/vms/vm-live-shm/register MUST format HLOS in-place and populate shm-diag synchronously!
+  reg_body = "{\"shm_path\":\"#{shm_path}\",\"shm_size_mib\":64,\"queues\":2}"
+  r_reg = api.handle_http_request!(
+    mut reg0,
+    api.HttpRequest.new(method: "POST", path: "/v1/vms/vm-live-shm/register", secret_header: Some("shm-e2e-sec"), body: reg_body)
+  )
+  t.eq!(r_reg.status, 200_u16)
+  # Pre-existing mmap sees HLOS magic IMMEDIATELY (zero O_TRUNC / inode replacement)!
+  t.eq!(pre_reg.superblock.magic_u32, shm_c.HELIOS_SHM_MAGIC_U32)
+  t.eq!(pre_reg.superblock.load_host_state, shm_c.HOST_STATE_READY)
+
+  # GET /v1/vms/vm-live-shm/shm-diag MUST return 200 OK immediately after POST /register!
+  r_diag0 = api.handle_http_request!(
+    mut reg0,
+    api.HttpRequest.new(method: "GET", path: "/v1/vms/vm-live-shm/shm-diag", secret_header: None, body: "")
+  )
+  t.eq!(r_diag0.status, 200_u16)
+  assert(r_diag0.body_json.contains?("\"vm_id\":\"vm-live-shm\""))
+
+  pw = match reg0.take_pending_shm_worker!
+    when Some(w) then w
+    when None    then assert(false); return ()
+  end
+  assert(!reg0.shm_worker_should_stop?("vm-live-shm", pw.session_epoch))
+  assert(reg0.shm_worker_should_stop?("vm-live-shm", 9999999_u64))
+
+  mut locked_reg = sync_mu.Locked[api.VmRegistry].new(take reg0)
+  mut worker_stats = sync_mu.Locked[xport.ShmPumpStats].new(
+    xport.ShmPumpStats.new(packets_processed: 0_u64, replies_sent: 0_u64, events_sent: 0_u64, bulk_rx_packets: 0_u64, bulk_tx_packets: 0_u64)
+  )
+
+  # 2. Spawn the live per-VM SHM poller worker and run guest attach + RPCs concurrently!
+  task_scope do |scope|
+    w_vm = pw.vm_id.clone
+    w_gpu = pw.gpu_index
+    worker = scope.spawn(take pw.host_sess) do |hs|
+      match xport.serve_vm_shm_session_locked!(w_vm, take hs, w_gpu, mut locked_reg)
+        when Ok(st)
+          worker_stats.lock! do |mut ws|
+            ws.packets_processed = st.packets_processed
+            ws.replies_sent = st.replies_sent
+            ws.events_sent = st.events_sent
+            ws.bulk_rx_packets = st.bulk_rx_packets
+            ws.bulk_tx_packets = st.bulk_tx_packets
+          end
+        when Err(_) then assert(false)
+      end
+    end
+
+    # Guest opens the formatted SHM file and completes handshake (HOST_STATE_READY -> HOST_STATE_ACTIVE)
+    g_reg1 = match shm_region.ShmRegion.open_file(shm_path)
+      when Ok(r)  then r
+      when Err(_) then assert(false); return ()
+    end
+    req_feats = shm_c.FEAT_COHERENT_SHM | shm_c.FEAT_MULTI_QUEUE | shm_c.FEAT_BULK_ARENA | shm_c.FEAT_CUDA_PROXY
+    _g_sess1 = match shm_region.ShmGuestSession.attach(take g_reg1, req_feats, 2_u32, 2_000_000_000_u64)
+      when Ok(s)  then s
+      when Err(_) then assert(false); return ()
+    end
+
+    # Second guest client (simulating ICD after broker SCM_RIGHTS) attaches existing active session!
+    g_reg2 = match shm_region.ShmRegion.open_file(shm_path)
+      when Ok(r)  then r
+      when Err(_) then assert(false); return ()
+    end
+    mut g_sess2 = match shm_region.ShmGuestSession.attach_existing(take g_reg2)
+      when Ok(s)  then s
+      when Err(_) then assert(false); return ()
+    end
+    t.eq!(g_sess2.superblock.load_host_state, shm_c.HOST_STATE_ACTIVE)
+
+    mut gch = match g_sess2.take_queue_channel!(0_u32)
+      when Ok(c)  then c
+      when Err(_) then assert(false); return ()
+    end
+
+    # Test 2a: Direct OP_CTRL_PING WITHOUT OP_CTRL_AUTH_HELLO (hypervisor-bound SHM starts authenticated!)
+    _ = shm_region.ring_try_push_bytes!(mut gch.cmd_tx, op.OP_CTRL_PING, op.FLAG_SYNC_REPLY, 1_u64, 0_u64, "shm-live".as_bytes)
+
+    # Test 2b: Optional OP_CTRL_AUTH_HELLO with generic guest vm_id (must NOT fail vm_id mismatch!)
+    mut hw = codec.BinWriter.create
+    _ = auth.AuthHelloReq.new(
+      protocol_version: op.HELIOS_PROTO_VERSION,
+      vm_id: "guest-icd-client",
+      client_kind: auth.ClientKind::GpuGuest,
+      requested_features: op.FEAT_COHERENT_SHM | op.FEAT_BULK_ARENA,
+      jti: "",
+      expires_unix_s: 0_u64,
+      ticket_hmac_hex: ""
+    ).encode(mut hw)
+    _ = shm_region.ring_try_push_bytes!(mut gch.cmd_tx, op.OP_CTRL_AUTH_HELLO, op.FLAG_SYNC_REPLY, 2_u64, 0_u64, hw.as_bytes)
+
+    # Test 2c: OP_VK_CREATE_INSTANCE returns PhysicalDeviceSnapshot over live SHM!
+    mut iw = codec.BinWriter.create
+    _ = auth.CreateContextReq.new(app_name: "vulkaninfo-shm", api_version: gpu.VK_API_VERSION_1_3).encode(mut iw)
+    _ = shm_region.ring_try_push_bytes!(mut gch.cmd_tx, op.OP_VK_CREATE_INSTANCE, op.FLAG_SYNC_REPLY, 3_u64, 0_u64, iw.as_bytes)
+
+    # Pop all 3 synchronous replies from CompRing
+    mut replies_got: UInt32 = 0_u32
+    mut rbuf = Array[UInt8].new
+    for _wait in 0...500
+      match shm_region.ring_try_pop_array!(mut gch.comp_rx, mut rbuf)
+        when Ok(opt)
+          match opt
+            when Some(hdr)
+              replies_got += 1_u32
+              if hdr.seq_id == 1_u64
+                t.eq!(hdr.opcode, op.OP_CTRL_PING)
+                t.eq!(hdr.payload_len, 8_u32)
+              elsif hdr.seq_id == 2_u64
+                t.eq!(hdr.opcode, op.OP_CTRL_AUTH_HELLO)
+                t.eq!(hdr.flags & op.FLAG_ERROR, 0_u16)
+              elsif hdr.seq_id == 3_u64
+                t.eq!(hdr.opcode, op.OP_VK_CREATE_INSTANCE)
+                t.eq!(hdr.flags & op.FLAG_ERROR, 0_u16)
+                assert(hdr.payload_len > 64_u32)
+              end
+              break if replies_got == 3_u32
+            when None
+              sthread.sleep_ns(2_000_000)
+          end
+        when Err(_)
+          assert(false)
+          break
+      end
+    end
+    t.eq!(replies_got, 3_u32)
+
+    # Verify GET /v1/vms/vm-live-shm/shm-diag reflects live ACTIVE state & consumed seq >= 3
+    r_diag1 = locked_reg.lock! do |mut reg|
+      api.handle_http_request!(
+        mut reg,
+        api.HttpRequest.new(method: "GET", path: "/v1/vms/vm-live-shm/shm-diag", secret_header: None, body: "")
+      )
+    end
+    t.eq!(r_diag1.status, 200_u16)
+    assert(r_diag1.body_json.contains?("\"host_state\":2"))
+
+    # 3. DELETE /v1/vms/vm-live-shm stops the background poller cleanly & marks HOST_STATE_SHUTDOWN
+    r_del = locked_reg.lock! do |mut reg|
+      api.handle_http_request!(
+        mut reg,
+        api.HttpRequest.new(method: "DELETE", path: "/v1/vms/vm-live-shm", secret_header: Some("shm-e2e-sec"), body: "")
+      )
+    end
+    t.eq!(r_del.status, 200_u16)
+
+    _ = worker.join!
+  end
+
+  worker_stats.lock! do |ws|
+    assert(ws.packets_processed >= 3_u64)
+    assert(ws.replies_sent >= 3_u64)
+  end
+
+  t.eq!(pre_reg.superblock.load_host_state, shm_c.HOST_STATE_SHUTDOWN)
+
+  # Direct coverage for early-stop branch & mark_shm_worker_exited!
+  locked_reg.lock! do |mut reg|
+    reg.mark_shm_worker_exited!("nonexistent", 0_u64)
+  end
+
+  _ = shm_region.unlink_file(shm_path)
+  puts "live POST /register -> HLOS SHM -> poller -> attach_existing -> PING/AUTH/CREATE_INSTANCE -> DELETE PASS"
+end
+
 def main -> Int32
   test_control_api_routes_auth_and_idempotency
   test_live_http_loopback_server
   test_live_shm_pump_end_to_end
   test_live_locked_tcp_cross_conn_jti_replay_and_expiry
   test_live_tcp_stream_session_end_to_end
+  test_live_register_shm_poller_end_to_end
   0_i32
 end
