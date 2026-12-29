@@ -57,8 +57,26 @@ static mut G_LIVE_VK_QUEUE_HANDLE: FixedArray[UInt64, 2] = FixedArray.filled(0x0
 static mut G_LIVE_VK_CMD_HANDLES: FixedArray[UInt64, 16] = FixedArray.filled(0x01CDC0DE_u64)
 static mut G_LIVE_VK_NEXT_CMD_SLOT: UInt32 = 0_u32
 
-# Live TCP transport state (`G_TCP_FD >= 0` means live connected `helios-host` session)
+# Live transport state (`G_TRANSPORT_KIND`: 0=none, 1=SHM broker, 3=TCP stream)
+static mut G_TRANSPORT_KIND: UInt32 = 0_u32
 static mut G_TCP_FD: Int32 = -1_i32
+static mut G_SHM_BROKER_FD: Int32 = -1_i32
+static mut G_SHM_BAR2_FD: Int32 = -1_i32
+static mut G_SHM_BASE: UInt64 = 0_u64
+static mut G_SHM_LEN: UInt64 = 0_u64
+static mut G_SHM_QID: UInt32 = 0_u32
+static mut G_SHM_MAX_INLINE: UInt32 = 0_u32
+static mut G_SHM_QT_OFF: UInt64 = 0_u64
+static mut G_SHM_CMD_OFF: UInt64 = 0_u64
+static mut G_SHM_CMD_CAP: UInt64 = 0_u64
+static mut G_SHM_COMP_OFF: UInt64 = 0_u64
+static mut G_SHM_COMP_CAP: UInt64 = 0_u64
+static mut G_SHM_BA_OFF: UInt64 = 0_u64
+static mut G_SHM_BA_SZ: UInt64 = 0_u64
+static mut G_SHM_G2H_OFF: UInt64 = 0_u64
+static mut G_SHM_G2H_CAP: UInt64 = 0_u64
+static mut G_SHM_H2G_OFF: UInt64 = 0_u64
+static mut G_SHM_H2G_CAP: UInt64 = 0_u64
 static mut G_NEXT_SEQ: UInt64 = 2_u64
 static mut G_ACTIVE_FEATS: UInt64 = 0_u64
 static mut G_INST_CTX_ID: UInt64 = 0_u64
@@ -261,8 +279,69 @@ def store_live_snapshot!(s: vks.VkContextSummary)
   end
 end
 
-# Runs one synchronous RPC over the active `G_TCP_FD` connection (must be called under `G_LIVE_VK_LOCK`).
+def store_raw_shm!(r: tr.ShmRawTransport)
+  trusted(reason: "cache persistent SHM BAR2 mapping & broker descriptors in global state") do
+    Mem.volatile_write_u32(Mem.addr_of(G_TRANSPORT_KIND), tr.TRANSPORT_SHM_LEASED)
+    Mem.volatile_write_u32(Mem.addr_of(G_SHM_BROKER_FD), r.broker_fd.to_u32)
+    Mem.volatile_write_u32(Mem.addr_of(G_SHM_BAR2_FD), r.shm_fd.to_u32)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_BASE), r.shm_base)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_LEN), r.shm_len)
+    Mem.volatile_write_u32(Mem.addr_of(G_SHM_QID), r.queue_id)
+    Mem.volatile_write_u32(Mem.addr_of(G_SHM_MAX_INLINE), r.max_inline)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_QT_OFF), r.qt_off)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_CMD_OFF), r.cmd_off)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_CMD_CAP), r.cmd_cap)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_COMP_OFF), r.comp_off)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_COMP_CAP), r.comp_cap)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_BA_OFF), r.ba_off)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_BA_SZ), r.ba_sz)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_G2H_OFF), r.g2h_off)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_G2H_CAP), r.g2h_cap)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_H2G_OFF), r.h2g_off)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_H2G_CAP), r.h2g_cap)
+    Mem.volatile_write_u64(Mem.addr_of(G_ACTIVE_FEATS), r.active_features)
+    Mem.volatile_write_u64(Mem.addr_of(G_NEXT_SEQ), 2_u64)
+  end
+end
+
+def load_raw_shm -> tr.ShmRawTransport
+  trusted(reason: "read cached persistent SHM BAR2 mapping & geometry from global state") do
+    tr.ShmRawTransport.new(
+      broker_fd: Mem.volatile_read_u32(Mem.addr_of(G_SHM_BROKER_FD)).to_i32,
+      shm_fd: Mem.volatile_read_u32(Mem.addr_of(G_SHM_BAR2_FD)).to_i32,
+      shm_base: Mem.volatile_read_u64(Mem.addr_of(G_SHM_BASE)),
+      shm_len: Mem.volatile_read_u64(Mem.addr_of(G_SHM_LEN)),
+      queue_id: Mem.volatile_read_u32(Mem.addr_of(G_SHM_QID)),
+      max_inline: Mem.volatile_read_u32(Mem.addr_of(G_SHM_MAX_INLINE)),
+      qt_off: Mem.volatile_read_u64(Mem.addr_of(G_SHM_QT_OFF)),
+      cmd_off: Mem.volatile_read_u64(Mem.addr_of(G_SHM_CMD_OFF)),
+      cmd_cap: Mem.volatile_read_u64(Mem.addr_of(G_SHM_CMD_CAP)),
+      comp_off: Mem.volatile_read_u64(Mem.addr_of(G_SHM_COMP_OFF)),
+      comp_cap: Mem.volatile_read_u64(Mem.addr_of(G_SHM_COMP_CAP)),
+      ba_off: Mem.volatile_read_u64(Mem.addr_of(G_SHM_BA_OFF)),
+      ba_sz: Mem.volatile_read_u64(Mem.addr_of(G_SHM_BA_SZ)),
+      g2h_off: Mem.volatile_read_u64(Mem.addr_of(G_SHM_G2H_OFF)),
+      g2h_cap: Mem.volatile_read_u64(Mem.addr_of(G_SHM_G2H_CAP)),
+      h2g_off: Mem.volatile_read_u64(Mem.addr_of(G_SHM_H2G_OFF)),
+      h2g_cap: Mem.volatile_read_u64(Mem.addr_of(G_SHM_H2G_CAP)),
+      active_features: Mem.volatile_read_u64(Mem.addr_of(G_ACTIVE_FEATS))
+    )
+  end
+end
+
+# Runs one synchronous RPC over the active SHM broker queue or TCP connection (under `G_LIVE_VK_LOCK`).
 def live_call_rpc!(opcode: UInt16, ctx_id: UInt64, payload: Bytes) -> Result[Array[UInt8], String]
+  kind = trusted(reason: "read active transport kind") do
+    Mem.volatile_read_u32(Mem.addr_of(G_TRANSPORT_KIND))
+  end
+  if kind == tr.TRANSPORT_SHM_LEASED
+    seq = trusted(reason: "allocate next SHM RPC sequence number") do
+      s = Mem.volatile_read_u64(Mem.addr_of(G_NEXT_SEQ))
+      Mem.volatile_write_u64(Mem.addr_of(G_NEXT_SEQ), s + 1_u64)
+      s
+    end
+    return tr.raw_shm_call_rpc!(load_raw_shm, opcode, seq, ctx_id, payload)
+  end
   fd = trusted(reason: "read cached TCP socket fd") do
     Mem.volatile_read_u32(Mem.addr_of(G_TCP_FD)).to_i32
   end
@@ -284,13 +363,22 @@ def live_call_rpc!(opcode: UInt16, ctx_id: UInt64, payload: Bytes) -> Result[Arr
 end
 
 def close_live_transport_and_shadows!
-  trusted(reason: "close live TCP transport fd and free mapped shadow allocations") do
+  trusted(reason: "close live SHM/TCP transport and free mapped shadow allocations") do
+    kind = Mem.volatile_read_u32(Mem.addr_of(G_TRANSPORT_KIND))
+    if kind == tr.TRANSPORT_SHM_LEASED
+      tr.raw_shm_close!(load_raw_shm)
+      Mem.volatile_write_u32(Mem.addr_of(G_SHM_BROKER_FD), (-1_i32).to_u32)
+      Mem.volatile_write_u32(Mem.addr_of(G_SHM_BAR2_FD), (-1_i32).to_u32)
+      Mem.volatile_write_u64(Mem.addr_of(G_SHM_BASE), 0_u64)
+      Mem.volatile_write_u64(Mem.addr_of(G_SHM_LEN), 0_u64)
+    end
     fd = Mem.volatile_read_u32(Mem.addr_of(G_TCP_FD)).to_i32
     if fd >= 0_i32
       mut tcp = tr.VkTcpTransport.from_raw_fd(fd, 2_u64, 0_u64)
       tcp.close!
       Mem.volatile_write_u32(Mem.addr_of(G_TCP_FD), (-1_i32).to_u32)
     end
+    Mem.volatile_write_u32(Mem.addr_of(G_TRANSPORT_KIND), tr.TRANSPORT_DISCONNECTED)
     Mem.volatile_write_u64(Mem.addr_of(G_INST_CTX_ID), 0_u64)
     Mem.volatile_write_u32(Mem.addr_of(G_LIVE_VK_DEV_SLOT), 0_u32)
     Mem.volatile_write_u64(Mem.addr_of(G_DEV_CTX_ID), 0_u64)
@@ -343,36 +431,67 @@ def live_vk_create_instance(_p_ci: RawPtr, _p_alloc: RawPtr, p_instance: RawPtr)
   return sc.VK_ERROR_INITIALIZATION_FAILED if Ffi.null?(p_instance)
   acquire_lock!
   init_default_snapshot_if_needed!
-  # Connect live to `helios-host` via `HELIOS_HOST_ADDR` (default 127.0.0.1:9456)
-  match tr.VkTcpTransport.connect_from_env
-    when Ok(t) then
-      mut tcp = t
+  # 1. Try guest-agent SHM broker (`/run/helios/guest-broker.sock` or `HELIOS_BROKER_SOCKET`)
+  #    when `HELIOS_HOST_ADDR` is unset (or `HELIOS_TRANSPORT=shm` / explicit broker socket).
+  mut connected_shm = false
+  match tr.connect_raw_shm_from_env
+    when Ok(raw) then
       req = match vks.encode_create_context_req("helios-vk-icd-cdylib", HELIOS_VK_API_VER_1_3)
         when Ok(b)  then b
         when Err(_) then Array[UInt8].new
       end
-      match tcp.call_rpc!(op.OP_VK_CREATE_INSTANCE, 0_u64, req.as_bytes)
+      match tr.raw_shm_call_rpc!(raw, op.OP_VK_CREATE_INSTANCE, 1_u64, 0_u64, req.as_bytes)
         when Ok(rep) then
           match vks.decode_create_context_resp_summary(rep.as_bytes)
             when Ok(sum) then
               store_live_snapshot!(sum)
-              seq = tcp.next_seq_id
-              feats = tcp.active_features
-              fd = tcp.into_raw_fd!
-              trusted(reason: "save authenticated TCP fd and instance context id") do
-                Mem.volatile_write_u32(Mem.addr_of(G_TCP_FD), fd.to_u32)
-                Mem.volatile_write_u64(Mem.addr_of(G_NEXT_SEQ), seq)
-                Mem.volatile_write_u64(Mem.addr_of(G_ACTIVE_FEATS), feats)
+              store_raw_shm!(raw)
+              trusted(reason: "save SHM instance context id") do
                 Mem.volatile_write_u64(Mem.addr_of(G_INST_CTX_ID), sum.context_id)
               end
+              connected_shm = true
             when Err(_) then
-              tcp.close!
+              tr.raw_shm_close!(raw)
           end
         when Err(_) then
-          tcp.close!
+          tr.raw_shm_close!(raw)
       end
     when Err(_) then
-      # Offline fallback: still provide valid Vulkan 1.3 virtual GPU metadata
+  end
+
+  # 2. Fallback to live TCP (`HELIOS_HOST_ADDR` or default 127.0.0.1:9456)
+  if !connected_shm
+    match tr.VkTcpTransport.connect_from_env
+      when Ok(t) then
+        mut tcp = t
+        req = match vks.encode_create_context_req("helios-vk-icd-cdylib", HELIOS_VK_API_VER_1_3)
+          when Ok(b)  then b
+          when Err(_) then Array[UInt8].new
+        end
+        match tcp.call_rpc!(op.OP_VK_CREATE_INSTANCE, 0_u64, req.as_bytes)
+          when Ok(rep) then
+            match vks.decode_create_context_resp_summary(rep.as_bytes)
+              when Ok(sum) then
+                store_live_snapshot!(sum)
+                seq = tcp.next_seq_id
+                feats = tcp.active_features
+                fd = tcp.into_raw_fd!
+                trusted(reason: "save authenticated TCP fd and instance context id") do
+                  Mem.volatile_write_u32(Mem.addr_of(G_TRANSPORT_KIND), tr.TRANSPORT_TCP_STREAM)
+                  Mem.volatile_write_u32(Mem.addr_of(G_TCP_FD), fd.to_u32)
+                  Mem.volatile_write_u64(Mem.addr_of(G_NEXT_SEQ), seq)
+                  Mem.volatile_write_u64(Mem.addr_of(G_ACTIVE_FEATS), feats)
+                  Mem.volatile_write_u64(Mem.addr_of(G_INST_CTX_ID), sum.context_id)
+                end
+              when Err(_) then
+                tcp.close!
+            end
+          when Err(_) then
+            tcp.close!
+        end
+      when Err(_) then
+        # Offline fallback: still provide valid Vulkan 1.3 virtual GPU metadata
+    end
   end
   inst_p = trusted(reason: "write ICD_LOADER_MAGIC to VkInstance handle") do
     p = Mem.addr_of(G_LIVE_VK_INST_HANDLE)

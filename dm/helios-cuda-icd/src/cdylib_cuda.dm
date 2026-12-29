@@ -37,7 +37,25 @@ const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: Int32 = 75_i32
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: Int32 = 76_i32
 
 static mut G_CUDA_LOCK: Int32 = 0_i32
+static mut G_CUDA_TRANSPORT_KIND: UInt32 = 0_u32
 static mut G_CUDA_TCP_FD: Int32 = -1_i32
+static mut G_CUDA_SHM_BROKER_FD: Int32 = -1_i32
+static mut G_CUDA_SHM_BAR2_FD: Int32 = -1_i32
+static mut G_CUDA_SHM_BASE: UInt64 = 0_u64
+static mut G_CUDA_SHM_LEN: UInt64 = 0_u64
+static mut G_CUDA_SHM_QID: UInt32 = 0_u32
+static mut G_CUDA_SHM_MAX_INLINE: UInt32 = 0_u32
+static mut G_CUDA_SHM_QT_OFF: UInt64 = 0_u64
+static mut G_CUDA_SHM_CMD_OFF: UInt64 = 0_u64
+static mut G_CUDA_SHM_CMD_CAP: UInt64 = 0_u64
+static mut G_CUDA_SHM_COMP_OFF: UInt64 = 0_u64
+static mut G_CUDA_SHM_COMP_CAP: UInt64 = 0_u64
+static mut G_CUDA_SHM_BA_OFF: UInt64 = 0_u64
+static mut G_CUDA_SHM_BA_SZ: UInt64 = 0_u64
+static mut G_CUDA_SHM_G2H_OFF: UInt64 = 0_u64
+static mut G_CUDA_SHM_G2H_CAP: UInt64 = 0_u64
+static mut G_CUDA_SHM_H2G_OFF: UInt64 = 0_u64
+static mut G_CUDA_SHM_H2G_CAP: UInt64 = 0_u64
 static mut G_CUDA_NEXT_SEQ: UInt64 = 2_u64
 static mut G_CUDA_ACTIVE_FEATS: UInt64 = 0_u64
 static mut G_CUDA_INITIALIZED: UInt32 = 0_u32
@@ -127,12 +145,68 @@ def pop_ctx_id! -> UInt64
   end
 end
 
+def store_cuda_raw_shm!(r: transport.CudaShmRawTransport, next_seq: UInt64)
+  trusted(reason: "cache persistent CUDA SHM BAR2 mapping & broker descriptors") do
+    Mem.volatile_write_u32(Mem.addr_of(G_CUDA_TRANSPORT_KIND), transport.TRANSPORT_SHM)
+    Mem.volatile_write_u32(Mem.addr_of(G_CUDA_SHM_BROKER_FD), r.broker_fd.to_u32)
+    Mem.volatile_write_u32(Mem.addr_of(G_CUDA_SHM_BAR2_FD), r.shm_fd.to_u32)
+    Mem.volatile_write_u64(Mem.addr_of(G_CUDA_SHM_BASE), r.shm_base)
+    Mem.volatile_write_u64(Mem.addr_of(G_CUDA_SHM_LEN), r.shm_len)
+    Mem.volatile_write_u32(Mem.addr_of(G_CUDA_SHM_QID), r.queue_id)
+    Mem.volatile_write_u32(Mem.addr_of(G_CUDA_SHM_MAX_INLINE), r.max_inline)
+    Mem.volatile_write_u64(Mem.addr_of(G_CUDA_SHM_QT_OFF), r.qt_off)
+    Mem.volatile_write_u64(Mem.addr_of(G_CUDA_SHM_CMD_OFF), r.cmd_off)
+    Mem.volatile_write_u64(Mem.addr_of(G_CUDA_SHM_CMD_CAP), r.cmd_cap)
+    Mem.volatile_write_u64(Mem.addr_of(G_CUDA_SHM_COMP_OFF), r.comp_off)
+    Mem.volatile_write_u64(Mem.addr_of(G_CUDA_SHM_COMP_CAP), r.comp_cap)
+    Mem.volatile_write_u64(Mem.addr_of(G_CUDA_SHM_BA_OFF), r.ba_off)
+    Mem.volatile_write_u64(Mem.addr_of(G_CUDA_SHM_BA_SZ), r.ba_sz)
+    Mem.volatile_write_u64(Mem.addr_of(G_CUDA_SHM_G2H_OFF), r.g2h_off)
+    Mem.volatile_write_u64(Mem.addr_of(G_CUDA_SHM_G2H_CAP), r.g2h_cap)
+    Mem.volatile_write_u64(Mem.addr_of(G_CUDA_SHM_H2G_OFF), r.h2g_off)
+    Mem.volatile_write_u64(Mem.addr_of(G_CUDA_SHM_H2G_CAP), r.h2g_cap)
+    Mem.volatile_write_u64(Mem.addr_of(G_CUDA_ACTIVE_FEATS), r.active_features)
+    Mem.volatile_write_u64(Mem.addr_of(G_CUDA_NEXT_SEQ), next_seq)
+  end
+end
+
+def load_cuda_raw_shm -> transport.CudaShmRawTransport
+  trusted(reason: "read cached persistent CUDA SHM mapping & geometry") do
+    transport.CudaShmRawTransport.new(
+      broker_fd: Mem.volatile_read_u32(Mem.addr_of(G_CUDA_SHM_BROKER_FD)).to_i32,
+      shm_fd: Mem.volatile_read_u32(Mem.addr_of(G_CUDA_SHM_BAR2_FD)).to_i32,
+      shm_base: Mem.volatile_read_u64(Mem.addr_of(G_CUDA_SHM_BASE)),
+      shm_len: Mem.volatile_read_u64(Mem.addr_of(G_CUDA_SHM_LEN)),
+      queue_id: Mem.volatile_read_u32(Mem.addr_of(G_CUDA_SHM_QID)),
+      max_inline: Mem.volatile_read_u32(Mem.addr_of(G_CUDA_SHM_MAX_INLINE)),
+      qt_off: Mem.volatile_read_u64(Mem.addr_of(G_CUDA_SHM_QT_OFF)),
+      cmd_off: Mem.volatile_read_u64(Mem.addr_of(G_CUDA_SHM_CMD_OFF)),
+      cmd_cap: Mem.volatile_read_u64(Mem.addr_of(G_CUDA_SHM_CMD_CAP)),
+      comp_off: Mem.volatile_read_u64(Mem.addr_of(G_CUDA_SHM_COMP_OFF)),
+      comp_cap: Mem.volatile_read_u64(Mem.addr_of(G_CUDA_SHM_COMP_CAP)),
+      ba_off: Mem.volatile_read_u64(Mem.addr_of(G_CUDA_SHM_BA_OFF)),
+      ba_sz: Mem.volatile_read_u64(Mem.addr_of(G_CUDA_SHM_BA_SZ)),
+      g2h_off: Mem.volatile_read_u64(Mem.addr_of(G_CUDA_SHM_G2H_OFF)),
+      g2h_cap: Mem.volatile_read_u64(Mem.addr_of(G_CUDA_SHM_G2H_CAP)),
+      h2g_off: Mem.volatile_read_u64(Mem.addr_of(G_CUDA_SHM_H2G_OFF)),
+      h2g_cap: Mem.volatile_read_u64(Mem.addr_of(G_CUDA_SHM_H2G_CAP)),
+      active_features: Mem.volatile_read_u64(Mem.addr_of(G_CUDA_ACTIVE_FEATS))
+    )
+  end
+end
+
 def borrow_live_client -> Option[transport.CudaTransportClient]
+  kind = trusted(reason: "read active CUDA transport kind") do
+    Mem.volatile_read_u32(Mem.addr_of(G_CUDA_TRANSPORT_KIND))
+  end
+  seq = trusted(reason: "read CUDA RPC seq") do Mem.volatile_read_u64(Mem.addr_of(G_CUDA_NEXT_SEQ)) end
+  if kind == transport.TRANSPORT_SHM
+    return Some(transport.CudaTransportClient.from_raw_shm(load_cuda_raw_shm, seq))
+  end
   fd = trusted(reason: "read cached CUDA TCP socket fd") do
     Mem.volatile_read_u32(Mem.addr_of(G_CUDA_TCP_FD)).to_i32
   end
   return None if fd < 0_i32
-  seq = trusted(reason: "read CUDA RPC seq") do Mem.volatile_read_u64(Mem.addr_of(G_CUDA_NEXT_SEQ)) end
   feats = trusted(reason: "read CUDA active features") do Mem.volatile_read_u64(Mem.addr_of(G_CUDA_ACTIVE_FEATS)) end
   Some(transport.CudaTransportClient.from_raw_tcp_fd(fd, seq, feats))
 end
@@ -147,10 +221,36 @@ end
 
 def ensure_connected_and_init!(flags: UInt32) -> UInt32
   return cc.CUDA_ERROR_INVALID_VALUE if !cc.cuda_init_flags_valid?(flags)
-  fd = trusted(reason: "check existing CUDA TCP fd") do
-    Mem.volatile_read_u32(Mem.addr_of(G_CUDA_TCP_FD)).to_i32
+  kind = trusted(reason: "check existing CUDA transport kind") do
+    Mem.volatile_read_u32(Mem.addr_of(G_CUDA_TRANSPORT_KIND))
   end
-  if fd < 0_i32
+  if kind == transport.TRANSPORT_DISCONNECTED
+    # 1. Try guest-agent SHM broker (`/run/helios/guest-broker.sock` or `HELIOS_BROKER_SOCKET`) first
+    match transport.connect_raw_shm_from_env
+      when Ok(raw) then
+        mut cli = transport.CudaTransportClient.from_raw_shm(raw, 1_u64)
+        rc = cli.live_init!(flags)
+        if rc != cc.CUDA_SUCCESS
+          _ = cli.into_raw_tcp_fd!
+          transport.raw_shm_close!(raw)
+          return rc
+        end
+        cnt = match cli.live_device_get_count!
+          when Ok(n)  then n
+          when Err(_) then 0_i32
+        end
+        seq = cli.next_seq_id
+        _ = cli.into_raw_tcp_fd!
+        store_cuda_raw_shm!(raw, seq)
+        trusted(reason: "record CUDA SHM device count & initialized flag") do
+          Mem.volatile_write_u32(Mem.addr_of(G_CUDA_DEV_COUNT), cnt.to_u32)
+          Mem.volatile_write_u32(Mem.addr_of(G_CUDA_INITIALIZED), 1_u32)
+        end
+        return cc.CUDA_SUCCESS
+      when Err(_) then
+    end
+
+    # 2. Fallback to TCP (`HELIOS_HOST_ADDR` or default 127.0.0.1:9456)
     match transport.CudaTransportClient.connect_from_env
       when Ok(c) then
         mut cli = c
@@ -167,6 +267,7 @@ def ensure_connected_and_init!(flags: UInt32) -> UInt32
         feats = cli.active_features
         new_fd = cli.into_raw_tcp_fd!
         trusted(reason: "cache live CUDA TCP fd and device count") do
+          Mem.volatile_write_u32(Mem.addr_of(G_CUDA_TRANSPORT_KIND), transport.TRANSPORT_TCP)
           Mem.volatile_write_u32(Mem.addr_of(G_CUDA_TCP_FD), new_fd.to_u32)
           Mem.volatile_write_u64(Mem.addr_of(G_CUDA_NEXT_SEQ), seq)
           Mem.volatile_write_u64(Mem.addr_of(G_CUDA_ACTIVE_FEATS), feats)
@@ -1551,13 +1652,22 @@ end
 # Clean teardown helper for unit tests and graceful process shutdown.
 pub def live_cuda_shutdown!
   lock_cuda!
-  trusted(reason: "close cached CUDA TCP fd and reset global live state") do
+  trusted(reason: "close cached CUDA SHM/TCP transport and reset global live state") do
+    kind = Mem.volatile_read_u32(Mem.addr_of(G_CUDA_TRANSPORT_KIND))
+    if kind == transport.TRANSPORT_SHM
+      transport.raw_shm_close!(load_cuda_raw_shm)
+      Mem.volatile_write_u32(Mem.addr_of(G_CUDA_SHM_BROKER_FD), (-1_i32).to_u32)
+      Mem.volatile_write_u32(Mem.addr_of(G_CUDA_SHM_BAR2_FD), (-1_i32).to_u32)
+      Mem.volatile_write_u64(Mem.addr_of(G_CUDA_SHM_BASE), 0_u64)
+      Mem.volatile_write_u64(Mem.addr_of(G_CUDA_SHM_LEN), 0_u64)
+    end
     fd = Mem.volatile_read_u32(Mem.addr_of(G_CUDA_TCP_FD)).to_i32
     if fd >= 0_i32
       mut cli = transport.CudaTransportClient.from_raw_tcp_fd(fd, 2_u64, 0_u64)
       cli.close!
       Mem.volatile_write_u32(Mem.addr_of(G_CUDA_TCP_FD), (-1_i32).to_u32)
     end
+    Mem.volatile_write_u32(Mem.addr_of(G_CUDA_TRANSPORT_KIND), transport.TRANSPORT_DISCONNECTED)
     Mem.volatile_write_u32(Mem.addr_of(G_CUDA_INITIALIZED), 0_u32)
     Mem.volatile_write_u32(Mem.addr_of(G_CUDA_DEV_COUNT), 0_u32)
     Mem.volatile_write_u64(Mem.addr_of(G_CTX_DEPTH), 0_u64)

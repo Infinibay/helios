@@ -1,4 +1,4 @@
-# Unit & C-ABI Dispatch Tests for `src/cdylib_vk.dm` (Live Vulkan 1.3 Shared Library)
+# Unit & Live SHM-Broker (`SCM_RIGHTS` + BulkArena) E2E Tests for `src/cdylib_vk.dm`
 #
 # Kept in its own test binary (separate from `icd_abi.dm`) so its `#[export("vk*")]`
 # C-ABI symbols never collide with the freestanding `no_alloc` `icd_abi.dm` exports.
@@ -8,9 +8,21 @@ module CdylibVkTest
 import std.test as test
 import std.os as os
 import std.os.ffi as ffi
+import std.os.time as ostime
+import std.io.fs as fs
+import std.net as net
+import std.sync.thread as sthread
+import helios_shm.constants as shm_c
+import helios_shm.geometry as shm_geom
+import helios_shm.region as shm_reg
+import helios_proto.opcodes as op
+import helios_proto.codec as pcodec
+import helios_guest_agent.unix_server as ga_unix
 import src.shadow_core as sc
 import src.transport as tr
 import src.cdylib_vk as cvk
+
+const MIB: UInt64 = 1048576_u64
 
 def cstr_buf(s: StrView) -> Array[UInt8]
   mut a = Array[UInt8].with_capacity((s.size + 1).to_size)
@@ -21,9 +33,88 @@ def cstr_buf(s: StrView) -> Array[UInt8]
   a
 end
 
+def build_mock_vk_create_ctx_resp(ctx_id: UInt64, dev_name: StrView) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(512_u64)
+  _ = bw.write_u64!(ctx_id)
+  _ = bw.write_u32!(4206888_u32) # 1.3.296
+  _ = bw.write_u32!(100_u32)
+  _ = bw.write_u32!(0x10DE_u32)
+  _ = bw.write_u32!(0x2231_u32)
+  _ = bw.write_i32!(2_i32)       # DISCRETE_GPU
+  _ = bw.write_str!(dev_name)
+  # pipeline_cache_uuid (16B) + device_uuid (16B)
+  for _ui in 0...16
+    _ = bw.write_u8!(0x11_u8)
+  end
+  for _di in 0...16
+    _ = bw.write_u8!(0x22_u8)
+  end
+  _ = bw.write_i32!(4_i32)
+  _ = bw.write_str!("Helios SHM Host")
+  _ = bw.write_str!("helios-host-shm-test")
+  # 64B scalars_raw (first 4B = conformance_version 1.3.8.0)
+  _ = bw.write_u8!(1_u8)
+  _ = bw.write_u8!(3_u8)
+  _ = bw.write_u8!(8_u8)
+  _ = bw.write_u8!(0_u8)
+  for _si in 0...60
+    _ = bw.write_u8!(0_u8)
+  end
+  _ = bw.write_bool!(true)       # coherent_shm_enabled
+  _ = bw.write_u32!(1_u32)       # coherent_shm_memory_type_index
+  _ = bw.write_bool!(true)       # bda_supported
+  _ = bw.write_bool!(true)       # robustness2_enabled
+  # queue_families (1)
+  _ = bw.write_u32!(1_u32)
+  _ = bw.write_u32!(7_u32)
+  _ = bw.write_u32!(16_u32)
+  _ = bw.write_u32!(64_u32)
+  _ = bw.write_u32!(1_u32)
+  _ = bw.write_u32!(1_u32)
+  _ = bw.write_u32!(1_u32)
+  # memory_types (2)
+  _ = bw.write_u32!(2_u32)
+  _ = bw.write_u32!(1_u32)
+  _ = bw.write_u32!(0_u32)
+  _ = bw.write_u32!(6_u32)
+  _ = bw.write_u32!(0_u32)
+  # memory_heaps (1)
+  _ = bw.write_u32!(1_u32)
+  _ = bw.write_u64!(24_u64 * 1024_u64 * 1024_u64 * 1024_u64)
+  _ = bw.write_u32!(1_u32)
+  bw.to_array
+end
+
+def build_vk_result_i32(rc: Int32) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(8_u64)
+  _ = bw.write_i32!(rc)
+  bw.to_array
+end
+
+def build_vk_create_dev_resp -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(16_u64)
+  _ = bw.write_i32!(0_i32)
+  _ = bw.write_u32!(0_u32)
+  _ = bw.write_u64!(0_u64)
+  bw.to_array
+end
+
+def build_vk_read_mem_resp(n_bytes: Int64, fill: UInt8) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity((n_bytes + 16).to_u64)
+  _ = bw.write_i32!(0_i32)
+  _ = bw.write_u32!(n_bytes.to_u32)
+  for _i in 0...n_bytes
+    _ = bw.write_u8!(fill)
+  end
+  bw.to_array
+end
+
 def test_cdylib_vk_exports_and_lifecycle!
-  # Ensure offline fallback path is deterministic (never touches live port 9456)
+  # Ensure offline fallback path is deterministic (never touches live port 9456 or host broker)
+  os.set_env!("HELIOS_TRANSPORT", "tcp")
   os.set_env!("HELIOS_HOST_ADDR", "127.0.0.1:1")
+  assert(tr.resolve_broker_socket_from_env.none?)
+  assert(tr.connect_raw_shm_from_env.err?)
 
   # 1. vk_icdNegotiateLoaderICDInterfaceVersion
   test.eq!(cvk.cdylib_vk_icd_negotiate_loader_interface_version(Ffi.null), sc.VK_ERROR_INITIALIZATION_FAILED)
@@ -106,7 +197,6 @@ def test_cdylib_vk_exports_and_lifecycle!
   mut props2_buf = Array[UInt8].filled(16 + 824, 0_u8)
   mut vk12_buf = Array[UInt8].filled(16 + 528, 0_u8)
   mut vk11_buf = Array[UInt8].filled(16 + 64, 0_u8)
-  # Link props2 -> vk12 (sType=52) -> vk11 (sType=50)
   Mem.volatile_write_u32(vk12_buf.as_ptr, 52_u32)
   Mem.volatile_write_u32(vk11_buf.as_ptr, 50_u32)
   Mem.volatile_write_u64(Ffi.ptr_add(props2_buf.as_ptr, 8), ffi.ptr_to_u64(vk12_buf.as_ptr))
@@ -114,15 +204,12 @@ def test_cdylib_vk_exports_and_lifecycle!
   trusted(reason: "invoke vkGetPhysicalDeviceProperties2 with Vulkan12/11 pNext chain") do
     Ffi.call[Int64](p_props2, phys_ptr, props2_buf.as_ptr)
   end
-  # driverID at offset 16 of vk12_buf should be non-zero (default 4)
   test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(vk12_buf.as_ptr, 16)), 4_u32)
-  # conformanceVersion[0] at offset 16+516=532 should be 1
   test.eq!(Mem.volatile_read_u8(Ffi.ptr_add(vk12_buf.as_ptr, 532)), 1_u8)
 
-  # Compat physical device queries (tool properties count=0, format props, image format props, WSI)
+  # Compat physical device queries
   n_tools = cstr_buf("vkGetPhysicalDeviceToolProperties")
   p_tools = cvk.cdylib_vk_icd_get_physical_device_proc_addr(inst_ptr, n_tools.as_ptr)
-  test.eq!(Ffi.null?(p_tools), false)
   mut tool_cnt: UInt32 = 42_u32
   test.eq!(trusted(reason: "invoke tool properties") do Ffi.call[Int32](p_tools, phys_ptr, Mem.addr_of(tool_cnt), Ffi.null) end, sc.VK_SUCCESS)
   test.eq!(tool_cnt, 0_u32)
@@ -216,14 +303,213 @@ def test_cdylib_vk_exports_and_lifecycle!
     Ffi.call[Int64](p_dinst, inst_ptr, Ffi.null)
   end
 
-  # Verify VkTcpTransport raw fd roundtrip helper
   mut raw_t = tr.VkTcpTransport.from_raw_fd(42_i32, 7_u64, 3_u64)
   test.eq!(raw_t.next_seq_id, 7_u64)
   test.eq!(raw_t.active_features, 3_u64)
   test.eq!(raw_t.into_raw_fd!, 42_i32)
 end
 
+def test_cdylib_vk_live_shm_broker_and_bulk_arena!
+  # Real 4 MiB memfd SHM region + BulkArena + helios-guest-agent Unix broker (`SCM_RIGHTS`)!
+  region = shm_reg.ShmRegion.create_memfd("helios-vk-cdylib-shm-e2e", 4_u64 * MIB) or do assert(false); return end
+  host_reg = region.clone_region
+  cfg = shm_geom.ShmLayoutConfig.compact_for_testing(1_u32)
+  mut host_sess = shm_reg.ShmHostSession.init(take host_reg, cfg) or do assert(false); return end
+  mut host_ch = host_sess.take_queue_channel!(0_u32) or do assert(false); return end
+
+  init_reg = region.clone_region
+  task_scope do |hs_scope|
+    gt = hs_scope.spawn(take init_reg) do |take ir|
+      _gs = shm_reg.ShmGuestSession.attach(
+        take ir,
+        shm_c.FEAT_COHERENT_SHM | shm_c.FEAT_BULK_ARENA | shm_c.FEAT_MULTI_QUEUE,
+        1_u32,
+        5000000000_u64
+      ) or do assert(false); return end
+    end
+    _w = host_sess.wait_guest_handshake(5000000000_u64) or do assert(false); return end
+    gt.join
+  end
+
+  pid = os.pid
+  sock_path = "/tmp/helios-vk-cdylib-shm-#{pid}.sock"
+  _rm1 = fs.remove_file(sock_path)
+  stop_flag: Int32 = 0_i32
+  stop_addr = ffi.ptr_to_u64(Mem.addr_of(mut stop_flag))
+
+  srv_reg = region.clone_region
+  task_scope do |scope|
+    srv = scope.spawn(take srv_reg) do |take sr|
+      _res = ga_unix.serve_region(sock_path, take sr, 1_u32, 2_u32, stop_addr)
+    end
+
+    # Host SHM poller handling inline AND G2H/H2G FLAG_BULK_REF BulkArena RPCs!
+    pump = scope.spawn(take host_ch) do |take hc_in|
+      mut hc = take hc_in
+      mut rx = Array[UInt8].with_capacity(16384_u64)
+      mut bulk_rx_buf = Array[UInt8].new
+      mut served: UInt32 = 0_u32
+      pump_deadline = ostime.monotonic_ns + 5000000000
+      while served < 8_u32 && ostime.monotonic_ns < pump_deadline
+        match shm_reg.ring_try_pop_array!(mut hc.cmd_rx, mut rx)
+          when Ok(opt) then
+            match opt
+              when Some(hdr) then
+                inline_slice = rx.as_bytes.slice(32_u64, rx.size)
+                if (hdr.flags & op.FLAG_BULK_REF) != 0_u16
+                  if bref = op.decode_bulk_ref(inline_slice)
+                    if brx0 = take hc.bulk_rx
+                      mut brx = brx0
+                      _r1 = shm_reg.arena_read_copy_out_array!(mut brx, bref, mut bulk_rx_buf)
+                      hc.bulk_rx = Some(take brx)
+                    end
+                  end
+                end
+                rep = if hdr.opcode == op.OP_VK_CREATE_INSTANCE
+                  build_mock_vk_create_ctx_resp(0x1111_u64, "Helios SHM RTX A5000")
+                elsif hdr.opcode == op.OP_VK_CREATE_DEVICE
+                  build_vk_create_dev_resp
+                elsif hdr.opcode == op.OP_VK_READ_MEMORY_RANGE
+                  build_vk_read_mem_resp(24576, 0xCD_u8) # > 16 KiB inline cap -> spills via H2G FLAG_BULK_REF!
+                else
+                  build_vk_result_i32(0_i32)
+                end
+                if rep.size <= 16000_u64
+                  _p1 = shm_reg.ring_try_push_bytes!(mut hc.comp_tx, hdr.opcode, 0_u16, hdr.seq_id, hdr.context_id, rep.as_bytes)
+                else
+                  if btx0 = take hc.bulk_tx
+                    mut btx = btx0
+                    match shm_reg.arena_try_write_bytes!(mut btx, rep.as_bytes)
+                      when Ok(opt_r) then
+                        if bref = opt_r
+                          rf = op.encode_bulk_ref(bref)
+                          mut ra = Array[UInt8].with_capacity(16_u64)
+                          for ri in 0...16
+                            ra.push!(rf[ri])
+                          end
+                          _p2 = shm_reg.ring_try_push_bytes!(mut hc.comp_tx, hdr.opcode, op.FLAG_BULK_REF, hdr.seq_id, hdr.context_id, ra.as_bytes)
+                        end
+                      when Err(_) then
+                    end
+                    hc.bulk_tx = Some(take btx)
+                  end
+                end
+                served += 1_u32
+              when None then
+                sthread.sleep_ms(1)
+            end
+          when Err(_) then break
+        end
+      end
+    end
+
+    wi = 0
+    while wi < 100 && !fs.exists?(sock_path)
+      sthread.sleep_ms(5)
+      wi += 1
+    end
+    assert(fs.exists?(sock_path))
+
+    # Auto-connect via SHM broker socket (exact guest VM path!)
+    os.set_env!("HELIOS_TRANSPORT", "auto")
+    os.set_env!("HELIOS_BROKER_SOCKET", sock_path)
+    os.set_env!("HELIOS_HOST_ADDR", "")
+
+    n_ci = cstr_buf("vkCreateInstance")
+    p_ci = cvk.cdylib_vk_icd_get_instance_proc_addr(Ffi.null, n_ci.as_ptr)
+    mut inst: RawPtr = Ffi.null
+    test.eq!(trusted(reason: "SHM vkCreateInstance") do Ffi.call[Int32](p_ci, Ffi.null, Ffi.null, Mem.addr_of(inst)) end, sc.VK_SUCCESS)
+
+    n_ep = cstr_buf("vkEnumeratePhysicalDevices")
+    p_ep = cvk.cdylib_vk_icd_get_instance_proc_addr(inst, n_ep.as_ptr)
+    mut pcnt: UInt32 = 1_u32
+    mut phys: RawPtr = Ffi.null
+    test.eq!(trusted(reason: "SHM enum phys") do Ffi.call[Int32](p_ep, inst, Mem.addr_of(pcnt), Mem.addr_of(phys)) end, sc.VK_SUCCESS)
+
+    # Verify PhysicalDeviceProperties came live over SHM ("Helios SHM RTX A5000")
+    n_gp = cstr_buf("vkGetPhysicalDeviceProperties")
+    p_gp = cvk.cdylib_vk_icd_get_physical_device_proc_addr(inst, n_gp.as_ptr)
+    mut props = Array[UInt8].filled(824, 0_u8)
+    trusted(reason: "SHM get props") do Ffi.call[Int64](p_gp, phys, props.as_ptr) end
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(props.as_ptr, 8)), 0x10DE_u32)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(props.as_ptr, 12)), 0x2231_u32)
+    test.eq!(Mem.volatile_read_u8(Ffi.ptr_add(props.as_ptr, 20)), 72_u8) # 'H' of "Helios SHM RTX A5000"
+
+    # CreateDevice -> AllocateMemory(24 KiB) -> Map -> Flush (G2H BULK_REF!) -> Invalidate (H2G BULK_REF!) -> Free -> Destroy
+    n_cd = cstr_buf("vkCreateDevice")
+    p_cd = cvk.cdylib_vk_icd_get_physical_device_proc_addr(inst, n_cd.as_ptr)
+    mut dev: RawPtr = Ffi.null
+    test.eq!(trusted(reason: "SHM vkCreateDevice") do Ffi.call[Int32](p_cd, phys, Ffi.null, Ffi.null, Mem.addr_of(dev)) end, sc.VK_SUCCESS)
+
+    n_am = cstr_buf("vkAllocateMemory")
+    n_mm = cstr_buf("vkMapMemory")
+    n_fl = cstr_buf("vkFlushMappedMemoryRanges")
+    n_in = cstr_buf("vkInvalidateMappedMemoryRanges")
+    n_fm = cstr_buf("vkFreeMemory")
+    n_dd = cstr_buf("vkDestroyDevice")
+    n_di = cstr_buf("vkDestroyInstance")
+    p_am = cvk.cdylib_vk_get_device_proc_addr(dev, n_am.as_ptr)
+    p_mm = cvk.cdylib_vk_get_device_proc_addr(dev, n_mm.as_ptr)
+    p_fl = cvk.cdylib_vk_get_device_proc_addr(dev, n_fl.as_ptr)
+    p_in = cvk.cdylib_vk_get_device_proc_addr(dev, n_in.as_ptr)
+    p_fm = cvk.cdylib_vk_get_device_proc_addr(dev, n_fm.as_ptr)
+    p_dd = cvk.cdylib_vk_get_device_proc_addr(dev, n_dd.as_ptr)
+    p_di = cvk.cdylib_vk_icd_get_instance_proc_addr(inst, n_di.as_ptr)
+
+    # VkMemoryAllocateInfo: sType(0), pNext(8), allocationSize(16)=24576, memoryTypeIndex(24)=1
+    mut mai = Array[UInt8].filled(32, 0_u8)
+    Mem.volatile_write_u64(Ffi.ptr_add(mai.as_ptr, 16), 24576_u64)
+    Mem.volatile_write_u32(Ffi.ptr_add(mai.as_ptr, 24), 1_u32)
+    mut mem_h: UInt64 = 0_u64
+    test.eq!(trusted(reason: "SHM vkAllocateMemory 24KiB") do Ffi.call[Int32](p_am, dev, mai.as_ptr, Ffi.null, Mem.addr_of(mem_h)) end, sc.VK_SUCCESS)
+
+    mut mapped: RawPtr = Ffi.null
+    test.eq!(trusted(reason: "SHM vkMapMemory") do Ffi.call[Int32](p_mm, dev, mem_h, 0_u64, 24576_u64, 0_u32, Mem.addr_of(mapped)) end, sc.VK_SUCCESS)
+    Mem.volatile_write_u8(mapped, 0xAB_u8)
+    Mem.volatile_write_u8(Ffi.ptr_add(mapped, 24575), 0xAB_u8)
+
+    # VkMappedMemoryRange: sType(0), pNext(8), memory(16), offset(24)=0, size(32)=24576
+    mut rng = Array[UInt8].filled(40, 0_u8)
+    Mem.volatile_write_u64(Ffi.ptr_add(rng.as_ptr, 16), mem_h)
+    Mem.volatile_write_u64(Ffi.ptr_add(rng.as_ptr, 24), 0_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(rng.as_ptr, 32), 24576_u64)
+    test.eq!(trusted(reason: "SHM G2H BulkArena flush") do Ffi.call[Int32](p_fl, dev, 1_u32, rng.as_ptr) end, sc.VK_SUCCESS)
+    test.eq!(trusted(reason: "SHM H2G BulkArena invalidate") do Ffi.call[Int32](p_in, dev, 1_u32, rng.as_ptr) end, sc.VK_SUCCESS)
+    test.eq!(Mem.volatile_read_u8(mapped), 0xCD_u8)
+    test.eq!(Mem.volatile_read_u8(Ffi.ptr_add(mapped, 24575)), 0xCD_u8)
+
+    trusted(reason: "SHM Vulkan teardown") do
+      Ffi.call[Int64](p_fm, dev, mem_h, Ffi.null)
+      Ffi.call[Int64](p_dd, dev, Ffi.null)
+      Ffi.call[Int64](p_di, inst, Ffi.null)
+    end
+
+    pump.join
+    Atomic.store_i32_release(stop_addr, 1_i32)
+    match net.UnixStream.connect(sock_path)
+      when Ok(p)  then p.close!
+      when Err(_) then
+    end
+    srv.join
+  end
+  _rm1 = fs.remove_file(sock_path)
+  os.set_env!("HELIOS_BROKER_SOCKET", "")
+  # Direct helper coverage check (connect_raw_shm / raw_shm_call_rpc! / raw_shm_close! guard paths)
+  assert(tr.connect_raw_shm("/tmp/nonexistent-helios-vk-shm-test.sock").err?)
+  empty_raw = tr.ShmRawTransport.new(
+    broker_fd: -1_i32, shm_fd: -1_i32, shm_base: 0_u64, shm_len: 0_u64,
+    queue_id: 0_u32, max_inline: 0_u32, qt_off: 0_u64,
+    cmd_off: 0_u64, cmd_cap: 0_u64, comp_off: 0_u64, comp_cap: 0_u64,
+    ba_off: 0_u64, ba_sz: 0_u64, g2h_off: 0_u64, g2h_cap: 0_u64,
+    h2g_off: 0_u64, h2g_cap: 0_u64, active_features: 0_u64
+  )
+  empty_p = Array[UInt8].new
+  assert(tr.raw_shm_call_rpc!(empty_raw, op.OP_CTRL_PING, 1_u64, 0_u64, empty_p.as_bytes).err?)
+  tr.raw_shm_close!(empty_raw)
+end
+
 def main -> Int32
   test_cdylib_vk_exports_and_lifecycle!
+  test_cdylib_vk_live_shm_broker_and_bulk_arena!
   0_i32
 end

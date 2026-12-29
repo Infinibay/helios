@@ -9,10 +9,16 @@ module HeliosCudaIcdTransport
 
 import std.net as net
 import std.os as os
+import std.os.ffi as ffi
 import std.os.time as ostime
 import std.sync.thread as sthread
 import std.core.endian as endian
+import helios_shm.constants as shm_c
 import helios_shm.layout as shm_layout
+import helios_shm.geometry as shm_geom
+import helios_shm.doorbell as shm_db
+import helios_shm.ring as shm_ring
+import helios_shm.arena as shm_arena
 import helios_shm.region as shm_reg
 import helios_proto.opcodes as op
 import helios_proto.codec as pcodec
@@ -22,6 +28,16 @@ import helios_guest_agent.protocol as ga_proto
 import helios_guest_agent.unix_server as ga_unix
 import cuda_core as cc
 import rpc_codec as rpc
+
+const CU_SHM_PROT_RW: Int32 = 3_i32
+const CU_SHM_MAP_SHARED: Int32 = 1_i32
+
+extern_spec("libc")
+  def cu_tr_mmap(addr: RawPtr, len: Size, prot: Int32, flags: Int32, fd: Int32, offset: Int64) -> RawPtr as "mmap"
+  def cu_tr_munmap(addr: RawPtr, len: Size) -> Int32 as "munmap"
+  def cu_tr_dup(fd: Int32) -> Int32 as "dup"
+  def cu_tr_close(fd: Int32) -> Int32 as "close"
+end
 
 pub const TRANSPORT_DISCONNECTED: UInt32 = 0_u32
 pub const TRANSPORT_TCP: UInt32 = 1_u32
@@ -148,12 +164,307 @@ def read_stream_frame!(stream: net.TcpStream, max_packet_len: UInt32) -> Result[
   Ok(full)
 end
 
+pub struct CudaShmRawTransport
+  broker_fd: Int32
+  shm_fd: Int32
+  shm_base: UInt64
+  shm_len: UInt64
+  queue_id: UInt32
+  max_inline: UInt32
+  qt_off: UInt64
+  cmd_off: UInt64
+  cmd_cap: UInt64
+  comp_off: UInt64
+  comp_cap: UInt64
+  ba_off: UInt64
+  ba_sz: UInt64
+  g2h_off: UInt64
+  g2h_cap: UInt64
+  h2g_off: UInt64
+  h2g_cap: UInt64
+  active_features: UInt64
+end
+
+pub def resolve_cuda_broker_socket_from_env -> Option[String]
+  mode = match os.env("HELIOS_TRANSPORT")
+    when Some(m) then m
+    when None    then "auto".to_string
+  end
+  return None if mode == "tcp"
+  explicit_sock = match os.env("HELIOS_BROKER_SOCKET")
+    when Some(s) then if !s.empty? then Some(s) else None end
+    when None    then
+      match os.env("HELIOS_BROKER_SOCK")
+        when Some(s2) then if !s2.empty? then Some(s2) else None end
+        when None     then None
+      end
+  end
+  if mode == "shm"
+    return match explicit_sock
+      when Some(s) then Some(s)
+      when None    then Some(DEFAULT_BROKER_SOCKET.to_string)
+    end
+  end
+  if s = explicit_sock
+    return Some(s)
+  end
+  has_host_addr = match os.env("HELIOS_HOST_ADDR")
+    when Some(a) then !a.empty?
+    when None    then false
+  end
+  if has_host_addr
+    None
+  else
+    Some(DEFAULT_BROKER_SOCKET.to_string)
+  end
+end
+
+pub def connect_raw_shm(socket_path: StrView) -> Result[CudaShmRawTransport, String]
+  stream = match net.UnixStream.connect(socket_path)
+    when Ok(s)  then s
+    when Err(e) then return Err("unix connect #{socket_path} failed: #{e.message}")
+  end
+  recv = match ga_unix.recv_lease_reply(stream.fd)
+    when Ok(r)  then r
+    when Err(e) then
+      stream.close!
+      return Err("recv_lease_reply failed: #{e}")
+  end
+  reply = recv.reply
+  if !reply.valid_magic? || reply.status != ga_proto.BROKER_STATUS_GRANTED
+    if fd = recv.fd
+      ga_unix.close_raw_fd(fd)
+    end
+    stream.close!
+    return Err("broker lease denied status=#{reply.status}")
+  end
+  bar2_fd = match recv.fd
+    when Some(f) then f
+    when None    then
+      stream.close!
+      return Err("broker GRANTED without SCM_RIGHTS fd")
+  end
+  shm_len = reply.shm_len
+  if shm_len < shm_c.PAGE_SIZE * 4_u64 || (shm_len % shm_c.PAGE_SIZE) != 0_u64
+    ga_unix.close_raw_fd(bar2_fd)
+    stream.close!
+    return Err("invalid SHM length #{shm_len}")
+  end
+  base_ptr = trusted(reason: "mmap SCM_RIGHTS SHM BAR2 fd for persistent CUDA cdylib") do
+    libc.cu_tr_mmap(Ffi.null, shm_len.to_size, CU_SHM_PROT_RW, CU_SHM_MAP_SHARED, bar2_fd, 0)
+  end
+  base_u64 = ffi.ptr_to_u64(base_ptr)
+  if base_u64 == 0_u64 || base_u64 == 0xFFFFFFFFFFFFFFFF_u64
+    ga_unix.close_raw_fd(bar2_fd)
+    stream.close!
+    return Err("mmap SHM BAR2 fd failed")
+  end
+  if Mem.volatile_read_u32(base_ptr) != shm_c.HELIOS_SHM_MAGIC_U32
+    trusted(reason: "munmap invalid CUDA SHM mapping") do
+      _ = libc.cu_tr_munmap(base_ptr, shm_len.to_size)
+      _ = libc.cu_tr_close(bar2_fd)
+    end
+    stream.close!
+    return Err("bad SHM superblock magic")
+  end
+  sb = shm_layout.SuperblockView.from_addr(base_u64)
+  hst = sb.load_host_state
+  if hst != shm_c.HOST_STATE_ACTIVE && hst != shm_c.HOST_STATE_READY
+    trusted(reason: "munmap non-active CUDA SHM mapping") do
+      _ = libc.cu_tr_munmap(base_ptr, shm_len.to_size)
+      _ = libc.cu_tr_close(bar2_fd)
+    end
+    stream.close!
+    return Err("SHM host_state=#{hst} not ACTIVE/READY")
+  end
+  q_count = Mem.volatile_read_u32(Ffi.ptr_add(base_ptr, shm_c.SB_OFF_QUEUE_COUNT.to_i64))
+  qid = reply.queue_start
+  if q_count == 0_u32 || qid >= q_count
+    trusted(reason: "munmap out-of-range queue_id SHM mapping") do
+      _ = libc.cu_tr_munmap(base_ptr, shm_len.to_size)
+      _ = libc.cu_tr_close(bar2_fd)
+    end
+    stream.close!
+    return Err("leased queue_id out of range")
+  end
+  qt_off = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, shm_c.SB_OFF_QUEUE_TABLE_OFFSET.to_i64))
+  max_inline = Mem.volatile_read_u32(Ffi.ptr_add(base_ptr, shm_c.SB_OFF_MAX_INLINE_PACKET_BYTES.to_i64))
+  ba_off = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, shm_c.SB_OFF_BULK_ARENA_OFFSET.to_i64))
+  ba_sz = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, shm_c.SB_OFF_BULK_ARENA_SIZE.to_i64))
+  active_feats = sb.load_active_features
+  ctrl_off = qt_off + qid.to_u64 * shm_c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
+  cmd_off = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (ctrl_off + shm_c.QPC_OFF_CMD_RING_OFFSET).to_i64))
+  cmd_cap = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (ctrl_off + shm_c.QPC_OFF_CMD_RING_CAPACITY).to_i64))
+  comp_off = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (ctrl_off + shm_c.QPC_OFF_COMP_RING_OFFSET).to_i64))
+  comp_cap = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (ctrl_off + shm_c.QPC_OFF_COMP_RING_CAPACITY).to_i64))
+  mut g2h_off: UInt64 = 0_u64
+  mut g2h_cap: UInt64 = 0_u64
+  mut h2g_off: UInt64 = 0_u64
+  mut h2g_cap: UInt64 = 0_u64
+  if ba_sz >= shm_c.BULK_ARENA_HEADER_SIZE && ba_off <= shm_len - ba_sz
+    bq_off = ba_off + shm_c.BAH_OFF_QUEUES + qid.to_u64 * shm_c.BQC_STRIDE
+    g2h_off = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (bq_off + shm_c.BQC_OFF_G2H + shm_c.BSAC_OFF_OFFSET).to_i64))
+    g2h_cap = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (bq_off + shm_c.BQC_OFF_G2H + shm_c.BSAC_OFF_CAPACITY).to_i64))
+    h2g_off = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (bq_off + shm_c.BQC_OFF_H2G + shm_c.BSAC_OFF_OFFSET).to_i64))
+    h2g_cap = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (bq_off + shm_c.BQC_OFF_H2G + shm_c.BSAC_OFF_CAPACITY).to_i64))
+  end
+  dup_broker_fd = trusted(reason: "dup broker unix socket fd to keep CUDA SHM lease alive") do
+    libc.cu_tr_dup(stream.fd)
+  end
+  stream.close!
+  if dup_broker_fd < 0_i32
+    trusted(reason: "munmap & close CUDA SHM on dup failure") do
+      _ = libc.cu_tr_munmap(base_ptr, shm_len.to_size)
+      _ = libc.cu_tr_close(bar2_fd)
+    end
+    return Err("dup(broker_fd) failed")
+  end
+  Ok(CudaShmRawTransport.new(
+    broker_fd: dup_broker_fd,
+    shm_fd: bar2_fd,
+    shm_base: base_u64,
+    shm_len: shm_len,
+    queue_id: qid,
+    max_inline: max_inline,
+    qt_off: qt_off,
+    cmd_off: cmd_off,
+    cmd_cap: cmd_cap,
+    comp_off: comp_off,
+    comp_cap: comp_cap,
+    ba_off: ba_off,
+    ba_sz: ba_sz,
+    g2h_off: g2h_off,
+    g2h_cap: g2h_cap,
+    h2g_off: h2g_off,
+    h2g_cap: h2g_cap,
+    active_features: active_feats
+  ))
+end
+
+pub def connect_raw_shm_from_env -> Result[CudaShmRawTransport, String]
+  sock = match resolve_cuda_broker_socket_from_env
+    when Some(s) then s
+    when None    then return Err("CUDA SHM broker disabled by environment")
+  end
+  connect_raw_shm(sock)
+end
+
+pub def raw_shm_call_cuda_rpc!(
+  raw: CudaShmRawTransport,
+  pkt: rpc.CudaWirePacket,
+  seq: UInt64
+) -> Result[rpc.CudaRpcRespDecoded, UInt32]
+  return Err(cc.CUDA_ERROR_NOT_INITIALIZED) if raw.shm_base == 0_u64 || raw.shm_len == 0_u64
+  ctrl = raw.shm_base + raw.qt_off + raw.queue_id.to_u64 * shm_c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
+  db_cfg = shm_db.DoorbellConfig.for_guest_session(shm_db.DoorbellMode.from_raw(0_u32), 200000_u64)
+  mut cmd_tx = match shm_ring.RingProducer.create(
+    ctrl, raw.shm_base + raw.cmd_off, raw.cmd_cap, raw.max_inline, raw.queue_id,
+    shm_ring.RingDirection::Cmd, db_cfg, shm_db.DoorbellKicker.disabled
+  )
+    when Ok(p)  then p
+    when Err(_) then return Err(cc.CUDA_ERROR_NOT_INITIALIZED)
+  end
+  comp_max = shm_geom.max_inline_packet_for_cap(raw.comp_cap).to_u32
+  mut comp_rx = match shm_ring.RingConsumer.create(
+    ctrl, raw.shm_base + raw.comp_off, raw.comp_cap, comp_max, raw.queue_id,
+    shm_ring.RingDirection::Comp, db_cfg, shm_db.DoorbellKicker.disabled
+  )
+    when Ok(c)  then c
+    when Err(_) then return Err(cc.CUDA_ERROR_NOT_INITIALIZED)
+  end
+
+  payload = pkt.payload.as_bytes
+  inline_max = if raw.max_inline > 32_u32 then raw.max_inline.to_u64 - 32_u64 else 0_u64 end
+  if payload.size <= inline_max
+    match shm_reg.ring_push_blocking_bytes!(mut cmd_tx, pkt.opcode, op.FLAG_SYNC_REPLY, seq, 0_u64, payload, true, 15000000000_u64)
+      when Ok(_)  then
+      when Err(_) then return Err(cc.CUDA_ERROR_NOT_READY)
+    end
+  else
+    return Err(cc.CUDA_ERROR_INVALID_VALUE) if raw.ba_sz == 0_u64 || raw.g2h_cap == 0_u64
+    q_ctrl = raw.shm_base + raw.ba_off + shm_c.BAH_OFF_QUEUES + raw.queue_id.to_u64 * shm_c.BQC_STRIDE
+    mut btx = match shm_arena.BulkArenaProducer.create(q_ctrl + shm_c.BQC_OFF_G2H, raw.shm_base + raw.g2h_off, raw.g2h_cap)
+      when Ok(p)  then p
+      when Err(_) then return Err(cc.CUDA_ERROR_NOT_INITIALIZED)
+    end
+    bref = match shm_reg.arena_write_blocking_bytes!(mut btx, payload, true, 15000000000_u64)
+      when Ok(r)  then r
+      when Err(_) then return Err(cc.CUDA_ERROR_NOT_READY)
+    end
+    ref_fixed = op.encode_bulk_ref(bref)
+    mut ref_arr = Array[UInt8].with_capacity(16_u64)
+    for ri in 0...16
+      ref_arr.push!(ref_fixed[ri])
+    end
+    match shm_reg.ring_push_blocking_bytes!(mut cmd_tx, pkt.opcode, op.FLAG_SYNC_REPLY | op.FLAG_BULK_REF, seq, 0_u64, ref_arr.as_bytes, true, 15000000000_u64)
+      when Ok(_)  then
+      when Err(_) then return Err(cc.CUDA_ERROR_NOT_READY)
+    end
+  end
+
+  mut rx_buf = Array[UInt8].with_capacity(4096_u64)
+  deadline = ostime.monotonic_ns + 15000000000
+  while ostime.monotonic_ns < deadline
+    match shm_reg.ring_try_pop_array!(mut comp_rx, mut rx_buf)
+      when Ok(pkt_opt) then
+        match pkt_opt
+          when Some(hdr) then
+            if (hdr.flags & op.FLAG_ASYNC_EVENT) == 0_u16 && hdr.seq_id == seq
+              return Err(cc.CUDA_ERROR_INVALID_VALUE) if rx_buf.size < 32_u64
+              inline_slice = rx_buf.as_bytes.slice(32_u64, rx_buf.size)
+              if (hdr.flags & op.FLAG_ERROR) != 0_u16
+                return Err(cc.CUDA_ERROR_NOT_SUPPORTED)
+              end
+              if (hdr.flags & op.FLAG_BULK_REF) != 0_u16
+                return Err(cc.CUDA_ERROR_INVALID_VALUE) if raw.ba_sz == 0_u64 || raw.h2g_cap == 0_u64
+                bref = match op.decode_bulk_ref(inline_slice)
+                  when Some(r) then r
+                  when None    then return Err(cc.CUDA_ERROR_INVALID_VALUE)
+                end
+                q_ctrl = raw.shm_base + raw.ba_off + shm_c.BAH_OFF_QUEUES + raw.queue_id.to_u64 * shm_c.BQC_STRIDE
+                mut brx = match shm_arena.BulkArenaConsumer.create(q_ctrl + shm_c.BQC_OFF_H2G, raw.shm_base + raw.h2g_off, raw.h2g_cap)
+                  when Ok(c)  then c
+                  when Err(_) then return Err(cc.CUDA_ERROR_INVALID_VALUE)
+                end
+                mut bulk_arr = Array[UInt8].new
+                match shm_reg.arena_read_copy_out_array!(mut brx, bref, mut bulk_arr)
+                  when Ok(_)  then return rpc.decode_resp(bulk_arr.as_bytes)
+                  when Err(_) then return Err(cc.CUDA_ERROR_INVALID_VALUE)
+                end
+              end
+              return rpc.decode_resp(inline_slice)
+            end
+          when None then
+            sthread.yield_now!
+        end
+      when Err(_) then
+        return Err(cc.CUDA_ERROR_INVALID_VALUE)
+    end
+  end
+  Err(cc.CUDA_ERROR_NOT_READY)
+end
+
+pub def raw_shm_close!(raw: CudaShmRawTransport)
+  trusted(reason: "munmap persistent CUDA SHM BAR2 mapping and close SHM + broker fds") do
+    if raw.shm_base != 0_u64 && raw.shm_len > 0_u64
+      _ = libc.cu_tr_munmap(ffi.u64_to_ptr(raw.shm_base), raw.shm_len.to_size)
+    end
+    if raw.shm_fd >= 0_i32
+      _ = libc.cu_tr_close(raw.shm_fd)
+    end
+    if raw.broker_fd >= 0_i32
+      _ = libc.cu_tr_close(raw.broker_fd)
+    end
+  end
+end
+
 pub struct CudaTransportClient
   kind: UInt32
   tcp_stream: Option[net.TcpStream]
   broker_stream: Option[net.UnixStream]
   shm_session: Option[shm_reg.ShmGuestSession]
   queue_channel: Option[shm_reg.GuestQueueChannel]
+  raw_shm: Option[CudaShmRawTransport]
   next_seq_id: UInt64
   max_transfer_bytes: UInt64
   active_features: UInt64
@@ -225,6 +536,7 @@ impl CudaTransportClient
       broker_stream: None,
       shm_session: None,
       queue_channel: None,
+      raw_shm: None,
       next_seq_id: 2_u64,
       max_transfer_bytes: DEFAULT_TCP_MAX_CHUNK_BYTES,
       active_features: ack.active_features
@@ -283,33 +595,33 @@ impl CudaTransportClient
       broker_stream: Some(stream),
       shm_session: Some(sess),
       queue_channel: Some(qch),
+      raw_shm: None,
       next_seq_id: 1_u64,
       max_transfer_bytes: DEFAULT_SHM_MAX_CHUNK_BYTES,
       active_features: op.FEAT_COHERENT_SHM | op.FEAT_CUDA_PROXY
     ))
   end
 
-  # Connects using `HELIOS_TRANSPORT`, `HELIOS_BROKER_SOCKET`, `HELIOS_HOST_ADDR`,
-  # `HELIOS_VM_ID`, and `HELIOS_AUTH_SECRET` (or `TOKENKEY`) environment variables.
+  # Connects using `HELIOS_TRANSPORT`, `HELIOS_BROKER_SOCKET`/`HELIOS_BROKER_SOCK`,
+  # `HELIOS_HOST_ADDR`, `HELIOS_VM_ID`, and `HELIOS_AUTH_SECRET` (or `TOKENKEY`).
+  # Defaults to `/run/helios/guest-broker.sock` SHM broker when `HELIOS_HOST_ADDR` is unset.
   pub def connect_from_env -> Result[CudaTransportClient, String]
     mode = match os.env("HELIOS_TRANSPORT")
       when Some(m) then m
       when None    then "auto".to_string
     end
     if mode == "shm"
-      sock = match os.env("HELIOS_BROKER_SOCKET")
-        when Some(s) then if !s.empty? then s else DEFAULT_BROKER_SOCKET.to_string end
+      sock = match resolve_cuda_broker_socket_from_env
+        when Some(s) then s
         when None    then DEFAULT_BROKER_SOCKET.to_string
       end
       return connect_shm_broker(sock)
     end
     if mode == "auto"
-      if sock = os.env("HELIOS_BROKER_SOCKET")
-        if !sock.empty?
-          match connect_shm_broker(sock)
-            when Ok(c)  then return Ok(c)
-            when Err(_) then
-          end
+      if sock = resolve_cuda_broker_socket_from_env
+        match connect_shm_broker(sock)
+          when Ok(c)  then return Ok(c)
+          when Err(_) then
         end
       end
     end
@@ -375,6 +687,9 @@ impl CudaTransportClient
       end
       return rpc.decode_resp(step.payload)
     elsif @kind == TRANSPORT_SHM
+      if raw = @raw_shm
+        return raw_shm_call_cuda_rpc!(raw, pkt, seq)
+      end
       mut ch = match @queue_channel
         when Some(c) then c
         when None    then return Err(cc.CUDA_ERROR_NOT_INITIALIZED)
@@ -751,9 +1066,25 @@ impl CudaTransportClient
       broker_stream: None,
       shm_session: None,
       queue_channel: None,
+      raw_shm: None,
       next_seq_id: next_seq_id,
       max_transfer_bytes: DEFAULT_TCP_MAX_CHUNK_BYTES,
       active_features: active_features
+    )
+  end
+
+  # Reconstructs a non-owning SHM `CudaTransportClient` borrowing a persistent `CudaShmRawTransport`.
+  pub def from_raw_shm(raw: CudaShmRawTransport, next_seq_id: UInt64) -> CudaTransportClient
+    CudaTransportClient.new(
+      kind: TRANSPORT_SHM,
+      tcp_stream: None,
+      broker_stream: None,
+      shm_session: None,
+      queue_channel: None,
+      raw_shm: Some(raw),
+      next_seq_id: next_seq_id,
+      max_transfer_bytes: DEFAULT_SHM_MAX_CHUNK_BYTES,
+      active_features: raw.active_features
     )
   end
 
@@ -766,6 +1097,7 @@ impl CudaTransportClient
       when None    then -1_i32
     end
     @tcp_stream = None
+    @raw_shm = None
     @kind = TRANSPORT_DISCONNECTED
     fd
   end
@@ -773,6 +1105,7 @@ impl CudaTransportClient
   pub def close!
     @queue_channel = None
     @shm_session = None
+    @raw_shm = None
     if s = @tcp_stream
       s.close!
     end

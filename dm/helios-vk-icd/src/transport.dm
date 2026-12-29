@@ -14,9 +14,16 @@ module HeliosVkIcdTransport
 
 import std.net as net
 import std.os as os
+import std.os.ffi as ffi
 import std.os.time as ostime
+import std.sync.thread as sthread
 import std.core.endian as endian
+import helios_shm.constants as shm_c
 import helios_shm.layout as shm_layout
+import helios_shm.geometry as shm_geom
+import helios_shm.doorbell as shm_db
+import helios_shm.ring as shm_ring
+import helios_shm.arena as shm_arena
 import helios_shm.region as shm_reg
 import helios_proto.opcodes as op
 import helios_proto.codec as pcodec
@@ -24,6 +31,16 @@ import helios_proto.auth as pauth
 import helios_proto.stream as pstream
 import helios_guest_agent.protocol as ga_proto
 import helios_guest_agent.unix_server as ga_unix
+
+const VK_SHM_PROT_RW: Int32 = 3_i32
+const VK_SHM_MAP_SHARED: Int32 = 1_i32
+
+extern_spec("libc")
+  def vk_tr_mmap(addr: RawPtr, len: Size, prot: Int32, flags: Int32, fd: Int32, offset: Int64) -> RawPtr as "mmap"
+  def vk_tr_munmap(addr: RawPtr, len: Size) -> Int32 as "munmap"
+  def vk_tr_dup(fd: Int32) -> Int32 as "dup"
+  def vk_tr_close(fd: Int32) -> Int32 as "close"
+end
 
 pub const TRANSPORT_DISCONNECTED: UInt32 = 0_u32
 pub const TRANSPORT_SHM_LEASED: UInt32 = 1_u32
@@ -33,6 +50,7 @@ pub const TRANSPORT_TCP_STREAM: UInt32 = 3_u32
 pub const DEFAULT_VK_TCP_HOST: StrView = "127.0.0.1"
 pub const DEFAULT_VK_TCP_PORT: Int64 = 9456
 pub const DEFAULT_VK_TCP_TIMEOUT_MS: Int64 = 15000
+pub const DEFAULT_VK_BROKER_SOCKET: StrView = "/run/helios/guest-broker.sock"
 
 pub struct ChunkLeaseGrant
   slab_id: UInt16
@@ -197,6 +215,7 @@ end
 pub struct BrokerClientSession
   kind: UInt32
   broker_stream: Option[net.UnixStream]
+  shm_session: Option[shm_reg.ShmGuestSession]
   queue_start: UInt32
   queue_count: UInt32
   slab_start: UInt32
@@ -233,6 +252,7 @@ impl BrokerClientSession
       return Ok(BrokerClientSession.new(
         kind: TRANSPORT_OVERFLOW_VSOCK,
         broker_stream: Some(stream),
+        shm_session: None,
         queue_start: 0_u32,
         queue_count: 0_u32,
         slab_start: ga_proto.BROKER_ONDEMAND_SLAB_MARKER,
@@ -275,6 +295,7 @@ impl BrokerClientSession
     Ok(BrokerClientSession.new(
       kind: TRANSPORT_SHM_LEASED,
       broker_stream: Some(stream),
+      shm_session: Some(sess),
       queue_start: reply.queue_start,
       queue_count: reply.queue_count,
       slab_start: reply.slab_start,
@@ -379,11 +400,349 @@ impl BrokerClientSession
 
   pub def close!
     @queue_channel = None
+    @shm_session = None
     if s = @broker_stream
       s.close!
     end
     @broker_stream = None
     @kind = TRANSPORT_DISCONNECTED
+  end
+end
+
+# ============================================================================
+# 1b. Persistent Raw-Descriptor SHM Transport (Zero-Leak Cdylib Global State)
+# ============================================================================
+
+pub struct ShmRawTransport
+  broker_fd: Int32
+  shm_fd: Int32
+  shm_base: UInt64
+  shm_len: UInt64
+  queue_id: UInt32
+  max_inline: UInt32
+  qt_off: UInt64
+  cmd_off: UInt64
+  cmd_cap: UInt64
+  comp_off: UInt64
+  comp_cap: UInt64
+  ba_off: UInt64
+  ba_sz: UInt64
+  g2h_off: UInt64
+  g2h_cap: UInt64
+  h2g_off: UInt64
+  h2g_cap: UInt64
+  active_features: UInt64
+end
+
+pub def resolve_broker_socket_from_env -> Option[String]
+  mode = match os.env("HELIOS_TRANSPORT")
+    when Some(m) then m
+    when None    then "auto".to_string
+  end
+  return None if mode == "tcp"
+  explicit_sock = match os.env("HELIOS_BROKER_SOCKET")
+    when Some(s) then if !s.empty? then Some(s) else None end
+    when None    then
+      match os.env("HELIOS_BROKER_SOCK")
+        when Some(s2) then if !s2.empty? then Some(s2) else None end
+        when None     then None
+      end
+  end
+  if mode == "shm"
+    return match explicit_sock
+      when Some(s) then Some(s)
+      when None    then Some(DEFAULT_VK_BROKER_SOCKET.to_string)
+    end
+  end
+  if s = explicit_sock
+    return Some(s)
+  end
+  # Auto mode: when HELIOS_HOST_ADDR is unset, default to guest-agent SHM broker.
+  has_host_addr = match os.env("HELIOS_HOST_ADDR")
+    when Some(a) then !a.empty?
+    when None    then false
+  end
+  if has_host_addr
+    None
+  else
+    Some(DEFAULT_VK_BROKER_SOCKET.to_string)
+  end
+end
+
+pub def connect_raw_shm(socket_path: StrView) -> Result[ShmRawTransport, String]
+  stream = match net.UnixStream.connect(socket_path)
+    when Ok(s)  then s
+    when Err(e) then return Err("unix connect #{socket_path} failed: #{e.message}")
+  end
+  recv = match ga_unix.recv_lease_reply(stream.fd)
+    when Ok(r)  then r
+    when Err(e) then
+      stream.close!
+      return Err("recv_lease_reply failed: #{e}")
+  end
+  reply = recv.reply
+  if !reply.valid_magic? || reply.status != ga_proto.BROKER_STATUS_GRANTED
+    if fd = recv.fd
+      ga_unix.close_raw_fd(fd)
+    end
+    stream.close!
+    return Err("broker lease denied or invalid magic (status=#{reply.status})")
+  end
+  bar2_fd = match recv.fd
+    when Some(f) then f
+    when None    then
+      stream.close!
+      return Err("broker lease GRANTED without SCM_RIGHTS fd")
+  end
+  shm_len = reply.shm_len
+  if shm_len < shm_c.PAGE_SIZE * 4_u64 || (shm_len % shm_c.PAGE_SIZE) != 0_u64
+    ga_unix.close_raw_fd(bar2_fd)
+    stream.close!
+    return Err("invalid SHM region length #{shm_len}")
+  end
+  base_ptr = trusted(reason: "mmap SCM_RIGHTS SHM BAR2 fd for persistent cdylib queue access") do
+    libc.vk_tr_mmap(Ffi.null, shm_len.to_size, VK_SHM_PROT_RW, VK_SHM_MAP_SHARED, bar2_fd, 0)
+  end
+  base_u64 = ffi.ptr_to_u64(base_ptr)
+  if base_u64 == 0_u64 || base_u64 == 0xFFFFFFFFFFFFFFFF_u64
+    ga_unix.close_raw_fd(bar2_fd)
+    stream.close!
+    return Err("mmap SHM BAR2 fd failed")
+  end
+  # Validate HLOS superblock & read leased queue geometry
+  sb_magic = Mem.volatile_read_u32(base_ptr)
+  if sb_magic != shm_c.HELIOS_SHM_MAGIC_U32
+    trusted(reason: "munmap & close invalid SHM region") do
+      _ = libc.vk_tr_munmap(base_ptr, shm_len.to_size)
+      _ = libc.vk_tr_close(bar2_fd)
+    end
+    stream.close!
+    return Err("bad SHM superblock magic (expected HLOS)")
+  end
+  sb = shm_layout.SuperblockView.from_addr(base_u64)
+  hst = sb.load_host_state
+  if hst != shm_c.HOST_STATE_ACTIVE && hst != shm_c.HOST_STATE_READY
+    trusted(reason: "munmap & close non-active SHM region") do
+      _ = libc.vk_tr_munmap(base_ptr, shm_len.to_size)
+      _ = libc.vk_tr_close(bar2_fd)
+    end
+    stream.close!
+    return Err("SHM host_state=#{hst} not ACTIVE/READY")
+  end
+  q_count = Mem.volatile_read_u32(Ffi.ptr_add(base_ptr, shm_c.SB_OFF_QUEUE_COUNT.to_i64))
+  qid = reply.queue_start
+  if q_count == 0_u32 || qid >= q_count
+    trusted(reason: "munmap & close out-of-range queue_id") do
+      _ = libc.vk_tr_munmap(base_ptr, shm_len.to_size)
+      _ = libc.vk_tr_close(bar2_fd)
+    end
+    stream.close!
+    return Err("leased queue_id=#{qid} >= queue_count=#{q_count}")
+  end
+  qt_off = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, shm_c.SB_OFF_QUEUE_TABLE_OFFSET.to_i64))
+  max_inline = Mem.volatile_read_u32(Ffi.ptr_add(base_ptr, shm_c.SB_OFF_MAX_INLINE_PACKET_BYTES.to_i64))
+  ba_off = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, shm_c.SB_OFF_BULK_ARENA_OFFSET.to_i64))
+  ba_sz = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, shm_c.SB_OFF_BULK_ARENA_SIZE.to_i64))
+  active_feats = sb.load_active_features
+
+  ctrl_off = qt_off + qid.to_u64 * shm_c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
+  cmd_off = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (ctrl_off + shm_c.QPC_OFF_CMD_RING_OFFSET).to_i64))
+  cmd_cap = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (ctrl_off + shm_c.QPC_OFF_CMD_RING_CAPACITY).to_i64))
+  comp_off = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (ctrl_off + shm_c.QPC_OFF_COMP_RING_OFFSET).to_i64))
+  comp_cap = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (ctrl_off + shm_c.QPC_OFF_COMP_RING_CAPACITY).to_i64))
+
+  mut g2h_off: UInt64 = 0_u64
+  mut g2h_cap: UInt64 = 0_u64
+  mut h2g_off: UInt64 = 0_u64
+  mut h2g_cap: UInt64 = 0_u64
+  if ba_sz >= shm_c.BULK_ARENA_HEADER_SIZE && ba_off <= shm_len - ba_sz
+    bq_off = ba_off + shm_c.BAH_OFF_QUEUES + qid.to_u64 * shm_c.BQC_STRIDE
+    g2h_off = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (bq_off + shm_c.BQC_OFF_G2H + shm_c.BSAC_OFF_OFFSET).to_i64))
+    g2h_cap = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (bq_off + shm_c.BQC_OFF_G2H + shm_c.BSAC_OFF_CAPACITY).to_i64))
+    h2g_off = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (bq_off + shm_c.BQC_OFF_H2G + shm_c.BSAC_OFF_OFFSET).to_i64))
+    h2g_cap = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (bq_off + shm_c.BQC_OFF_H2G + shm_c.BSAC_OFF_CAPACITY).to_i64))
+  end
+
+  # Duplicate broker Unix socket fd & close `stream` so ONLY `dup_broker_fd` holds the lease
+  # (ensuring `raw_shm_close!` cleanly delivers EOF to `helios-guest-agent` for immediate reclaim).
+  dup_broker_fd = trusted(reason: "dup broker unix socket fd to keep guest-agent lease alive") do
+    libc.vk_tr_dup(stream.fd)
+  end
+  stream.close!
+  if dup_broker_fd < 0_i32
+    trusted(reason: "munmap & close SHM on dup failure") do
+      _ = libc.vk_tr_munmap(base_ptr, shm_len.to_size)
+      _ = libc.vk_tr_close(bar2_fd)
+    end
+    return Err("dup(broker_fd) failed")
+  end
+
+  Ok(ShmRawTransport.new(
+    broker_fd: dup_broker_fd,
+    shm_fd: bar2_fd,
+    shm_base: base_u64,
+    shm_len: shm_len,
+    queue_id: qid,
+    max_inline: max_inline,
+    qt_off: qt_off,
+    cmd_off: cmd_off,
+    cmd_cap: cmd_cap,
+    comp_off: comp_off,
+    comp_cap: comp_cap,
+    ba_off: ba_off,
+    ba_sz: ba_sz,
+    g2h_off: g2h_off,
+    g2h_cap: g2h_cap,
+    h2g_off: h2g_off,
+    h2g_cap: h2g_cap,
+    active_features: active_feats
+  ))
+end
+
+pub def connect_raw_shm_from_env -> Result[ShmRawTransport, String]
+  sock = match resolve_broker_socket_from_env
+    when Some(s) then s
+    when None    then return Err("SHM broker disabled by environment")
+  end
+  connect_raw_shm(sock)
+end
+
+pub def raw_shm_call_rpc!(
+  raw: ShmRawTransport,
+  opcode: UInt16,
+  seq_id: UInt64,
+  context_id: UInt64,
+  payload: Bytes
+) -> Result[Array[UInt8], String]
+  return Err("SHM transport not mapped") if raw.shm_base == 0_u64 || raw.shm_len == 0_u64
+  ctrl = raw.shm_base + raw.qt_off + raw.queue_id.to_u64 * shm_c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
+  db_cfg = shm_db.DoorbellConfig.for_guest_session(shm_db.DoorbellMode.from_raw(0_u32), 200000_u64)
+  mut cmd_tx = match shm_ring.RingProducer.create(
+    ctrl,
+    raw.shm_base + raw.cmd_off,
+    raw.cmd_cap,
+    raw.max_inline,
+    raw.queue_id,
+    shm_ring.RingDirection::Cmd,
+    db_cfg,
+    shm_db.DoorbellKicker.disabled
+  )
+    when Ok(p)  then p
+    when Err(_) then return Err("SHM RingProducer.create failed")
+  end
+  comp_max = shm_geom.max_inline_packet_for_cap(raw.comp_cap).to_u32
+  mut comp_rx = match shm_ring.RingConsumer.create(
+    ctrl,
+    raw.shm_base + raw.comp_off,
+    raw.comp_cap,
+    comp_max,
+    raw.queue_id,
+    shm_ring.RingDirection::Comp,
+    db_cfg,
+    shm_db.DoorbellKicker.disabled
+  )
+    when Ok(c)  then c
+    when Err(_) then return Err("SHM RingConsumer.create failed")
+  end
+
+  inline_max_payload = if raw.max_inline > 32_u32 then raw.max_inline.to_u64 - 32_u64 else 0_u64 end
+  if payload.size <= inline_max_payload
+    match shm_reg.ring_push_blocking_bytes!(mut cmd_tx, opcode, op.FLAG_SYNC_REPLY, seq_id, context_id, payload, true, 15000000000_u64)
+      when Ok(_)  then
+      when Err(_) then return Err("SHM inline cmd ring push failed")
+    end
+  else
+    return Err("payload exceeds inline cap without BulkArena") if raw.ba_sz == 0_u64 || raw.g2h_cap == 0_u64
+    q_ctrl = raw.shm_base + raw.ba_off + shm_c.BAH_OFF_QUEUES + raw.queue_id.to_u64 * shm_c.BQC_STRIDE
+    mut btx = match shm_arena.BulkArenaProducer.create(q_ctrl + shm_c.BQC_OFF_G2H, raw.shm_base + raw.g2h_off, raw.g2h_cap)
+      when Ok(p)  then p
+      when Err(_) then return Err("SHM BulkArenaProducer.create failed")
+    end
+    bref = match shm_reg.arena_write_blocking_bytes!(mut btx, payload, true, 15000000000_u64)
+      when Ok(r)  then r
+      when Err(_) then return Err("SHM BulkArena G2H write failed")
+    end
+    ref_fixed = op.encode_bulk_ref(bref)
+    mut ref_arr = Array[UInt8].with_capacity(16_u64)
+    for ri in 0...16
+      ref_arr.push!(ref_fixed[ri])
+    end
+    match shm_reg.ring_push_blocking_bytes!(
+      mut cmd_tx,
+      opcode,
+      op.FLAG_SYNC_REPLY | op.FLAG_BULK_REF,
+      seq_id,
+      context_id,
+      ref_arr.as_bytes,
+      true,
+      15000000000_u64
+    )
+      when Ok(_)  then
+      when Err(_) then return Err("SHM bulk-ref cmd ring push failed")
+    end
+  end
+
+  mut rx_buf = Array[UInt8].with_capacity(4096_u64)
+  deadline = ostime.monotonic_ns + 15000000000
+  while ostime.monotonic_ns < deadline
+    match shm_reg.ring_try_pop_array!(mut comp_rx, mut rx_buf)
+      when Ok(pkt_opt) then
+        match pkt_opt
+          when Some(hdr) then
+            if (hdr.flags & op.FLAG_ASYNC_EVENT) == 0_u16 && hdr.seq_id == seq_id
+              return Err("SHM reply shorter than 32B header") if rx_buf.size < 32_u64
+              inline_slice = rx_buf.as_bytes.slice(32_u64, rx_buf.size)
+              mut rep_arr = Array[UInt8].new
+              if (hdr.flags & op.FLAG_BULK_REF) != 0_u16
+                return Err("SHM reply FLAG_BULK_REF without H2G BulkArena") if raw.ba_sz == 0_u64 || raw.h2g_cap == 0_u64
+                bref = match op.decode_bulk_ref(inline_slice)
+                  when Some(r) then r
+                  when None    then return Err("SHM reply invalid BulkArenaRef")
+                end
+                q_ctrl = raw.shm_base + raw.ba_off + shm_c.BAH_OFF_QUEUES + raw.queue_id.to_u64 * shm_c.BQC_STRIDE
+                mut brx = match shm_arena.BulkArenaConsumer.create(q_ctrl + shm_c.BQC_OFF_H2G, raw.shm_base + raw.h2g_off, raw.h2g_cap)
+                  when Ok(c)  then c
+                  when Err(_) then return Err("SHM BulkArenaConsumer.create failed")
+                end
+                match shm_reg.arena_read_copy_out_array!(mut brx, bref, mut rep_arr)
+                  when Ok(_)  then
+                  when Err(_) then return Err("SHM BulkArena H2G read failed")
+                end
+              else
+                rep_arr = Array[UInt8].with_capacity(inline_slice.size)
+                for bi in 0...inline_slice.size.to_i64
+                  rep_arr.push!(inline_slice.byte_at(bi))
+                end
+              end
+              if (hdr.flags & op.FLAG_ERROR) != 0_u16
+                return Err("SHM host returned FLAG_ERROR for opcode=#{opcode}")
+              end
+              if (hdr.flags & op.FLAG_COMPRESSED) != 0_u16
+                return decompress_lz4_stream_payload(rep_arr.as_bytes, pstream.DEFAULT_POST_AUTH_LIMIT.to_u64)
+              end
+              return Ok(rep_arr)
+            end
+          when None then
+            sthread.yield_now!
+        end
+      when Err(_) then
+        return Err("SHM comp_rx ring fault")
+    end
+  end
+  Err("SHM RPC timeout waiting for seq=#{seq_id}")
+end
+
+pub def raw_shm_close!(raw: ShmRawTransport)
+  trusted(reason: "munmap persistent SHM BAR2 mapping and close SHM + broker fds") do
+    if raw.shm_base != 0_u64 && raw.shm_len > 0_u64
+      _ = libc.vk_tr_munmap(ffi.u64_to_ptr(raw.shm_base), raw.shm_len.to_size)
+    end
+    if raw.shm_fd >= 0_i32
+      _ = libc.vk_tr_close(raw.shm_fd)
+    end
+    if raw.broker_fd >= 0_i32
+      _ = libc.vk_tr_close(raw.broker_fd)
+    end
   end
 end
 
