@@ -277,6 +277,24 @@ pub verified total def vk_readback_rows_bytes(height: UInt32, row_bytes: UInt64)
   total
 end
 
+# Formally verified vendor-to-VkDriverId mapping (NVIDIA=4, AMD RADV=3, Intel Mesa=6, unknown=0).
+pub verified total def vk_driver_id_for_vendor(vendor_id: UInt32) -> res: Int32
+  ensures (vendor_id == 0x10DE_u32 ==> res == 4_i32)
+  ensures (vendor_id == 0x1002_u32 ==> res == 3_i32)
+  ensures (vendor_id == 0x8086_u32 ==> res == 6_i32)
+  ensures (vendor_id != 0x10DE_u32 && vendor_id != 0x1002_u32 && vendor_id != 0x8086_u32 ==> res == 0_i32)
+
+  if vendor_id == 0x10DE_u32
+    4_i32
+  elsif vendor_id == 0x1002_u32
+    3_i32
+  elsif vendor_id == 0x8086_u32
+    6_i32
+  else
+    0_i32
+  end
+end
+
 # ============================================================================
 # 3. Vendor-Neutral Vulkan 1.3 Loader FFI (`libvulkan.so.1`)
 # ============================================================================
@@ -575,6 +593,11 @@ pub struct VkExecDevice
   robustness2_enabled: Bool
   pfn_get_device_fault_info: UInt64
   pfn_get_mem_host_ptr_props: UInt64
+  coherent_shm_mem_type_index: UInt32
+  coherent_mem_handles: Array[UInt64]
+  readback_stg_buf: UInt64
+  readback_stg_mem: UInt64
+  readback_stg_cap: UInt64
   bda_allowed: Bool
   conditional_rendering_enabled: Bool
 end
@@ -615,6 +638,11 @@ impl VkExecDevice
       robustness2_enabled: false,
       pfn_get_device_fault_info: 0_u64,
       pfn_get_mem_host_ptr_props: 0_u64,
+      coherent_shm_mem_type_index: 0_u32,
+      coherent_mem_handles: Array[UInt64].new,
+      readback_stg_buf: 0_u64,
+      readback_stg_mem: 0_u64,
+      readback_stg_cap: 0_u64,
       bda_allowed: false,
       conditional_rendering_enabled: false
     )
@@ -979,6 +1007,43 @@ impl VkExecDevice
       0_u64
     end
 
+    # Probe real `coherent_shm_mem_type_index` via `vkGetMemoryHostPointerPropertiesEXT`
+    # (critical on AMD RADV where type 0 is DEVICE_LOCAL VRAM and NOT host-pointer importable!)
+    mut coh_shm_idx: UInt32 = 0_u32
+    match vk_select_memory_type(0xFFFF_FFFF_u32, mt_props, mtc.to_u64, VK_MEM_PROP_HOST_VISIBLE | VK_MEM_PROP_HOST_COHERENT | VK_MEM_PROP_HOST_CACHED)
+      when Some(ci) then coh_shm_idx = ci.to_u32
+      when None
+        match vk_select_memory_type(0xFFFF_FFFF_u32, mt_props, mtc.to_u64, VK_MEM_PROP_HOST_VISIBLE | VK_MEM_PROP_HOST_COHERENT)
+          when Some(ci2) then coh_shm_idx = ci2.to_u32
+          when None      then ()
+        end
+    end
+    if ext_mem_host_on && pfn_hp != 0_u64
+      probe_buf = Array[UInt8].filled(8192_u64, 0_u8)
+      raw_addr = ffi.ptr_to_u64(probe_buf.as_ptr)
+      aligned_addr = (raw_addr + 4095_u64) & 0xFFFF_FFFF_FFFF_F000_u64
+      mut hp_props = Array[UInt8].filled(24_u64, 0_u8)
+      put_u32!(mut hp_props, 0, VK_STYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT)
+      rc_hp = trusted(reason: "probing compatible COHERENT_SHM memoryTypeBits via vkGetMemoryHostPointerPropertiesEXT") do
+        Ffi.call[Int32](u64_to_raw(pfn_hp), dev_ptr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, u64_to_raw(aligned_addr), hp_props.as_mut_ptr)
+      end
+      if rc_hp == VK_SUCCESS
+        hp_bits = endian.read_le_u32(hp_props.as_bytes, 16_u64)
+        match vk_select_memory_type(hp_bits, mt_props, mtc.to_u64, VK_MEM_PROP_HOST_VISIBLE | VK_MEM_PROP_HOST_COHERENT | VK_MEM_PROP_HOST_CACHED)
+          when Some(hi) then coh_shm_idx = hi.to_u32
+          when None
+            match vk_select_memory_type(hp_bits, mt_props, mtc.to_u64, VK_MEM_PROP_HOST_VISIBLE | VK_MEM_PROP_HOST_COHERENT)
+              when Some(hi2) then coh_shm_idx = hi2.to_u32
+              when None
+                match vk_select_memory_type(hp_bits, mt_props, mtc.to_u64, 0_u32)
+                  when Some(hi3) then coh_shm_idx = hi3.to_u32
+                  when None      then ()
+                end
+            end
+        end
+      end
+    end
+
     Ok(VkExecDevice.new(
       alive: true,
       gpu_index: chosen_idx,
@@ -1012,6 +1077,11 @@ impl VkExecDevice
       robustness2_enabled: robust2_on,
       pfn_get_device_fault_info: pfn_df,
       pfn_get_mem_host_ptr_props: pfn_hp,
+      coherent_shm_mem_type_index: coh_shm_idx,
+      coherent_mem_handles: Array[UInt64].new,
+      readback_stg_buf: 0_u64,
+      readback_stg_mem: 0_u64,
+      readback_stg_cap: 0_u64,
       bda_allowed: bda_allowed,
       conditional_rendering_enabled: false
     ))
@@ -1022,6 +1092,7 @@ impl VkExecDevice
   pub def supports_timestamps? -> Bool = gpu.queue_supports_timestamps?(@queue_flags, @timestamp_valid_bits)
   pub def supports_external_memory_host? -> Bool = @ext_memory_host_enabled
   pub def supports_device_fault? -> Bool = @device_fault_enabled && @pfn_get_device_fault_info != 0_u64
+  pub def coherent_shm_memory_type_index -> UInt32 = @coherent_shm_mem_type_index
 
   # Returns the Vulkan `VkMemoryPropertyFlags` for `mem_type_idx` (or virtual fallback when offline).
   pub def memory_type_flags(mem_type_idx: UInt32) -> UInt32
@@ -1055,7 +1126,7 @@ impl VkExecDevice
     end
     w.write_raw_bytes!(uuid16.as_bytes) # pipeline_cache_uuid (16B)
     w.write_raw_bytes!(uuid16.as_bytes) # device_uuid (16B)
-    drv_id = if eff_vid == 0x10DE_u32 then 4_i32 else 0_i32 end
+    drv_id = vk_driver_id_for_vendor(eff_vid)
     w.write_i32!(drv_id)
     _ = w.write_str!("Helios Host Vulkan")
     _ = w.write_str!("helios-host-dm")
@@ -1076,7 +1147,7 @@ impl VkExecDevice
     w.write_u64!(4_u64)                 # robust_ssbo_access_size_alignment
     coh_ok = coherent_shm_enabled && @ext_memory_host_enabled
     w.write_bool!(coh_ok)
-    w.write_u32!(0_u32)                 # coherent_shm_memory_type_index
+    w.write_u32!(@coherent_shm_mem_type_index) # probed coherent_shm_memory_type_index
     w.write_bool!(@bda_allowed)
     w.write_bool!(@robustness2_enabled)
 
@@ -1147,18 +1218,54 @@ impl VkExecDevice
     @alive = false
     dp = dev_ptr
     ip = u64_to_raw(@instance_raw)
-    trusted(reason: "draining queue and destroying command pool, VkDevice, and VkInstance") do
+    trusted(reason: "draining queue and destroying reusable staging resources, command pool, VkDevice, and VkInstance") do
       _ = vkexec.device_wait_idle(dp)
+      if @readback_stg_mem != 0_u64
+        vkexec.free_memory(dp, @readback_stg_mem, Ffi.null)
+      end
+      if @readback_stg_buf != 0_u64
+        vkexec.destroy_buffer(dp, @readback_stg_buf, Ffi.null)
+      end
       if @cmd_pool != 0_u64
         vkexec.destroy_cmd_pool(dp, @cmd_pool, Ffi.null)
       end
       vkexec.destroy_device(dp, Ffi.null)
       vkexec.destroy_instance(ip, Ffi.null)
     end
+    @readback_stg_buf = 0_u64
+    @readback_stg_mem = 0_u64
+    @readback_stg_cap = 0_u64
+    @coherent_mem_handles = Array[UInt64].new
     @cmd_pool = 0_u64
     @device_raw = 0_u64
     @queue_raw = 0_u64
     @instance_raw = 0_u64
+  end
+
+  def mark_memory_coherent!(mem: UInt64)
+    @coherent_mem_handles.push!(mem)
+  end
+
+  def unmark_memory_coherent!(mem: UInt64)
+    n = @coherent_mem_handles.size.to_u64
+    for i in 0_u64...n
+      if @coherent_mem_handles[i] == mem
+        last = n - 1_u64
+        if i != last
+          @coherent_mem_handles[i] = @coherent_mem_handles[last]
+        end
+        _ = @coherent_mem_handles.pop!
+        return
+      end
+    end
+  end
+
+  def is_memory_coherent?(mem: UInt64) -> Bool
+    n = @coherent_mem_handles.size.to_u64
+    for i in 0_u64...n
+      return true if @coherent_mem_handles[i] == mem
+    end
+    false
   end
 
   pub def find_memory_type_index(type_bits: UInt32, required_props: UInt32) -> Option[UInt32]
@@ -1347,7 +1454,11 @@ impl VkExecDevice
     return Err(rc) if rc != VK_SUCCESS
 
     mem_h = endian.read_le_u64(mem_out.as_bytes, 0_u64)
-    is_host_vis = (@mem_type_props[mt_idx.to_int] & VK_MEM_PROP_HOST_VISIBLE) != 0_u32
+    mt_flags = @mem_type_props[mt_idx.to_int]
+    if (mt_flags & VK_MEM_PROP_HOST_COHERENT) != 0_u32
+      mark_memory_coherent!(mem_h)
+    end
+    is_host_vis = (mt_flags & VK_MEM_PROP_HOST_VISIBLE) != 0_u32
     if gpu.memory_requires_zero_init?(is_host_vis, is_shm_import)
       _ = zero_fill_host_memory!(mem_h, alloc_sz)
     end
@@ -1377,7 +1488,11 @@ impl VkExecDevice
     end
     return Err(rc) if rc != VK_SUCCESS
     mem_h = endian.read_le_u64(mem_out.as_bytes, 0_u64)
-    is_host_vis = (@mem_type_props[mt_idx.to_int] & VK_MEM_PROP_HOST_VISIBLE) != 0_u32
+    mt_flags = @mem_type_props[mt_idx.to_int]
+    if (mt_flags & VK_MEM_PROP_HOST_COHERENT) != 0_u32
+      mark_memory_coherent!(mem_h)
+    end
+    is_host_vis = (mt_flags & VK_MEM_PROP_HOST_VISIBLE) != 0_u32
     if gpu.memory_requires_zero_init?(is_host_vis, false)
       _ = zero_fill_host_memory!(mem_h, alloc_sz)
     end
@@ -1386,6 +1501,7 @@ impl VkExecDevice
 
   pub def free_memory!(mem: UInt64)
     return if !@alive || mem == 0_u64
+    unmark_memory_coherent!(mem)
     trusted(reason: "freeing live VkDeviceMemory handle") do
       vkexec.free_memory(dev_ptr, mem, Ffi.null)
     end
@@ -1422,19 +1538,19 @@ impl VkExecDevice
       trusted(reason: "zero-initializing mapped non-SHM HOST_VISIBLE allocation") do
         ffi.memset!(ffi.u64_to_ptr(mapped_u64), 0_u8, size)
       end
-      mut mr = Array[UInt8].filled(40_u64, 0_u8)
-      put_u32!(mut mr, 0, VK_STYPE_MAPPED_MEMORY_RANGE)
-      put_u64!(mut mr, 16, mem)
-      put_u64!(mut mr, 24, 0_u64)
-      put_u64!(mut mr, 32, VK_WHOLE_SIZE)
-      trusted(reason: "flushing and unmapping zero-initialized VkDeviceMemory") do
-        _ = vkexec.flush_mapped_ranges(dev_ptr, 1_u32, mr.as_ptr)
-        vkexec.unmap_memory(dev_ptr, mem)
+      if !is_memory_coherent?(mem)
+        mut mr = Array[UInt8].filled(40_u64, 0_u8)
+        put_u32!(mut mr, 0, VK_STYPE_MAPPED_MEMORY_RANGE)
+        put_u64!(mut mr, 16, mem)
+        put_u64!(mut mr, 24, 0_u64)
+        put_u64!(mut mr, 32, VK_WHOLE_SIZE)
+        trusted(reason: "flushing non-coherent VkDeviceMemory after zero-init") do
+          _ = vkexec.flush_mapped_ranges(dev_ptr, 1_u32, mr.as_ptr)
+        end
       end
-    else
-      trusted(reason: "unmapping VkDeviceMemory after null map pointer") do
-        vkexec.unmap_memory(dev_ptr, mem)
-      end
+    end
+    trusted(reason: "unmapping VkDeviceMemory after zero-init") do
+      vkexec.unmap_memory(dev_ptr, mem)
     end
     VK_SUCCESS
   end
@@ -1442,29 +1558,33 @@ impl VkExecDevice
   pub def write_memory_range!(mem: UInt64, offset: UInt64, data: Bytes) -> Int32
     return VK_ERROR_DEVICE_LOST if !@alive
     return VK_SUCCESS if data.size == 0_u64
+    coherent = is_memory_coherent?(mem)
+    map_off = if coherent then offset else 0_u64 end
+    map_len = if coherent then data.size else VK_WHOLE_SIZE end
     mut pp = Array[UInt8].filled(8_u64, 0_u8)
     rc = trusted(reason: "mapping HOST_VISIBLE VkDeviceMemory for write_memory_range!") do
-      vkexec.map_memory(dev_ptr, mem, offset, data.size, 0_u32, pp.as_mut_ptr)
+      vkexec.map_memory(dev_ptr, mem, map_off, map_len, 0_u32, pp.as_mut_ptr)
     end
     return rc if rc != VK_SUCCESS
     mapped_u64 = endian.read_le_u64(pp.as_bytes, 0_u64)
     if mapped_u64 != 0_u64
+      dst_addr = if coherent then mapped_u64 else mapped_u64 + offset end
       trusted(reason: "copying host bytes into mapped VkDeviceMemory range") do
-        ffi.memmove!(ffi.u64_to_ptr(mapped_u64), data.as_ptr, data.size)
+        ffi.memmove!(ffi.u64_to_ptr(dst_addr), data.as_ptr, data.size)
       end
-      mut mr = Array[UInt8].filled(40_u64, 0_u8)
-      put_u32!(mut mr, 0, VK_STYPE_MAPPED_MEMORY_RANGE)
-      put_u64!(mut mr, 16, mem)
-      put_u64!(mut mr, 24, 0_u64)
-      put_u64!(mut mr, 32, VK_WHOLE_SIZE)
-      trusted(reason: "flushing and unmapping VkDeviceMemory after write") do
-        _ = vkexec.flush_mapped_ranges(dev_ptr, 1_u32, mr.as_ptr)
-        vkexec.unmap_memory(dev_ptr, mem)
+      if !coherent
+        mut mr = Array[UInt8].filled(40_u64, 0_u8)
+        put_u32!(mut mr, 0, VK_STYPE_MAPPED_MEMORY_RANGE)
+        put_u64!(mut mr, 16, mem)
+        put_u64!(mut mr, 24, 0_u64)
+        put_u64!(mut mr, 32, VK_WHOLE_SIZE)
+        trusted(reason: "flushing non-coherent VkDeviceMemory (full-map VUID 00684 compliant)") do
+          _ = vkexec.flush_mapped_ranges(dev_ptr, 1_u32, mr.as_ptr)
+        end
       end
-    else
-      trusted(reason: "unmapping VkDeviceMemory") do
-        vkexec.unmap_memory(dev_ptr, mem)
-      end
+    end
+    trusted(reason: "unmapping VkDeviceMemory after write") do
+      vkexec.unmap_memory(dev_ptr, mem)
     end
     VK_SUCCESS
   end
@@ -1474,26 +1594,32 @@ impl VkExecDevice
     if byte_len == 0_u64
       return Ok(Array[UInt8].new)
     end
+    coherent = is_memory_coherent?(mem)
+    map_off = if coherent then offset else 0_u64 end
+    map_len = if coherent then byte_len else VK_WHOLE_SIZE end
     mut pp = Array[UInt8].filled(8_u64, 0_u8)
     rc = trusted(reason: "mapping HOST_VISIBLE VkDeviceMemory for read_memory_range!") do
-      vkexec.map_memory(dev_ptr, mem, offset, byte_len, 0_u32, pp.as_mut_ptr)
+      vkexec.map_memory(dev_ptr, mem, map_off, map_len, 0_u32, pp.as_mut_ptr)
     end
     return Err(rc) if rc != VK_SUCCESS
 
-    mut mr = Array[UInt8].filled(40_u64, 0_u8)
-    put_u32!(mut mr, 0, VK_STYPE_MAPPED_MEMORY_RANGE)
-    put_u64!(mut mr, 16, mem)
-    put_u64!(mut mr, 24, 0_u64)
-    put_u64!(mut mr, 32, VK_WHOLE_SIZE)
-    trusted(reason: "invalidating mapped VkDeviceMemory range before CPU read") do
-      _ = vkexec.invalidate_mapped_ranges(dev_ptr, 1_u32, mr.as_ptr)
+    if !coherent
+      mut mr = Array[UInt8].filled(40_u64, 0_u8)
+      put_u32!(mut mr, 0, VK_STYPE_MAPPED_MEMORY_RANGE)
+      put_u64!(mut mr, 16, mem)
+      put_u64!(mut mr, 24, 0_u64)
+      put_u64!(mut mr, 32, VK_WHOLE_SIZE)
+      trusted(reason: "invalidating non-coherent VkDeviceMemory (full-map VUID 00684 compliant)") do
+        _ = vkexec.invalidate_mapped_ranges(dev_ptr, 1_u32, mr.as_ptr)
+      end
     end
 
     mapped_u64 = endian.read_le_u64(pp.as_bytes, 0_u64)
     mut out = Array[UInt8].filled(byte_len, 0_u8)
     if mapped_u64 != 0_u64
+      src_addr = if coherent then mapped_u64 else mapped_u64 + offset end
       trusted(reason: "copying bytes out of mapped VkDeviceMemory into owned buffer") do
-        ffi.memmove!(out.as_mut_ptr, ffi.u64_to_ptr(mapped_u64), byte_len)
+        ffi.memmove!(out.as_mut_ptr, ffi.u64_to_ptr(src_addr), byte_len)
       end
     end
     trusted(reason: "unmapping VkDeviceMemory after read") do
@@ -2620,10 +2746,70 @@ impl VkExecDevice
     )
   end
 
+  # Ensures a reusable CPU-cached (`HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` preferred,
+  # preventing AMD RDNA 4 uncached ReBAR readback stalls!) staging buffer of >= `byte_len`.
+  def ensure_readback_staging!(byte_len: UInt64) -> Result[Unit, Int32]
+    return Ok(Unit) if @readback_stg_buf != 0_u64 && @readback_stg_mem != 0_u64 && @readback_stg_cap >= byte_len
+    if @readback_stg_mem != 0_u64
+      free_memory!(@readback_stg_mem)
+      @readback_stg_mem = 0_u64
+    end
+    if @readback_stg_buf != 0_u64
+      destroy_buffer!(@readback_stg_buf)
+      @readback_stg_buf = 0_u64
+    end
+    @readback_stg_cap = 0_u64
+
+    stg_buf = match create_buffer!(byte_len, VK_BUFFER_USAGE_TRANSFER_DST, 0_u32)
+      when Ok(b)  then b
+      when Err(e) then return Err(e)
+    end
+    reqs = get_buffer_mem_reqs(stg_buf)
+    cached_props = VK_MEM_PROP_HOST_VISIBLE | VK_MEM_PROP_HOST_COHERENT | VK_MEM_PROP_HOST_CACHED
+    coh_props = VK_MEM_PROP_HOST_VISIBLE | VK_MEM_PROP_HOST_COHERENT
+    # Prefer HOST_CACHED (0x0E) over uncached HOST_COHERENT (0x06) to avoid ReBAR WC stalls on AMD RDNA 4!
+    stg_mt = match find_memory_type_index(reqs.memory_type_bits, cached_props)
+      when Some(i) then i
+      when None
+        match find_memory_type_index(reqs.memory_type_bits, coh_props)
+          when Some(j) then j
+          when None
+            destroy_buffer!(stg_buf)
+            return Err(VK_ERROR_OUT_OF_DEVICE_MEMORY)
+        end
+    end
+    mut ai = Array[UInt8].filled(32_u64, 0_u8)
+    put_u32!(mut ai, 0, VK_STYPE_MEMORY_ALLOCATE_INFO)
+    put_u64!(mut ai, 16, reqs.size)
+    put_u32!(mut ai, 24, stg_mt)
+    mut mem_out = Array[UInt8].filled(8_u64, 0_u8)
+    rc_alloc = trusted(reason: "allocating reusable CPU-cached WSI readback staging VkDeviceMemory") do
+      vkexec.allocate_memory(dev_ptr, ai.as_ptr, Ffi.null, mem_out.as_mut_ptr)
+    end
+    if rc_alloc != VK_SUCCESS
+      destroy_buffer!(stg_buf)
+      return Err(rc_alloc)
+    end
+    stg_mem = endian.read_le_u64(mem_out.as_bytes, 0_u64)
+    if (@mem_type_props[stg_mt.to_int] & VK_MEM_PROP_HOST_COHERENT) != 0_u32
+      mark_memory_coherent!(stg_mem)
+    end
+    rc_bind = bind_buffer_memory!(stg_buf, stg_mem, 0_u64)
+    if rc_bind != VK_SUCCESS
+      free_memory!(stg_mem)
+      destroy_buffer!(stg_buf)
+      return Err(rc_bind)
+    end
+    @readback_stg_buf = stg_buf
+    @readback_stg_mem = stg_mem
+    @readback_stg_cap = byte_len
+    Ok(Unit)
+  end
+
   # ---- Real WSI `VkImage` GPU Readback (`OP_WSI_PRESENT` ReadbackStream / ReadbackShm) ----
   # Transitions `img` from `current_layout` -> `TRANSFER_SRC_OPTIMAL`, copies pixels into a
-  # real `HOST_VISIBLE | HOST_COHERENT` staging `VkBuffer`, transitions back, submits to the
-  # physical GPU, and returns the exact rendered RGBA/BGRA pixel bytes!
+  # reusable `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` staging `VkBuffer`, transitions back,
+  # submits to the physical GPU, and returns the exact rendered RGBA/BGRA pixel bytes!
   pub def readback_image_rgba!(
     img: UInt64,
     width: UInt32,
@@ -2635,30 +2821,16 @@ impl VkExecDevice
     return Err(VK_ERROR_UNKNOWN) if !vk_image_extent_valid?(width, height, 1_u32) || bpp < 1_u32 || bpp > 16_u32
     byte_len = vk_readback_buffer_bytes(width, height, bpp)
 
-    stg_buf = match create_buffer!(byte_len, VK_BUFFER_USAGE_TRANSFER_DST, 0_u32)
-      when Ok(b)  then b
+    match ensure_readback_staging!(byte_len)
+      when Ok(_)  then ()
       when Err(e) then return Err(e)
     end
-    reqs = get_buffer_mem_reqs(stg_buf)
-    stg_mem = match allocate_memory!(reqs.size, reqs.memory_type_bits, VK_MEM_PROP_HOST_VISIBLE | VK_MEM_PROP_HOST_COHERENT, 0_u64)
-      when Ok(m)  then m
-      when Err(e)
-        destroy_buffer!(stg_buf)
-        return Err(e)
-    end
-    rc_bind = bind_buffer_memory!(stg_buf, stg_mem, 0_u64)
-    if rc_bind != VK_SUCCESS
-      free_memory!(stg_mem)
-      destroy_buffer!(stg_buf)
-      return Err(rc_bind)
-    end
+    stg_buf = @readback_stg_buf
+    stg_mem = @readback_stg_mem
 
     cb_u64 = match alloc_one_cmd_buffer!
       when Ok(c)  then c
-      when Err(e)
-        free_memory!(stg_mem)
-        destroy_buffer!(stg_buf)
-        return Err(e)
+      when Err(e) then return Err(e)
     end
     cb_ptr = u64_to_raw(cb_u64)
 
@@ -2670,8 +2842,6 @@ impl VkExecDevice
     end
     if rc_beg != VK_SUCCESS
       free_one_cmd_buffer!(cb_u64)
-      free_memory!(stg_mem)
-      destroy_buffer!(stg_buf)
       return Err(rc_beg)
     end
 
@@ -2723,13 +2893,10 @@ impl VkExecDevice
     rc_sub = if rc_end == VK_SUCCESS then submit_and_wait!(cb_u64, 0_u64) else rc_end end
     free_one_cmd_buffer!(cb_u64)
 
-    res = if rc_sub == VK_SUCCESS
+    if rc_sub == VK_SUCCESS
       read_memory_range!(stg_mem, 0_u64, byte_len)
     else
       Err(rc_sub)
     end
-    free_memory!(stg_mem)
-    destroy_buffer!(stg_buf)
-    res
   end
 end

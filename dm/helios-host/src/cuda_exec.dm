@@ -217,12 +217,18 @@ pub def encode_cuda_resp_name(cu_result: UInt32, name: StrView) -> Array[UInt8]
 end
 
 pub def encode_cuda_resp_data(cu_result: UInt32, data: Bytes) -> Array[UInt8]
-  mut p = Array[UInt8].with_capacity(9_u64 + data.size)
-  p.push!(CUDA_RESP_TAG_DATA)
-  push_u32_le!(mut p, cu_result)
-  push_u32_le!(mut p, data.size.to_u32)
-  for i in 0_u64...data.size
-    p.push!(data[i])
+  dlen = data.size
+  mut p = Array[UInt8].filled(9_u64 + dlen, 0_u8)
+  p[0] = CUDA_RESP_TAG_DATA
+  r_le = endian.write_le_u32(cu_result)
+  p[1] = r_le[0]; p[2] = r_le[1]; p[3] = r_le[2]; p[4] = r_le[3]
+  l_le = endian.write_le_u32(dlen.to_u32)
+  p[5] = l_le[0]; p[6] = l_le[1]; p[7] = l_le[2]; p[8] = l_le[3]
+  if dlen > 0_u64
+    trusted(reason: "bulk-copying CUDA response bytes into pre-sized reply buffer at offset 9") do
+      dst_p = ffi.u64_to_ptr(ffi.ptr_to_u64(p.as_mut_ptr) + 9_u64)
+      ffi.memmove!(dst_p, data.as_ptr, dlen)
+    end
   end
   p
 end
@@ -982,12 +988,8 @@ impl CudaSessionEngine
       rc_b = bind_ctx!(cid)
       if rc_b != gpu.CUDA_SUCCESS then return reply_only(encode_cuda_resp_status(rc_b)) end
       if data.size == 0_u64 then return reply_only(encode_cuda_resp_status(gpu.CUDA_SUCCESS)) end
-      mut src_arr = Array[UInt8].with_capacity(data.size)
-      for bi in 0_u64...data.size
-        src_arr.push!(data[bi])
-      end
-      rc = trusted(reason: "invoking cuMemcpyHtoD_v2(dst, src, len)") do
-        Ffi.call[UInt32](@driver.fn_memcpy_htod, dst, src_arr.as_ptr, data.size)
+      rc = trusted(reason: "zero-copy cuMemcpyHtoD_v2(dst, data.as_ptr, len) directly from RPC payload slice") do
+        Ffi.call[UInt32](@driver.fn_memcpy_htod, dst, data.as_ptr, data.size)
       end
       return reply_only(encode_cuda_resp_status(rc))
 
@@ -999,11 +1001,17 @@ impl CudaSessionEngine
       rc_b = bind_ctx!(cid)
       if rc_b != gpu.CUDA_SUCCESS then return reply_only(encode_cuda_resp_data(rc_b, "".as_bytes)) end
       if sz == 0_u64 then return reply_only(encode_cuda_resp_data(gpu.CUDA_SUCCESS, "".as_bytes)) end
-      mut dst_arr = Array[UInt8].filled(sz, 0_u8)
-      rc = trusted(reason: "invoking cuMemcpyDtoH_v2(dst, src, len)") do
-        Ffi.call[UInt32](@driver.fn_memcpy_dtoh, dst_arr.as_mut_ptr, src, sz)
+      mut resp = Array[UInt8].filled(9_u64 + sz, 0_u8)
+      rc = trusted(reason: "zero-copy cuMemcpyDtoH_v2 directly into reply buffer at offset 9") do
+        dst_p = ffi.u64_to_ptr(ffi.ptr_to_u64(resp.as_mut_ptr) + 9_u64)
+        Ffi.call[UInt32](@driver.fn_memcpy_dtoh, dst_p, src, sz)
       end
-      return reply_only(encode_cuda_resp_data(rc, dst_arr.as_bytes))
+      resp[0] = CUDA_RESP_TAG_DATA
+      r_le = endian.write_le_u32(rc)
+      resp[1] = r_le[0]; resp[2] = r_le[1]; resp[3] = r_le[2]; resp[4] = r_le[3]
+      l_le = endian.write_le_u32(sz.to_u32)
+      resp[5] = l_le[0]; resp[6] = l_le[1]; resp[7] = l_le[2]; resp[8] = l_le[3]
+      return reply_only(take resp)
 
     elsif opcode == op.OP_CUDA_MEMCPY_DTOD
       cid = match r.read_u64! when Ok(v) then v when Err(_) then return reply_only(encode_cuda_resp_status(gpu.CUDA_ERROR_INVALID_VALUE)) end
@@ -1026,13 +1034,9 @@ impl CudaSessionEngine
       if rc_b != gpu.CUDA_SUCCESS then return reply_only(encode_cuda_resp_status(rc_b)) end
       st_ptr = match resolve_stream_ptr(cid, sid) when Some(p) then p when None then return reply_only(encode_cuda_resp_status(gpu.CUDA_ERROR_INVALID_HANDLE)) end
       if data.size == 0_u64 then return reply_only(encode_cuda_resp_status(gpu.CUDA_SUCCESS)) end
-      mut src_arr = Array[UInt8].with_capacity(data.size)
-      for bi in 0_u64...data.size
-        src_arr.push!(data[bi])
-      end
-      # Sync stream after async copy while src_arr stack buffer is still live
-      rc = trusted(reason: "invoking cuMemcpyHtoDAsync_v2 + stream sync while src_arr is live") do
-        r1 = Ffi.call[UInt32](@driver.fn_memcpy_htod_async, dst, src_arr.as_ptr, data.size, st_ptr)
+      # Sync stream after async copy while RPC payload slice is still live (zero copy)
+      rc = trusted(reason: "zero-copy cuMemcpyHtoDAsync_v2 + stream sync directly from RPC payload slice") do
+        r1 = Ffi.call[UInt32](@driver.fn_memcpy_htod_async, dst, data.as_ptr, data.size, st_ptr)
         if r1 == gpu.CUDA_SUCCESS
           Ffi.call[UInt32](@driver.fn_stream_synchronize, st_ptr)
         else
@@ -1051,16 +1055,22 @@ impl CudaSessionEngine
       if rc_b != gpu.CUDA_SUCCESS then return reply_only(encode_cuda_resp_data(rc_b, "".as_bytes)) end
       st_ptr = match resolve_stream_ptr(cid, sid) when Some(p) then p when None then return reply_only(encode_cuda_resp_data(gpu.CUDA_ERROR_INVALID_HANDLE, "".as_bytes)) end
       if sz == 0_u64 then return reply_only(encode_cuda_resp_data(gpu.CUDA_SUCCESS, "".as_bytes)) end
-      mut dst_arr = Array[UInt8].filled(sz, 0_u8)
-      rc = trusted(reason: "invoking cuMemcpyDtoHAsync_v2 + stream sync") do
-        r1 = Ffi.call[UInt32](@driver.fn_memcpy_dtoh_async, dst_arr.as_mut_ptr, src, sz, st_ptr)
+      mut resp = Array[UInt8].filled(9_u64 + sz, 0_u8)
+      rc = trusted(reason: "zero-copy cuMemcpyDtoHAsync_v2 + stream sync directly into reply buffer at offset 9") do
+        dst_p = ffi.u64_to_ptr(ffi.ptr_to_u64(resp.as_mut_ptr) + 9_u64)
+        r1 = Ffi.call[UInt32](@driver.fn_memcpy_dtoh_async, dst_p, src, sz, st_ptr)
         if r1 == gpu.CUDA_SUCCESS
           Ffi.call[UInt32](@driver.fn_stream_synchronize, st_ptr)
         else
           r1
         end
       end
-      return reply_only(encode_cuda_resp_data(rc, dst_arr.as_bytes))
+      resp[0] = CUDA_RESP_TAG_DATA
+      r_le = endian.write_le_u32(rc)
+      resp[1] = r_le[0]; resp[2] = r_le[1]; resp[3] = r_le[2]; resp[4] = r_le[3]
+      l_le = endian.write_le_u32(sz.to_u32)
+      resp[5] = l_le[0]; resp[6] = l_le[1]; resp[7] = l_le[2]; resp[8] = l_le[3]
+      return reply_only(take resp)
 
     elsif opcode == op.OP_CUDA_MEMCPY_DTOD_ASYNC
       cid = match r.read_u64! when Ok(v) then v when Err(_) then return reply_only(encode_cuda_resp_status(gpu.CUDA_ERROR_INVALID_VALUE)) end
@@ -1109,11 +1119,10 @@ impl CudaSessionEngine
       rc_b = bind_ctx!(cid)
       if rc_b != gpu.CUDA_SUCCESS then return reply_only(encode_cuda_resp_u64(rc_b, 0_u64)) end
       # Append trailing NUL byte so text PTX modules are always NUL-terminated for cuModuleLoadData
-      mut img_buf = Array[UInt8].with_capacity(img.size + 1_u64)
-      for bi in 0_u64...img.size
-        img_buf.push!(img[bi])
+      mut img_buf = Array[UInt8].filled(img.size + 1_u64, 0_u8)
+      trusted(reason: "bulk-copying CUDA module image into NUL-terminated buffer") do
+        ffi.memmove!(img_buf.as_mut_ptr, img.as_ptr, img.size)
       end
-      img_buf.push!(0_u8)
       mut mod_out = Array[UInt8].filled(8_u64, 0_u8)
       rc = if !Ffi.null?(@driver.fn_module_load_data_ex)
         trusted(reason: "invoking cuModuleLoadDataEx(&mod, img_buf, 0, NULL, NULL) via Ffi.call") do

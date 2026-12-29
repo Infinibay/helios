@@ -722,9 +722,13 @@ end
 # OP_CTRL_PING + hypervisor-bound OP_CTRL_AUTH_HELLO (generic guest vm_id) + OP_VK_CREATE_INSTANCE
 # (PhysicalDeviceSnapshot) over live SHM rings -> DELETE /v1/vms/<id> (HOST_STATE_SHUTDOWN & clean exit).
 def test_live_register_shm_poller_end_to_end
-  # Direct unit checks for build_shm_layout_config across compact & default tiers
+  # Direct unit checks for build_shm_layout_config & build_shm_layout_config_for_caps across tiers
   l_64 = api.build_shm_layout_config(67_108_864_u64, 4_u32)
   assert(shm_geom.ComputedShmGeometry.compute(l_64).ok?)
+  assert((l_64.host_features & shm_c.FEAT_CUDA_PROXY) != 0_u64)
+  l_amd = api.build_shm_layout_config_for_caps(67_108_864_u64, 4_u32, false)
+  assert(shm_geom.ComputedShmGeometry.compute(l_amd).ok?)
+  t.eq!(l_amd.host_features & shm_c.FEAT_CUDA_PROXY, 0_u64)
   l_256 = api.build_shm_layout_config(268_435_456_u64, 12_u32)
   assert(shm_geom.ComputedShmGeometry.compute(l_256).ok?)
   l_64_32q = api.build_shm_layout_config(67_108_864_u64, 32_u32)
@@ -903,7 +907,25 @@ def test_live_register_shm_poller_end_to_end
 
   t.eq!(pre_reg.superblock.load_host_state, shm_c.HOST_STATE_SHUTDOWN)
 
-  # Direct coverage for early-stop branch & mark_shm_worker_exited!
+  # Direct coverage for pump_shm_queue_burst_locked! & mark_shm_worker_exited!
+  mut tmp_mem = match shm_region.ShmRegion.create_memfd("burst-locked-cov", 4_194_304_u64)
+    when Ok(r)  then r
+    when Err(_) then assert(false); return ()
+  end
+  mut tmp_hs = match shm_region.ShmHostSession.init(take tmp_mem, shm_geom.ShmLayoutConfig.compact_for_testing(1_u32))
+    when Ok(s)  then s
+    when Err(_) then assert(false); return ()
+  end
+  tmp_reg_v = tmp_hs.clone_region
+  mut tmp_ch = match tmp_hs.take_queue_channel!(0_u32)
+    when Ok(c)  then c
+    when Err(_) then assert(false); return ()
+  end
+  mut tmp_sess = sess.VmSession.create("vm-burst-cov", true, true, false)
+  match xport.pump_shm_queue_burst_locked!(mut tmp_ch, tmp_reg_v, 1_u32, 8_u64, mut tmp_sess, mut locked_reg)
+    when Ok(st0) then t.eq!(st0.packets_processed, 0_u64)
+    when Err(_)  then assert(false)
+  end
   locked_reg.lock! do |mut reg|
     reg.mark_shm_worker_exited!("nonexistent", 0_u64)
   end

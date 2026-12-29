@@ -480,6 +480,7 @@ def main -> Int32
       match http_listener.accept!
         when Ok((stream0, _peer))
           _h = scope.spawn(take stream0) do |mut s_http|
+            _ = s_http.set_nodelay!(true)
             _ = api.serve_http_connection_locked!(mut s_http, mut shared_reg)
           end
         when Err(_)

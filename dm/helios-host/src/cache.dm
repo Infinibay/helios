@@ -247,13 +247,19 @@ def blake3_first8(st: FixedArray[UInt32, 16]) -> FixedArray[UInt32, 8]
 end
 
 def blake3_block_words_from_slice(input: Bytes, start: UInt64, len: UInt64) -> FixedArray[UInt32, 16]
+  mut words: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
+  if len == 64_u64
+    for w in 0_u64...16_u64
+      words[w.to_i64] = endian.read_le_u32(input, start + w * 4_u64)
+    end
+    return words
+  end
   mut blk: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
   mut i: UInt64 = 0_u64
   while i < len && i < 64_u64
     blk[i.to_i64] = input[start + i]
     i += 1_u64
   end
-  mut words: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
   for w in 0...16
     b = w * 4
     w0 = blk[b].to_u32
@@ -282,11 +288,11 @@ impl Blake3Output
     words = blake3_first8(blake3_compress(@input_cv, @block_words, 0_u64, @block_len, @flags | BLAKE3_ROOT))
     mut out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
     for i in 0...8
-      le = endian.write_le_u32(words[i])
-      out[i * 4]     = le[0]
-      out[i * 4 + 1] = le[1]
-      out[i * 4 + 2] = le[2]
-      out[i * 4 + 3] = le[3]
+      wv = words[i]
+      out[i * 4]     = (wv & 0xFF_u32).to_u8
+      out[i * 4 + 1] = ((wv >> 8_u32) & 0xFF_u32).to_u8
+      out[i * 4 + 2] = ((wv >> 16_u32) & 0xFF_u32).to_u8
+      out[i * 4 + 3] = ((wv >> 24_u32) & 0xFF_u32).to_u8
     end
     out
   end
@@ -421,23 +427,28 @@ pub def validate_spirv_bytes(bytes: Bytes) -> Result[Array[UInt32], SpirvValidat
     return Err(SpirvValidationError::TooLarge(len))
   end
 
+  # Fail-fast header validation before allocating the full `Array[UInt32]`
+  hdr_magic = endian.read_le_u32(bytes, 0_u64)
+  if hdr_magic != SPIRV_MAGIC
+    return Err(SpirvValidationError::BadMagic(hdr_magic))
+  end
+  hdr_ver = endian.read_le_u32(bytes, 4_u64)
+  if !spirv_version_supported?(hdr_ver)
+    return Err(SpirvValidationError::UnsupportedVersion(hdr_ver))
+  end
+  # words[3] = ID bound (> 0), words[4] = schema (must be 0 in SPIR-V 1.x)
+  hdr_bound = endian.read_le_u32(bytes, 12_u64)
+  hdr_schema = endian.read_le_u32(bytes, 16_u64)
+  if hdr_bound == 0_u32 || hdr_schema != 0_u32
+    return Err(SpirvValidationError::InvalidHeader)
+  end
+
   word_count_total = len / 4_u64
   mut words = Array[UInt32].with_capacity(word_count_total)
   mut off: UInt64 = 0_u64
   while off < len
     words.push!(endian.read_le_u32(bytes, off))
     off += 4_u64
-  end
-
-  if words[0] != SPIRV_MAGIC
-    return Err(SpirvValidationError::BadMagic(words[0]))
-  end
-  if !spirv_version_supported?(words[1])
-    return Err(SpirvValidationError::UnsupportedVersion(words[1]))
-  end
-  # words[3] = ID bound (> 0), words[4] = schema (must be 0 in SPIR-V 1.x)
-  if words[3] == 0_u32 || words[4] != 0_u32
-    return Err(SpirvValidationError::InvalidHeader)
   end
 
   # Walk every instruction word-count framing so no truncated instruction reaches the GPU driver

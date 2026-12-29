@@ -207,9 +207,10 @@ end
 
 def clone_u8_buf(src: Array[UInt8]) -> Array[UInt8]
   n = src.size.to_u64
-  mut out = Array[UInt8].with_capacity(n)
-  for i in 0_u64...n
-    out.push!(src[i])
+  return Array[UInt8].new if n == 0_u64
+  mut out = Array[UInt8].filled(n, 0_u8)
+  trusted(reason: "bulk-copying owned frame buffer with identical byte length") do
+    ffi.memmove!(out.as_mut_ptr, src.as_ptr, n)
   end
   out
 end
@@ -236,10 +237,9 @@ impl Clone for HostSwapchainEntry
 end
 
 def rows_equal?(a: Bytes, b: Bytes, off: UInt64, row_bytes: UInt64) -> Bool
-  for i in 0_u64...row_bytes
-    return false if a[off + i] != b[off + i]
-  end
-  true
+  return true if row_bytes == 0_u64
+  end_off = off + row_bytes
+  ffi.c_memcmp(a[off...end_off], b[off...end_off], row_bytes) == 0_i32
 end
 
 impl HostSwapchainEntry
@@ -316,10 +316,12 @@ impl HostSwapchainEntry
     mut dirty_y_end: UInt64 = h
 
     if @prev_readback_frame.size.to_u64 != total_bytes
-      # First frame or resize: snapshot entire frame
-      @prev_readback_frame = Array[UInt8].with_capacity(total_bytes)
-      for i in 0_u64...total_bytes
-        @prev_readback_frame.push!(frame_buf[i])
+      # First frame or resize: snapshot entire frame via vectorized memmove
+      @prev_readback_frame = Array[UInt8].filled(total_bytes, 0_u8)
+      if total_bytes > 0_u64
+        trusted(reason: "snapshotting full readback frame into identically sized prev_readback_frame") do
+          ffi.memmove!(@prev_readback_frame.as_mut_ptr, frame_buf.as_ptr, total_bytes)
+        end
       end
       @consecutive_full_dirty = 0_u32
     else
@@ -376,10 +378,13 @@ impl HostSwapchainEntry
 
       bs = y0 * row_bytes
       be = y1 * row_bytes
-      mut c: UInt64 = bs
-      while c < be
-        @prev_readback_frame[c] = frame_buf[c]
-        c += 1_u64
+      if be > bs
+        span = be - bs
+        trusted(reason: "copying dirty row span [bs..be) into identically sized prev_readback_frame") do
+          dst_p = ffi.u64_to_ptr(ffi.ptr_to_u64(@prev_readback_frame.as_mut_ptr) + bs)
+          src_p = ffi.u64_to_ptr(ffi.ptr_to_u64(frame_buf.as_ptr) + bs)
+          ffi.memmove!(dst_p, src_p, span)
+        end
       end
       dirty_y_start = y0
       dirty_y_end = y1
@@ -398,8 +403,10 @@ impl HostSwapchainEntry
           when Some(rle)
             rle_len = rle.size.to_u64
             if rle_len <= frame_buf.size.to_u64
-              for j in 0_u64...rle_len
-                frame_buf[j] = rle[j]
+              if rle_len > 0_u64
+                trusted(reason: "copying RLE4-compressed payload into frame_buf[0..rle_len)") do
+                  ffi.memmove!(frame_buf.as_mut_ptr, rle.as_ptr, rle_len)
+                end
               end
               return ReadbackShmDelta.new(
                 pixel_encoding: present.PIXEL_ENCODING_RLE4,

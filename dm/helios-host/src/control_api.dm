@@ -301,15 +301,16 @@ def parent_dir_of(path: StrView) -> StrView
 end
 
 # Computes a valid `ShmLayoutConfig` for any clamped `(shm_bytes, queue_count)` with unique
-# `session_epoch`, scaling per-queue rings/bulk arena cleanly so `COHERENT_SHM` always fits.
-pub def build_shm_layout_config(shm_bytes: UInt64, queue_count: UInt32) -> shm_geom.ShmLayoutConfig
+# `session_epoch`, gating `FEAT_CUDA_PROXY` on `cuda_available` (never advertising CUDA on AMD/Intel).
+pub def build_shm_layout_config_for_caps(shm_bytes: UInt64, queue_count: UInt32, cuda_available: Bool) -> shm_geom.ShmLayoutConfig
   q_cnt = cfg.clamp_queue_count(queue_count)
+  cuda_bit = if cuda_available then shm_c.FEAT_CUDA_PROXY else 0_u64 end
   feats = shm_c.FEAT_COHERENT_SHM |
           shm_c.FEAT_MULTI_QUEUE |
           shm_c.FEAT_ZERO_COPY_PRESENT |
           shm_c.FEAT_VRAM_PRESSURE |
           shm_c.FEAT_TIMELINE_SLOTS |
-          shm_c.FEAT_CUDA_PROXY |
+          cuda_bit |
           shm_c.FEAT_BULK_ARENA
   epoch = shm_region.generate_unique_session_epoch
   q_u64 = q_cnt.to_u64
@@ -348,6 +349,10 @@ pub def build_shm_layout_config(shm_bytes: UInt64, queue_count: UInt32) -> shm_g
     spin_budget_ns: shm_c.DEFAULT_SPIN_BUDGET_NS,
     session_epoch: epoch
   )
+end
+
+pub def build_shm_layout_config(shm_bytes: UInt64, queue_count: UInt32) -> shm_geom.ShmLayoutConfig
+  build_shm_layout_config_for_caps(shm_bytes, queue_count, true)
 end
 
 pub struct VmRegistry
@@ -532,7 +537,7 @@ impl VmRegistry
         end
     end
 
-    layout_cfg = build_shm_layout_config(shm_bytes, q_cnt)
+    layout_cfg = build_shm_layout_config_for_caps(shm_bytes, q_cnt, @cuda_available)
     host_sess = match shm_region.ShmHostSession.init(take region, layout_cfg)
       when Ok(s)  then s
       when Err(_) then return Err("failed to format HLOS SHM superblock at #{shm_path}")

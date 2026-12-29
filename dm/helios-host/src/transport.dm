@@ -11,7 +11,9 @@
 module HeliosHostTransport
 
 import std.net as net
+import std.core.cpu as cpu
 import std.core.endian as endian
+import std.os.ffi as ffi
 import std.os.time as ostime
 import std.sync.mutex as sync_mu
 import std.sync.thread as sthread
@@ -61,7 +63,7 @@ pub def wait_for_queue_consumed_seq(
       return false
     end
     if iters < 64_u32
-      # short spin
+      cpu.spin_hint
       iters += 1_u32
     elsif iters < 96_u32
       sthread.yield_now!
@@ -310,13 +312,15 @@ end
 
 # Concurrent-safe SHM queue burst pump backed by shared `Locked[VmRegistry]`:
 # pops queued packets lock-free and acquires `locked_reg.lock!` ONLY around `dispatch_with_services!`.
-pub def pump_shm_queue_burst_locked!(
+def pump_shm_queue_burst_locked_with_scratch!(
   mut ch: shm_region.HostQueueChannel,
   region: shm_region.ShmRegion,
   queue_count: UInt32,
   max_burst: UInt64,
   mut vm_sess: sess.VmSession,
-  mut locked_reg: sync_mu.Locked[api.VmRegistry]
+  mut locked_reg: sync_mu.Locked[api.VmRegistry],
+  mut rx_buf: Array[UInt8],
+  mut bulk_buf: Array[UInt8]
 ) -> Result[ShmPumpStats, String]
   sb_view = region.status_block
 
@@ -332,8 +336,6 @@ pub def pump_shm_queue_burst_locked!(
   owner_group_id = ch.queue_id.to_u64 + 1_u64
   max_inline_bytes = ch.cmd_rx.max_inline_packet_bytes
 
-  mut rx_buf = Array[UInt8].with_capacity(4096_u64)
-  mut bulk_buf = Array[UInt8].new
   mut burst: UInt64 = 0_u64
   limit = if max_burst > SHM_MAX_BURST_PACKETS then SHM_MAX_BURST_PACKETS else max_burst end
 
@@ -484,6 +486,30 @@ pub def pump_shm_queue_burst_locked!(
   Ok(stats)
 end
 
+# Concurrent-safe SHM queue burst pump backed by shared `Locked[VmRegistry]`:
+# pops queued packets lock-free and acquires `locked_reg.lock!` ONLY around `dispatch_with_services!`.
+pub def pump_shm_queue_burst_locked!(
+  mut ch: shm_region.HostQueueChannel,
+  region: shm_region.ShmRegion,
+  queue_count: UInt32,
+  max_burst: UInt64,
+  mut vm_sess: sess.VmSession,
+  mut locked_reg: sync_mu.Locked[api.VmRegistry]
+) -> Result[ShmPumpStats, String]
+  mut rx_buf = Array[UInt8].with_capacity(4096_u64)
+  mut bulk_buf = Array[UInt8].new
+  pump_shm_queue_burst_locked_with_scratch!(
+    mut ch,
+    region,
+    queue_count,
+    max_burst,
+    mut vm_sess,
+    mut locked_reg,
+    mut rx_buf,
+    mut bulk_buf
+  )
+end
+
 # Runs the dedicated per-VM live SHM poller loop until `DELETE /v1/vms/<id>` signals stop:
 # - Negotiates `HOST_STATE_READY -> HOST_STATE_ACTIVE` on guest attach/re-attach
 # - Pumps all `queue_count` SPSC command/completion rings + G2H/H2G BulkArenas
@@ -560,6 +586,9 @@ pub def serve_vm_shm_session_locked!(
   )
   mut idle_iters: UInt32 = 0_u32
   mut last_diag_ns: Int64 = 0
+  # Reusable per-worker scratch buffers (zero heap allocation per idle/active poll iteration)
+  mut rx_scratch = Array[UInt8].with_capacity(4096_u64)
+  mut bulk_scratch = Array[UInt8].new
 
   while true
     now_ns = Clock.monotonic_ns
@@ -571,13 +600,15 @@ pub def serve_vm_shm_session_locked!(
 
     mut round_pkts: UInt64 = 0_u64
     for ci in 0_u64...channels.size.to_u64
-      match pump_shm_queue_burst_locked!(
+      match pump_shm_queue_burst_locked_with_scratch!(
         mut channels[ci],
         region,
         q_cnt,
         SHM_MAX_BURST_PACKETS,
         mut vm_sess,
-        mut locked_reg
+        mut locked_reg,
+        mut rx_scratch,
+        mut bulk_scratch
       )
         when Ok(st)
           round_pkts += st.packets_processed
@@ -608,6 +639,9 @@ pub def serve_vm_shm_session_locked!(
     if round_pkts > 0_u64
       idle_iters = 0_u32
     elsif idle_iters < 32_u32
+      cpu.spin_hint
+      idle_iters += 1_u32
+    elsif idle_iters < 64_u32
       sthread.yield_now!
       idle_iters += 1_u32
     else
@@ -649,17 +683,18 @@ def read_one_stream_frame!(
     return Err("stream packet total_len #{total_len} out of bounds [32..=#{max_packet_len}]")
   end
   payload_len = (total_len - 32_u32).to_i64
-  mut frame = Array[UInt8].with_capacity(total_len.to_u64)
-  for i in 0...32
-    frame.push!(hdr_arr[i])
+  mut frame = Array[UInt8].filled(total_len.to_u64, 0_u8)
+  trusted(reason: "copying 32-byte Helios stream header into sized frame buffer") do
+    ffi.memmove!(frame.as_mut_ptr, hdr_arr.as_ptr, 32_u64)
   end
   if payload_len > 0
     body = match stream.read_exact!(payload_len)
       when Ok(b)  then b
       when Err(_) then return Err("unexpected EOF reading stream payload")
     end
-    for j in 0...payload_len
-      frame.push!(body[j])
+    trusted(reason: "copying Helios stream payload bytes into sized frame buffer at offset 32") do
+      dst_p = ffi.u64_to_ptr(ffi.ptr_to_u64(frame.as_mut_ptr) + 32_u64)
+      ffi.memmove!(dst_p, body.as_ptr, payload_len.to_u64)
     end
   end
   Ok(Some(frame))

@@ -154,6 +154,10 @@ def test_vk_contracts_and_replay_table
   end
   assert(vke.vk_select_memory_type(0x1_u32, m_props, 2_u64, vke.VK_MEM_PROP_HOST_VISIBLE).none?)
   t.eq!(vke.vk_readback_rows_bytes(64_u32, 256_u64), 16384_u64)
+  t.eq!(vke.vk_driver_id_for_vendor(0x10DE_u32), 4_i32) # NVIDIA
+  t.eq!(vke.vk_driver_id_for_vendor(0x1002_u32), 3_i32) # AMD RADV
+  t.eq!(vke.vk_driver_id_for_vendor(0x8086_u32), 6_i32) # Intel Mesa
+  t.eq!(vke.vk_driver_id_for_vendor(0x1234_u32), 0_i32) # Unknown
 
   e = vke.VkHandleMapEntry.new(guest_handle: 10_u64, host_handle: 20_u64)
   ec = e.clone
@@ -173,7 +177,9 @@ def test_live_gpu_compute_shader_and_wsi_readback
       return ()
   end
   assert(dev.alive?)
-  puts "live VkExecDevice opened: #{dev.device_name} (ts=#{dev.supports_timestamps?}, ext_host=#{dev.supports_external_memory_host?}, fault=#{dev.supports_device_fault?})"
+  coh_idx = dev.coherent_shm_memory_type_index
+  assert(coh_idx < 32_u32)
+  puts "live VkExecDevice opened: #{dev.device_name} (ts=#{dev.supports_timestamps?}, ext_host=#{dev.supports_external_memory_host?}, coh_mt=#{coh_idx}, fault=#{dev.supports_device_fault?})"
 
   # --------------------------------------------------------------------------
   # 1. Live GPU Compute Shader Dispatch: vals[i] = vals[i] * 3u + 7u (64 elems)

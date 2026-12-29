@@ -1554,11 +1554,16 @@ impl VmSession
     end
     mut vk_mem: UInt64 = 0_u64
     if @vk_dev.alive?
-      compat_bits = match @vk_dev.query_host_pointer_memory_type_bits(host_ptr)
-        when Ok(bits) then (bits & type_bits)
-        when Err(_)   then type_bits
+      eff_bits = match @vk_dev.query_host_pointer_memory_type_bits(host_ptr)
+        when Ok(bits)
+          masked = bits & type_bits
+          if masked == 0_u32
+            return DispatchOutcome.err_reply(-1000072003_i32, op.HeliosErrorCode::InternalError, "COHERENT_SHM host pointer incompatible with requested memoryTypeBits")
+          end
+          masked
+        when Err(_)
+          type_bits
       end
-      eff_bits = if compat_bits != 0_u32 then compat_bits else type_bits end
       vk_mem = match @vk_dev.allocate_memory!(size, eff_bits, vk_exec.VK_MEM_PROP_HOST_VISIBLE | vk_exec.VK_MEM_PROP_HOST_COHERENT, host_ptr)
         when Ok(m)   then m
         when Err(rc) then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "COHERENT_SHM host-pointer vkAllocateMemory failed")
