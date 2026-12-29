@@ -18,7 +18,6 @@
         "init_module",
         "ioperm",
         "iopl",
-        "kcmp",
         "kexec_file_load",
         "kexec_load",
         "keyctl",
