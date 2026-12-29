@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "helios-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "env_logger",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "helios-ctl"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "helios-cuda-icd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "helios-proto",
  "helios-shm",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "helios-gpu-suite"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ash",
  "bytemuck",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "helios-guest-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "env_logger",
  "helios-proto",
@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "helios-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ash",
  "bytemuck",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "helios-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "helios-shm",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "helios-shm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "libc",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "helios-vk-icd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ash",
  "bytemuck",
