@@ -9,6 +9,9 @@ module HeliosGuestAgentSteamWatch
 
 import std.io.fs as fs
 import std.io.path as path
+import std.os as os
+import std.os.process as proc
+import std.sync.thread as sthread
 
 pub const ENV_AUTO_BIND_STEAM: StrView = "HELIOS_AUTO_BIND_STEAM"
 
@@ -314,15 +317,102 @@ pub def compute_steam_fingerprint(steam_roots: Array[String]) -> Option[String]
   Some(joined)
 end
 
-# Resolves sibling `helios-ctl.exe` next to the running `helios-guest-agent.exe`.
+# Resolves sibling `helios-ctl.exe` (or `helios-ctl` on Unix) next to the running agent.
 pub def sibling_helios_ctl(current_exe: StrView) -> Option[String]
   return None if current_exe.empty?
   dir = path.dirname(current_exe)
   return None if dir.empty?
-  ctl = path.join(dir, "helios-ctl.exe")
-  if fs.is_file?(ctl)
-    Some(ctl)
+  ctl_win = path.join(dir, "helios-ctl.exe")
+  return Some(ctl_win) if fs.is_file?(ctl_win)
+  ctl_unix = path.join(dir, "helios-ctl")
+  if fs.is_file?(ctl_unix)
+    Some(ctl_unix)
   else
     None
   end
+end
+
+pub struct SteamWatcherState
+  last_fingerprint: Option[String]
+  polls: UInt64
+  binds_triggered: UInt64
+end
+
+impl SteamWatcherState
+  pub def create -> SteamWatcherState
+    SteamWatcherState.new(
+      last_fingerprint: None,
+      polls: 0_u64,
+      binds_triggered: 0_u64
+    )
+  end
+end
+
+# Runs a single Steam library fingerprint check; when the library metadata changes and
+# `ctl_exe_opt` is present, invokes `<ctl> bind-steam --only-new` and returns `true`.
+pub def poll_steam_watcher_once!(
+  mut state: SteamWatcherState,
+  steam_roots: Array[String],
+  ctl_exe_opt: Option[StrView]
+) -> Bool
+  state.polls += 1_u64
+  fp_opt = compute_steam_fingerprint(steam_roots)
+  fp = match fp_opt
+    when Some(s) then s
+    when None    then return false
+  end
+  unchanged = match state.last_fingerprint
+    when Some(prev) then prev == fp
+    when None       then false
+  end
+  return false if unchanged
+  state.last_fingerprint = Some(fp)
+
+  ctl = match ctl_exe_opt
+    when Some(c) then c
+    when None    then return false
+  end
+  mut cmd = proc.Command.new(ctl)
+  cmd.arg!("bind-steam")
+  cmd.arg!("--only-new")
+  match cmd.status!
+    when Ok(_)  then
+      state.binds_triggered += 1_u64
+      true
+    when Err(_) then false
+  end
+end
+
+# Runs the background Steam watcher polling loop until `stop_flag_addr` becomes non-zero
+# (or `max_iterations` is reached when `max_iterations > 0`).
+pub def run_steam_watcher_loop!(
+  steam_roots: Array[String],
+  ctl_exe_opt: Option[StrView],
+  poll_interval_ms: Int64,
+  stop_flag_addr: UInt64,
+  max_iterations: UInt64
+) -> UInt64
+  env_v = os.env(ENV_AUTO_BIND_STEAM)
+  env_view: Option[StrView] = match env_v
+    when Some(s) then Some(s.slice(0, s.size))
+    when None    then None
+  end
+  return 0_u64 if !is_auto_bind_enabled?(env_view)
+
+  mut state = SteamWatcherState.create
+  sleep_ms = if poll_interval_ms < 10 then 10 else poll_interval_ms end
+  mut iters: UInt64 = 0_u64
+  while max_iterations == 0_u64 || iters < max_iterations
+    if stop_flag_addr != 0_u64 && Atomic.load_i32_acquire(stop_flag_addr) != 0_i32
+      break
+    end
+    _ = poll_steam_watcher_once!(mut state, steam_roots, ctl_exe_opt)
+    iters += 1_u64
+    break if max_iterations > 0_u64 && iters >= max_iterations
+    if stop_flag_addr != 0_u64 && Atomic.load_i32_acquire(stop_flag_addr) != 0_i32
+      break
+    end
+    sthread.sleep_ms(sleep_ms)
+  end
+  state.binds_triggered
 end

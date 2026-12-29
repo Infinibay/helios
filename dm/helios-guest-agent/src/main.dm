@@ -5,14 +5,17 @@
 module HeliosGuestAgentMain
 
 import std.os as os
+import std.os.ffi as ffi
 import protocol as proto
 import lease as lease
 import policy as policy
 import steam_watch as steam_watch
 import reclaim as reclaim
 import unix_server as unix_srv
+import windows_server as win_srv
 
 pub const DEFAULT_UNIX_SOCKET: StrView = "/run/helios/guest-broker.sock"
+pub const DEFAULT_WINDOWS_PIPE: StrView = "\\\\.\\pipe\\helios-shm-broker"
 
 # ============================================================================
 # 1. Cross-Module Formally Verified Composition Theorems (Locked in `specs.lock`)
@@ -109,6 +112,23 @@ pub verified total def verify_cmsg_scm_rights_layout? -> res: Bool
   cmsg_len == 20_u64 && cmsg_space == 24_u64 && fits
 end
 
+# Proves Windows `helios_shm.sys` IOCTL bounds, Win32 SCM state transitions, and Named Pipe length guard.
+pub verified total def verify_windows_driver_and_scm_invariants?(bar2_size: UInt64) -> res: Bool
+  requires bar2_size >= 67108864_u64 && bar2_size <= 4294967296_u64 && (bar2_size % 4096_u64) == 0_u64
+  ensures  res == true
+
+  info_ok = win_srv.helios_shm_info_valid?(0x5348_4C48_u32, 1_u32, 1_u32, bar2_size) &&
+            !win_srv.helios_shm_info_valid?(0_u32, 1_u32, 1_u32, bar2_size)
+  map_ok = win_srv.helios_shm_map_valid?(0x10000_u64, bar2_size, 2_u32) &&
+           !win_srv.helios_shm_map_valid?(0_u64, bar2_size, 1_u32)
+  scm_ok = win_srv.scm_controls_accepted_for_state(4_u32) == 5_u32 &&
+           win_srv.scm_controls_accepted_for_state(2_u32) == 0_u32 &&
+           win_srv.scm_wait_hint_for_state(2_u32) == 3000_u32 &&
+           win_srv.scm_wait_hint_for_state(4_u32) == 0_u32
+  pipe_ok = win_srv.win_pipe_len_valid?(26_u64) && !win_srv.win_pipe_len_valid?(5_u64)
+  info_ok && map_ok && scm_ok && pipe_ok
+end
+
 # ============================================================================
 # 2. CLI Argument Parsing & Self-Check
 # ============================================================================
@@ -119,8 +139,18 @@ pub enum CliAction =
   | RunBroker(String, Option[String])
   | ArgError(String)
 
+#[cfg(windows)]
+def default_broker_endpoint -> String
+  DEFAULT_WINDOWS_PIPE.to_string
+end
+
+#[cfg(not(windows))]
+def default_broker_endpoint -> String
+  DEFAULT_UNIX_SOCKET.to_string
+end
+
 pub def parse_cli_args(argv: Array[String]) -> CliAction
-  socket_path = DEFAULT_UNIX_SOCKET.to_string
+  socket_path = default_broker_endpoint
   shm_path: Option[String] = None
   n = argv.size.to_i64
   i = 1
@@ -167,7 +197,12 @@ def run_self_check -> Int32
            Mem.size_of[proto.BrokerLeaseReply]() == 32_u64 &&
            Mem.size_of[unix_srv.PosixIovec]() == 16_u64 &&
            Mem.size_of[unix_srv.PosixMsghdr]() == 56_u64 &&
-           Mem.size_of[unix_srv.PosixCmsghdr]() == 16_u64
+           Mem.size_of[unix_srv.PosixCmsghdr]() == 16_u64 &&
+           Mem.size_of[win_srv.HeliosShmInfo]() == 24_u64 &&
+           Mem.size_of[win_srv.HeliosShmMapResp]() == 24_u64 &&
+           Mem.size_of[win_srv.WinSecurityAttributes]() == 24_u64 &&
+           Mem.size_of[win_srv.WinServiceStatus]() == 28_u64 &&
+           Mem.size_of[win_srv.WinServiceTableEntryA]() == 16_u64
   if !abi_ok
     puts("helios-guest-agent: ABI struct size mismatch!")
     return 1_i32
@@ -176,16 +211,21 @@ def run_self_check -> Int32
   thms_ok = verify_broker_wire_packing?(1_u64, 0_u64, 42_u64, 3_u64, 2_u64) &&
             verify_chunk_run_tiling?(12582912_u64, 33554432_u64) &&
             verify_quota_lifecycle_and_reclaim?(12_u64, 10_u64, 1_u64, 1_u64, 0_u64, 1_u64) &&
-            verify_cmsg_scm_rights_layout?
+            verify_cmsg_scm_rights_layout? &&
+            verify_windows_driver_and_scm_invariants?(67108864_u64)
   if !thms_ok
     puts("helios-guest-agent: verified invariant check failed!")
     return 1_i32
   end
 
-  # Quick policy & steam-watch sanity check
+  # Quick policy, Windows Named Pipe & steam-watch sanity check
   pol = policy.OverflowPolicy.default
   if !pol.should_overflow?("3DMark.exe") || pol.should_overflow?("3DMarkSpeedWay.exe")
     puts("helios-guest-agent: overflow policy sanity check failed!")
+    return 1_i32
+  end
+  if !win_srv.is_valid_win_pipe_path?(DEFAULT_WINDOWS_PIPE)
+    puts("helios-guest-agent: Windows Named Pipe validation failed!")
     return 1_i32
   end
   if !steam_watch.is_auto_bind_enabled?(None) || steam_watch.is_auto_bind_enabled?(Some("0"))
@@ -193,10 +233,21 @@ def run_self_check -> Int32
     return 1_i32
   end
 
-  puts("helios-guest-agent v0.1.0 (Demantoid): ABI, broker codecs, lease conservation & SCM_RIGHTS OK")
+  puts("helios-guest-agent v0.1.0 (Demantoid): ABI, broker codecs, lease conservation, SCM_RIGHTS & Win32 NamedPipe/SCM/IOCTL OK")
   0_i32
 end
 
+#[cfg(windows)]
+def run_platform_broker(sock_path: StrView, _shm_opt: Option[StrView]) -> Result[Unit, String]
+  win_srv.run_service_or_console(sock_path)
+end
+
+#[cfg(not(windows))]
+def run_platform_broker(sock_path: StrView, shm_opt: Option[StrView]) -> Result[Unit, String]
+  unix_srv.run_unix_broker(sock_path, shm_opt)
+end
+
+#[cfg(not(test))]
 def main -> Int32
   action = parse_cli_args(os.args)
   match action
@@ -211,11 +262,32 @@ def main -> Int32
       2_i32
     when CliAction::RunBroker(sock_path, shm_opt) then
       shm_view: Option[StrView] = if sp = shm_opt then Some(sp.slice(0, sp.size)) else None end
-      match unix_srv.run_unix_broker(sock_path, shm_view)
-        when Ok(_) then 0_i32
-        when Err(e) then
-          puts("helios-guest-agent exited: #{e}")
-          1_i32
+      # Spawn background Steam library watcher alongside broker if sibling helios-ctl exists
+      mut stop_flag: Int32 = 0_i32
+      stop_addr = ffi.ptr_to_u64(Mem.addr_of(mut stop_flag))
+      mut steam_roots = Array[String].new
+      if sr = os.env("HELIOS_STEAM_ROOT")
+        steam_roots.push!(sr) if !sr.empty?
       end
+      exe0: StrView = if Env.args_count > 0 then Env.arg(0) else "" end
+      ctl_opt = steam_watch.sibling_helios_ctl(exe0)
+      mut rc: Int32 = 0_i32
+      task_scope do |scope|
+        if ctl = ctl_opt
+          if !steam_roots.empty?
+            _sw = scope.spawn(take steam_roots, take ctl) do |take roots, take ctl_path|
+              _ = steam_watch.run_steam_watcher_loop!(roots, Some(ctl_path.slice(0, ctl_path.size)), 10000, stop_addr, 0_u64)
+            end
+          end
+        end
+        match run_platform_broker(sock_path, shm_view)
+          when Ok(_) then rc = 0_i32
+          when Err(e) then
+            puts("helios-guest-agent exited: #{e}")
+            rc = 1_i32
+        end
+        Atomic.store_i32_release(stop_addr, 1_i32)
+      end
+      rc
   end
 end
