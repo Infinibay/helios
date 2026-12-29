@@ -133,3 +133,26 @@ pub(super) fn frag_solid_green_spirv() -> Vec<u8> {
     push_spv_inst(&mut w, 56, &[]);
     words_to_le_bytes(&w)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn benchmark_spirv_shaders_have_valid_headers_and_word_alignment() {
+        for (name, bytes) in [
+            ("compute", compute_double_plus_7_spirv()),
+            ("vert", vert_centered_triangle_spirv()),
+            ("frag", frag_solid_green_spirv()),
+        ] {
+            assert!(bytes.len() >= 20, "{name} shader too short");
+            assert_eq!(bytes.len() % 4, 0, "{name} shader not 4-byte aligned");
+            let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+            let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            let bound = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+            assert_eq!(magic, 0x0723_0203, "{name} bad SPIR-V magic");
+            assert_eq!(version, 0x0001_0000, "{name} bad SPIR-V version");
+            assert!(bound > 0, "{name} zero ID bound");
+        }
+    }
+}

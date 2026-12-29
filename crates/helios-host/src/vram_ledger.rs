@@ -410,4 +410,48 @@ mod tests {
         assert_eq!(ledger.unregister_vm("vm-a"), after.used_bytes);
         assert_eq!(ledger.total_allocated_bytes(), 0);
     }
+
+    #[test]
+    fn ledger_host_pool_exhaustion_policy_updates_and_session_refcounting() {
+        let mib = 1024 * 1024u64;
+        let ledger = HeliosVramLedger::new(1024 * mib);
+        assert_eq!(ledger.host_total_vram_bytes(), 1024 * mib);
+
+        // Unknown VM errors cleanly
+        assert_eq!(
+            ledger.try_reserve("ghost", 64 * mib, None).unwrap_err(),
+            VramError::UnknownVm("ghost".into())
+        );
+        assert!(ledger.release("ghost", 64 * mib, None).is_none());
+
+        ledger.register_vm("vm-1", 512 * mib, 768 * mib);
+        ledger.attach_session("vm-2", 512 * mib, 768 * mib);
+
+        ledger.try_reserve("vm-1", 600 * mib, None).unwrap();
+        // vm-2 fits its own hard limit (768 MiB) but exceeds shared 1024 MiB host pool!
+        assert!(matches!(
+            ledger.try_reserve("vm-2", 500 * mib, None),
+            Err(VramError::HostPoolExhausted { .. })
+        ));
+
+        // Attaching & detaching an ephemeral session on control-plane vm-1 keeps vm-1 alive!
+        ledger.attach_session("vm-1", 64 * mib, 64 * mib);
+        assert_eq!(ledger.detach_session("vm-1"), 0);
+        assert_eq!(ledger.total_allocated_bytes(), 600 * mib);
+
+        // Policy update lowering soft limit transitions vm-1 immediately
+        let updated = ledger
+            .update_vm_policy("vm-1", 256 * mib, 620 * mib, None)
+            .unwrap();
+        assert_eq!(updated.pressure_level, VramPressureLevel::Critical);
+        assert!(ledger
+            .update_vm_policy("ghost", 64 * mib, 128 * mib, None)
+            .is_err());
+
+        // Over-releasing saturates at 0 without underflow
+        let rel = ledger.release("vm-1", 9999 * mib, None).unwrap();
+        assert_eq!(rel.used_bytes, 0);
+        assert_eq!(ledger.total_allocated_bytes(), 0);
+        ledger.detach_session("vm-2");
+    }
 }

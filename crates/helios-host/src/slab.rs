@@ -362,4 +362,67 @@ mod tests {
         assert_eq!(drained, vec![100]);
         assert_eq!(slab.live_count(), 0);
     }
+
+    #[test]
+    fn gen_slab_try_insert_ownership_vk_results_values_and_stale_remove() {
+        let mut slab = GenSlab::<String>::new(HandleType::Image, 3, 2048);
+        assert_eq!(slab.max_slots(), 2048);
+
+        // SlabError::vk_result mappings
+        assert_eq!(SlabError::Poisoned(-4).vk_result(), -4);
+        assert_eq!(
+            SlabError::SlotOutOfRange {
+                slot: 9999,
+                max_slots: 2048
+            }
+            .vk_result(),
+            -1
+        );
+        assert_eq!(SlabError::NullHandle.vk_result(), -3);
+
+        // try_insert returns value on error (Null, ZeroGen, AlreadyOccupied)
+        let (e_null, val) = slab.try_insert(HeliosHandle::NULL, "owned".into()).unwrap_err();
+        assert_eq!(e_null, SlabError::NullHandle);
+        assert_eq!(val, "owned");
+
+        let zero_gen = HeliosHandle(((HandleType::Image as u64) << 56) | (3u64 << 48));
+        assert_eq!(
+            slab.try_insert(zero_gen, "zg".into()).unwrap_err().0,
+            SlabError::ZeroGeneration
+        );
+
+        let h1 = HeliosHandle::pack(HandleType::Image, 3, 1, 5);
+        slab.try_insert(h1, "first".into()).unwrap();
+        let (e_occ, ret) = slab.try_insert(h1, "dup".into()).unwrap_err();
+        assert_eq!(e_occ, SlabError::AlreadyOccupied);
+        assert_eq!(ret, "dup");
+
+        // get_mut & values iterator
+        slab.get_mut(h1).unwrap().push_str("-mut");
+        let vals: Vec<&str> = slab.values().map(String::as_str).collect();
+        assert_eq!(vals, vec!["first-mut"]);
+
+        // remove(NULL) is Ok(None); remove with wrong generation returns StaleGeneration
+        assert_eq!(slab.remove(HeliosHandle::NULL), Ok(None));
+        let h1_bad_gen = HeliosHandle::pack(HandleType::Image, 3, 2, 5);
+        assert_eq!(
+            slab.remove(h1_bad_gen),
+            Err(SlabError::StaleGeneration {
+                expected: 1,
+                got: 2
+            })
+        );
+
+        // Poisoned slot with stale generation also returns StaleGeneration
+        let hp = HeliosHandle::pack(HandleType::Image, 3, 4, 1200);
+        slab.insert_poisoned(hp, -2).unwrap();
+        let hp_stale = HeliosHandle::pack(HandleType::Image, 3, 5, 1200);
+        assert_eq!(
+            slab.remove(hp_stale),
+            Err(SlabError::StaleGeneration {
+                expected: 4,
+                got: 5
+            })
+        );
+    }
 }

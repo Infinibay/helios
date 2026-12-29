@@ -15,6 +15,8 @@ pub mod vulkan;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_extra;
 
 pub use helios_shm::layout::{
     BulkArenaRef, HeliosPacketHeader, FLAG_ASYNC_EVENT, FLAG_BULK_REF, FLAG_COMPRESSED,

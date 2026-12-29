@@ -283,4 +283,43 @@ mod tests {
         assert_eq!(d3, AdmitDecision::Allow);
         assert!(sched.stats("noisy").unwrap().throttled_count >= 1);
     }
+
+    #[test]
+    fn drr_session_lifecycle_multi_vm_flag_weight_clamping_and_replenish() {
+        let sched = DrrScheduler::new(10_000); // clamped to 250_000 ns
+        assert!(!sched.has_multiple_vms());
+        assert_eq!(sched.admit_submission("missing"), (AdmitDecision::Allow, 0));
+
+        // Weight clamping (0 -> 1, 99 -> 16)
+        sched.register_vm("vm-a", 0);
+        assert_eq!(sched.stats("vm-a").unwrap().weight, 1);
+        assert!(!sched.has_multiple_vms());
+
+        sched.attach_session("vm-b", 99);
+        assert_eq!(sched.stats("vm-b").unwrap().weight, 16);
+        assert!(sched.has_multiple_vms());
+
+        // Attaching + detaching session on control-plane registered VM preserves registration
+        sched.attach_session("vm-a", 1);
+        sched.detach_session("vm-a");
+        assert!(sched.stats("vm-a").is_some());
+
+        // Exhaust both VMs' deficits slightly below zero -> next admit triggers DRR round replenishment!
+        let (_, p_a) = sched.admit_submission("vm-a");
+        sched.record_gpu_time("vm-a", p_a, 1_000_000);
+        let (_, p_b) = sched.admit_submission("vm-b");
+        sched.record_gpu_time("vm-b", p_b, 5_000_000);
+        assert!(sched.stats("vm-a").unwrap().deficit_ns <= 0);
+        assert!(sched.stats("vm-b").unwrap().deficit_ns <= 0);
+        // Replenishment adds 16 * 250_000 = 4_000_000 ns to vm-b, bringing it positive immediately
+        let (d_b, _) = sched.admit_submission("vm-b");
+        assert_eq!(d_b, AdmitDecision::Allow);
+
+        // Detach vm-b removes non-control-plane entry and clears has_multiple_vms
+        sched.detach_session("vm-b");
+        assert!(sched.stats("vm-b").is_none());
+        assert!(!sched.has_multiple_vms());
+        sched.unregister_vm("vm-a");
+        assert!(sched.stats("vm-a").is_none());
+    }
 }

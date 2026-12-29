@@ -714,4 +714,48 @@ mod tests {
         forged[0] ^= 0xFF;
         assert!(cas.lookup_verified_blob(&forged).is_none());
     }
+
+    #[test]
+    fn spirv_cas_rejects_malformed_bytecode_and_evicts_over_budget() {
+        // Tiny budget (64 bytes) forces eviction when inserting 3 distinct 24-byte modules.
+        let cas = SpirvCas::new(50);
+
+        // Non-4-byte aligned, too short, bad magic, zero bound, zero-word-count instruction
+        for bad in [
+            vec![1u8, 2, 3],
+            vec![0u8; 16],
+            [0xDEADBEEFu32, 0x0001_0300, 0, 1, 0]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>(),
+            [SPIRV_MAGIC, 0x0001_0300, 0, 0, 0] // bound == 0
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>(),
+            [SPIRV_MAGIC, 0x0001_0300, 0, 2, 0, 0] // word_count == 0
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>(),
+            [SPIRV_MAGIC, 0x0001_0300, 0, 2, 0, 5 << 16] // truncated instruction
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>(),
+        ] {
+            let h = blake3_hash(&bad);
+            assert!(cas.insert_and_validate(h, &bad).is_err());
+        }
+
+        // Insert 3 distinct valid ~400 KiB shaders into the 1 MiB minimum budget -> oldest evicted.
+        let mut hashes = Vec::new();
+        for bound in 1u32..=3 {
+            let mut words = vec![SPIRV_MAGIC, 0x0001_0300, 0, bound, 0];
+            words.resize(100_000, 1 << 16); // 400,000 bytes of OpNop
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let h = blake3_hash(&bytes);
+            cas.insert_and_validate(h, &bytes).unwrap();
+            hashes.push(h);
+        }
+        assert!(cas.get(&hashes[0]).is_none(), "oldest entry should be evicted");
+        assert!(cas.get(&hashes[2]).is_some(), "newest entry should remain cached");
+    }
 }

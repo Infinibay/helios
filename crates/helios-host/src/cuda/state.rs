@@ -79,3 +79,37 @@ impl CudaRegistry {
         id
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuda_context_state_range_ownership_and_registry_id_wrap() {
+        let mut st = CudaContextState {
+            allocations: HashMap::new(),
+            modules: HashMap::new(),
+            functions: HashMap::new(),
+            streams: HashMap::new(),
+            events: HashMap::new(),
+        };
+        st.allocations.insert(0x1000, 256);
+        st.allocations.insert(0x1100, 256);
+
+        assert!(st.is_range_owned(0x9999, 0)); // zero-length always valid
+        assert!(st.is_range_owned(0x1000, 256));
+        assert!(st.is_range_owned(0x1080, 128));
+        assert!(!st.is_range_owned(0x0FFF, 16));
+        assert!(!st.is_range_owned(0x1080, 200)); // crosses allocation boundary
+        assert!(!st.is_range_owned(u64::MAX - 8, 16)); // u64 overflow
+
+        let mut reg = CudaRegistry {
+            initialized: false,
+            next_id: u64::MAX,
+            contexts: HashMap::new(),
+        };
+        assert_eq!(reg.alloc_id(), u64::MAX);
+        assert_eq!(reg.alloc_id(), 1);
+        assert_eq!(reg.alloc_id(), 2);
+    }
+}

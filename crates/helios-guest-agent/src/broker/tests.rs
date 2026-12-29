@@ -668,3 +668,169 @@ fn reclaim_queues_for_epoch_quarantines_unacked_queues_until_host_restart() {
     assert!(fresh_guard.is_some());
     assert_eq!(fresh_reply.queue_start, 0);
 }
+
+#[test]
+fn policy_and_steam_watch_and_chunk_edge_cases() {
+    use super::policy::{extract_exe_basename, OverflowPolicy};
+    use super::steam_watch::{compute_steam_fingerprint, sibling_helios_ctl};
+    use std::fs;
+
+    // Basename extraction edge cases
+    assert_eq!(extract_exe_basename(""), None);
+    assert_eq!(extract_exe_basename("   \"\"  "), None);
+    assert_eq!(extract_exe_basename("C:\\Games\\"), None);
+    assert_eq!(
+        extract_exe_basename("\"/usr/local/bin/GameClient.EXE\"").as_deref(),
+        Some("gameclient.exe")
+    );
+    assert!(!OverflowPolicy::default().should_overflow(""));
+    assert!(OverflowPolicy::default_config_path()
+        .to_string_lossy()
+        .contains("shm-broker-overflow.txt"));
+
+    // Steam watch: missing roots -> None, multi-library VDF (modern + legacy + comments + escaped backslash)
+    let root = std::env::temp_dir().join(format!(
+        "helios-steam-vdf-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(compute_steam_fingerprint(std::slice::from_ref(&root)), None);
+
+    let lib2 = root.join("Lib2");
+    fs::create_dir_all(root.join("steamapps").join("common")).unwrap();
+    fs::create_dir_all(lib2.join("steamapps").join("common").join("CyberGame")).unwrap();
+    let vdf = format!(
+        "\"libraryfolders\"\n{{\n  // comment\n  \"0\"\n  {{\n    \"path\" \"{}\"\n  }}\n  \"1\" \"{}\"\n}}\n",
+        root.to_string_lossy().replace('\\', "\\\\"),
+        lib2.to_string_lossy().replace('\\', "\\\\"),
+    );
+    fs::write(root.join("steamapps").join("libraryfolders.vdf"), vdf).unwrap();
+    let fp = compute_steam_fingerprint(std::slice::from_ref(&root)).expect("vdf fingerprint");
+    assert!(fp.contains("game:cybergame"));
+
+    // sibling_helios_ctl resolution
+    let fake_agent = root.join("helios-guest-agent.exe");
+    assert!(sibling_helios_ctl(&fake_agent).is_none());
+    fs::write(root.join("helios-ctl.exe"), b"MZ").unwrap();
+    assert_eq!(
+        sibling_helios_ctl(&fake_agent).as_deref(),
+        Some(root.join("helios-ctl.exe").as_path())
+    );
+    let _ = fs::remove_dir_all(&root);
+
+    // LeaseManager & handle_chunk_request error paths
+    assert_eq!(lease::compute_super_slab_count(8 * 1024 * 1024), 0);
+    assert_eq!(lease::compute_super_slab_count(64 * 1024 * 1024), 2);
+
+    let mgr_no_slabs = Arc::new(Mutex::new(LeaseManager::new(2, 0, 16 * 1024 * 1024)));
+    let (g_ns, r_ns) = LeaseGuard::acquire_ondemand(mgr_no_slabs.clone());
+    let g_ns = g_ns.unwrap();
+    assert_eq!(r_ns.slab_start, 0);
+    assert_eq!(
+        mgr_no_slabs.lock().unwrap().acquire_chunk(g_ns.lease_id(), 1024),
+        None
+    );
+
+    let mgr = Arc::new(Mutex::new(LeaseManager::new_with_slab_size(
+        2,
+        1,
+        16 * 1024 * 1024,
+        64 * 1024 * 1024,
+    )));
+    let (g, _) = LeaseGuard::acquire_ondemand(mgr.clone());
+    let g = g.unwrap();
+    // Request larger than super_slab_size -> None
+    assert_eq!(
+        mgr.lock().unwrap().acquire_chunk(g.lease_id(), 64 * 1024 * 1024),
+        None
+    );
+    // Unknown lease_id -> None / false
+    assert_eq!(mgr.lock().unwrap().acquire_chunk(999_999, 1024), None);
+    assert!(!mgr.lock().unwrap().release_chunk(999_999, 0, 0, 1));
+    // Unaligned offset -> false
+    assert!(!mgr.lock().unwrap().release_chunk(g.lease_id(), 0, 1234, 1));
+    // Releasing unowned chunk -> EXHAUSTED
+    let bad_rel = handle_chunk_request(
+        &mgr,
+        g.lease_id(),
+        BrokerChunkReq {
+            magic: BROKER_CHUNK_MAGIC,
+            op: BROKER_CHUNK_OP_RELEASE | (9u32 << 16),
+            arg0: 1u32 << 16,
+            arg1: 0,
+        },
+    );
+    assert_eq!(bad_rel.status, BROKER_CHUNK_STATUS_EXHAUSTED);
+    assert_eq!(bad_rel.req_id, 9);
+    // Unknown opcode -> EXHAUSTED
+    let bad_op = handle_chunk_request(
+        &mgr,
+        g.lease_id(),
+        BrokerChunkReq {
+            magic: BROKER_CHUNK_MAGIC,
+            op: 0xEE | (12u32 << 16),
+            arg0: 0,
+            arg1: 0,
+        },
+    );
+    assert_eq!(bad_op.status, BROKER_CHUNK_STATUS_EXHAUSTED);
+    assert_eq!(bad_op.req_id, 12);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reclaim_queues_succeeds_when_host_acks_and_skips_when_epoch_mismatches() {
+    use helios_shm::layout::{ShmLayoutConfig, FEAT_MULTI_QUEUE, FLAG_SYNC_REPLY};
+    use helios_shm::region::{ShmGuestSession, ShmHostSession, ShmRegion};
+    use std::time::Duration;
+
+    let mut cfg = ShmLayoutConfig::compact_for_testing(1);
+    cfg.total_shm_size = 16 * 1024 * 1024;
+    cfg.host_features = FEAT_MULTI_QUEUE;
+    let region = ShmRegion::create_memfd("helios-reclaim-ok-test", cfg.total_shm_size).unwrap();
+    let guest_region = region.clone();
+
+    let mut host = ShmHostSession::init(region, cfg).unwrap();
+    let host_epoch = host.session_epoch();
+    let host_thread = std::thread::spawn(move || {
+        host.wait_guest_handshake(Duration::from_secs(3)).unwrap();
+        let mut hq = host.take_queue_channel(0, None).unwrap();
+        let mut buf = Vec::new();
+        if let Ok(Some(hdr)) = hq.cmd_rx.pop_blocking(&mut buf, Some(Duration::from_secs(2))) {
+            assert_eq!(hdr.opcode, helios_proto::opcodes::OP_CTRL_DESTROY_CONTEXT);
+            hq.comp_tx
+                .push_blocking(
+                    hdr.opcode,
+                    FLAG_SYNC_REPLY,
+                    hdr.seq_id,
+                    hdr.context_id,
+                    &[],
+                    Some(Duration::from_secs(1)),
+                )
+                .unwrap();
+        }
+        host
+    });
+    let _guest = ShmGuestSession::attach(
+        guest_region.clone(),
+        FEAT_MULTI_QUEUE,
+        1,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+
+    // 1. Mismatched epoch returns empty immediately without touching queue 0.
+    let stale_res = reclaim_queues_for_epoch(
+        &guest_region,
+        0,
+        1,
+        Some(host_epoch.wrapping_add(1)),
+    );
+    assert!(stale_res.is_empty());
+
+    // 2. Matching epoch sends OP_CTRL_DESTROY_CONTEXT, receives ACK, and returns empty (not quarantined).
+    let ok_res = reclaim_queues_for_epoch(&guest_region, 0, 1, Some(host_epoch));
+    assert!(ok_res.is_empty());
+
+    let _host = host_thread.join().unwrap();
+}

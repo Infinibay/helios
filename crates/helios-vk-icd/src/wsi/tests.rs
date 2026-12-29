@@ -498,3 +498,56 @@ fn wsi_create_swapchain_req_allow_direct_export_roundtrip_and_compat() {
     let dec_legacy = WsiCreateSwapchainReq::decode(&mut BinReader::new(legacy)).unwrap();
     assert!(!dec_legacy.allow_direct_export);
 }
+
+#[test]
+fn wsi_pixel_format_helpers_and_bgra_rgba_10bit_f16_conversions() {
+    assert!(pixels::is_rgba_format(vk::Format::R8G8B8A8_UNORM.as_raw()));
+    assert!(pixels::is_rgba_format(vk::Format::R8G8B8A8_SRGB.as_raw()));
+    assert!(!pixels::is_rgba_format(vk::Format::B8G8R8A8_UNORM.as_raw()));
+    assert_eq!(pixels::format_bytes_per_pixel(vk::Format::R16G16B16A16_SFLOAT.as_raw()), 8);
+    assert_eq!(pixels::format_bytes_per_pixel(vk::Format::B8G8R8A8_UNORM.as_raw()), 4);
+    assert!(pixels::is_hdr_or_10bit_format(vk::Format::A2B10G10R10_UNORM_PACK32.as_raw()));
+    assert!(pixels::is_hdr_or_10bit_format(vk::Format::A2R10G10B10_UNORM_PACK32.as_raw()));
+    assert!(pixels::is_hdr_or_10bit_format(vk::Format::R16G16B16A16_SFLOAT.as_raw()));
+    assert!(!pixels::is_hdr_or_10bit_format(vk::Format::B8G8R8A8_UNORM.as_raw()));
+
+    // RGBA8 -> BGRA8 swizzle across 2 rows with stride padding
+    let rgba_src = [
+        10u8, 20, 30, 255, 40, 50, 60, 128, 0, 0, 0, 0, // row 0 (stride 12)
+        70, 80, 90, 200, 100, 110, 120, 255, 0, 0, 0, 0, // row 1 (stride 12)
+    ];
+    let mut dst = [0u8; 16];
+    assert!(pixels::copy_rows_format_to_bgra(
+        &rgba_src,
+        12,
+        &mut dst,
+        8,
+        2,
+        2,
+        vk::Format::R8G8B8A8_UNORM.as_raw()
+    ));
+    assert_eq!(
+        dst,
+        [
+            30, 20, 10, 255, 60, 50, 40, 128, 90, 80, 70, 200, 120, 110, 100, 255
+        ]
+    );
+
+    // f16 special values: negative (-1.0 -> 0), +Inf (0x7C00 -> 255), NaN (0x7E00 -> 0), 1.0 (0x3C00 -> 255)
+    let mut f16_px = Vec::new();
+    for bits in [0xBC00u16, 0x7C00u16, 0x7E00u16, 0x3C00u16] {
+        f16_px.extend_from_slice(&bits.to_le_bytes());
+    }
+    let mut f16_dst = [0u8; 4];
+    assert!(pixels::copy_rows_format_to_bgra(
+        &f16_px,
+        8,
+        &mut f16_dst,
+        4,
+        1,
+        1,
+        vk::Format::R16G16B16A16_SFLOAT.as_raw()
+    ));
+    // dst order is [B=NaN->0, G=+Inf->255, R=-1.0->0, A=1.0->255]
+    assert_eq!(f16_dst, [0, 255, 0, 255]);
+}

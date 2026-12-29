@@ -734,4 +734,50 @@ mod tests {
         assert_eq!(multi.gpu_index, Some(1));
         assert_eq!(multi.pci_bus.as_deref(), Some("0000:41:00.0"));
     }
+
+    #[test]
+    fn http_request_parser_and_json_writer_handle_headers_bodies_and_oversized_caps() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 1. Valid POST with X-Helios-Secret and JSON body + write_json response
+        let client = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let body = r#"{"vram_soft_mb":2048,"vram_hard_mb":4096}"#;
+            let req = format!(
+                "POST /vms/vm-1/vram-policy HTTP/1.1\r\nHost: localhost\r\nX-Helios-Secret: top-secret\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        });
+        let (mut srv, _) = listener.accept().unwrap();
+        let (method, path, secret, body) = read_http_request(&mut srv).unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/vms/vm-1/vram-policy");
+        assert_eq!(secret.as_deref(), Some("top-secret"));
+        let parsed: VramPolicyRequest = serde_json::from_slice(&body).unwrap();
+        assert_eq!((parsed.vram_soft_mb, parsed.vram_hard_mb), (2048, 4096));
+        write_json(&mut srv, 200, &serde_json::json!({"ok": true}));
+        drop(srv);
+        let resp = client.join().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.contains(r#"{"ok":true}"#));
+
+        // 2. Oversized Content-Length rejected cleanly
+        let client_big = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let _ = s.write_all(
+                b"POST /vms/vm-1 HTTP/1.1\r\nContent-Length: 999999\r\n\r\n",
+            );
+        });
+        let (mut srv2, _) = listener.accept().unwrap();
+        assert!(read_http_request(&mut srv2).is_none());
+        client_big.join().unwrap();
+
+        assert_eq!(VmRegistry::new().active_count(), 0);
+    }
 }

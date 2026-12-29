@@ -317,3 +317,103 @@ fn record_ray_tracing_hcmd_and_host_shadow_gpu_write_ranges() {
 
     assert!(reader.next_record().unwrap().is_none());
 }
+
+#[test]
+fn record_bindings_transfers_clears_dynamic_states_and_invalid_secondary() {
+    let mut rec = CmdRecorder::new(vk::CommandBufferLevel::PRIMARY);
+    rec.begin();
+
+    let pl = vk::PipelineLayout::from_raw(HeliosHandle::pack(HandleType::PipelineLayout, 1, 1, 1).raw());
+    let ds = vk::DescriptorSet::from_raw(HeliosHandle::pack(HandleType::DescriptorSet, 1, 1, 2).raw());
+    let buf_src = vk::Buffer::from_raw(HeliosHandle::pack(HandleType::Buffer, 1, 1, 3).raw());
+    let buf_dst = vk::Buffer::from_raw(HeliosHandle::pack(HandleType::Buffer, 1, 1, 4).raw());
+    let img_src = vk::Image::from_raw(HeliosHandle::pack(HandleType::Image, 1, 1, 5).raw());
+    let img_dst = vk::Image::from_raw(HeliosHandle::pack(HandleType::Image, 1, 1, 6).raw());
+
+    rec.cmd_bind_descriptor_sets(vk::PipelineBindPoint::GRAPHICS, pl, 0, &[ds], &[64]);
+    rec.cmd_push_constants(pl, vk::ShaderStageFlags::VERTEX, 0, &[1, 2, 3, 4]);
+    rec.cmd_bind_vertex_buffers(0, &[buf_src], &[128]);
+    rec.cmd_bind_vertex_buffers2(0, &[buf_src], &[0], &[1024], &[16]);
+    rec.cmd_bind_index_buffer(buf_src, 0, 256, vk::IndexType::UINT32);
+    rec.cmd_bind_index_buffer2(buf_src, 0, 256, vk::IndexType::UINT16);
+    rec.cmd_set_sample_mask(4, &[0xF]);
+    rec.cmd_copy_buffer(
+        buf_src,
+        buf_dst,
+        &[CmdBufferCopyRegion {
+            src_offset: 0,
+            dst_offset: 64,
+            size: 512,
+        }],
+    );
+    rec.cmd_fill_buffer(buf_dst, 0, 128, 0xCAFE_BABE);
+    rec.cmd_copy_image_to_buffer2(
+        img_src,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        buf_dst,
+        &[CmdBufferImageCopyRegion {
+            buffer_offset: 1024,
+            ..Default::default()
+        }],
+    );
+    rec.cmd_blit_image2(
+        img_src,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        img_dst,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        vk::Filter::LINEAR,
+        &[CmdImageBlitRegion::default()],
+    );
+    rec.cmd_set_viewports(
+        0,
+        &[vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }],
+    );
+    rec.cmd_set_scissors(
+        0,
+        &[vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: 800,
+                height: 600,
+            },
+        }],
+    );
+    rec.cmd_set_blend_constants([0.1, 0.2, 0.3, 0.4]);
+    rec.cmd_set_line_width(2.0);
+    rec.cmd_set_depth_bias(1.0, 0.0, 1.5);
+    rec.cmd_set_depth_bounds(0.0, 1.0);
+    rec.cmd_set_stencil_mask_ref(3, 0xFF, 0);
+    rec.cmd_set_eds2_state(0, 1);
+    rec.cmd_set_color_blend_enable(0, &[1]);
+    rec.cmd_set_color_write_mask(0, &[0xF]);
+    rec.cmd_set_color_write_enable(&[1]);
+    rec.cmd_begin_conditional_rendering(buf_src, 0, 0);
+    rec.cmd_end_conditional_rendering();
+    rec.cmd_set_conservative_rasterization_mode(1);
+    rec.cmd_set_extra_primitive_overestimation_size(0.25);
+    rec.cmd_set_fragment_shading_rate(2, 2, [0, 0]);
+    rec.cmd_draw_mesh_tasks(4, 1, 1);
+    rec.cmd_set_rendering_attachment_locations(Some(&[0, 1]));
+
+    // Invalid secondary bytes must return an error cleanly
+    assert_ne!(rec.cmd_execute_secondary(b"not-hcmd"), vk::Result::SUCCESS);
+    assert_eq!(rec.end(), vk::Result::SUCCESS);
+    assert_eq!(rec.gpu_write_ranges.len(), 3);
+
+    let mut aligned = AlignedBuf::new();
+    aligned.copy_from_slice(&rec.finalized_bytes);
+    let mut reader = CmdStreamReader::new(aligned.as_bytes()).unwrap();
+    assert_eq!(reader.header().cmd_count, 29);
+    let mut count = 0u32;
+    while let Some(_) = reader.next_record().unwrap() {
+        count += 1;
+    }
+    assert_eq!(count, 29);
+}

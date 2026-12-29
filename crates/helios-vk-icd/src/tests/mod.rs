@@ -1,5 +1,6 @@
 //! Integration and FFI safety tests for `helios-vk-icd`.
 
+mod subsystem_coverage;
 mod wave_features;
 
 use super::*;

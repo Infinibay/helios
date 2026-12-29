@@ -919,3 +919,46 @@ fn consumed_cmd_seq_is_lock_free_while_queue_mutex_held() {
     assert_eq!(client.consumed_cmd_seq(1), 99);
     assert_eq!(client.consumed_cmd_seq(2), u64::MAX);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn buffered_stream_coalescing_bypass_and_flush_policy() {
+    use super::buffered::{
+        should_flush_async_stream_opcode, BufferedStream, STREAM_TX_FLUSH_THRESHOLD,
+    };
+    use helios_proto::opcodes::{
+        OP_CTRL_SHUTDOWN, OP_VK_CREATE_BUFFER, OP_VK_QUEUE_SUBMIT2, OP_WSI_PRESENT,
+    };
+    use helios_shm::layout::FLAG_END_OF_FRAME;
+    use std::io::{Cursor, Read, Write};
+
+    assert!(should_flush_async_stream_opcode(OP_VK_QUEUE_SUBMIT2, 0));
+    assert!(should_flush_async_stream_opcode(OP_WSI_PRESENT, 0));
+    assert!(should_flush_async_stream_opcode(OP_CTRL_SHUTDOWN, 0));
+    assert!(should_flush_async_stream_opcode(
+        OP_VK_CREATE_BUFFER,
+        FLAG_END_OF_FRAME
+    ));
+    assert!(!should_flush_async_stream_opcode(OP_VK_CREATE_BUFFER, 0));
+
+    let mut bs = BufferedStream::new(Cursor::new(Vec::<u8>::new()));
+    bs.write_all(b"hello ").unwrap();
+    bs.write_all(b"world").unwrap();
+    assert_eq!(bs.tx_buffered_len(), 11);
+    assert!(bs.inner_ref().get_ref().is_empty());
+    bs.flush().unwrap();
+    assert_eq!(bs.tx_buffered_len(), 0);
+    assert_eq!(bs.inner_ref().get_ref().as_slice(), b"hello world");
+
+    let big = vec![0x5Au8; STREAM_TX_FLUSH_THRESHOLD];
+    bs.write_all(&big).unwrap();
+    assert_eq!(bs.tx_buffered_len(), 0);
+    assert_eq!(bs.inner_ref().get_ref().len(), 11 + STREAM_TX_FLUSH_THRESHOLD);
+
+    let mut reader = BufferedStream::new(Cursor::new(b"abcdefghij".to_vec()));
+    let mut small = [0u8; 4];
+    reader.read_exact(&mut small).unwrap();
+    assert_eq!(&small, b"abcd");
+    reader.read_exact(&mut small).unwrap();
+    assert_eq!(&small, b"efgh");
+}

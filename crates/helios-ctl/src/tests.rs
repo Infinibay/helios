@@ -744,3 +744,102 @@ fn bind_steam_discovers_vdf_libraries_binds_unity_and_skips_redist_with_dry_run_
     assert_eq!(second.outcomes.len(), 2);
     assert!(second.outcomes.iter().all(|o| o.skipped_already_bound));
 }
+
+#[test]
+fn cli_parsing_ledger_helpers_status_and_launcher_errors() {
+    use crate::launcher::{launch_exe, LaunchOptions};
+    use crate::ledger::{is_same_or_subpath, paths_equal, ApiProfile, BindingsLedger, DirBinding};
+    use crate::{cmd_bind, cmd_bind_steam, cmd_launch, cmd_rebind, cmd_status, cmd_unbind, parse_arch};
+
+    // parse_arch
+    assert_eq!(parse_arch("x64").unwrap(), PeArch::X64);
+    assert_eq!(parse_arch("AMD64").unwrap(), PeArch::X64);
+    assert_eq!(parse_arch("64").unwrap(), PeArch::X64);
+    assert_eq!(parse_arch("x32").unwrap(), PeArch::X32);
+    assert_eq!(parse_arch("x86").unwrap(), PeArch::X32);
+    assert_eq!(parse_arch("i386").unwrap(), PeArch::X32);
+    assert!(parse_arch("arm64").is_err());
+
+    // ApiProfile parse & as_str roundtrip
+    for (input, expected, canonical) in [
+        ("dx", ApiProfile::Dx, "dx"),
+        ("d3d", ApiProfile::Dx, "dx"),
+        ("default", ApiProfile::Dx, "dx"),
+        ("dxgi", ApiProfile::Dxgi, "dxgi"),
+        ("dx12", ApiProfile::Dx12, "dx12"),
+        ("d3d12", ApiProfile::Dx12, "dx12"),
+        ("dx11", ApiProfile::Dx11, "dx11"),
+        ("d3d11", ApiProfile::Dx11, "dx11"),
+        ("dx9", ApiProfile::Dx9, "dx9"),
+        ("d3d9", ApiProfile::Dx9, "dx9"),
+        ("gl", ApiProfile::Gl, "gl"),
+        ("opengl", ApiProfile::Gl, "gl"),
+        ("zink", ApiProfile::Gl, "gl"),
+        ("all", ApiProfile::All, "all"),
+    ] {
+        let p = ApiProfile::parse(input).unwrap();
+        assert_eq!(p, expected);
+        assert_eq!(p.as_str(), canonical);
+    }
+    assert!(ApiProfile::parse("metal").is_err());
+
+    // Path helpers & ledger upsert/save/load
+    assert!(paths_equal("/tmp/game/", "/tmp/game"));
+    assert!(is_same_or_subpath("/tmp/game/bin", "/tmp/game"));
+    assert!(!is_same_or_subpath("/tmp/game2/bin", "/tmp/game"));
+
+    let tmp = TempDir::new("cli-ledger");
+    let ledger_path = tmp.path.join("bindings.json");
+    let mut ledger = BindingsLedger::load(&ledger_path).unwrap();
+    assert!(ledger.bindings.is_empty());
+    ledger.upsert(DirBinding {
+        target_dir: "/tmp/app".into(),
+        arch: PeArch::X64,
+        api_profile: ApiProfile::Dx,
+        with_d3d9: false,
+        skip_d3d9_ui: true,
+        files: vec![],
+    });
+    ledger.upsert(DirBinding {
+        target_dir: "/tmp/app".into(),
+        arch: PeArch::X64,
+        api_profile: ApiProfile::All,
+        with_d3d9: true,
+        skip_d3d9_ui: false,
+        files: vec![],
+    });
+    assert_eq!(ledger.bindings.len(), 1);
+    assert_eq!(ledger.find_dir("/tmp/app").unwrap().api_profile, ApiProfile::All);
+    ledger.save(&ledger_path).unwrap();
+    let loaded = BindingsLedger::load(&ledger_path).unwrap();
+    assert_eq!(loaded, ledger);
+
+    // CLI subcommand validation & help flags
+    let helios_dir = tmp.path.join("helios");
+    seed_helios_runtimes(&helios_dir, "v1");
+    assert_eq!(cmd_bind(&helios_dir, &ledger_path, &["--help".into()]).unwrap(), 0);
+    assert!(cmd_bind(&helios_dir, &ledger_path, &[]).is_err());
+    assert!(cmd_bind(&helios_dir, &ledger_path, &["--bogus".into()]).is_err());
+    assert!(cmd_bind(&helios_dir, &ledger_path, &["--api".into()]).is_err());
+    assert!(cmd_bind(&helios_dir, &ledger_path, &["--arch".into()]).is_err());
+    assert_eq!(cmd_bind_steam(&helios_dir, &ledger_path, &["--help".into()]).unwrap(), 0);
+    assert!(cmd_bind_steam(&helios_dir, &ledger_path, &["--bogus".into()]).is_err());
+    assert_eq!(cmd_unbind(&ledger_path, &["--help".into()]).unwrap(), 0);
+    assert!(cmd_unbind(&ledger_path, &[]).is_err());
+    assert!(cmd_unbind(&ledger_path, &["--bogus".into()]).is_err());
+    assert_eq!(cmd_rebind(&helios_dir, &ledger_path, &["--help".into()]).unwrap(), 0);
+    assert!(cmd_rebind(&helios_dir, &ledger_path, &["extra".into()]).is_err());
+    assert_eq!(cmd_status(&helios_dir, &ledger_path, &[]).unwrap(), 0);
+    assert_eq!(cmd_launch(&helios_dir, &ledger_path, &["--help".into()]).unwrap(), 0);
+    assert!(cmd_launch(&helios_dir, &ledger_path, &[]).is_err());
+    assert!(cmd_launch(&helios_dir, &ledger_path, &["--bogus".into()]).is_err());
+
+    // Launcher error on missing executable
+    let missing_exe = tmp.path.join("does-not-exist.exe");
+    let launch_opts = LaunchOptions {
+        bind: BindOptions::default(),
+        transport: Some("shm".into()),
+        ephemeral: true,
+    };
+    assert!(launch_exe(&helios_dir, &ledger_path, &missing_exe, &[], &launch_opts).is_err());
+}

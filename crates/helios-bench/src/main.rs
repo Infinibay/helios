@@ -344,3 +344,21 @@ fn print_markdown_report(report: &FullBenchReport) {
         println!();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_bench_report_serializes_and_renders_markdown() {
+        let empty = FullBenchReport {
+            ring: None,
+            arena: None,
+            hcmd: None,
+            gpu: None,
+        };
+        let json = serde_json::to_string(&empty).unwrap();
+        assert_eq!(json, "{}");
+        print_markdown_report(&empty);
+    }
+}

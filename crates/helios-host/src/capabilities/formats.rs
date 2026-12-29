@@ -92,6 +92,43 @@ fn canonical_sparse_usage(optimal_features: u64) -> Option<vk::ImageUsageFlags> 
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_sparse_usage_prioritizes_sampled_depth_color_storage_transfer() {
+        assert_eq!(canonical_sparse_usage(0), None);
+        assert_eq!(
+            canonical_sparse_usage(
+                (vk::FormatFeatureFlags2::SAMPLED_IMAGE | vk::FormatFeatureFlags2::STORAGE_IMAGE)
+                    .as_raw()
+            ),
+            Some(vk::ImageUsageFlags::SAMPLED)
+        );
+        assert_eq!(
+            canonical_sparse_usage(vk::FormatFeatureFlags2::DEPTH_STENCIL_ATTACHMENT.as_raw()),
+            Some(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+        );
+        assert_eq!(
+            canonical_sparse_usage(vk::FormatFeatureFlags2::COLOR_ATTACHMENT.as_raw()),
+            Some(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        );
+        assert_eq!(
+            canonical_sparse_usage(vk::FormatFeatureFlags2::STORAGE_IMAGE.as_raw()),
+            Some(vk::ImageUsageFlags::STORAGE)
+        );
+        assert_eq!(
+            canonical_sparse_usage(vk::FormatFeatureFlags2::TRANSFER_SRC.as_raw()),
+            Some(vk::ImageUsageFlags::TRANSFER_SRC)
+        );
+        assert_eq!(
+            canonical_sparse_usage(vk::FormatFeatureFlags2::TRANSFER_DST.as_raw()),
+            Some(vk::ImageUsageFlags::TRANSFER_DST)
+        );
+    }
+}
+
 /// Bulk-probes `vkGetPhysicalDeviceSparseImageFormatProperties` once at startup for every
 /// pre-probed format with `OPTIMAL` tiling:
 /// - `IMAGE_TYPE_2D` × supported sample counts (`1, 2, 4, 8, 16`)
