@@ -20,7 +20,7 @@ COPY dm/helios-host ./dm/helios-host
 RUN mkdir -p /out && \
     cd /src/dm/helios-host && \
     dm verify --check-lock specs.lock src/main.dm && \
-    dm build --verified --no-runtime-contracts -O3 --lto full -o /out/helios-host src/main.dm
+    dm build --verified --no-runtime-contracts --cpu x86-64-v3 -O3 --lto full -o /out/helios-host src/main.dm
 
 FROM debian:trixie-slim AS runtime
 

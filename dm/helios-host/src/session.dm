@@ -22,6 +22,7 @@ import helios_proto.events as events
 import helios_proto.present as present
 import helios_proto.cmd_stream as cmd_stream
 import helios_shm.layout as shm_layout
+import std.os.ffi as ffi
 import config as cfg
 import slab as slab
 import vram_ledger as ledger
@@ -433,6 +434,9 @@ pub struct VmContextEntry
   icd_fences: Array[IcdFenceEntry]
   replay_table: vk_exec.VkReplayTable
   wsi_vk_image: UInt64
+  wsi_export_buf: UInt64
+  wsi_export_mem: UInt64
+  wsi_export_surface_id: UInt64
   submitted_batches: UInt64
   submitted_records: UInt64
 end
@@ -469,6 +473,9 @@ impl VmContextEntry
       icd_fences: Array[IcdFenceEntry].new,
       replay_table: vk_exec.VkReplayTable.create,
       wsi_vk_image: 0_u64,
+      wsi_export_buf: 0_u64,
+      wsi_export_mem: 0_u64,
+      wsi_export_surface_id: 0_u64,
       submitted_batches: 0_u64,
       submitted_records: 0_u64
     )
@@ -563,6 +570,16 @@ impl VmSession
   end
 
   pub def has_real_vulkan? -> Bool = @vk_dev.alive?
+
+  pub def register_pinned_shm!(base_ptr: RawPtr, byte_len: UInt64) -> Bool
+    @cuda_engine.register_pinned_shm!(base_ptr, byte_len)
+  end
+
+  pub def unregister_pinned_shm!
+    @cuda_engine.unregister_pinned_shm!
+  end
+
+  pub def vm_id -> StrView = @vm_id
 
   pub def attach_present_ipc!(socket_path: Option[String])
     @present_ipc.close!
@@ -712,6 +729,14 @@ impl VmSession
       _ = @wsi_pool.free_pair!(pipc.WsiSyncPair.new(acquire_slot: e.acquire_sync_slot, present_slot: e.present_sync_slot))
     end
     @contexts[idx].wsi_vk_image = 0_u64
+    if @contexts[idx].wsi_export_buf != 0_u64 || @contexts[idx].wsi_export_mem != 0_u64
+      if @vk_dev.alive?
+        @vk_dev.destroy_exported_linear_surface!(@contexts[idx].wsi_export_buf, @contexts[idx].wsi_export_mem)
+      end
+      @contexts[idx].wsi_export_buf = 0_u64
+      @contexts[idx].wsi_export_mem = 0_u64
+      @contexts[idx].wsi_export_surface_id = 0_u64
+    end
     match sb
       when Some(status_view) then _ = vram.mirror_to_status_block(@vm_id, status_view)
       when None              then ()
@@ -899,6 +924,221 @@ impl VmSession
         release_context_at!(idx, mut vram, sb)
         DispatchOutcome.ok_reply(Array[UInt8].new)
     end
+  end
+
+  # Zero-copy pinned `BulkArena` fast path for bulk HtoD / Vulkan memory uploads:
+  # reads header fields directly from `slice_addr` and DMAs/copies straight from pinned SHM
+  # without allocating or copying into an intermediate `bulk_buf`!
+  pub def dispatch_bulk_raw_fast_path!(
+    opcode: UInt16,
+    context_id: UInt64,
+    owner_group_id: UInt64,
+    slice_addr: UInt64,
+    slice_len: UInt64
+  ) -> Option[DispatchOutcome]
+    return None if !@authenticated || slice_addr == 0_u64
+
+    if opcode == op.OP_CUDA_MEMCPY_HTOD
+      return None if slice_len < 20_u64
+      @total_packets += 1_u64
+      if !@cuda_available
+        return Some(DispatchOutcome.ok_reply(cuda_exec.encode_cuda_resp_status(gpu.CUDA_ERROR_NO_DEVICE)))
+      end
+      cid = Mem.volatile_read_u64(slice_addr)
+      dst = Mem.volatile_read_u64(slice_addr + 8_u64)
+      dlen = Mem.volatile_read_u32(slice_addr + 16_u64).to_u64
+      if dlen > (slice_len - 20_u64)
+        return Some(DispatchOutcome.ok_reply(cuda_exec.encode_cuda_resp_status(gpu.CUDA_ERROR_INVALID_VALUE)))
+      end
+      src_ptr = trusted(reason: "converting validated BulkArenaSlice G2H data address to RawPtr for cuMemcpyHtoD") do
+        ffi.u64_to_ptr(slice_addr + 20_u64)
+      end
+      resp = @cuda_engine.memcpy_htod_raw!(cid, dst, src_ptr, dlen)
+      return Some(DispatchOutcome.ok_reply(take resp))
+
+    elsif opcode == op.OP_CUDA_MEMCPY_HTOD_ASYNC
+      return None if slice_len < 28_u64
+      @total_packets += 1_u64
+      if !@cuda_available
+        return Some(DispatchOutcome.ok_reply(cuda_exec.encode_cuda_resp_status(gpu.CUDA_ERROR_NO_DEVICE)))
+      end
+      cid = Mem.volatile_read_u64(slice_addr)
+      dst = Mem.volatile_read_u64(slice_addr + 8_u64)
+      sid = Mem.volatile_read_u64(slice_addr + 16_u64)
+      dlen = Mem.volatile_read_u32(slice_addr + 24_u64).to_u64
+      if dlen > (slice_len - 28_u64)
+        return Some(DispatchOutcome.ok_reply(cuda_exec.encode_cuda_resp_status(gpu.CUDA_ERROR_INVALID_VALUE)))
+      end
+      src_ptr = trusted(reason: "converting validated BulkArenaSlice G2H data address to RawPtr for cuMemcpyHtoDAsync") do
+        ffi.u64_to_ptr(slice_addr + 28_u64)
+      end
+      resp = @cuda_engine.memcpy_htod_async_raw!(cid, dst, sid, src_ptr, dlen)
+      return Some(DispatchOutcome.ok_reply(take resp))
+
+    elsif opcode == op.OP_VK_WRITE_MEMORY_RANGE
+      return None if slice_len < 20_u64
+      ctx_idx = match find_context_idx(context_id)
+        when Some(idx) then idx
+        when None      then return None
+      end
+      if @contexts[ctx_idx].owner_group_id != owner_group_id
+        return None
+      end
+      mem_h = Mem.volatile_read_u64(slice_addr)
+      off = Mem.volatile_read_u64(slice_addr + 8_u64)
+      dlen = Mem.volatile_read_u32(slice_addr + 16_u64).to_u64
+      if dlen > MAX_SHADER_UPLOAD_BYTES || dlen > (slice_len - 20_u64)
+        return None
+      end
+      @total_packets += 1_u64
+      src_ptr = trusted(reason: "converting validated BulkArenaSlice G2H data address to RawPtr for vk write_memory_range_raw") do
+        ffi.u64_to_ptr(slice_addr + 20_u64)
+      end
+      if @contexts[ctx_idx].icd_wire_mode
+        for mi in 0_u64...@contexts[ctx_idx].icd_memories.size.to_u64
+          if @contexts[ctx_idx].icd_memories[mi].alive && @contexts[ctx_idx].icd_memories[mi].guest_handle == mem_h
+            msz = @contexts[ctx_idx].icd_memories[mi].size
+            if !@contexts[ctx_idx].icd_memories[mi].is_host_visible || off > msz || dlen > (msz - off)
+              return Some(vk_result_ok_reply(slab.VK_ERROR_UNKNOWN))
+            end
+            vh = @contexts[ctx_idx].icd_memories[mi].vk_handle
+            if @vk_dev.alive? && vh != 0_u64
+              rc = @vk_dev.write_memory_range_raw!(vh, off, src_ptr, dlen)
+              return Some(vk_result_ok_reply(rc))
+            end
+            return Some(vk_result_ok_reply(gpu.VK_SUCCESS))
+          end
+        end
+        return Some(vk_result_ok_reply(slab.VK_ERROR_UNKNOWN))
+      else
+        mem = match @contexts[ctx_idx].memories.get_clone(handle.HeliosHandle.from_raw(mem_h))
+          when Ok(m)  then m
+          when Err(e) then return Some(DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid memory handle"))
+        end
+        if !mem.is_host_visible || off > mem.size || dlen > (mem.size - off)
+          return Some(DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "WriteMemoryRange out of bounds"))
+        end
+        if @vk_dev.alive? && mem.vk_handle != 0_u64
+          rc = @vk_dev.write_memory_range_raw!(mem.vk_handle, off, src_ptr, dlen)
+          if rc != gpu.VK_SUCCESS
+            return Some(DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkMapMemory/write failed"))
+          end
+        end
+        return Some(DispatchOutcome.ok_reply(Array[UInt8].new))
+      end
+    end
+    None
+  end
+
+  # Lock-free hot-path dispatcher for opcodes that do NOT touch shared `HostServices`
+  # (`AuthManager`, `HeliosVramLedger`, `DrrScheduler`, `SpirvCas`). Returns `None` ONLY
+  # for opcodes requiring `HostServices` (so `transport.dm` never locks `Locked[VmRegistry]`
+  # on hot GPU submissions, memory writes/reads, fences, WSI presents, or CUDA kernels/DMAs!).
+  pub def dispatch_local_no_services!(
+    opcode: UInt16,
+    context_id: UInt64,
+    owner_group_id: UInt64,
+    is_shm_queue: Bool,
+    payload: Bytes
+  ) -> Option[DispatchOutcome]
+    return None if opcode == op.OP_CTRL_AUTH_HELLO
+    if !@authenticated
+      @total_packets += 1_u64
+      return Some(DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::AuthRejected, "session not authenticated"))
+    end
+
+    if opcode == op.OP_CTRL_DESTROY_CONTEXT || opcode == op.OP_VK_DESTROY_INSTANCE ||
+       opcode == op.OP_VK_DESTROY_DEVICE || opcode == op.OP_VK_ALLOCATE_MEMORY ||
+       opcode == op.OP_VK_FREE_MEMORY || opcode == op.OP_VK_CREATE_SHADER_MODULE ||
+       opcode == op.OP_VK_QUEUE_SUBMIT2
+      return None
+    end
+
+    if opcode == op.OP_CTRL_PING
+      @total_packets += 1_u64
+      mut echo = Array[UInt8].with_capacity(payload.size)
+      for i in 0_u64...payload.size
+        echo.push!(payload[i])
+      end
+      return Some(DispatchOutcome.ok_reply(take echo))
+    end
+
+    if opcode == op.OP_CTRL_SHUTDOWN
+      @total_packets += 1_u64
+      if !shutdown_allowed_on_transport?(is_shm_queue, @authenticated)
+        return Some(DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::AuthRejected, "OP_CTRL_SHUTDOWN forbidden on shared SHM queue"))
+      end
+      @shutdown_requested = true
+      return Some(DispatchOutcome.ok_reply(Array[UInt8].new))
+    end
+
+    if opcode == op.OP_CTRL_CREATE_CONTEXT || opcode == op.OP_VK_CREATE_INSTANCE
+      @total_packets += 1_u64
+      return Some(handle_create_context_or_instance!(opcode, owner_group_id, payload))
+    end
+
+    if opcode == op.OP_VK_CREATE_DEVICE
+      @total_packets += 1_u64
+      return Some(handle_vk_create_device!(context_id, owner_group_id, payload))
+    end
+
+    if opcode == op.OP_EVT_VRAM_PRESSURE_ACK
+      @total_packets += 1_u64
+      match events.VramPressureAck.from_le_bytes(payload)
+        when Ok(ack)
+          @last_pressure_ack_seq = ack.pressure_seq
+          return Some(DispatchOutcome.none)
+        when Err(_)
+          return Some(DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "malformed VramPressureAck"))
+      end
+    end
+
+    if opcode >= op.OP_CUDA_RANGE_START && opcode <= op.OP_CUDA_RANGE_END
+      if !@cuda_available
+        @total_packets += 1_u64
+        return Some(DispatchOutcome.ok_reply(cuda_exec.encode_cuda_resp_status(gpu.CUDA_ERROR_NO_DEVICE)))
+      end
+      match @cuda_engine.dispatch_no_vram_op!(opcode, owner_group_id, payload)
+        when Some(resp)
+          @total_packets += 1_u64
+          return Some(DispatchOutcome.ok_reply(take resp))
+        when None
+          return None
+      end
+    end
+
+    @total_packets += 1_u64
+    ctx_idx = match find_context_idx(context_id)
+      when Some(idx) then idx
+      when None
+        return Some(DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::InvalidHandle, "unknown Vulkan context_id"))
+    end
+    if @contexts[ctx_idx].owner_group_id != owner_group_id
+      return Some(DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::AuthRejected, "cross-queue context access denied"))
+    end
+    Some(dispatch_context_vk_local_op!(ctx_idx, opcode, payload))
+  end
+
+  # Lock-free Vulkan queue submission entry point after brief DRR admission under `Locked[VmRegistry]`.
+  pub def dispatch_vk_queue_submit_with_throttle!(
+    context_id: UInt64,
+    owner_group_id: UInt64,
+    payload: Bytes,
+    throttle_ns: Int64
+  ) -> DispatchOutcome
+    @total_packets += 1_u64
+    if !@authenticated
+      return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::AuthRejected, "session not authenticated")
+    end
+    ctx_idx = match find_context_idx(context_id)
+      when Some(idx) then idx
+      when None
+        return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::InvalidHandle, "unknown Vulkan context_id")
+    end
+    if @contexts[ctx_idx].owner_group_id != owner_group_id
+      return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::AuthRejected, "cross-queue context access denied")
+    end
+    dispatch_vk_queue_submit_inner!(ctx_idx, payload, throttle_ns)
   end
 
   # Single-mutable-borrow entry point for `Locked[VmRegistry]` / `HostServices` (zero MVS aliasing).
@@ -2276,6 +2516,9 @@ impl VmSession
     else
       if f.signaled then gpu.VK_SUCCESS else vk_exec.VK_NOT_READY end
     end
+    if @vk_dev.alive?
+      _ = @vk_dev.retire_completed_submits!
+    end
     mut w = codec.BinWriter.create
     w.write_i32!(rc)
     DispatchOutcome.ok_reply(w.to_array)
@@ -2480,6 +2723,9 @@ impl VmSession
           end
         end
       end
+      if @vk_dev.alive?
+        _ = @vk_dev.retire_completed_submits!
+      end
       return vk_result_ok_reply(gpu.VK_SUCCESS)
     end
     mut r = codec.BinReader.from_bytes(payload)
@@ -2494,6 +2740,9 @@ impl VmSession
     else
       if f.signaled then gpu.VK_SUCCESS else vk_exec.VK_TIMEOUT end
     end
+    if @vk_dev.alive?
+      _ = @vk_dev.retire_completed_submits!
+    end
     mut w = codec.BinWriter.create
     w.write_i32!(rc)
     DispatchOutcome.ok_reply(w.to_array)
@@ -2505,8 +2754,16 @@ impl VmSession
     now_mono_ns: UInt64,
     mut drr: sched.DrrScheduler
   ) -> DispatchOutcome
+    decision = drr.admit_submission!(@vm_id, now_mono_ns)
+    dispatch_vk_queue_submit_inner!(ctx_idx, payload, decision.throttle_ns)
+  end
+
+  def dispatch_vk_queue_submit_inner!(
+    ctx_idx: UInt64,
+    payload: Bytes,
+    throttle_ns: Int64
+  ) -> DispatchOutcome
     if @contexts[ctx_idx].icd_wire_mode
-      _ = drr.admit_submission!(@vm_id, now_mono_ns)
       mut r = codec.BinReader.from_bytes(payload)
       _qf_idx = match r.read_u32! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
       _q_idx = match r.read_u32! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
@@ -2537,21 +2794,26 @@ impl VmSession
         end
       end
 
-      mut total_recs: UInt64 = 0_u64
-      for ci in 0_u32...cs_cnt
+      mut streams = Array[Bytes].with_capacity(cs_cnt.to_u64)
+      for _ci in 0_u32...cs_cnt
         cs_bytes = match r.read_bytes_capped!(MAX_SHADER_UPLOAD_BYTES)
           when Ok(b)  then b
           when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN)
         end
-        pass_fence = if (ci + 1_u32) == cs_cnt then fence_vk else 0_u64 end
-        if @vk_dev.alive?
-          stats = @vk_dev.replay_hcmd_and_submit_with_fence!(cs_bytes, @contexts[ctx_idx].replay_table, pass_fence)
-          if stats.vk_result != gpu.VK_SUCCESS
-            return vk_result_ok_reply(stats.vk_result)
-          end
-          total_recs += stats.records_replayed
-        else
-          mut sr = match cmd_stream.CmdStreamReader.from_bytes(cs_bytes)
+        streams.push!(cs_bytes)
+      end
+
+      mut total_recs: UInt64 = 0_u64
+      if @vk_dev.alive?
+        # Non-blocking batched submission via 16-slot reusable CB/fence ring (0 CPU wait!)
+        stats = @vk_dev.replay_hcmd_batch_async!(streams, @contexts[ctx_idx].replay_table, fence_vk)
+        if stats.vk_result != gpu.VK_SUCCESS
+          return vk_result_ok_reply(stats.vk_result)
+        end
+        total_recs = stats.records_replayed
+      else
+        for si in 0_u64...streams.size.to_u64
+          mut sr = match cmd_stream.CmdStreamReader.from_bytes(streams[si])
             when Ok(s)  then s
             when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN)
           end
@@ -2575,7 +2837,6 @@ impl VmSession
       @contexts[ctx_idx].submitted_records += total_recs
       return vk_result_ok_reply(gpu.VK_SUCCESS)
     end
-    decision = drr.admit_submission!(@vm_id, now_mono_ns)
     mut rec_count: UInt64 = 0_u64
     if @vk_dev.alive?
       stats = @vk_dev.replay_hcmd_and_submit!(payload, @contexts[ctx_idx].replay_table)
@@ -2604,7 +2865,7 @@ impl VmSession
     @contexts[ctx_idx].submitted_records += rec_count
     mut w = codec.BinWriter.create
     w.write_u64!(rec_count)
-    w.write_i64!(decision.throttle_ns)
+    w.write_i64!(throttle_ns)
     DispatchOutcome.ok_reply(w.to_array)
   end
 
@@ -2651,6 +2912,66 @@ impl VmSession
         when Err(_) then ()
       end
     end
+    # Zero-copy DirectPresent HPRS linear VRAM surface export via VK_KHR_external_memory_fd + SCM_RIGHTS
+    mut direct_exported = false
+    if eff_code == 0_u32 && @vk_dev.alive? && @vk_dev.supports_external_memory_fd? && req.width >= 1_u32 && req.height >= 1_u32
+      if @contexts[ctx_idx].wsi_export_buf != 0_u64 || @contexts[ctx_idx].wsi_export_mem != 0_u64
+        @vk_dev.destroy_exported_linear_surface!(@contexts[ctx_idx].wsi_export_buf, @contexts[ctx_idx].wsi_export_mem)
+        @contexts[ctx_idx].wsi_export_buf = 0_u64
+        @contexts[ctx_idx].wsi_export_mem = 0_u64
+        @contexts[ctx_idx].wsi_export_surface_id = 0_u64
+      end
+      bpp_exp = pipc.vk_format_bpp(req.vk_format)
+      match @vk_dev.create_exported_linear_surface!(req.width, req.height, bpp_exp)
+        when Ok(exp)
+          mut magic: FixedArray[UInt8, 4] = FixedArray.filled(0_u8)
+          magic[0] = present.HELIOS_PRESENT_MAGIC_0
+          magic[1] = present.HELIOS_PRESENT_MAGIC_1
+          magic[2] = present.HELIOS_PRESENT_MAGIC_2
+          magic[3] = present.HELIOS_PRESENT_MAGIC_3
+          mut vm_id_fixed: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
+          vn = if @vm_id.size < 63 then @vm_id.size else 63 end
+          for vi in 0...vn
+            vm_id_fixed[vi] = @vm_id.byte_at(vi)
+          end
+          pad3: FixedArray[UInt8, 3] = FixedArray.filled(0_u8)
+          reg_msg = shm_layout.RegisterSwapchainImage.new(
+            magic: magic,
+            msg_type: present.HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE,
+            flags: present.REG_FLAG_OPAQUE_FD | present.REG_FLAG_HAS_DEVICE_UUID,
+            vm_id_hash: @contexts[ctx_idx].context_id,
+            vm_id: vm_id_fixed,
+            surface_id: surface_id,
+            image_index: 0_u32,
+            width: req.width,
+            height: req.height,
+            vk_format: req.vk_format,
+            drm_fourcc: pipc.vk_format_to_drm_fourcc(req.vk_format),
+            _pad_fourcc: 0_u32,
+            drm_modifier: 0_u64,
+            stride: exp.stride,
+            plane_count: 1_u8,
+            _pad_stride: pad3,
+            offset: 0_u64,
+            allocation_size: exp.allocation_size,
+            memory_type_index: exp.memory_type_index,
+            gpu_index: @vk_dev.gpu_index,
+            device_uuid: @vk_dev.device_uuid
+          )
+          send_res = @present_ipc.send_register_swapchain_image!(reg_msg, exp.fd)
+          pipc.close_exported_fd!(exp.fd)
+          match send_res
+            when Ok(_)
+              @contexts[ctx_idx].wsi_export_buf = exp.buf
+              @contexts[ctx_idx].wsi_export_mem = exp.mem
+              @contexts[ctx_idx].wsi_export_surface_id = surface_id
+              direct_exported = true
+            when Err(_)
+              @vk_dev.destroy_exported_linear_surface!(exp.buf, exp.mem)
+          end
+        when Err(_) then ()
+      end
+    end
     entry = pipc.HostSwapchainEntry.create(
       surface_id,
       req.width,
@@ -2667,13 +2988,21 @@ impl VmSession
           timeline_sync_slot: sync_pair.acquire_slot,
           present_id_sync_slot: sync_pair.present_slot,
           image_count: img_cnt,
-          direct_present_capable: eff_code == 0_u32
+          direct_present_capable: eff_code == 0_u32 || direct_exported
         )
         mut w = codec.BinWriter.create
         resp.encode(mut w)
         w.write_u64!(h.raw)
         DispatchOutcome.ok_reply(w.to_array)
       when Err(e)
+        if @contexts[ctx_idx].wsi_export_buf != 0_u64 || @contexts[ctx_idx].wsi_export_mem != 0_u64
+          if @vk_dev.alive?
+            @vk_dev.destroy_exported_linear_surface!(@contexts[ctx_idx].wsi_export_buf, @contexts[ctx_idx].wsi_export_mem)
+          end
+          @contexts[ctx_idx].wsi_export_buf = 0_u64
+          @contexts[ctx_idx].wsi_export_mem = 0_u64
+          @contexts[ctx_idx].wsi_export_surface_id = 0_u64
+        end
         _ = @wsi_pool.free_pair!(sync_pair)
         DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "swapchain handle cap exceeded")
     end
@@ -2689,6 +3018,14 @@ impl VmSession
       when Ok(entry)
         if @present_ipc.connected?
           _ = @present_ipc.send_unregister_surface!(present.unregister_surface_new(0_u16, @contexts[ctx_idx].context_id, entry.surface_id))
+        end
+        if @contexts[ctx_idx].wsi_export_buf != 0_u64 || @contexts[ctx_idx].wsi_export_mem != 0_u64
+          if @vk_dev.alive?
+            @vk_dev.destroy_exported_linear_surface!(@contexts[ctx_idx].wsi_export_buf, @contexts[ctx_idx].wsi_export_mem)
+          end
+          @contexts[ctx_idx].wsi_export_buf = 0_u64
+          @contexts[ctx_idx].wsi_export_mem = 0_u64
+          @contexts[ctx_idx].wsi_export_surface_id = 0_u64
         end
         _ = @wsi_pool.free_pair!(pipc.WsiSyncPair.new(acquire_slot: entry.acquire_sync_slot, present_slot: entry.present_sync_slot))
         @contexts[ctx_idx].wsi_vk_image = 0_u64
@@ -2718,15 +3055,37 @@ impl VmSession
     stride = w_px * bpp
     _ = @contexts[ctx_idx].swapchains.replace!(req.swapchain_handle, take entry)
 
-    # Forward direct-present slot notification when PresentIPC daemon is attached
+    # Zero-copy DirectPresent fast path: GPU-to-GPU VRAM copy into exported linear surface + PresentSlot.
+    # When infinigpu-host ACKs status == 0 (PRESENT_ACK_STATUS_OK), SKIP PCIe readback completely!
+    mut direct_present_acked = false
     if @present_ipc.connected?
+      exp_buf = @contexts[ctx_idx].wsi_export_buf
+      if @vk_dev.alive? && @contexts[ctx_idx].wsi_vk_image != 0_u64 && exp_buf != 0_u64
+        _ = @vk_dev.copy_image_to_exported_surface!(
+          @contexts[ctx_idx].wsi_vk_image,
+          exp_buf,
+          w_px,
+          h_px,
+          vk_exec.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+        )
+      end
       slot_msg = present.present_slot_new(0_u16, @contexts[ctx_idx].context_id, surface_id, req.image_index, 0_u64, pid, pid, 0_u64)
-      _ = @present_ipc.send_present_slot!(slot_msg)
+      match @present_ipc.send_present_slot!(slot_msg)
+        when Ok(ack_opt)
+          match ack_opt
+            when Some(ack)
+              if ack.status == present.PRESENT_ACK_STATUS_OK && exp_buf != 0_u64
+                direct_present_acked = true
+              end
+            when None then ()
+          end
+        when Err(_) then ()
+      end
     end
 
-    # Read back real GPU-rendered RGBA/BGRA pixels when real VkDevice & bound VkImage are active
+    # Read back real GPU-rendered RGBA/BGRA pixels ONLY when DirectPresent did not consume the VRAM surface
     mut pixels = Array[UInt8].new
-    if @vk_dev.alive? && @contexts[ctx_idx].wsi_vk_image != 0_u64
+    if !direct_present_acked && @vk_dev.alive? && @contexts[ctx_idx].wsi_vk_image != 0_u64
       match @vk_dev.readback_image_rgba!(@contexts[ctx_idx].wsi_vk_image, w_px, h_px, bpp, vk_exec.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
         when Ok(px) then pixels = take px
         when Err(_) then ()

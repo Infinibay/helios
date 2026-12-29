@@ -22,6 +22,7 @@ import vram_ledger as ledger
 import cuda_exec as cu
 import helios_proto.opcodes as op
 import helios_proto.codec as codec
+import helios_shm.region as shm_region
 
 # Valid PTX 7.0 kernel for sm_70+ (RTX A5000 is sm_86):
 #   extern "C" __global__ void add_mul_kernel(uint32_t *out, uint32_t scale, uint32_t bias) {
@@ -471,8 +472,96 @@ def test_live_rtx_cuda_vram_and_ptx_kernel
   eng.teardown!("vm-cuda-live", mut vram, None)
 end
 
+def test_live_pinned_shm_and_async_htod_ring
+  mut eng = cu.CudaSessionEngine.create(true)
+  assert(eng.available?)
+  assert(!eng.pinned_shm_registered?)
+
+  mut vram = ledger.HeliosVramLedger.create(67_108_864_u64, 1_048_576_u64)
+  vram.register_vm!(ledger.VmVramPolicy.new(
+    vm_id: "vm-cuda-pin",
+    hard_limit_bytes: 16_777_216_u64,
+    soft_limit_bytes: 8_388_608_u64,
+    overcommit_allowed: false
+  ))
+
+  mut shm = match shm_region.ShmRegion.create_memfd("cuda-pin-test", 4_194_304_u64)
+    when Ok(r)  then r
+    when Err(_) then assert(false); eng.teardown!("vm-cuda-pin", mut vram, None); return ()
+  end
+  _ = eng.register_pinned_shm!(shm.base_ptr, shm.len)
+
+  # Create context + 1 MiB device buffer + stream (triggers deferred cuMemHostRegister_v2!)
+  mut w_ctx = codec.BinWriter.create
+  w_ctx.write_i32!(0_i32); w_ctx.write_u32!(0_u32)
+  rep_ctx = eng.dispatch_op!(op.OP_CUDA_CTX_CREATE, "vm-cuda-pin", 1_u64, w_ctx.as_bytes, mut vram, None)
+  mut r_ctx = codec.BinReader.from_bytes(rep_ctx.payload.as_bytes)
+  _ = r_ctx.read_u8!; t.eq!(match r_ctx.read_u32! when Ok(v) then v when Err(_) then 999_u32 end, gpu.CUDA_SUCCESS)
+  cid = match r_ctx.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+  pinned = eng.pinned_shm_registered?
+  assert(pinned)
+
+  mut w_alc = codec.BinWriter.create
+  w_alc.write_u64!(cid); w_alc.write_u64!(1_048_576_u64)
+  # Verify dispatch_no_vram_op! returns None for OP_CUDA_MEM_ALLOC (requires HeliosVramLedger)
+  assert(eng.dispatch_no_vram_op!(op.OP_CUDA_MEM_ALLOC, 1_u64, w_alc.as_bytes).none?)
+  rep_alc = eng.dispatch_op!(op.OP_CUDA_MEM_ALLOC, "vm-cuda-pin", 1_u64, w_alc.as_bytes, mut vram, None)
+  mut r_alc = codec.BinReader.from_bytes(rep_alc.payload.as_bytes)
+  _ = r_alc.read_u8!; t.eq!(match r_alc.read_u32! when Ok(v) then v when Err(_) then 999_u32 end, gpu.CUDA_SUCCESS)
+  dptr = match r_alc.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+
+  mut w_sc = codec.BinWriter.create
+  w_sc.write_u64!(cid); w_sc.write_u32!(0_u32)
+  rep_sc = match eng.dispatch_no_vram_op!(op.OP_CUDA_STREAM_CREATE, 1_u64, w_sc.as_bytes)
+    when Some(b) then b
+    when None    then assert(false); Array[UInt8].new
+  end
+  mut r_sc = codec.BinReader.from_bytes(rep_sc.as_bytes)
+  _ = r_sc.read_u8!; _ = r_sc.read_u32!
+  sid = match r_sc.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+
+  # Write known pattern into SHM region and DMA directly via memcpy_htod_raw! + 16x async memcpy_htod_async_raw!
+  Mem.volatile_write_u32(shm.base_addr, 0xDEAD_C0DE_u32)
+  Mem.volatile_write_u32(shm.base_addr + 262140_u64, 0xBEEF_F00D_u32)
+  rep_raw = eng.memcpy_htod_raw!(cid, dptr, shm.base_ptr, 262144_u64)
+  t.eq!(read_rc(rep_raw.as_bytes), gpu.CUDA_SUCCESS)
+
+  t0 = Clock.monotonic_ns
+  for _ai in 0...16
+    rep_ar = eng.memcpy_htod_async_raw!(cid, dptr, sid, shm.base_ptr, 262144_u64)
+    t.eq!(read_rc(rep_ar.as_bytes), gpu.CUDA_SUCCESS)
+  end
+  mut w_ss = codec.BinWriter.create; w_ss.write_u64!(cid); w_ss.write_u64!(sid)
+  match eng.dispatch_no_vram_op!(op.OP_CUDA_STREAM_SYNCHRONIZE, 1_u64, w_ss.as_bytes)
+    when Some(b) then t.eq!(read_rc(b.as_bytes), gpu.CUDA_SUCCESS)
+    when None    then assert(false)
+  end
+  dt_us = (Clock.monotonic_ns - t0) / 1000
+
+  # Verify DtoH bytes match exact pinned SHM pattern
+  mut w_dtoh = codec.BinWriter.create
+  w_dtoh.write_u64!(cid); w_dtoh.write_u64!(dptr); w_dtoh.write_u64!(262144_u64)
+  rep_d = match eng.dispatch_no_vram_op!(op.OP_CUDA_MEMCPY_DTOH, 1_u64, w_dtoh.as_bytes)
+    when Some(b) then b
+    when None    then assert(false); Array[UInt8].new
+  end
+  mut rd = codec.BinReader.from_bytes(rep_d.as_bytes)
+  _ = rd.read_u8!; t.eq!(match rd.read_u32! when Ok(v) then v when Err(_) then 999_u32 end, gpu.CUDA_SUCCESS)
+  got = match rd.read_bytes_capped!(524288_u64) when Ok(b) then b when Err(_) then "".as_bytes end
+  t.eq!(got.size, 262144_u64)
+  t.eq!(endian.read_le_u32(got, 0_u64), 0xDEAD_C0DE_u32)
+  t.eq!(endian.read_le_u32(got, 262140_u64), 0xBEEF_F00D_u32)
+
+  eng.unregister_pinned_shm!
+  assert(!eng.pinned_shm_registered?)
+  eng.teardown!("vm-cuda-pin", mut vram, None)
+  t.eq!(vram.total_allocated, 0_u64)
+  puts "live RTX CUDA pinned-SHM (#{pinned}) + 16x256KiB async HtoD ring (4 MiB in #{dt_us} us) PASS"
+end
+
 def main -> Int32
   test_cuda_contracts_and_canonical_resp_encoders
   test_live_rtx_cuda_vram_and_ptx_kernel
+  test_live_pinned_shm_and_async_htod_ring
   0_i32
 end

@@ -78,6 +78,9 @@ pub const VK_STYPE_COMMAND_BUFFER_BEGIN_INFO: UInt32 = 42_u32
 pub const VK_STYPE_RENDER_PASS_BEGIN_INFO: UInt32 = 43_u32
 pub const VK_STYPE_IMAGE_MEMORY_BARRIER: UInt32 = 45_u32
 pub const VK_STYPE_MEMORY_BARRIER: UInt32 = 46_u32
+pub const VK_STYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO: UInt32 = 1000072000_u32
+pub const VK_STYPE_EXPORT_MEMORY_ALLOCATE_INFO: UInt32 = 1000072002_u32
+pub const VK_STYPE_MEMORY_GET_FD_INFO_KHR: UInt32 = 1000074002_u32
 pub const VK_STYPE_BIND_BUFFER_MEMORY_INFO: UInt32 = 1000157000_u32
 pub const VK_STYPE_BIND_IMAGE_MEMORY_INFO: UInt32 = 1000157001_u32
 pub const VK_STYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT: UInt32 = 1000178000_u32
@@ -144,9 +147,11 @@ pub const VK_ACCESS_HOST_READ_BIT: UInt32 = 0x0000_2000_u32
 pub const VK_ACCESS_MEMORY_READ_BIT: UInt32 = 0x0000_8000_u32
 pub const VK_ACCESS_MEMORY_WRITE_BIT: UInt32 = 0x0001_0000_u32
 
+pub const VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT: UInt32 = 0x0000_0001_u32
 pub const VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT: UInt32 = 0x0000_0080_u32
 pub const VK_QUEUE_FAMILY_IGNORED: UInt32 = 0xFFFF_FFFF_u32
 pub const VK_WHOLE_SIZE: UInt64 = 0xFFFF_FFFF_FFFF_FFFF_u64
+pub const SUBMIT_RING_SIZE: UInt64 = 16_u64
 
 pub const MAX_VK_IMAGE_DIM: UInt32 = 16384_u32
 pub const MAX_VK_IMAGE_DEPTH: UInt32 = 2048_u32
@@ -293,6 +298,16 @@ pub verified total def vk_driver_id_for_vendor(vendor_id: UInt32) -> res: Int32
   else
     0_i32
   end
+end
+
+# Formally verified ring cursor advance for the 16-slot reusable (VkCommandBuffer, VkFence) submit ring.
+pub verified total def vk_submit_ring_next(cursor: UInt64) -> res: UInt64
+  ensures res < 16_u64
+  ensures ((cursor & 15_u64) == 15_u64 ==> res == 0_u64)
+  ensures ((cursor & 15_u64) < 15_u64 ==> res == (cursor & 15_u64) + 1_u64)
+
+  c = cursor & 15_u64
+  if c == 15_u64 then 0_u64 else c + 1_u64 end
 end
 
 # ============================================================================
@@ -479,72 +494,160 @@ impl Clone for VkHandleMapEntry
   end
 end
 
-# Bidirectional guest HeliosHandle -> host VkHandle lookup table passed into HCMD replay.
-pub struct VkReplayTable
-  pipelines: Array[VkHandleMapEntry]
-  pipeline_layouts: Array[VkHandleMapEntry]
-  desc_sets: Array[VkHandleMapEntry]
-  buffers: Array[VkHandleMapEntry]
-  images: Array[VkHandleMapEntry]
-  render_passes: Array[VkHandleMapEntry]
-  framebuffers: Array[VkHandleMapEntry]
-  query_pools: Array[VkHandleMapEntry]
+# O(1) open-addressed power-of-2 hash map for guest HeliosHandle -> host VkHandle lookup during HCMD replay.
+struct VkHandleMap
+  cap: UInt64
+  count: UInt64
+  keys: Array[UInt64]
+  vals: Array[UInt64]
 end
 
-def lookup_vk_handle(entries: Array[VkHandleMapEntry], guest_h: UInt64) -> UInt64
-  for i in 0_u64...entries.size.to_u64
-    if entries[i].guest_handle == guest_h
-      return entries[i].host_handle
+def vk_handle_hash(k: UInt64, mask: UInt64) -> UInt64
+  ((k ^ (k >> 16_u64) ^ (k >> 32_u64)) * 11400714819323198485_u64) & mask
+end
+
+impl VkHandleMap
+  def create -> VkHandleMap
+    VkHandleMap.new(
+      cap: 0_u64,
+      count: 0_u64,
+      keys: Array[UInt64].new,
+      vals: Array[UInt64].new
+    )
+  end
+
+  def grow!(new_cap: UInt64)
+    mut nk = Array[UInt64].filled(new_cap, 0_u64)
+    mut nv = Array[UInt64].filled(new_cap, 0_u64)
+    mask = new_cap - 1_u64
+    for i in 0_u64...@cap
+      k = @keys[i]
+      if k != 0_u64
+        mut idx = vk_handle_hash(k, mask)
+        while nk[idx] != 0_u64
+          idx = (idx + 1_u64) & mask
+        end
+        nk[idx] = k
+        nv[idx] = @vals[i]
+      end
+    end
+    @cap = new_cap
+    @keys = take nk
+    @vals = take nv
+  end
+
+  def put!(guest_h: UInt64, host_h: UInt64)
+    return if guest_h == 0_u64
+    if @cap == 0_u64
+      grow!(32_u64)
+    elsif (@count + 1_u64) * 2_u64 >= @cap
+      grow!(@cap * 2_u64)
+    end
+    mask = @cap - 1_u64
+    mut idx = vk_handle_hash(guest_h, mask)
+    while true
+      cur = @keys[idx]
+      if cur == 0_u64
+        @keys[idx] = guest_h
+        @vals[idx] = host_h
+        @count += 1_u64
+        return
+      elsif cur == guest_h
+        @vals[idx] = host_h
+        return
+      end
+      idx = (idx + 1_u64) & mask
     end
   end
-  0_u64
+
+  def get(guest_h: UInt64) -> UInt64
+    return 0_u64 if guest_h == 0_u64 || @cap == 0_u64
+    mask = @cap - 1_u64
+    mut idx = vk_handle_hash(guest_h, mask)
+    mut probes: UInt64 = 0_u64
+    while probes < @cap
+      cur = @keys[idx]
+      return 0_u64 if cur == 0_u64
+      return @vals[idx] if cur == guest_h
+      idx = (idx + 1_u64) & mask
+      probes += 1_u64
+    end
+    0_u64
+  end
+end
+
+# O(1) bidirectional guest HeliosHandle -> host VkHandle lookup table passed into HCMD replay.
+pub struct VkReplayTable
+  pipelines: VkHandleMap
+  pipeline_layouts: VkHandleMap
+  desc_sets: VkHandleMap
+  buffers: VkHandleMap
+  images: VkHandleMap
+  render_passes: VkHandleMap
+  framebuffers: VkHandleMap
+  query_pools: VkHandleMap
+end
+
+def lookup_vk_handle(entries: VkHandleMap, guest_h: UInt64) -> UInt64
+  entries.get(guest_h)
 end
 
 impl VkReplayTable
   pub def create -> VkReplayTable
     VkReplayTable.new(
-      pipelines: Array[VkHandleMapEntry].new,
-      pipeline_layouts: Array[VkHandleMapEntry].new,
-      desc_sets: Array[VkHandleMapEntry].new,
-      buffers: Array[VkHandleMapEntry].new,
-      images: Array[VkHandleMapEntry].new,
-      render_passes: Array[VkHandleMapEntry].new,
-      framebuffers: Array[VkHandleMapEntry].new,
-      query_pools: Array[VkHandleMapEntry].new
+      pipelines: VkHandleMap.create,
+      pipeline_layouts: VkHandleMap.create,
+      desc_sets: VkHandleMap.create,
+      buffers: VkHandleMap.create,
+      images: VkHandleMap.create,
+      render_passes: VkHandleMap.create,
+      framebuffers: VkHandleMap.create,
+      query_pools: VkHandleMap.create
     )
   end
 
   pub def add_pipeline!(guest_h: UInt64, host_h: UInt64)
-    @pipelines.push!(VkHandleMapEntry.new(guest_handle: guest_h, host_handle: host_h))
+    @pipelines.put!(guest_h, host_h)
   end
 
   pub def add_pipeline_layout!(guest_h: UInt64, host_h: UInt64)
-    @pipeline_layouts.push!(VkHandleMapEntry.new(guest_handle: guest_h, host_handle: host_h))
+    @pipeline_layouts.put!(guest_h, host_h)
   end
 
   pub def add_desc_set!(guest_h: UInt64, host_h: UInt64)
-    @desc_sets.push!(VkHandleMapEntry.new(guest_handle: guest_h, host_handle: host_h))
+    @desc_sets.put!(guest_h, host_h)
   end
 
   pub def add_buffer!(guest_h: UInt64, host_h: UInt64)
-    @buffers.push!(VkHandleMapEntry.new(guest_handle: guest_h, host_handle: host_h))
+    @buffers.put!(guest_h, host_h)
   end
 
   pub def add_image!(guest_h: UInt64, host_h: UInt64)
-    @images.push!(VkHandleMapEntry.new(guest_handle: guest_h, host_handle: host_h))
+    @images.put!(guest_h, host_h)
   end
 
   pub def add_render_pass!(guest_h: UInt64, host_h: UInt64)
-    @render_passes.push!(VkHandleMapEntry.new(guest_handle: guest_h, host_handle: host_h))
+    @render_passes.put!(guest_h, host_h)
   end
 
   pub def add_framebuffer!(guest_h: UInt64, host_h: UInt64)
-    @framebuffers.push!(VkHandleMapEntry.new(guest_handle: guest_h, host_handle: host_h))
+    @framebuffers.put!(guest_h, host_h)
   end
 
   pub def add_query_pool!(guest_h: UInt64, host_h: UInt64)
-    @query_pools.push!(VkHandleMapEntry.new(guest_handle: guest_h, host_handle: host_h))
+    @query_pools.put!(guest_h, host_h)
   end
+end
+
+pub struct ExportedLinearSurface
+  buf: UInt64
+  mem: UInt64
+  fd: Int32
+  width: UInt32
+  height: UInt32
+  stride: UInt32
+  allocation_size: UInt64
+  memory_type_index: UInt32
 end
 
 pub struct HcmdReplayStats
@@ -589,15 +692,25 @@ pub struct VkExecDevice
   mem_heap_sizes: FixedArray[UInt64, 16]
   mem_heap_flags: FixedArray[UInt32, 16]
   ext_memory_host_enabled: Bool
+  ext_memory_fd_enabled: Bool
   device_fault_enabled: Bool
   robustness2_enabled: Bool
   pfn_get_device_fault_info: UInt64
   pfn_get_mem_host_ptr_props: UInt64
+  pfn_get_mem_fd_khr: UInt64
   coherent_shm_mem_type_index: UInt32
   coherent_mem_handles: Array[UInt64]
-  readback_stg_buf: UInt64
-  readback_stg_mem: UInt64
-  readback_stg_cap: UInt64
+  mapped_mem_handles: Array[UInt64]
+  mapped_mem_ptrs: Array[UInt64]
+  submit_cbs: FixedArray[UInt64, 16]
+  submit_fences: FixedArray[UInt64, 16]
+  submit_in_flight: FixedArray[Bool, 16]
+  submit_cursor: UInt64
+  readback_stg_buf: FixedArray[UInt64, 2]
+  readback_stg_mem: FixedArray[UInt64, 2]
+  readback_stg_cap: FixedArray[UInt64, 2]
+  readback_fences: FixedArray[UInt64, 2]
+  readback_in_flight: FixedArray[Bool, 2]
   bda_allowed: Bool
   conditional_rendering_enabled: Bool
 end
@@ -634,15 +747,25 @@ impl VkExecDevice
       mem_heap_sizes: FixedArray.filled(0_u64),
       mem_heap_flags: FixedArray.filled(0_u32),
       ext_memory_host_enabled: false,
+      ext_memory_fd_enabled: false,
       device_fault_enabled: false,
       robustness2_enabled: false,
       pfn_get_device_fault_info: 0_u64,
       pfn_get_mem_host_ptr_props: 0_u64,
+      pfn_get_mem_fd_khr: 0_u64,
       coherent_shm_mem_type_index: 0_u32,
       coherent_mem_handles: Array[UInt64].new,
-      readback_stg_buf: 0_u64,
-      readback_stg_mem: 0_u64,
-      readback_stg_cap: 0_u64,
+      mapped_mem_handles: Array[UInt64].new,
+      mapped_mem_ptrs: Array[UInt64].new,
+      submit_cbs: FixedArray.filled(0_u64),
+      submit_fences: FixedArray.filled(0_u64),
+      submit_in_flight: FixedArray.filled(false),
+      submit_cursor: 0_u64,
+      readback_stg_buf: FixedArray.filled(0_u64),
+      readback_stg_mem: FixedArray.filled(0_u64),
+      readback_stg_cap: FixedArray.filled(0_u64),
+      readback_fences: FixedArray.filled(0_u64),
+      readback_in_flight: FixedArray.filled(false),
       bda_allowed: false,
       conditional_rendering_enabled: false
     )
@@ -906,17 +1029,21 @@ impl VkExecDevice
 
     mut req_exts = Array[String].new
     req_exts.push!("VK_EXT_external_memory_host")
+    req_exts.push!("VK_KHR_external_memory")
+    req_exts.push!("VK_KHR_external_memory_fd")
     req_exts.push!("VK_EXT_device_fault")
     req_exts.push!("VK_EXT_robustness2")
     enabled_exts = gpu.filter_host_device_extensions(available_exts, req_exts, bda_allowed)
 
     mut ext_mem_host_on = false
+    mut ext_mem_fd_on = false
     mut dev_fault_on = false
     mut robust2_on = false
     mut ext_ptrs = Array[UInt8].filled(enabled_exts.size.to_u64 * 8_u64 + 8_u64, 0_u8)
     for exi in 0_u64...enabled_exts.size.to_u64
       en = enabled_exts[exi]
       if en == "VK_EXT_external_memory_host" then ext_mem_host_on = true end
+      if en == "VK_KHR_external_memory_fd" then ext_mem_fd_on = true end
       if en == "VK_EXT_device_fault" then dev_fault_on = true end
       if en == "VK_EXT_robustness2" then robust2_on = true end
       p_en = ffi.ptr_to_u64(en.as_bytes.as_ptr)
@@ -1007,6 +1134,15 @@ impl VkExecDevice
       0_u64
     end
 
+    s_fd = "vkGetMemoryFdKHR"
+    pfn_fd = if ext_mem_fd_on
+      trusted(reason: "resolving vkGetMemoryFdKHR via vkGetDeviceProcAddr") do
+        ffi.ptr_to_u64(vkexec.get_dev_proc_addr(dev_ptr, s_fd.as_cstr))
+      end
+    else
+      0_u64
+    end
+
     # Probe real `coherent_shm_mem_type_index` via `vkGetMemoryHostPointerPropertiesEXT`
     # (critical on AMD RADV where type 0 is DEVICE_LOCAL VRAM and NOT host-pointer importable!)
     mut coh_shm_idx: UInt32 = 0_u32
@@ -1073,15 +1209,25 @@ impl VkExecDevice
       mem_heap_sizes: mh_sizes,
       mem_heap_flags: mh_flags,
       ext_memory_host_enabled: ext_mem_host_on,
+      ext_memory_fd_enabled: ext_mem_fd_on,
       device_fault_enabled: dev_fault_on,
       robustness2_enabled: robust2_on,
       pfn_get_device_fault_info: pfn_df,
       pfn_get_mem_host_ptr_props: pfn_hp,
+      pfn_get_mem_fd_khr: pfn_fd,
       coherent_shm_mem_type_index: coh_shm_idx,
       coherent_mem_handles: Array[UInt64].new,
-      readback_stg_buf: 0_u64,
-      readback_stg_mem: 0_u64,
-      readback_stg_cap: 0_u64,
+      mapped_mem_handles: Array[UInt64].new,
+      mapped_mem_ptrs: Array[UInt64].new,
+      submit_cbs: FixedArray.filled(0_u64),
+      submit_fences: FixedArray.filled(0_u64),
+      submit_in_flight: FixedArray.filled(false),
+      submit_cursor: 0_u64,
+      readback_stg_buf: FixedArray.filled(0_u64),
+      readback_stg_mem: FixedArray.filled(0_u64),
+      readback_stg_cap: FixedArray.filled(0_u64),
+      readback_fences: FixedArray.filled(0_u64),
+      readback_in_flight: FixedArray.filled(false),
       bda_allowed: bda_allowed,
       conditional_rendering_enabled: false
     ))
@@ -1089,8 +1235,11 @@ impl VkExecDevice
 
   pub def alive? -> Bool = @alive
   pub def device_name -> StrView = @device_name.as_str
+  pub def gpu_index -> UInt32 = @gpu_index
+  pub def device_uuid -> FixedArray[UInt8, 16] = @pipeline_cache_uuid
   pub def supports_timestamps? -> Bool = gpu.queue_supports_timestamps?(@queue_flags, @timestamp_valid_bits)
   pub def supports_external_memory_host? -> Bool = @ext_memory_host_enabled
+  pub def supports_external_memory_fd? -> Bool = @ext_memory_fd_enabled && @pfn_get_mem_fd_khr != 0_u64
   pub def supports_device_fault? -> Bool = @device_fault_enabled && @pfn_get_device_fault_info != 0_u64
   pub def coherent_shm_memory_type_index -> UInt32 = @coherent_shm_mem_type_index
 
@@ -1218,13 +1367,29 @@ impl VkExecDevice
     @alive = false
     dp = dev_ptr
     ip = u64_to_raw(@instance_raw)
-    trusted(reason: "draining queue and destroying reusable staging resources, command pool, VkDevice, and VkInstance") do
+    trusted(reason: "draining queue and destroying persistent maps, CB/fence ring, staging buffers, command pool, VkDevice, and VkInstance") do
       _ = vkexec.device_wait_idle(dp)
-      if @readback_stg_mem != 0_u64
-        vkexec.free_memory(dp, @readback_stg_mem, Ffi.null)
+      for mi in 0_u64...@mapped_mem_handles.size.to_u64
+        mh = @mapped_mem_handles[mi]
+        if mh != 0_u64
+          vkexec.unmap_memory(dp, mh)
+        end
       end
-      if @readback_stg_buf != 0_u64
-        vkexec.destroy_buffer(dp, @readback_stg_buf, Ffi.null)
+      for si in 0...16
+        if @submit_fences[si] != 0_u64
+          vkexec.destroy_fence(dp, @submit_fences[si], Ffi.null)
+        end
+      end
+      for ri in 0...2
+        if @readback_fences[ri] != 0_u64
+          vkexec.destroy_fence(dp, @readback_fences[ri], Ffi.null)
+        end
+        if @readback_stg_mem[ri] != 0_u64
+          vkexec.free_memory(dp, @readback_stg_mem[ri], Ffi.null)
+        end
+        if @readback_stg_buf[ri] != 0_u64
+          vkexec.destroy_buffer(dp, @readback_stg_buf[ri], Ffi.null)
+        end
       end
       if @cmd_pool != 0_u64
         vkexec.destroy_cmd_pool(dp, @cmd_pool, Ffi.null)
@@ -1232,14 +1397,65 @@ impl VkExecDevice
       vkexec.destroy_device(dp, Ffi.null)
       vkexec.destroy_instance(ip, Ffi.null)
     end
-    @readback_stg_buf = 0_u64
-    @readback_stg_mem = 0_u64
-    @readback_stg_cap = 0_u64
+    @mapped_mem_handles = Array[UInt64].new
+    @mapped_mem_ptrs = Array[UInt64].new
+    @submit_cbs = FixedArray.filled(0_u64)
+    @submit_fences = FixedArray.filled(0_u64)
+    @submit_in_flight = FixedArray.filled(false)
+    @submit_cursor = 0_u64
+    @readback_stg_buf = FixedArray.filled(0_u64)
+    @readback_stg_mem = FixedArray.filled(0_u64)
+    @readback_stg_cap = FixedArray.filled(0_u64)
+    @readback_fences = FixedArray.filled(0_u64)
+    @readback_in_flight = FixedArray.filled(false)
     @coherent_mem_handles = Array[UInt64].new
     @cmd_pool = 0_u64
     @device_raw = 0_u64
     @queue_raw = 0_u64
     @instance_raw = 0_u64
+  end
+
+  def find_mapped_ptr(mem: UInt64) -> UInt64
+    n = @mapped_mem_handles.size.to_u64
+    for i in 0_u64...n
+      return @mapped_mem_ptrs[i] if @mapped_mem_handles[i] == mem
+    end
+    0_u64
+  end
+
+  def get_or_map_memory_ptr!(mem: UInt64) -> Result[UInt64, Int32]
+    cached = find_mapped_ptr(mem)
+    return Ok(cached) if cached != 0_u64
+    mut pp = Array[UInt8].filled(8_u64, 0_u8)
+    rc = trusted(reason: "persistently mapping HOST_VISIBLE VkDeviceMemory (0..VK_WHOLE_SIZE)") do
+      vkexec.map_memory(dev_ptr, mem, 0_u64, VK_WHOLE_SIZE, 0_u32, pp.as_mut_ptr)
+    end
+    return Err(rc) if rc != VK_SUCCESS
+    mapped_u64 = endian.read_le_u64(pp.as_bytes, 0_u64)
+    if mapped_u64 != 0_u64
+      @mapped_mem_handles.push!(mem)
+      @mapped_mem_ptrs.push!(mapped_u64)
+    end
+    Ok(mapped_u64)
+  end
+
+  def unmap_cached_memory!(mem: UInt64)
+    n = @mapped_mem_handles.size.to_u64
+    for i in 0_u64...n
+      if @mapped_mem_handles[i] == mem
+        trusted(reason: "unmapping persistently mapped VkDeviceMemory before free") do
+          vkexec.unmap_memory(dev_ptr, mem)
+        end
+        last = n - 1_u64
+        if i != last
+          @mapped_mem_handles[i] = @mapped_mem_handles[last]
+          @mapped_mem_ptrs[i] = @mapped_mem_ptrs[last]
+        end
+        _ = @mapped_mem_handles.pop!
+        _ = @mapped_mem_ptrs.pop!
+        return
+      end
+    end
   end
 
   def mark_memory_coherent!(mem: UInt64)
@@ -1501,6 +1717,7 @@ impl VkExecDevice
 
   pub def free_memory!(mem: UInt64)
     return if !@alive || mem == 0_u64
+    unmap_cached_memory!(mem)
     unmark_memory_coherent!(mem)
     trusted(reason: "freeing live VkDeviceMemory handle") do
       vkexec.free_memory(dev_ptr, mem, Ffi.null)
@@ -1528,14 +1745,12 @@ impl VkExecDevice
 
   def zero_fill_host_memory!(mem: UInt64, size: UInt64) -> Int32
     return VK_SUCCESS if size == 0_u64
-    mut pp = Array[UInt8].filled(8_u64, 0_u8)
-    rc = trusted(reason: "mapping HOST_VISIBLE VkDeviceMemory for mandatory zero-init") do
-      vkexec.map_memory(dev_ptr, mem, 0_u64, size, 0_u32, pp.as_mut_ptr)
+    mapped_u64 = match get_or_map_memory_ptr!(mem)
+      when Ok(p)  then p
+      when Err(e) then return e
     end
-    return rc if rc != VK_SUCCESS
-    mapped_u64 = endian.read_le_u64(pp.as_bytes, 0_u64)
     if mapped_u64 != 0_u64
-      trusted(reason: "zero-initializing mapped non-SHM HOST_VISIBLE allocation") do
+      trusted(reason: "zero-initializing persistently mapped non-SHM HOST_VISIBLE allocation") do
         ffi.memset!(ffi.u64_to_ptr(mapped_u64), 0_u8, size)
       end
       if !is_memory_coherent?(mem)
@@ -1549,30 +1764,21 @@ impl VkExecDevice
         end
       end
     end
-    trusted(reason: "unmapping VkDeviceMemory after zero-init") do
-      vkexec.unmap_memory(dev_ptr, mem)
-    end
     VK_SUCCESS
   end
 
-  pub def write_memory_range!(mem: UInt64, offset: UInt64, data: Bytes) -> Int32
+  pub def write_memory_range_raw!(mem: UInt64, offset: UInt64, src_ptr: RawPtr, byte_len: UInt64) -> Int32
     return VK_ERROR_DEVICE_LOST if !@alive
-    return VK_SUCCESS if data.size == 0_u64
-    coherent = is_memory_coherent?(mem)
-    map_off = if coherent then offset else 0_u64 end
-    map_len = if coherent then data.size else VK_WHOLE_SIZE end
-    mut pp = Array[UInt8].filled(8_u64, 0_u8)
-    rc = trusted(reason: "mapping HOST_VISIBLE VkDeviceMemory for write_memory_range!") do
-      vkexec.map_memory(dev_ptr, mem, map_off, map_len, 0_u32, pp.as_mut_ptr)
+    return VK_SUCCESS if byte_len == 0_u64
+    mapped_u64 = match get_or_map_memory_ptr!(mem)
+      when Ok(p)  then p
+      when Err(e) then return e
     end
-    return rc if rc != VK_SUCCESS
-    mapped_u64 = endian.read_le_u64(pp.as_bytes, 0_u64)
     if mapped_u64 != 0_u64
-      dst_addr = if coherent then mapped_u64 else mapped_u64 + offset end
-      trusted(reason: "copying host bytes into mapped VkDeviceMemory range") do
-        ffi.memmove!(ffi.u64_to_ptr(dst_addr), data.as_ptr, data.size)
+      trusted(reason: "zero-copy memmove from pinned BulkArena raw pointer into persistently mapped VkDeviceMemory") do
+        ffi.memmove!(ffi.u64_to_ptr(mapped_u64 + offset), src_ptr, byte_len)
       end
-      if !coherent
+      if !is_memory_coherent?(mem)
         mut mr = Array[UInt8].filled(40_u64, 0_u8)
         put_u32!(mut mr, 0, VK_STYPE_MAPPED_MEMORY_RANGE)
         put_u64!(mut mr, 16, mem)
@@ -1583,10 +1789,13 @@ impl VkExecDevice
         end
       end
     end
-    trusted(reason: "unmapping VkDeviceMemory after write") do
-      vkexec.unmap_memory(dev_ptr, mem)
-    end
     VK_SUCCESS
+  end
+
+  pub def write_memory_range!(mem: UInt64, offset: UInt64, data: Bytes) -> Int32
+    return VK_ERROR_DEVICE_LOST if !@alive
+    return VK_SUCCESS if data.size == 0_u64
+    write_memory_range_raw!(mem, offset, data.as_ptr, data.size)
   end
 
   pub def read_memory_range!(mem: UInt64, offset: UInt64, byte_len: UInt64) -> Result[Array[UInt8], Int32]
@@ -1594,16 +1803,11 @@ impl VkExecDevice
     if byte_len == 0_u64
       return Ok(Array[UInt8].new)
     end
-    coherent = is_memory_coherent?(mem)
-    map_off = if coherent then offset else 0_u64 end
-    map_len = if coherent then byte_len else VK_WHOLE_SIZE end
-    mut pp = Array[UInt8].filled(8_u64, 0_u8)
-    rc = trusted(reason: "mapping HOST_VISIBLE VkDeviceMemory for read_memory_range!") do
-      vkexec.map_memory(dev_ptr, mem, map_off, map_len, 0_u32, pp.as_mut_ptr)
+    mapped_u64 = match get_or_map_memory_ptr!(mem)
+      when Ok(p)  then p
+      when Err(e) then return Err(e)
     end
-    return Err(rc) if rc != VK_SUCCESS
-
-    if !coherent
+    if !is_memory_coherent?(mem)
       mut mr = Array[UInt8].filled(40_u64, 0_u8)
       put_u32!(mut mr, 0, VK_STYPE_MAPPED_MEMORY_RANGE)
       put_u64!(mut mr, 16, mem)
@@ -1613,17 +1817,11 @@ impl VkExecDevice
         _ = vkexec.invalidate_mapped_ranges(dev_ptr, 1_u32, mr.as_ptr)
       end
     end
-
-    mapped_u64 = endian.read_le_u64(pp.as_bytes, 0_u64)
     mut out = Array[UInt8].filled(byte_len, 0_u8)
     if mapped_u64 != 0_u64
-      src_addr = if coherent then mapped_u64 else mapped_u64 + offset end
-      trusted(reason: "copying bytes out of mapped VkDeviceMemory into owned buffer") do
-        ffi.memmove!(out.as_mut_ptr, ffi.u64_to_ptr(src_addr), byte_len)
+      trusted(reason: "copying bytes out of persistently mapped VkDeviceMemory into owned buffer") do
+        ffi.memmove!(out.as_mut_ptr, ffi.u64_to_ptr(mapped_u64 + offset), byte_len)
       end
-    end
-    trusted(reason: "unmapping VkDeviceMemory after read") do
-      vkexec.unmap_memory(dev_ptr, mem)
     end
     Ok(take out)
   end
@@ -2286,31 +2484,104 @@ impl VkExecDevice
     end
   end
 
-  def submit_and_wait!(cb_u64: UInt64, fence: UInt64) -> Int32
+  # ---- Reusable 16-Slot (VkCommandBuffer, VkFence) Ring & Async Batched Submission ----
+
+  pub def retire_completed_submits! -> UInt64
+    return 0_u64 if !@alive
+    mut retired: UInt64 = 0_u64
+    for i in 0...16
+      if @submit_in_flight[i] && @submit_fences[i] != 0_u64
+        if get_fence_status(@submit_fences[i]) == VK_SUCCESS
+          @submit_in_flight[i] = false
+          retired += 1_u64
+        end
+      end
+    end
+    retired
+  end
+
+  def acquire_submit_slot! -> Result[UInt64, Int32]
+    slot = @submit_cursor & 15_u64
+    @submit_cursor = vk_submit_ring_next(slot)
+    si = slot.to_int
+    if @submit_cbs[si] == 0_u64
+      cb_h = match alloc_one_cmd_buffer!
+        when Ok(c)  then c
+        when Err(e) then return Err(e)
+      end
+      fen_h = match create_fence!(false)
+        when Ok(f)  then f
+        when Err(e)
+          free_one_cmd_buffer!(cb_h)
+          return Err(e)
+      end
+      @submit_cbs[si] = cb_h
+      @submit_fences[si] = fen_h
+      @submit_in_flight[si] = false
+      return Ok(slot)
+    end
+    if @submit_in_flight[si]
+      rc_w = wait_for_fence!(@submit_fences[si], 10000000000_u64)
+      return Err(rc_w) if rc_w != VK_SUCCESS
+      @submit_in_flight[si] = false
+    end
+    rc_rf = reset_fence!(@submit_fences[si])
+    return Err(rc_rf) if rc_rf != VK_SUCCESS
+    rc_rcb = trusted(reason: "resetting reusable VkCommandBuffer from submit ring") do
+      vkexec.reset_cmd_buffer(u64_to_raw(@submit_cbs[si]), 0_u32)
+    end
+    return Err(rc_rcb) if rc_rcb != VK_SUCCESS
+    Ok(slot)
+  end
+
+  def submit_cbs_raw!(cbs: Array[UInt64], fence: UInt64) -> Int32
+    cnt = cbs.size.to_u32
+    if cnt == 0_u32
+      if fence == 0_u64 then return VK_SUCCESS end
+      if @api_version >= gpu.VK_API_VERSION_1_3
+        return trusted(reason: "queue-order 0-CB sentinel vkQueueSubmit2 for async ring retirement") do
+          vkexec.queue_submit2(queue_ptr, 0_u32, Ffi.null, fence)
+        end
+      else
+        return trusted(reason: "queue-order 0-CB sentinel vkQueueSubmit for async ring retirement") do
+          vkexec.queue_submit(queue_ptr, 0_u32, Ffi.null, fence)
+        end
+      end
+    end
     if @api_version >= gpu.VK_API_VERSION_1_3
-      mut cbsi = Array[UInt8].filled(32_u64, 0_u8)
-      put_u32!(mut cbsi, 0, VK_STYPE_COMMAND_BUFFER_SUBMIT_INFO)
-      put_u64!(mut cbsi, 16, cb_u64)
+      mut cbsis = Array[UInt8].filled(cnt.to_u64 * 32_u64, 0_u8)
+      for i in 0_u32...cnt
+        off = i.to_int * 32
+        put_u32!(mut cbsis, off, VK_STYPE_COMMAND_BUFFER_SUBMIT_INFO)
+        put_u64!(mut cbsis, off + 16, cbs[i.to_u64])
+      end
       mut si2 = Array[UInt8].filled(64_u64, 0_u8)
       put_u32!(mut si2, 0, VK_STYPE_SUBMIT_INFO_2)
-      put_u32!(mut si2, 32, 1_u32)
-      put_u64!(mut si2, 40, ffi.ptr_to_u64(cbsi.as_ptr))
-      rc_s = trusted(reason: "submitting recorded VkCommandBuffer via Vulkan 1.3 vkQueueSubmit2") do
+      put_u32!(mut si2, 32, cnt)
+      put_u64!(mut si2, 40, ffi.ptr_to_u64(cbsis.as_ptr))
+      trusted(reason: "submitting batched VkCommandBuffers via Vulkan 1.3 vkQueueSubmit2") do
         vkexec.queue_submit2(queue_ptr, 1_u32, si2.as_ptr, fence)
       end
-      return rc_s if rc_s != VK_SUCCESS
     else
-      mut cbuf = Array[UInt8].filled(8_u64, 0_u8)
-      put_u64!(mut cbuf, 0, cb_u64)
+      mut cbuf = Array[UInt8].filled(cnt.to_u64 * 8_u64, 0_u8)
+      for i in 0_u32...cnt
+        put_u64!(mut cbuf, i.to_int * 8, cbs[i.to_u64])
+      end
       mut si = Array[UInt8].filled(72_u64, 0_u8)
       put_u32!(mut si, 0, VK_STYPE_SUBMIT_INFO)
-      put_u32!(mut si, 40, 1_u32)
+      put_u32!(mut si, 40, cnt)
       put_u64!(mut si, 48, ffi.ptr_to_u64(cbuf.as_ptr))
-      rc_s = trusted(reason: "submitting recorded VkCommandBuffer to physical VkQueue") do
+      trusted(reason: "submitting batched VkCommandBuffers via vkQueueSubmit") do
         vkexec.queue_submit(queue_ptr, 1_u32, si.as_ptr, fence)
       end
-      return rc_s if rc_s != VK_SUCCESS
     end
+  end
+
+  def submit_and_wait!(cb_u64: UInt64, fence: UInt64) -> Int32
+    mut cbs = Array[UInt64].with_capacity(1_u64)
+    cbs.push!(cb_u64)
+    rc_s = submit_cbs_raw!(cbs, fence)
+    return rc_s if rc_s != VK_SUCCESS
     if fence != 0_u64
       wait_for_fence!(fence, 10000000000_u64) # 10s timeout
     else
@@ -2320,30 +2591,13 @@ impl VkExecDevice
 
   # ---- Real HCMD Command-Stream Replay Engine ----
   # Decodes an HCMD binary command stream (`helios_proto.cmd_stream.CmdStreamReader`),
-  # translates every guest `HeliosHandle` through `VkReplayTable`, records genuine Vulkan
-  # commands into a real `VkCommandBuffer`, and submits + waits on the physical GPU!
-  pub def replay_hcmd_and_submit!(hcmd_bytes: Bytes, table: VkReplayTable) -> HcmdReplayStats
-    replay_hcmd_and_submit_with_fence!(hcmd_bytes, table, 0_u64)
-  end
-
-  # Replays an HCMD command stream and signals `fence_vk_handle` (when non-zero) on GPU completion.
-  pub def replay_hcmd_and_submit_with_fence!(
-    hcmd_bytes: Bytes,
-    table: VkReplayTable,
-    fence_vk_handle: UInt64
-  ) -> HcmdReplayStats
-    if !@alive
-      return HcmdReplayStats.new(vk_result: VK_ERROR_DEVICE_LOST, records_replayed: 0_u64, dispatches_executed: 0_u64, draws_executed: 0_u64, copies_executed: 0_u64, clears_executed: 0_u64)
-    end
+  # translates every guest `HeliosHandle` through O(1) `VkReplayTable`, and records genuine
+  # Vulkan commands into `cb_ptr`.
+  def record_hcmd_into_cb!(cb_ptr: RawPtr, hcmd_bytes: Bytes, table: VkReplayTable) -> HcmdReplayStats
     mut sr = match cmd_stream.CmdStreamReader.from_bytes(hcmd_bytes)
       when Ok(r)  then r
       when Err(_) then return HcmdReplayStats.new(vk_result: VK_ERROR_UNKNOWN, records_replayed: 0_u64, dispatches_executed: 0_u64, draws_executed: 0_u64, copies_executed: 0_u64, clears_executed: 0_u64)
     end
-    cb_u64 = match alloc_one_cmd_buffer!
-      when Ok(c)  then c
-      when Err(e) then return HcmdReplayStats.new(vk_result: e, records_replayed: 0_u64, dispatches_executed: 0_u64, draws_executed: 0_u64, copies_executed: 0_u64, clears_executed: 0_u64)
-    end
-    cb_ptr = u64_to_raw(cb_u64)
 
     mut bi = Array[UInt8].filled(32_u64, 0_u8)
     put_u32!(mut bi, 0, VK_STYPE_COMMAND_BUFFER_BEGIN_INFO)
@@ -2352,7 +2606,6 @@ impl VkExecDevice
       vkexec.begin_cmd_buffer(cb_ptr, bi.as_ptr)
     end
     if rc_beg != VK_SUCCESS
-      free_one_cmd_buffer!(cb_u64)
       return HcmdReplayStats.new(vk_result: rc_beg, records_replayed: 0_u64, dispatches_executed: 0_u64, draws_executed: 0_u64, copies_executed: 0_u64, clears_executed: 0_u64)
     end
 
@@ -2729,12 +2982,9 @@ impl VkExecDevice
     end
     final_rc = if err_rc != VK_SUCCESS
       err_rc
-    elsif rc_end != VK_SUCCESS
-      rc_end
     else
-      submit_and_wait!(cb_u64, fence_vk_handle)
+      rc_end
     end
-    free_one_cmd_buffer!(cb_u64)
 
     HcmdReplayStats.new(
       vk_result: final_rc,
@@ -2746,19 +2996,317 @@ impl VkExecDevice
     )
   end
 
-  # Ensures a reusable CPU-cached (`HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` preferred,
-  # preventing AMD RDNA 4 uncached ReBAR readback stalls!) staging buffer of >= `byte_len`.
-  def ensure_readback_staging!(byte_len: UInt64) -> Result[Unit, Int32]
-    return Ok(Unit) if @readback_stg_buf != 0_u64 && @readback_stg_mem != 0_u64 && @readback_stg_cap >= byte_len
-    if @readback_stg_mem != 0_u64
-      free_memory!(@readback_stg_mem)
-      @readback_stg_mem = 0_u64
+  # Synchronous HCMD replay + GPU wait (used by legacy non-ICD mode and direct unit tests).
+  pub def replay_hcmd_and_submit!(hcmd_bytes: Bytes, table: VkReplayTable) -> HcmdReplayStats
+    replay_hcmd_and_submit_with_fence!(hcmd_bytes, table, 0_u64)
+  end
+
+  pub def replay_hcmd_and_submit_with_fence!(
+    hcmd_bytes: Bytes,
+    table: VkReplayTable,
+    fence_vk_handle: UInt64
+  ) -> HcmdReplayStats
+    if !@alive
+      return HcmdReplayStats.new(vk_result: VK_ERROR_DEVICE_LOST, records_replayed: 0_u64, dispatches_executed: 0_u64, draws_executed: 0_u64, copies_executed: 0_u64, clears_executed: 0_u64)
     end
-    if @readback_stg_buf != 0_u64
-      destroy_buffer!(@readback_stg_buf)
-      @readback_stg_buf = 0_u64
+    _ = retire_completed_submits!
+    slot = match acquire_submit_slot!
+      when Ok(s)  then s
+      when Err(e) then return HcmdReplayStats.new(vk_result: e, records_replayed: 0_u64, dispatches_executed: 0_u64, draws_executed: 0_u64, copies_executed: 0_u64, clears_executed: 0_u64)
     end
-    @readback_stg_cap = 0_u64
+    cb_u64 = @submit_cbs[slot.to_int]
+    st = record_hcmd_into_cb!(u64_to_raw(cb_u64), hcmd_bytes, table)
+    if st.vk_result != VK_SUCCESS
+      return st
+    end
+    wait_fen = if fence_vk_handle != 0_u64 then fence_vk_handle else @submit_fences[slot.to_int] end
+    rc_sub = submit_and_wait!(cb_u64, wait_fen)
+    HcmdReplayStats.new(
+      vk_result: rc_sub,
+      records_replayed: st.records_replayed,
+      dispatches_executed: st.dispatches_executed,
+      draws_executed: st.draws_executed,
+      copies_executed: st.copies_executed,
+      clears_executed: st.clears_executed
+    )
+  end
+
+  # True non-blocking batched async HCMD submission:
+  # - Records ALL `streams` into reusable ring `VkCommandBuffer`s (zero alloc/free churn)
+  # - Submits ALL CBs in a SINGLE `vkQueueSubmit2` call (zero mid-batch `vkQueueWaitIdle`!)
+  # - Returns immediately without blocking on GPU completion; ring slots retire lazily via `vkGetFenceStatus`.
+  pub def replay_hcmd_batch_async!(
+    streams: Array[Bytes],
+    table: VkReplayTable,
+    guest_fence_vk: UInt64
+  ) -> HcmdReplayStats
+    if !@alive
+      return HcmdReplayStats.new(vk_result: VK_ERROR_DEVICE_LOST, records_replayed: 0_u64, dispatches_executed: 0_u64, draws_executed: 0_u64, copies_executed: 0_u64, clears_executed: 0_u64)
+    end
+    _ = retire_completed_submits!
+    total_streams = streams.size.to_u64
+    if total_streams == 0_u64
+      rc_e = if guest_fence_vk != 0_u64 then submit_cbs_raw!(Array[UInt64].new, guest_fence_vk) else VK_SUCCESS end
+      return HcmdReplayStats.new(vk_result: rc_e, records_replayed: 0_u64, dispatches_executed: 0_u64, draws_executed: 0_u64, copies_executed: 0_u64, clears_executed: 0_u64)
+    end
+
+    mut recs: UInt64 = 0_u64
+    mut dispatches: UInt64 = 0_u64
+    mut draws: UInt64 = 0_u64
+    mut copies: UInt64 = 0_u64
+    mut clears: UInt64 = 0_u64
+
+    # Chunk into batches <= 16 (ring capacity) so every CB in the batch stays live until its sentinel fence signals
+    mut offset: UInt64 = 0_u64
+    while offset < total_streams
+      rem = total_streams - offset
+      chunk_n = if rem > SUBMIT_RING_SIZE then SUBMIT_RING_SIZE else rem end
+      is_last_chunk = (offset + chunk_n) == total_streams
+      mut batch_cbs = Array[UInt64].with_capacity(chunk_n)
+      mut batch_slots = Array[UInt64].with_capacity(chunk_n)
+      for bi in 0_u64...chunk_n
+        slot = match acquire_submit_slot!
+          when Ok(s)  then s
+          when Err(e) then return HcmdReplayStats.new(vk_result: e, records_replayed: recs, dispatches_executed: dispatches, draws_executed: draws, copies_executed: copies, clears_executed: clears)
+        end
+        cb_u64 = @submit_cbs[slot.to_int]
+        st = record_hcmd_into_cb!(u64_to_raw(cb_u64), streams[offset + bi], table)
+        if st.vk_result != VK_SUCCESS
+          return HcmdReplayStats.new(vk_result: st.vk_result, records_replayed: recs, dispatches_executed: dispatches, draws_executed: draws, copies_executed: copies, clears_executed: clears)
+        end
+        recs += st.records_replayed
+        dispatches += st.dispatches_executed
+        draws += st.draws_executed
+        copies += st.copies_executed
+        clears += st.clears_executed
+        batch_cbs.push!(cb_u64)
+        batch_slots.push!(slot)
+      end
+
+      last_slot = batch_slots[batch_slots.size.to_u64 - 1_u64].to_int
+      ring_fence = @submit_fences[last_slot]
+      rc_sub = if is_last_chunk && guest_fence_vk != 0_u64
+        r1 = submit_cbs_raw!(batch_cbs, guest_fence_vk)
+        if r1 == VK_SUCCESS
+          # Queue-order 0-CB sentinel fence keeps ring retirement 100% decoupled from guest vkResetFences/vkDestroyFence
+          submit_cbs_raw!(Array[UInt64].new, ring_fence)
+        else
+          r1
+        end
+      else
+        submit_cbs_raw!(batch_cbs, ring_fence)
+      end
+      if rc_sub != VK_SUCCESS
+        return HcmdReplayStats.new(vk_result: rc_sub, records_replayed: recs, dispatches_executed: dispatches, draws_executed: draws, copies_executed: copies, clears_executed: clears)
+      end
+      # Mark the sentinel slot in-flight; all earlier slots in this batch complete strictly before `ring_fence`
+      for si in 0_u64...batch_slots.size.to_u64
+        s_idx = batch_slots[si].to_int
+        @submit_in_flight[s_idx] = (s_idx == last_slot)
+      end
+      offset += chunk_n
+    end
+
+    HcmdReplayStats.new(
+      vk_result: VK_SUCCESS,
+      records_replayed: recs,
+      dispatches_executed: dispatches,
+      draws_executed: draws,
+      copies_executed: copies,
+      clears_executed: clears
+    )
+  end
+
+  # ---- Zero-Copy HPRS Linear VRAM Export (`VK_KHR_external_memory_fd` OPAQUE_FD) ----
+  # Allocates a `DEVICE_LOCAL` linear `VkBuffer` + exportable `VkDeviceMemory` and exports
+  # its `OPAQUE_FD` via `vkGetMemoryFdKHR` so `infinigpu-host` imports it once via
+  # `cuImportExternalMemory` -> `nvEncRegisterResource(CUDADEVICEPTR)` (0 PCIe readback!).
+  pub def create_exported_linear_surface!(width: UInt32, height: UInt32, bpp: UInt32) -> Result[ExportedLinearSurface, Int32]
+    return Err(VK_ERROR_DEVICE_LOST) if !@alive
+    return Err(VK_ERROR_EXTENSION_NOT_PRESENT) if !supports_external_memory_fd?
+    return Err(VK_ERROR_UNKNOWN) if !vk_image_extent_valid?(width, height, 1_u32) || bpp < 1_u32 || bpp > 16_u32
+    byte_len = vk_readback_buffer_bytes(width, height, bpp)
+    stride = width * bpp
+
+    # VkExternalMemoryBufferCreateInfo (24B) chained onto VkBufferCreateInfo (56B)
+    mut ext_bi = Array[UInt8].filled(24_u64, 0_u8)
+    put_u32!(mut ext_bi, 0, VK_STYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO)
+    put_u32!(mut ext_bi, 16, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
+    mut ci = Array[UInt8].filled(56_u64, 0_u8)
+    put_u32!(mut ci, 0, VK_STYPE_BUFFER_CREATE_INFO)
+    put_u64!(mut ci, 8, ffi.ptr_to_u64(ext_bi.as_ptr))
+    put_u64!(mut ci, 24, byte_len)
+    put_u32!(mut ci, 32, VK_BUFFER_USAGE_TRANSFER_DST | VK_BUFFER_USAGE_TRANSFER_SRC)
+    mut buf_out = Array[UInt8].filled(8_u64, 0_u8)
+    rc_b = trusted(reason: "creating exportable linear VkBuffer for HPRS zero-copy NVENC") do
+      vkexec.create_buffer(dev_ptr, ci.as_ptr, Ffi.null, buf_out.as_mut_ptr)
+    end
+    return Err(rc_b) if rc_b != VK_SUCCESS
+    buf_h = endian.read_le_u64(buf_out.as_bytes, 0_u64)
+
+    reqs = get_buffer_mem_reqs(buf_h)
+    mt_idx = match find_memory_type_index(reqs.memory_type_bits, VK_MEM_PROP_DEVICE_LOCAL)
+      when Some(i) then i
+      when None
+        match find_memory_type_index(reqs.memory_type_bits, 0_u32)
+          when Some(j) then j
+          when None
+            destroy_buffer!(buf_h)
+            return Err(VK_ERROR_OUT_OF_DEVICE_MEMORY)
+        end
+    end
+
+    # VkExportMemoryAllocateInfo (24B) chained onto VkMemoryAllocateInfo (32B)
+    mut exp_ai = Array[UInt8].filled(24_u64, 0_u8)
+    put_u32!(mut exp_ai, 0, VK_STYPE_EXPORT_MEMORY_ALLOCATE_INFO)
+    put_u32!(mut exp_ai, 16, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
+    mut ai = Array[UInt8].filled(32_u64, 0_u8)
+    put_u32!(mut ai, 0, VK_STYPE_MEMORY_ALLOCATE_INFO)
+    put_u64!(mut ai, 8, ffi.ptr_to_u64(exp_ai.as_ptr))
+    put_u64!(mut ai, 16, reqs.size)
+    put_u32!(mut ai, 24, mt_idx)
+    mut mem_out = Array[UInt8].filled(8_u64, 0_u8)
+    rc_m = trusted(reason: "allocating exportable DEVICE_LOCAL VkDeviceMemory (OPAQUE_FD)") do
+      vkexec.allocate_memory(dev_ptr, ai.as_ptr, Ffi.null, mem_out.as_mut_ptr)
+    end
+    if rc_m != VK_SUCCESS
+      destroy_buffer!(buf_h)
+      return Err(rc_m)
+    end
+    mem_h = endian.read_le_u64(mem_out.as_bytes, 0_u64)
+
+    rc_bind = bind_buffer_memory!(buf_h, mem_h, 0_u64)
+    if rc_bind != VK_SUCCESS
+      free_memory!(mem_h)
+      destroy_buffer!(buf_h)
+      return Err(rc_bind)
+    end
+
+    # VkMemoryGetFdInfoKHR (32B): sType@0, pNext@8, memory@16, handleType@24
+    mut gfi = Array[UInt8].filled(32_u64, 0_u8)
+    put_u32!(mut gfi, 0, VK_STYPE_MEMORY_GET_FD_INFO_KHR)
+    put_u64!(mut gfi, 16, mem_h)
+    put_u32!(mut gfi, 24, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
+    mut fd_out = Array[UInt8].filled(4_u64, 0_u8)
+    rc_fd = trusted(reason: "exporting OPAQUE_FD via vkGetMemoryFdKHR (Ffi.call)") do
+      Ffi.call[Int32](u64_to_raw(@pfn_get_mem_fd_khr), dev_ptr, gfi.as_ptr, fd_out.as_mut_ptr)
+    end
+    if rc_fd != VK_SUCCESS
+      free_memory!(mem_h)
+      destroy_buffer!(buf_h)
+      return Err(rc_fd)
+    end
+    exp_fd = endian.read_le_i32(fd_out.as_bytes, 0_u64)
+    Ok(ExportedLinearSurface.new(
+      buf: buf_h,
+      mem: mem_h,
+      fd: exp_fd,
+      width: width,
+      height: height,
+      stride: stride,
+      allocation_size: reqs.size,
+      memory_type_index: mt_idx
+    ))
+  end
+
+  pub def destroy_exported_linear_surface!(buf: UInt64, mem: UInt64)
+    return if !@alive
+    if mem != 0_u64 then free_memory!(mem) end
+    if buf != 0_u64 then destroy_buffer!(buf) end
+  end
+
+  # GPU-to-GPU VRAM copy of swapchain `VkImage` into linear exported VRAM buffer (~0.05 ms, 0 PCIe bytes).
+  pub def copy_image_to_exported_surface!(
+    img: UInt64,
+    dst_buf: UInt64,
+    width: UInt32,
+    height: UInt32,
+    current_layout: UInt32
+  ) -> Int32
+    return VK_ERROR_DEVICE_LOST if !@alive
+    return VK_ERROR_UNKNOWN if !vk_image_extent_valid?(width, height, 1_u32) || img == 0_u64 || dst_buf == 0_u64
+    _ = retire_completed_submits!
+    slot = match acquire_submit_slot!
+      when Ok(s)  then s
+      when Err(e) then return e
+    end
+    cb_u64 = @submit_cbs[slot.to_int]
+    cb_ptr = u64_to_raw(cb_u64)
+
+    mut bi = Array[UInt8].filled(32_u64, 0_u8)
+    put_u32!(mut bi, 0, VK_STYPE_COMMAND_BUFFER_BEGIN_INFO)
+    put_u32!(mut bi, 16, 1_u32)
+    rc_beg = trusted(reason: "beginning CB for GPU-to-GPU DirectPresent linear copy") do
+      vkexec.begin_cmd_buffer(cb_ptr, bi.as_ptr)
+    end
+    return rc_beg if rc_beg != VK_SUCCESS
+
+    mut ib1 = Array[UInt8].filled(72_u64, 0_u8)
+    put_u32!(mut ib1, 0, VK_STYPE_IMAGE_MEMORY_BARRIER)
+    put_u32!(mut ib1, 16, VK_ACCESS_MEMORY_WRITE_BIT)
+    put_u32!(mut ib1, 20, VK_ACCESS_TRANSFER_READ_BIT)
+    put_u32!(mut ib1, 24, current_layout)
+    put_u32!(mut ib1, 28, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+    put_u32!(mut ib1, 32, VK_QUEUE_FAMILY_IGNORED)
+    put_u32!(mut ib1, 36, VK_QUEUE_FAMILY_IGNORED)
+    put_u64!(mut ib1, 40, img)
+    put_u32!(mut ib1, 48, VK_IMAGE_ASPECT_COLOR_BIT)
+    put_u32!(mut ib1, 56, 1_u32)
+    put_u32!(mut ib1, 64, 1_u32)
+
+    mut bic = Array[UInt8].filled(56_u64, 0_u8)
+    put_u32!(mut bic, 16, VK_IMAGE_ASPECT_COLOR_BIT)
+    put_u32!(mut bic, 28, 1_u32)
+    put_u32!(mut bic, 44, width)
+    put_u32!(mut bic, 48, height)
+    put_u32!(mut bic, 52, 1_u32)
+
+    restore_layout = if current_layout == VK_IMAGE_LAYOUT_UNDEFINED then VK_IMAGE_LAYOUT_GENERAL else current_layout end
+    mut ib2 = Array[UInt8].filled(72_u64, 0_u8)
+    put_u32!(mut ib2, 0, VK_STYPE_IMAGE_MEMORY_BARRIER)
+    put_u32!(mut ib2, 16, VK_ACCESS_TRANSFER_READ_BIT)
+    put_u32!(mut ib2, 20, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT)
+    put_u32!(mut ib2, 24, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+    put_u32!(mut ib2, 28, restore_layout)
+    put_u32!(mut ib2, 32, VK_QUEUE_FAMILY_IGNORED)
+    put_u32!(mut ib2, 36, VK_QUEUE_FAMILY_IGNORED)
+    put_u64!(mut ib2, 40, img)
+    put_u32!(mut ib2, 48, VK_IMAGE_ASPECT_COLOR_BIT)
+    put_u32!(mut ib2, 56, 1_u32)
+    put_u32!(mut ib2, 64, 1_u32)
+
+    trusted(reason: "recording GPU-to-GPU VRAM copy into exported HPRS linear buffer") do
+      vkexec.cmd_pipeline_barrier(cb_ptr, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0_u32, 0_u32, Ffi.null, 0_u32, Ffi.null, 1_u32, ib1.as_ptr)
+      vkexec.cmd_copy_img_to_buf(cb_ptr, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_buf, 1_u32, bic.as_ptr)
+      vkexec.cmd_pipeline_barrier(cb_ptr, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0_u32, 0_u32, Ffi.null, 0_u32, Ffi.null, 1_u32, ib2.as_ptr)
+    end
+    rc_end = trusted(reason: "ending DirectPresent VRAM copy CB") do
+      vkexec.end_cmd_buffer(cb_ptr)
+    end
+    return rc_end if rc_end != VK_SUCCESS
+    submit_and_wait!(cb_u64, @submit_fences[slot.to_int])
+  end
+
+  # Ensures a double-buffered CPU-cached (`HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` preferred,
+  # preventing AMD RDNA 4 uncached ReBAR readback stalls!) persistently mapped staging buffer at `slot` (0 or 1).
+  def ensure_readback_staging_slot!(slot: Int64, byte_len: UInt64) -> Result[Unit, Int32]
+    s = slot & 1
+    if @readback_stg_buf[s] != 0_u64 && @readback_stg_mem[s] != 0_u64 && @readback_stg_cap[s] >= byte_len
+      return Ok(Unit)
+    end
+    if @readback_in_flight[s] && @readback_fences[s] != 0_u64
+      _ = wait_for_fence!(@readback_fences[s], 10000000000_u64)
+      @readback_in_flight[s] = false
+    end
+    if @readback_stg_mem[s] != 0_u64
+      free_memory!(@readback_stg_mem[s])
+      @readback_stg_mem[s] = 0_u64
+    end
+    if @readback_stg_buf[s] != 0_u64
+      destroy_buffer!(@readback_stg_buf[s])
+      @readback_stg_buf[s] = 0_u64
+    end
+    @readback_stg_cap[s] = 0_u64
 
     stg_buf = match create_buffer!(byte_len, VK_BUFFER_USAGE_TRANSFER_DST, 0_u32)
       when Ok(b)  then b
@@ -2767,7 +3315,6 @@ impl VkExecDevice
     reqs = get_buffer_mem_reqs(stg_buf)
     cached_props = VK_MEM_PROP_HOST_VISIBLE | VK_MEM_PROP_HOST_COHERENT | VK_MEM_PROP_HOST_CACHED
     coh_props = VK_MEM_PROP_HOST_VISIBLE | VK_MEM_PROP_HOST_COHERENT
-    # Prefer HOST_CACHED (0x0E) over uncached HOST_COHERENT (0x06) to avoid ReBAR WC stalls on AMD RDNA 4!
     stg_mt = match find_memory_type_index(reqs.memory_type_bits, cached_props)
       when Some(i) then i
       when None
@@ -2800,52 +3347,65 @@ impl VkExecDevice
       destroy_buffer!(stg_buf)
       return Err(rc_bind)
     end
-    @readback_stg_buf = stg_buf
-    @readback_stg_mem = stg_mem
-    @readback_stg_cap = byte_len
+    if @readback_fences[s] == 0_u64
+      match create_fence!(false)
+        when Ok(f)  then @readback_fences[s] = f
+        when Err(e)
+          free_memory!(stg_mem)
+          destroy_buffer!(stg_buf)
+          return Err(e)
+      end
+    end
+    # Pre-warm persistent mapping once on allocation
+    _ = get_or_map_memory_ptr!(stg_mem)
+    @readback_stg_buf[s] = stg_buf
+    @readback_stg_mem[s] = stg_mem
+    @readback_stg_cap[s] = byte_len
     Ok(Unit)
   end
 
-  # ---- Real WSI `VkImage` GPU Readback (`OP_WSI_PRESENT` ReadbackStream / ReadbackShm) ----
-  # Transitions `img` from `current_layout` -> `TRANSFER_SRC_OPTIMAL`, copies pixels into a
-  # reusable `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` staging `VkBuffer`, transitions back,
-  # submits to the physical GPU, and returns the exact rendered RGBA/BGRA pixel bytes!
-  pub def readback_image_rgba!(
+  # Async double-buffered readback kick (frame N GPU copy overlaps CPU read of frame N-1).
+  pub def kick_readback_image_async!(
+    slot: Int64,
     img: UInt64,
     width: UInt32,
     height: UInt32,
     bpp: UInt32,
     current_layout: UInt32
-  ) -> Result[Array[UInt8], Int32]
-    return Err(VK_ERROR_DEVICE_LOST) if !@alive
-    return Err(VK_ERROR_UNKNOWN) if !vk_image_extent_valid?(width, height, 1_u32) || bpp < 1_u32 || bpp > 16_u32
+  ) -> Int32
+    return VK_ERROR_DEVICE_LOST if !@alive
+    return VK_ERROR_UNKNOWN if !vk_image_extent_valid?(width, height, 1_u32) || bpp < 1_u32 || bpp > 16_u32
+    s = slot & 1
     byte_len = vk_readback_buffer_bytes(width, height, bpp)
-
-    match ensure_readback_staging!(byte_len)
+    match ensure_readback_staging_slot!(s, byte_len)
       when Ok(_)  then ()
-      when Err(e) then return Err(e)
+      when Err(e) then return e
     end
-    stg_buf = @readback_stg_buf
-    stg_mem = @readback_stg_mem
+    if @readback_in_flight[s]
+      rc_w = wait_for_fence!(@readback_fences[s], 10000000000_u64)
+      return rc_w if rc_w != VK_SUCCESS
+      @readback_in_flight[s] = false
+    end
+    rc_rf = reset_fence!(@readback_fences[s])
+    return rc_rf if rc_rf != VK_SUCCESS
 
-    cb_u64 = match alloc_one_cmd_buffer!
-      when Ok(c)  then c
-      when Err(e) then return Err(e)
+    _ = retire_completed_submits!
+    cb_slot = match acquire_submit_slot!
+      when Ok(cs) then cs
+      when Err(e) then return e
     end
+    cb_u64 = @submit_cbs[cb_slot.to_int]
     cb_ptr = u64_to_raw(cb_u64)
+    stg_buf = @readback_stg_buf[s]
 
     mut bi = Array[UInt8].filled(32_u64, 0_u8)
     put_u32!(mut bi, 0, VK_STYPE_COMMAND_BUFFER_BEGIN_INFO)
     put_u32!(mut bi, 16, 1_u32)
-    rc_beg = trusted(reason: "beginning command buffer for WSI image readback") do
+    rc_beg = trusted(reason: "beginning reusable CB for pipelined WSI readback") do
       vkexec.begin_cmd_buffer(cb_ptr, bi.as_ptr)
     end
-    if rc_beg != VK_SUCCESS
-      free_one_cmd_buffer!(cb_u64)
-      return Err(rc_beg)
-    end
+    return rc_beg if rc_beg != VK_SUCCESS
 
-    # Barrier 1: current_layout -> TRANSFER_SRC_OPTIMAL
     mut ib1 = Array[UInt8].filled(72_u64, 0_u8)
     put_u32!(mut ib1, 0, VK_STYPE_IMAGE_MEMORY_BARRIER)
     put_u32!(mut ib1, 16, VK_ACCESS_MEMORY_WRITE_BIT)
@@ -2859,15 +3419,13 @@ impl VkExecDevice
     put_u32!(mut ib1, 56, 1_u32)
     put_u32!(mut ib1, 64, 1_u32)
 
-    # VkBufferImageCopy (56B)
     mut bic = Array[UInt8].filled(56_u64, 0_u8)
     put_u32!(mut bic, 16, VK_IMAGE_ASPECT_COLOR_BIT)
-    put_u32!(mut bic, 28, 1_u32) # layerCount
+    put_u32!(mut bic, 28, 1_u32)
     put_u32!(mut bic, 44, width)
     put_u32!(mut bic, 48, height)
     put_u32!(mut bic, 52, 1_u32)
 
-    # Barrier 2: TRANSFER_SRC_OPTIMAL -> restore layout (or GENERAL if UNDEFINED)
     restore_layout = if current_layout == VK_IMAGE_LAYOUT_UNDEFINED then VK_IMAGE_LAYOUT_GENERAL else current_layout end
     mut ib2 = Array[UInt8].filled(72_u64, 0_u8)
     put_u32!(mut ib2, 0, VK_STYPE_IMAGE_MEMORY_BARRIER)
@@ -2890,13 +3448,43 @@ impl VkExecDevice
     rc_end = trusted(reason: "ending WSI readback command buffer") do
       vkexec.end_cmd_buffer(cb_ptr)
     end
-    rc_sub = if rc_end == VK_SUCCESS then submit_and_wait!(cb_u64, 0_u64) else rc_end end
-    free_one_cmd_buffer!(cb_u64)
+    return rc_end if rc_end != VK_SUCCESS
 
-    if rc_sub == VK_SUCCESS
-      read_memory_range!(stg_mem, 0_u64, byte_len)
-    else
-      Err(rc_sub)
+    mut cbs = Array[UInt64].with_capacity(1_u64)
+    cbs.push!(cb_u64)
+    rc_sub = submit_cbs_raw!(cbs, @readback_fences[s])
+    return rc_sub if rc_sub != VK_SUCCESS
+    rc_sen = submit_cbs_raw!(Array[UInt64].new, @submit_fences[cb_slot.to_int])
+    return rc_sen if rc_sen != VK_SUCCESS
+    @submit_in_flight[cb_slot.to_int] = true
+    @readback_in_flight[s] = true
+    VK_SUCCESS
+  end
+
+  pub def collect_readback_image!(slot: Int64, byte_len: UInt64) -> Result[Array[UInt8], Int32]
+    return Err(VK_ERROR_DEVICE_LOST) if !@alive
+    s = slot & 1
+    return Err(VK_ERROR_UNKNOWN) if @readback_stg_mem[s] == 0_u64
+    if @readback_in_flight[s]
+      rc_w = wait_for_fence!(@readback_fences[s], 10000000000_u64)
+      @readback_in_flight[s] = false
+      return Err(rc_w) if rc_w != VK_SUCCESS
     end
+    read_memory_range!(@readback_stg_mem[s], 0_u64, byte_len)
+  end
+
+  # ---- Real WSI `VkImage` GPU Readback (`OP_WSI_PRESENT` ReadbackStream / ReadbackShm) ----
+  # Uses persistently mapped `HOST_CACHED` staging memory and the reusable CB/fence ring.
+  pub def readback_image_rgba!(
+    img: UInt64,
+    width: UInt32,
+    height: UInt32,
+    bpp: UInt32,
+    current_layout: UInt32
+  ) -> Result[Array[UInt8], Int32]
+    rc_k = kick_readback_image_async!(0, img, width, height, bpp, current_layout)
+    return Err(rc_k) if rc_k != VK_SUCCESS
+    byte_len = vk_readback_buffer_bytes(width, height, bpp)
+    collect_readback_image!(0, byte_len)
   end
 end

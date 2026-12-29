@@ -35,8 +35,12 @@ import control_api as api
 # ============================================================================
 
 pub const MAX_STREAM_CONNS: UInt64 = 64_u64
-pub const SHM_MAX_BURST_PACKETS: UInt64 = 64_u64
+pub const SHM_MAX_BURST_PACKETS: UInt64 = 256_u64
 pub const WAIT_QUEUE_SEQ_TIMEOUT_NS: Int64 = 500000000   # 500 ms bounded wait in burst pump
+pub const DEFAULT_SPIN_BUDGET_NS: Int64 = 150000         # 150 us adaptive spin window
+pub const MIN_SPIN_BUDGET_NS: Int64 = 50000              # 50 us floor
+pub const MAX_SPIN_BUDGET_NS: Int64 = 2000000            # 2 ms ceiling (Windows VMs)
+pub const DIAG_THROTTLE_NS: Int64 = 50000000             # 50 ms diagnostic refresh interval
 
 pub def read_queue_consumed_cmd_seq(region: shm_region.ShmRegion, target_queue: UInt16) -> UInt64
   sb = region.superblock
@@ -108,6 +112,42 @@ pub verified total def shm_reply_fits_inline?(payload_len: UInt64, max_inline_pa
   ensures  res == (payload_len <= max_inline_packet_bytes - 32_u64)
 
   payload_len <= max_inline_packet_bytes - 32_u64
+end
+
+pub verified total def opcode_needs_shared_services?(opcode: UInt16) -> res: Bool
+  ensures (opcode == 0x0001_u16 ==> res == true)
+  ensures (opcode == 0x0002_u16 ==> res == false)
+  ensures (opcode == 0x0A12_u16 ==> res == false)
+  ensures (opcode == 0x0A1F_u16 ==> res == false)
+
+  opcode == op.OP_CTRL_AUTH_HELLO ||
+  opcode == op.OP_CTRL_DESTROY_CONTEXT ||
+  opcode == op.OP_VK_DESTROY_INSTANCE ||
+  opcode == op.OP_VK_DESTROY_DEVICE ||
+  opcode == op.OP_VK_ALLOCATE_MEMORY ||
+  opcode == op.OP_VK_FREE_MEMORY ||
+  opcode == op.OP_VK_CREATE_SHADER_MODULE ||
+  opcode == op.OP_VK_QUEUE_SUBMIT2 ||
+  opcode == op.OP_CUDA_DEVICE_TOTAL_MEM ||
+  opcode == op.OP_CUDA_CTX_DESTROY ||
+  opcode == op.OP_CUDA_MEM_GET_INFO ||
+  opcode == op.OP_CUDA_MEM_ALLOC ||
+  opcode == op.OP_CUDA_MEM_FREE
+end
+
+pub verified total def clamp_spin_budget_ns(raw_ns: UInt64) -> res: UInt64
+  ensures res >= 50000_u64 && res <= 2000000_u64
+  ensures (raw_ns == 0_u64 ==> res == 150000_u64)
+
+  if raw_ns == 0_u64
+    150000_u64
+  elsif raw_ns < 50000_u64
+    50000_u64
+  elsif raw_ns > 2000000_u64
+    2000000_u64
+  else
+    raw_ns
+  end
 end
 
 # ============================================================================
@@ -191,8 +231,9 @@ pub def pump_shm_queue_burst!(
       next
     end
 
-    # Resolve FLAG_BULK_REF payload from BulkArena G2H if set
+    # Resolve FLAG_BULK_REF payload from BulkArena G2H if set — zero-copy fast path first!
     mut is_bulk = false
+    mut fast_outcome: Option[sess.DispatchOutcome] = None
     if (pkt_hdr.flags & op.FLAG_BULK_REF) != 0_u16
       bulk_ref = match op.decode_bulk_ref(inline_payload)
         when Some(br) then br
@@ -201,13 +242,39 @@ pub def pump_shm_queue_burst!(
       match take ch.bulk_rx
         when Some(brx0)
           mut brx = brx0
-          match shm_region.arena_read_copy_out_array!(mut brx, bulk_ref, mut bulk_buf)
-            when Ok(_)
-              is_bulk = true
-              stats.bulk_rx_packets += 1_u64
-            when Err(_)
-              ch.bulk_rx = Some(take brx)
-              return Err("SHM queue #{qid} BulkArena G2H read fault")
+          mut handled_zero_copy = false
+          match shm_region.arena_peek_slice(brx, bulk_ref)
+            when Ok(slice)
+              match vm_sess.dispatch_bulk_raw_fast_path!(
+                pkt_hdr.opcode,
+                pkt_hdr.context_id,
+                owner_group_id,
+                slice.addr,
+                slice.len
+              )
+                when Some(out)
+                  match shm_region.arena_commit_tail!(mut brx, slice)
+                    when Ok(_)
+                      fast_outcome = Some(take out)
+                      handled_zero_copy = true
+                      stats.bulk_rx_packets += 1_u64
+                    when Err(_)
+                      ch.bulk_rx = Some(take brx)
+                      return Err("SHM queue #{qid} BulkArena G2H commit_tail fault")
+                  end
+                when None then ()
+              end
+            when Err(_) then ()
+          end
+          if !handled_zero_copy
+            match shm_region.arena_read_copy_out_array!(mut brx, bulk_ref, mut bulk_buf)
+              when Ok(_)
+                is_bulk = true
+                stats.bulk_rx_packets += 1_u64
+              when Err(_)
+                ch.bulk_rx = Some(take brx)
+                return Err("SHM queue #{qid} BulkArena G2H read fault")
+            end
           end
           ch.bulk_rx = Some(take brx)
         when None
@@ -215,22 +282,25 @@ pub def pump_shm_queue_burst!(
       end
     end
 
-    effective_payload = if is_bulk then bulk_buf.as_bytes else inline_payload end
-
-    outcome = vm_sess.dispatch_packet!(
-      pkt_hdr.opcode,
-      pkt_hdr.context_id,
-      owner_group_id,
-      true,
-      effective_payload,
-      now_unix_s,
-      now_mono_ns,
-      mut auth_mgr,
-      mut vram,
-      mut drr,
-      mut spirv_cas,
-      Some(sb_view)
-    )
+    outcome = match take fast_outcome
+      when Some(o) then o
+      when None
+        effective_payload = if is_bulk then bulk_buf.as_bytes else inline_payload end
+        vm_sess.dispatch_packet!(
+          pkt_hdr.opcode,
+          pkt_hdr.context_id,
+          owner_group_id,
+          true,
+          effective_payload,
+          now_unix_s,
+          now_mono_ns,
+          mut auth_mgr,
+          mut vram,
+          mut drr,
+          mut spirv_cas,
+          Some(sb_view)
+        )
+    end
 
     # Emit unsolicited async event (`OP_EVT_*`) if generated (e.g. VRAM pressure threshold crossed)
     match outcome.async_event
@@ -311,7 +381,9 @@ pub def pump_shm_queue_burst!(
 end
 
 # Concurrent-safe SHM queue burst pump backed by shared `Locked[VmRegistry]`:
-# pops queued packets lock-free and acquires `locked_reg.lock!` ONLY around `dispatch_with_services!`.
+# - Runs ALL hot GPU/CUDA/Vulkan packets 100% LOCK-FREE (never locks `locked_reg` across GPU calls!)
+# - Zero-copy pinned `BulkArena` DMA via `arena_peek_slice` + `arena_commit_tail!`
+# - Hoists timestamps once per burst (zero per-packet clock syscalls)
 def pump_shm_queue_burst_locked_with_scratch!(
   mut ch: shm_region.HostQueueChannel,
   region: shm_region.ShmRegion,
@@ -337,6 +409,8 @@ def pump_shm_queue_burst_locked_with_scratch!(
   max_inline_bytes = ch.cmd_rx.max_inline_packet_bytes
 
   mut burst: UInt64 = 0_u64
+  mut burst_unix_s: UInt64 = 0_u64
+  mut burst_mono_ns: UInt64 = 0_u64
   limit = if max_burst > SHM_MAX_BURST_PACKETS then SHM_MAX_BURST_PACKETS else max_burst end
 
   while burst < limit
@@ -347,6 +421,11 @@ def pump_shm_queue_burst_locked_with_scratch!(
     pkt_hdr = match pkt_opt
       when Some(h) then h
       when None    then break
+    end
+
+    if burst == 0_u64
+      burst_unix_s = ostime.now_secs.to_u64
+      burst_mono_ns = Clock.monotonic_ns.to_u64
     end
 
     stats.packets_processed += 1_u64
@@ -371,6 +450,7 @@ def pump_shm_queue_burst_locked_with_scratch!(
     end
 
     mut is_bulk = false
+    mut fast_outcome: Option[sess.DispatchOutcome] = None
     if (pkt_hdr.flags & op.FLAG_BULK_REF) != 0_u16
       bulk_ref = match op.decode_bulk_ref(inline_payload)
         when Some(br) then br
@@ -379,13 +459,39 @@ def pump_shm_queue_burst_locked_with_scratch!(
       match take ch.bulk_rx
         when Some(brx0)
           mut brx = brx0
-          match shm_region.arena_read_copy_out_array!(mut brx, bulk_ref, mut bulk_buf)
-            when Ok(_)
-              is_bulk = true
-              stats.bulk_rx_packets += 1_u64
-            when Err(_)
-              ch.bulk_rx = Some(take brx)
-              return Err("SHM queue #{qid} BulkArena G2H read fault")
+          mut handled_zero_copy = false
+          match shm_region.arena_peek_slice(brx, bulk_ref)
+            when Ok(slice)
+              match vm_sess.dispatch_bulk_raw_fast_path!(
+                pkt_hdr.opcode,
+                pkt_hdr.context_id,
+                owner_group_id,
+                slice.addr,
+                slice.len
+              )
+                when Some(out)
+                  match shm_region.arena_commit_tail!(mut brx, slice)
+                    when Ok(_)
+                      fast_outcome = Some(take out)
+                      handled_zero_copy = true
+                      stats.bulk_rx_packets += 1_u64
+                    when Err(_)
+                      ch.bulk_rx = Some(take brx)
+                      return Err("SHM queue #{qid} BulkArena G2H commit_tail fault")
+                  end
+                when None then ()
+              end
+            when Err(_) then ()
+          end
+          if !handled_zero_copy
+            match shm_region.arena_read_copy_out_array!(mut brx, bulk_ref, mut bulk_buf)
+              when Ok(_)
+                is_bulk = true
+                stats.bulk_rx_packets += 1_u64
+              when Err(_)
+                ch.bulk_rx = Some(take brx)
+                return Err("SHM queue #{qid} BulkArena G2H read fault")
+            end
           end
           ch.bulk_rx = Some(take brx)
         when None
@@ -393,22 +499,60 @@ def pump_shm_queue_burst_locked_with_scratch!(
       end
     end
 
-    effective_payload = if is_bulk then bulk_buf.as_bytes else inline_payload end
-    now_unix_s = ostime.now_secs.to_u64
-    now_mono_ns = Clock.monotonic_ns.to_u64
-
-    outcome = locked_reg.lock! do |mut reg|
-      vm_sess.dispatch_with_services!(
-        pkt_hdr.opcode,
-        pkt_hdr.context_id,
-        owner_group_id,
-        true,
-        effective_payload,
-        now_unix_s,
-        now_mono_ns,
-        mut reg.services,
-        Some(sb_view)
-      )
+    outcome = match take fast_outcome
+      when Some(o) then o
+      when None
+        effective_payload = if is_bulk then bulk_buf.as_bytes else inline_payload end
+        if !opcode_needs_shared_services?(pkt_hdr.opcode)
+          match vm_sess.dispatch_local_no_services!(
+            pkt_hdr.opcode,
+            pkt_hdr.context_id,
+            owner_group_id,
+            true,
+            effective_payload
+          )
+            when Some(o) then o
+            when None
+              locked_reg.lock! do |mut reg|
+                vm_sess.dispatch_with_services!(
+                  pkt_hdr.opcode,
+                  pkt_hdr.context_id,
+                  owner_group_id,
+                  true,
+                  effective_payload,
+                  burst_unix_s,
+                  burst_mono_ns,
+                  mut reg.services,
+                  Some(sb_view)
+                )
+              end
+          end
+        elsif pkt_hdr.opcode == op.OP_VK_QUEUE_SUBMIT2
+          # Brief lock for DRR admission ONLY — release BEFORE Vulkan replay/vkQueueSubmit2!
+          throttle_ns = locked_reg.lock! do |mut reg|
+            reg.services.drr.admit_submission!(vm_sess.vm_id, burst_mono_ns).throttle_ns
+          end
+          vm_sess.dispatch_vk_queue_submit_with_throttle!(
+            pkt_hdr.context_id,
+            owner_group_id,
+            effective_payload,
+            throttle_ns
+          )
+        else
+          locked_reg.lock! do |mut reg|
+            vm_sess.dispatch_with_services!(
+              pkt_hdr.opcode,
+              pkt_hdr.context_id,
+              owner_group_id,
+              true,
+              effective_payload,
+              burst_unix_s,
+              burst_mono_ns,
+              mut reg.services,
+              Some(sb_view)
+            )
+          end
+        end
     end
 
     match outcome.async_event
@@ -564,6 +708,10 @@ pub def serve_vm_shm_session_locked!(
       when Err(_) then _ = vm_sess.enable_real_vulkan!(None)
     end
   end
+  # Pin entire VM ShmRegion once for direct PCIe DMA from BulkArena (cuMemHostRegister)
+  if cuda_ok && region.len > 0_u64
+    _ = vm_sess.register_pinned_shm!(region.base_ptr, region.len)
+  end
 
   mut channels = Array[shm_region.HostQueueChannel].with_capacity(q_cnt.to_u64)
   for qi in 0_u32...q_cnt
@@ -584,8 +732,11 @@ pub def serve_vm_shm_session_locked!(
     bulk_rx_packets: 0_u64,
     bulk_tx_packets: 0_u64
   )
-  mut idle_iters: UInt32 = 0_u32
+  spin_budget_ns = clamp_spin_budget_ns(host_sess.superblock.load_host_spin_budget_ns).to_i64
+  mut last_active_ns: Int64 = Clock.monotonic_ns
   mut last_diag_ns: Int64 = 0
+  mut idle_yields: UInt32 = 0_u32
+  mut idle_sleep_ns: Int64 = 50000
   # Reusable per-worker scratch buffers (zero heap allocation per idle/active poll iteration)
   mut rx_scratch = Array[UInt8].with_capacity(4096_u64)
   mut bulk_scratch = Array[UInt8].new
@@ -594,8 +745,12 @@ pub def serve_vm_shm_session_locked!(
     now_ns = Clock.monotonic_ns
     hs = host_sess.superblock.load_host_state
     gs = host_sess.superblock.load_guest_state
+    mut state_changed = false
     if hs == shm_c.HOST_STATE_READY || gs == shm_c.GUEST_STATE_NEGOTIATING
       _ = host_sess.poll_guest_handshake
+      if host_sess.superblock.load_host_state != hs
+        state_changed = true
+      end
     end
 
     mut round_pkts: UInt64 = 0_u64
@@ -621,7 +776,8 @@ pub def serve_vm_shm_session_locked!(
       end
     end
 
-    if round_pkts > 0_u64 || (now_ns - last_diag_ns) >= 50_000_000
+    # Strictly throttle global lock + SHM diag update to >= 50 ms (or immediate on rare handshake state change)
+    if state_changed || (now_ns - last_diag_ns) >= DIAG_THROTTLE_NS
       sb_view.store_heartbeat_ns!(now_ns.to_u64)
       diag = api.read_shm_diag_from_views(vm_id, host_sess.superblock, sb_view)
       should_stop = locked_reg.lock! do |mut reg|
@@ -637,15 +793,21 @@ pub def serve_vm_shm_session_locked!(
     end
 
     if round_pkts > 0_u64
-      idle_iters = 0_u32
-    elsif idle_iters < 32_u32
+      last_active_ns = now_ns
+      idle_yields = 0_u32
+      idle_sleep_ns = 50000
+    elsif (now_ns - last_active_ns) < spin_budget_ns
       cpu.spin_hint
-      idle_iters += 1_u32
-    elsif idle_iters < 64_u32
+    elsif idle_yields < 32_u32
       sthread.yield_now!
-      idle_iters += 1_u32
+      idle_yields += 1_u32
     else
-      sthread.sleep_ns(1_000_000) # 1 ms idle poll
+      sthread.sleep_ns(idle_sleep_ns)
+      if idle_sleep_ns < 200000
+        idle_sleep_ns = 200000
+      elsif idle_sleep_ns < 1000000
+        idle_sleep_ns = 1000000
+      end
     end
   end
 
@@ -847,20 +1009,59 @@ pub def serve_tcp_stream_session_locked!(
     end
 
     stats.packets_handled += 1_u64
-    now_unix_s = ostime.now_secs.to_u64
-    now_mono_ns = Clock.monotonic_ns.to_u64
-    outcome = locked_reg.lock! do |mut reg|
-      vm_sess.dispatch_with_services!(
+    outcome = if !opcode_needs_shared_services?(decoded.opcode)
+      match vm_sess.dispatch_local_no_services!(
         decoded.opcode,
         decoded.context_id,
         1_u64,
         false,
-        decoded.payload,
-        now_unix_s,
-        now_mono_ns,
-        mut reg.services,
-        None
+        decoded.payload
       )
+        when Some(o) then o
+        when None
+          now_unix_s = ostime.now_secs.to_u64
+          now_mono_ns = Clock.monotonic_ns.to_u64
+          locked_reg.lock! do |mut reg|
+            vm_sess.dispatch_with_services!(
+              decoded.opcode,
+              decoded.context_id,
+              1_u64,
+              false,
+              decoded.payload,
+              now_unix_s,
+              now_mono_ns,
+              mut reg.services,
+              None
+            )
+          end
+      end
+    elsif decoded.opcode == op.OP_VK_QUEUE_SUBMIT2
+      now_mono_ns = Clock.monotonic_ns.to_u64
+      throttle_ns = locked_reg.lock! do |mut reg|
+        reg.services.drr.admit_submission!(vm_sess.vm_id, now_mono_ns).throttle_ns
+      end
+      vm_sess.dispatch_vk_queue_submit_with_throttle!(
+        decoded.context_id,
+        1_u64,
+        decoded.payload,
+        throttle_ns
+      )
+    else
+      now_unix_s = ostime.now_secs.to_u64
+      now_mono_ns = Clock.monotonic_ns.to_u64
+      locked_reg.lock! do |mut reg|
+        vm_sess.dispatch_with_services!(
+          decoded.opcode,
+          decoded.context_id,
+          1_u64,
+          false,
+          decoded.payload,
+          now_unix_s,
+          now_mono_ns,
+          mut reg.services,
+          None
+        )
+      end
     end
     stats.authenticated = vm_sess.is_authenticated?
 

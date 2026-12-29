@@ -10,6 +10,7 @@ import std.os as os
 import cache as cache
 import present_ipc as pipc
 import helios_proto.present as present
+import helios_shm.layout as shm_layout
 
 def make_minimal_spirv(extra_nop_words: UInt64) -> Array[UInt8]
   mut words = Array[UInt32].new
@@ -243,6 +244,22 @@ def test_wsi_pool_readback_delta_and_present_ipc
   assert(!ipc.connected?)
   eff = ipc.effective_mode(present.PresentMode::DirectZeroCopy, true)
   t.eq!(present.present_mode_to_u8(eff), 1_u8)
+  # Exercise close_exported_fd! (-1 no-op) & send_register_swapchain_image! offline error path
+  pipc.close_exported_fd!(-1_i32)
+  mut m4: FixedArray[UInt8, 4] = FixedArray.filled(0_u8)
+  m4[0] = present.HELIOS_PRESENT_MAGIC_0; m4[1] = present.HELIOS_PRESENT_MAGIC_1
+  m4[2] = present.HELIOS_PRESENT_MAGIC_2; m4[3] = present.HELIOS_PRESENT_MAGIC_3
+  reg_msg = shm_layout.RegisterSwapchainImage.new(
+    magic: m4, msg_type: present.HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE,
+    flags: present.REG_FLAG_OPAQUE_FD | present.REG_FLAG_HAS_DEVICE_UUID,
+    vm_id_hash: 1_u64, vm_id: FixedArray.filled(0_u8), surface_id: 1_u64,
+    image_index: 0_u32, width: 64_u32, height: 64_u32, vk_format: pipc.VK_FORMAT_B8G8R8A8_UNORM,
+    drm_fourcc: pipc.DRM_FOURCC_XR24, _pad_fourcc: 0_u32, drm_modifier: 0_u64,
+    stride: 256_u32, plane_count: 1_u8, _pad_stride: FixedArray.filled(0_u8),
+    offset: 0_u64, allocation_size: 16384_u64, memory_type_index: 0_u32,
+    gpu_index: 0_u32, device_uuid: FixedArray.filled(0_u8)
+  )
+  assert(ipc.send_register_swapchain_image!(reg_msg, -1_i32).err?)
   ipc.close!
 end
 

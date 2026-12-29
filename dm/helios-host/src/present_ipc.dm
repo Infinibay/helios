@@ -440,6 +440,7 @@ const POSIX_SOCK_CLOEXEC: Int32 = 524288_i32
 const POSIX_SOL_SOCKET: Int32 = 1_i32
 const POSIX_SO_RCVTIMEO: Int32 = 20_i32
 const POSIX_SO_SNDTIMEO: Int32 = 21_i32
+const POSIX_SCM_RIGHTS: Int32 = 1_i32
 const POSIX_MSG_NOSIGNAL: Int32 = 16384_i32
 const POSIX_EPIPE: Int32 = 32_i32
 const POSIX_ECONNRESET: Int32 = 104_i32
@@ -450,8 +451,17 @@ extern_spec("libc")
   def hprs_c_connect(fd: Int32, addr: RawPtr, addrlen: UInt32) -> Int32 as "connect"
   def hprs_c_setsockopt(fd: Int32, level: Int32, optname: Int32, optval: RawPtr, optlen: UInt32) -> Int32 as "setsockopt"
   def hprs_c_send(fd: Int32, buf: RawPtr, len: Size, flags: Int32) -> Int64 as "send"
+  def hprs_c_sendmsg(fd: Int32, msg: RawPtr, flags: Int32) -> Int64 as "sendmsg"
   def hprs_c_recv(fd: Int32, buf: RawPtr, len: Size, flags: Int32) -> Int64 as "recv"
   def hprs_c_close(fd: Int32) -> Int32 as "close"
+end
+
+pub def close_exported_fd!(fd: Int32)
+  if fd >= 0_i32
+    trusted(reason: "closing exported Vulkan OPAQUE_FD after SCM_RIGHTS handoff") do
+      _ = libc.hprs_c_close(fd)
+    end
+  end
 end
 
 def is_broken_pipe_errno?(e: Int32) -> Bool
@@ -592,6 +602,81 @@ impl PresentIpcClient
       return Err("present IPC send failed: #{sys.strerror(e)}")
     end
     Err("present IPC send failed after retry")
+  end
+
+  # Sends a 168-byte HPRS `RegisterSwapchainImage` message together with an exported
+  # Vulkan `OPAQUE_FD` via Linux `sendmsg(SCM_RIGHTS)` for zero-copy VRAM -> NVENC.
+  pub def send_register_swapchain_image!(reg: shm_layout.RegisterSwapchainImage, export_fd: Int32) -> Result[Unit, String]
+    if @fd < 0_i32 && !try_reconnect!
+      return Err("present IPC socket not connected")
+    end
+    raw_arr = present.register_swapchain_image_to_le_bytes(reg)
+    mut payload = Array[UInt8].filled(168_u64, 0_u8)
+    for i in 0...168
+      payload[i] = raw_arr[i]
+    end
+    if export_fd < 0_i32
+      return send_raw!(payload.as_bytes)
+    end
+
+    # struct iovec (16B on LP64): iov_base@0 (u64), iov_len@8 (u64)
+    mut iov = Array[UInt8].filled(16_u64, 0_u8)
+    base_le = endian.write_le_u64(ffi.ptr_to_u64(payload.as_ptr))
+    len_le = endian.write_le_u64(168_u64)
+    for k in 0...8
+      iov[k] = base_le[k]
+      iov[8 + k] = len_le[k]
+    end
+
+    # struct cmsghdr + 1 int fd (CMSG_SPACE(4) = 24B on LP64):
+    # cmsg_len@0 (u64=20), cmsg_level@8 (i32=SOL_SOCKET), cmsg_type@12 (i32=SCM_RIGHTS), fd@16 (i32)
+    mut cmsg = Array[UInt8].filled(24_u64, 0_u8)
+    clen_le = endian.write_le_u64(20_u64)
+    for k in 0...8
+      cmsg[k] = clen_le[k]
+    end
+    sol_le = endian.write_le_u32(POSIX_SOL_SOCKET.to_u32)
+    scm_le = endian.write_le_u32(POSIX_SCM_RIGHTS.to_u32)
+    fd_le = endian.write_le_u32(export_fd.to_u32)
+    for k in 0...4
+      cmsg[8 + k] = sol_le[k]
+      cmsg[12 + k] = scm_le[k]
+      cmsg[16 + k] = fd_le[k]
+    end
+
+    # struct msghdr (56B on LP64):
+    # msg_iov@16 (u64), msg_iovlen@24 (u64=1), msg_control@32 (u64), msg_controllen@40 (u64=24)
+    mut mh = Array[UInt8].filled(56_u64, 0_u8)
+    iov_p_le = endian.write_le_u64(ffi.ptr_to_u64(iov.as_ptr))
+    one_le = endian.write_le_u64(1_u64)
+    cmsg_p_le = endian.write_le_u64(ffi.ptr_to_u64(cmsg.as_ptr))
+    cmsg_l_le = endian.write_le_u64(24_u64)
+    for k in 0...8
+      mh[16 + k] = iov_p_le[k]
+      mh[24 + k] = one_le[k]
+      mh[32 + k] = cmsg_p_le[k]
+      mh[40 + k] = cmsg_l_le[k]
+    end
+
+    mut attempt: Int64 = 0
+    while attempt < 2
+      n = trusted(reason: "sending 168B HPRS RegisterSwapchainImage + SCM_RIGHTS FD via sendmsg") do
+        libc.hprs_c_sendmsg(@fd, mh.as_ptr, POSIX_MSG_NOSIGNAL)
+      end
+      if n == 168
+        return Ok(Unit)
+      end
+      e = sys.errno
+      if attempt == 0 && is_broken_pipe_errno?(e) && try_reconnect!
+        attempt += 1
+        next
+      end
+      if is_broken_pipe_errno?(e)
+        close!
+      end
+      return Err("present IPC sendmsg failed: #{sys.strerror(e)}")
+    end
+    Err("present IPC sendmsg failed after retry")
   end
 
   pub def send_present_slot!(slot: shm_layout.PresentSlot) -> Result[Option[shm_layout.PresentAck], String]

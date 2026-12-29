@@ -982,10 +982,147 @@ def test_physical_device_snapshot_and_icd_wire_interop
   puts "live PhysicalDeviceSnapshot + ICD wire interop verified (0xCAFEBABE + zero-init)"
 end
 
+def test_live_async_submit_ring_persistent_map_and_hprs_export
+  # 1. Verified ring cursor wrap
+  t.eq!(vke.vk_submit_ring_next(0_u64), 1_u64)
+  t.eq!(vke.vk_submit_ring_next(15_u64), 0_u64)
+  t.eq!(vke.vk_submit_ring_next(31_u64), 0_u64)
+
+  mut dev = match vke.VkExecDevice.open(None, false)
+    when Ok(d)  then d
+    when Err(_) then assert(false); return ()
+  end
+  uuid = dev.device_uuid
+  mut uuid_nonzero = false
+  for ui in 0...16
+    if uuid[ui] != 0_u8 then uuid_nonzero = true end
+  end
+  assert(uuid_nonzero)
+
+  # 2. Persistent vkMapMemory + write_memory_range_raw! (200 writes with 0 map/unmap syscalls)
+  buf = match dev.create_buffer!(65536_u64, vke.VK_BUFFER_USAGE_TRANSFER_SRC | vke.VK_BUFFER_USAGE_TRANSFER_DST | vke.VK_BUFFER_USAGE_STORAGE_BUFFER, 0_u32)
+    when Ok(b)  then b
+    when Err(_) then assert(false); dev.destroy!; return ()
+  end
+  reqs = dev.get_buffer_mem_reqs(buf)
+  mem = match dev.allocate_memory!(reqs.size, reqs.memory_type_bits, vke.VK_MEM_PROP_HOST_VISIBLE | vke.VK_MEM_PROP_HOST_COHERENT, 0_u64)
+    when Ok(m)  then m
+    when Err(_) then assert(false); dev.destroy_buffer!(buf); dev.destroy!; return ()
+  end
+  t.eq!(dev.bind_buffer_memory!(buf, mem, 0_u64), vke.VK_SUCCESS)
+
+  mut src_buf = Array[UInt8].filled(65536_u64, 0x5A_u8)
+  t0_wr = Clock.monotonic_ns
+  for _wi in 0...200
+    t.eq!(dev.write_memory_range_raw!(mem, 0_u64, src_buf.as_ptr, 65536_u64), vke.VK_SUCCESS)
+  end
+  dt_wr_us = (Clock.monotonic_ns - t0_wr) / 1000
+
+  # 3. 16-slot async batched vkQueueSubmit2 ring (20 pipelined batches > ring depth 16)
+  mut tbl = vke.VkReplayTable.create
+  tbl.add_buffer!(100_u64, buf)
+  fen = match dev.create_fence!(false)
+    when Ok(f)  then f
+    when Err(_) then assert(false); dev.free_memory!(mem); dev.destroy_buffer!(buf); dev.destroy!; return ()
+  end
+  mut cw = cmd_stream.CmdStreamWriter.create(0_u16)
+  mut fp = codec.BinWriter.create
+  fp.write_u64!(100_u64); fp.write_u64!(0_u64); fp.write_u64!(256_u64); fp.write_u32!(0x1234_5678_u32); fp.write_u32!(0_u32)
+  cw.push_raw_record!(cmd_stream.CMD_OP_FILL_BUFFER, 0_u16, fp.as_bytes)
+  hcmd_bytes = cw.finish!
+
+  t0_sub = Clock.monotonic_ns
+  for bi in 0...20
+    mut streams = Array[Bytes].with_capacity(1_u64)
+    streams.push!(hcmd_bytes)
+    pass_f = if bi == 19 then fen else 0_u64 end
+    st = dev.replay_hcmd_batch_async!(streams, tbl, pass_f)
+    t.eq!(st.vk_result, vke.VK_SUCCESS)
+    t.eq!(st.records_replayed, 1_u64)
+  end
+  t.eq!(dev.wait_for_fence!(fen, 5_000_000_000_u64), vke.VK_SUCCESS)
+  dt_sub_us = (Clock.monotonic_ns - t0_sub) / 1000
+  retired = dev.retire_completed_submits!
+  assert(retired <= 16_u64)
+
+  rd_check = match dev.read_memory_range!(mem, 0_u64, 16_u64)
+    when Ok(b)  then b
+    when Err(_) then assert(false); Array[UInt8].new
+  end
+  t.eq!(endian.read_le_u32(rd_check.as_bytes, 0_u64), 0x1234_5678_u32)
+  dev.destroy_fence!(fen)
+
+  # 4. Double-buffered async WSI readback (slots 0 & 1) + VK_KHR_external_memory_fd HPRS export
+  img = match dev.create_image_2d!(32_u32, 32_u32, vke.VK_FORMAT_R8G8B8A8_UNORM, vke.VK_IMAGE_USAGE_COLOR_ATTACHMENT | vke.VK_IMAGE_USAGE_TRANSFER_SRC | vke.VK_IMAGE_USAGE_TRANSFER_DST, vke.VK_IMAGE_TILING_OPTIMAL)
+    when Ok(im) then im
+    when Err(_) then assert(false); dev.free_memory!(mem); dev.destroy_buffer!(buf); dev.destroy!; return ()
+  end
+  im_reqs = dev.get_image_mem_reqs(img)
+  im_mem = match dev.allocate_memory!(im_reqs.size, im_reqs.memory_type_bits, vke.VK_MEM_PROP_DEVICE_LOCAL, 0_u64)
+    when Ok(m)  then m
+    when Err(_) then assert(false); dev.destroy_image!(img); dev.free_memory!(mem); dev.destroy_buffer!(buf); dev.destroy!; return ()
+  end
+  t.eq!(dev.bind_image_memory!(img, im_mem, 0_u64), vke.VK_SUCCESS)
+
+  iv = match dev.create_image_view_2d!(img, vke.VK_FORMAT_R8G8B8A8_UNORM, vke.VK_IMAGE_ASPECT_COLOR_BIT)
+    when Ok(v)  then v
+    when Err(_) then assert(false); dev.free_memory!(im_mem); dev.destroy_image!(img); dev.free_memory!(mem); dev.destroy_buffer!(buf); dev.destroy!; return ()
+  end
+  rp = match dev.create_color_render_pass!(vke.VK_FORMAT_R8G8B8A8_UNORM, vke.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+    when Ok(r)  then r
+    when Err(_) then assert(false); dev.destroy_image_view!(iv); dev.free_memory!(im_mem); dev.destroy_image!(img); dev.free_memory!(mem); dev.destroy_buffer!(buf); dev.destroy!; return ()
+  end
+  fb = match dev.create_framebuffer!(rp, iv, 32_u32, 32_u32)
+    when Ok(f)  then f
+    when Err(_) then assert(false); dev.destroy_render_pass!(rp); dev.destroy_image_view!(iv); dev.free_memory!(im_mem); dev.destroy_image!(img); dev.free_memory!(mem); dev.destroy_buffer!(buf); dev.destroy!; return ()
+  end
+  tbl.add_render_pass!(200_u64, rp)
+  tbl.add_framebuffer!(201_u64, fb)
+  mut rcw = cmd_stream.CmdStreamWriter.create(0_u16)
+  mut rbp = codec.BinWriter.create
+  rbp.write_u64!(200_u64); rbp.write_u64!(201_u64); rbp.write_u32!(32_u32); rbp.write_u32!(32_u32)
+  rbp.write_u32!(0_u32); rbp.write_u32!(0x3F80_0000_u32); rbp.write_u32!(0_u32); rbp.write_u32!(0x3F80_0000_u32)
+  rcw.push_raw_record!(cmd_stream.CMD_OP_BEGIN_RENDER_PASS2, 0_u16, rbp.as_bytes)
+  rcw.push_raw_record!(cmd_stream.CMD_OP_END_RENDER_PASS2, 0_u16, "".as_bytes)
+  st_r = dev.replay_hcmd_and_submit!(rcw.finish!, tbl)
+  t.eq!(st_r.vk_result, vke.VK_SUCCESS)
+
+  t.eq!(dev.kick_readback_image_async!(0, img, 32_u32, 32_u32, 4_u32, vke.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), vke.VK_SUCCESS)
+  t.eq!(dev.kick_readback_image_async!(1, img, 32_u32, 32_u32, 4_u32, vke.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), vke.VK_SUCCESS)
+  px0 = match dev.collect_readback_image!(0, 4096_u64) when Ok(p) then p when Err(_) then assert(false); Array[UInt8].new end
+  px1 = match dev.collect_readback_image!(1, 4096_u64) when Ok(p) then p when Err(_) then assert(false); Array[UInt8].new end
+  t.eq!(px0.size, 4096_u64); t.eq!(px0[1], 255_u8); t.eq!(px0[3], 255_u8)
+  t.eq!(px1.size, 4096_u64); t.eq!(px1[1], 255_u8); t.eq!(px1[3], 255_u8)
+
+  if dev.supports_external_memory_fd?
+    exp = match dev.create_exported_linear_surface!(32_u32, 32_u32, 4_u32)
+      when Ok(e)  then e
+      when Err(_) then assert(false); dev.destroy_framebuffer!(fb); dev.destroy_render_pass!(rp); dev.destroy_image_view!(iv); dev.free_memory!(im_mem); dev.destroy_image!(img); dev.free_memory!(mem); dev.destroy_buffer!(buf); dev.destroy!; return ()
+    end
+    assert(exp.fd >= 0_i32)
+    t.eq!(exp.stride, 128_u32)
+    assert(exp.allocation_size >= 4096_u64)
+    t.eq!(dev.copy_image_to_exported_surface!(img, exp.buf, 32_u32, 32_u32, vke.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), vke.VK_SUCCESS)
+    pipc.close_exported_fd!(exp.fd)
+    dev.destroy_exported_linear_surface!(exp.buf, exp.mem)
+  end
+
+  dev.destroy_framebuffer!(fb)
+  dev.destroy_render_pass!(rp)
+  dev.destroy_image_view!(iv)
+  dev.free_memory!(im_mem)
+  dev.destroy_image!(img)
+  dev.free_memory!(mem)
+  dev.destroy_buffer!(buf)
+  dev.destroy!
+  puts "live RTX Vulkan async-ring (20 batches in #{dt_sub_us} us) + persistent-map (200x64KiB in #{dt_wr_us} us) + double-buffered readback + OPAQUE_FD export PASS"
+end
+
 def main -> Int32
   test_vk_contracts_and_replay_table
   test_live_gpu_compute_shader_and_wsi_readback
   test_live_vm_session_end_to_end_vulkan_and_wsi
   test_physical_device_snapshot_and_icd_wire_interop
+  test_live_async_submit_ring_persistent_map_and_hprs_export
   0_i32
 end

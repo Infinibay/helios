@@ -3,6 +3,7 @@
 module HeliosHostControlTransportTest
 
 import std.test as t
+import std.core.endian as endian
 import std.net as net
 import std.io.fs as fs
 import std.os as os
@@ -24,6 +25,7 @@ import helios_proto.opcodes as op
 import helios_proto.codec as codec
 import helios_proto.auth as auth
 import helios_proto.stream as pstream
+import helios_proto.cmd_stream as cmd_stream
 
 def test_control_api_routes_auth_and_idempotency
   mut host_cfg = cfg.HostConfig.defaults
@@ -934,6 +936,155 @@ def test_live_register_shm_poller_end_to_end
   puts "live POST /register -> HLOS SHM -> poller -> attach_existing -> PING/AUTH/CREATE_INSTANCE -> DELETE PASS"
 end
 
+def test_lock_free_dispatch_and_zero_copy_bulk_arena
+  # 1. Verified transport contracts
+  assert(xport.opcode_needs_shared_services?(op.OP_CTRL_AUTH_HELLO))
+  assert(xport.opcode_needs_shared_services?(op.OP_VK_ALLOCATE_MEMORY))
+  assert(xport.opcode_needs_shared_services?(op.OP_VK_QUEUE_SUBMIT2))
+  assert(xport.opcode_needs_shared_services?(op.OP_CUDA_MEM_ALLOC))
+  assert(!xport.opcode_needs_shared_services?(op.OP_CTRL_PING))
+  assert(!xport.opcode_needs_shared_services?(op.OP_VK_WRITE_MEMORY_RANGE))
+  assert(!xport.opcode_needs_shared_services?(op.OP_VK_WAIT_FOR_FENCES))
+  assert(!xport.opcode_needs_shared_services?(op.OP_CUDA_LAUNCH_KERNEL))
+  assert(!xport.opcode_needs_shared_services?(op.OP_CUDA_MEMCPY_HTOD_ASYNC))
+  t.eq!(xport.clamp_spin_budget_ns(0_u64), 150000_u64)
+  t.eq!(xport.clamp_spin_budget_ns(1000_u64), 50000_u64)
+  t.eq!(xport.clamp_spin_budget_ns(500000_u64), 500000_u64)
+  t.eq!(xport.clamp_spin_budget_ns(99999999_u64), 2000000_u64)
+
+  # 2. Lock-free VmSession fast paths + zero-copy BulkArena G2H OP_VK_WRITE_MEMORY_RANGE
+  mut mem_reg = match shm_region.ShmRegion.create_memfd("bulk-fast-test", 4_194_304_u64)
+    when Ok(r)  then r
+    when Err(_) then assert(false); return ()
+  end
+  mut hs = match shm_region.ShmHostSession.init(take mem_reg, shm_geom.ShmLayoutConfig.compact_for_testing(1_u32))
+    when Ok(s)  then s
+    when Err(_) then assert(false); return ()
+  end
+  g_reg = hs.clone_region
+  gs_res = task_scope do |scope|
+    gt = scope.spawn do
+      shm_region.ShmGuestSession.attach(take g_reg, shm_c.FEAT_BULK_ARENA, 1_u32, 2_000_000_000_u64)
+    end
+    _ = hs.wait_guest_handshake(2_000_000_000_u64)
+    gt.join
+  end
+  mut gs = match take gs_res
+    when Ok(s)  then s
+    when Err(_) then assert(false); return ()
+  end
+  h_reg = hs.clone_region
+  mut hch = match hs.take_queue_channel!(0_u32) when Ok(c) then c when Err(_) then assert(false); return () end
+  mut gch = match gs.take_queue_channel!(0_u32) when Ok(c) then c when Err(_) then assert(false); return () end
+
+  mut host_cfg = cfg.HostConfig.defaults
+  host_cfg.auth_secret = ""
+  mut reg0 = api.VmRegistry.create(take host_cfg, Array[gpu.HostGpuInfo].new)
+  mut locked_reg = sync_mu.Locked[api.VmRegistry].new(take reg0)
+
+  mut vs = sess.VmSession.create("vm-lf", true, true, false)
+  vs.set_shm_hypervisor_bound!(true)
+  _ = vs.register_pinned_shm!(h_reg.base_ptr, h_reg.len)
+  vs.unregister_pinned_shm!
+
+  # dispatch_local_no_services! handles OP_CTRL_PING + OP_CTRL_CREATE_CONTEXT lock-free, returns None for OP_VK_ALLOCATE_MEMORY
+  match vs.dispatch_local_no_services!(op.OP_CTRL_PING, 0_u64, 1_u64, true, "fast".as_bytes)
+    when Some(o) then t.eq!(o.reply_payload.size, 4_u64)
+    when None    then assert(false)
+  end
+  assert(vs.dispatch_local_no_services!(op.OP_VK_ALLOCATE_MEMORY, 1_u64, 1_u64, true, "".as_bytes).none?)
+
+  mut ccw = codec.BinWriter.create
+  _ = auth.CreateContextReq.new(app_name: "lf-ctx", api_version: gpu.VK_API_VERSION_1_3).encode(mut ccw)
+  cc_out = match vs.dispatch_local_no_services!(op.OP_CTRL_CREATE_CONTEXT, 0_u64, 1_u64, true, ccw.as_bytes)
+    when Some(o) then o
+    when None    then assert(false); sess.DispatchOutcome.none
+  end
+  ctx_id = endian.read_le_u64(cc_out.reply_payload.as_bytes, 0_u64)
+
+  # Allocate HOST_VISIBLE memory via shared services, then test zero-copy BulkArena OP_VK_WRITE_MEMORY_RANGE
+  mut amw = codec.BinWriter.create
+  amw.write_u64!(65536_u64); amw.write_u32!(gpu.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+  am_out = locked_reg.lock! do |mut r|
+    vs.dispatch_with_services!(op.OP_VK_ALLOCATE_MEMORY, ctx_id, 1_u64, true, amw.as_bytes, 100_u64, 100_u64, mut r.services, None)
+  end
+  mem_h = endian.read_le_u64(am_out.reply_payload.as_bytes, 0_u64)
+
+  # Exercise dispatch_vk_queue_submit_with_throttle! directly with valid empty HCMD stream
+  mut cw_empty = cmd_stream.CmdStreamWriter.create(0_u16)
+  qs_out = vs.dispatch_vk_queue_submit_with_throttle!(ctx_id, 1_u64, cw_empty.finish!, 0)
+  t.eq!(qs_out.reply_flags, 0_u16)
+
+  # Exercise direct dispatch_bulk_raw_fast_path! (returns None on invalid/unhandled opcode)
+  assert(vs.dispatch_bulk_raw_fast_path!(op.OP_CTRL_PING, ctx_id, 1_u64, 0_u64, 0_u64).none?)
+
+  # Push 16 KiB OP_VK_WRITE_MEMORY_RANGE via G2H BulkArena + FLAG_BULK_REF and pump via pump_shm_queue_burst_locked!
+  mut bulk_req = codec.BinWriter.create
+  bulk_req.write_u64!(mem_h); bulk_req.write_u64!(0_u64)
+  big_zeros = Array[UInt8].filled(16384_u64, 0xAB_u8)
+  _ = bulk_req.write_bytes!(big_zeros.as_bytes)
+  match take gch.bulk_tx
+    when Some(btx0)
+      mut btx = btx0
+      bref = match shm_region.arena_try_write_bytes!(mut btx, bulk_req.as_bytes)
+        when Ok(opt)
+          match opt
+            when Some(r) then r
+            when None    then assert(false); gch.bulk_tx = Some(take btx); return ()
+          end
+        when Err(_) then assert(false); gch.bulk_tx = Some(take btx); return ()
+      end
+      gch.bulk_tx = Some(take btx)
+      rf = op.encode_bulk_ref(bref)
+      mut rfa = Array[UInt8].with_capacity(16_u64)
+      for ri in 0...16; rfa.push!(rf[ri]); end
+      _ = shm_region.ring_try_push_bytes!(mut gch.cmd_tx, op.OP_VK_WRITE_MEMORY_RANGE, op.FLAG_SYNC_REPLY | op.FLAG_BULK_REF, 77_u64, ctx_id, rfa.as_bytes)
+    when None then assert(false)
+  end
+
+  match xport.pump_shm_queue_burst_locked!(mut hch, h_reg, 1_u32, 16_u64, mut vs, mut locked_reg)
+    when Ok(st)
+      t.eq!(st.packets_processed, 1_u64)
+      t.eq!(st.bulk_rx_packets, 1_u64)
+      t.eq!(st.replies_sent, 1_u64)
+    when Err(_) then assert(false)
+  end
+  mut pop_buf = Array[UInt8].new
+  match shm_region.ring_try_pop_array!(mut gch.comp_rx, mut pop_buf)
+    when Ok(opt)
+      match opt
+        when Some(hdr)
+          t.eq!(hdr.seq_id, 77_u64)
+          t.eq!(hdr.flags & op.FLAG_ERROR, 0_u16)
+        when None then assert(false)
+      end
+    when Err(_) then assert(false)
+  end
+
+  # Burst benchmark: 1024 lock-free OP_CTRL_PING packets pumped in 4x256 bursts
+  t0_p = Clock.monotonic_ns
+  mut total_p: UInt64 = 0_u64
+  for round in 0...4
+    for pi in 0...256
+      _ = shm_region.ring_try_push_bytes!(mut gch.cmd_tx, op.OP_CTRL_PING, op.FLAG_SYNC_REPLY, (round * 256 + pi + 100).to_u64, 0_u64, "ping".as_bytes)
+    end
+    match xport.pump_shm_queue_burst_locked!(mut hch, h_reg, 1_u32, 256_u64, mut vs, mut locked_reg)
+      when Ok(st) then total_p += st.packets_processed
+      when Err(_) then assert(false)
+    end
+    for _ri in 0...256
+      _ = shm_region.ring_try_pop_array!(mut gch.comp_rx, mut pop_buf)
+    end
+  end
+  dt_p_us = (Clock.monotonic_ns - t0_p) / 1000
+  t.eq!(total_p, 1024_u64)
+
+  locked_reg.lock! do |mut r|
+    vs.teardown!(mut r.services.vram_ledger, None)
+  end
+  puts "lock-free SHM burst (1024 ping RPCs in #{dt_p_us} us) + zero-copy BulkArena G2H PASS"
+end
+
 def main -> Int32
   test_control_api_routes_auth_and_idempotency
   test_live_http_loopback_server
@@ -941,5 +1092,6 @@ def main -> Int32
   test_live_locked_tcp_cross_conn_jti_replay_and_expiry
   test_live_tcp_stream_session_end_to_end
   test_live_register_shm_poller_end_to_end
+  test_lock_free_dispatch_and_zero_copy_bulk_arena
   0_i32
 end
