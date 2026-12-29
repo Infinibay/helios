@@ -230,7 +230,7 @@ impl TypeAllocator
     s_idx = vh.slot_index.to_size
     return false if s_idx >= @generations.size
     return false if @generations[s_idx] != vh.generation
-    @generations[s_idx] = ph.next_generation_u16(vh.generation.to_u64).to_u16
+    @generations[s_idx] = ph.next_generation(vh.generation)
     @quarantine.push!(QuarantinedSlot.new(
       queue_id: origin_queue,
       slot_index: vh.slot_index,

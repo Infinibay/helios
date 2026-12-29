@@ -1,0 +1,13 @@
+[package]
+name = "helios-cuda-icd"
+version = "0.1.0"
+edition = "2026"
+description = "Formally verified Helios Guest CUDA Driver API Shim (libcuda.so.1 / nvcuda.dll)"
+
+[dependencies]
+helios_shm = { path = "../helios-shm" }
+helios_proto = { path = "../helios-proto" }
+
+[build]
+opt_level = 3
+verify_gate = true

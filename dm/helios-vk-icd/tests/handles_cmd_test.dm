@@ -49,16 +49,21 @@ def test_handles_slots_quarantine_and_metadata!
   test.eq!(fs.sync_slot, 5_u16)
   test.eq!(fs.expected_epoch, 7_u64)
 
-  # TypeAllocator quarantine & generation recycling
+  # TypeAllocator quarantine & generation recycling (proves gen increments 1 -> 2, stale handle rejected!)
   mut ta = h.TypeAllocator.create(ph.HandleType::Buffer, 1_u8, 64_u64)
   c0 = make_consumed(0_u64, 0_u64)
   h1 = ta.alloc!(c0) or do assert(false); return end
   assert(ta.free_quarantined!(h1, 0_u16, 10_u64))
+  assert(!ta.free_quarantined!(h1, 0_u16, 11_u64)) # Stale generation rejected!
   test.eq!(ta.quarantined_len, 1_u64)
   ta.drain_quarantine!(make_consumed(9_u64, 0_u64))
   test.eq!(ta.quarantined_len, 1_u64)
   ta.drain_quarantine!(make_consumed(10_u64, 0_u64))
   test.eq!(ta.quarantined_len, 0_u64)
+  h2 = ta.alloc!(make_consumed(10_u64, 0_u64)) or do assert(false); return end
+  vh2 = h2.validate(ph.HandleType::Buffer, 1_u8) or do assert(false); return end
+  test.eq!(vh2.slot_index, 0_u32)
+  test.eq!(vh2.generation, 2_u16)
 
   # SharedSyncSlotPool disjoint ranges (draining at seq=20 recycles slot 16 LIFO!)
   mut sp = h.SharedSyncSlotPool.create(16_u16, 32_u16)
