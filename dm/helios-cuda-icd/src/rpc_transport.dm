@@ -743,6 +743,33 @@ impl CudaTransportClient
     Ok(r.val_f32_bits)
   end
 
+  # Reconstructs a live TCP `CudaTransportClient` from an already-authenticated socket fd.
+  pub def from_raw_tcp_fd(fd: Int32, next_seq_id: UInt64, active_features: UInt64) -> CudaTransportClient
+    CudaTransportClient.new(
+      kind: TRANSPORT_TCP,
+      tcp_stream: Some(net.TcpStream.new(fd: fd)),
+      broker_stream: None,
+      shm_session: None,
+      queue_channel: None,
+      next_seq_id: next_seq_id,
+      max_transfer_bytes: DEFAULT_TCP_MAX_CHUNK_BYTES,
+      active_features: active_features
+    )
+  end
+
+  # Detaches ownership of the TCP socket fd without closing it on Drop.
+  pub def into_raw_tcp_fd! -> Int32
+    fd = match @tcp_stream
+      when Some(s) then
+        mut st = s
+        st.into_raw_fd!
+      when None    then -1_i32
+    end
+    @tcp_stream = None
+    @kind = TRANSPORT_DISCONNECTED
+    fd
+  end
+
   pub def close!
     @queue_channel = None
     @shm_session = None

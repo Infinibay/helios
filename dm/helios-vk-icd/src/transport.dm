@@ -492,6 +492,29 @@ impl VkTcpTransport
   pub def active_features -> UInt64 = @active_features
   pub def next_seq_id -> UInt64 = @next_seq_id
 
+  # Reconstructs a `VkTcpTransport` borrowing an already-authenticated TCP socket fd (zero alloc).
+  pub def from_raw_fd(fd: Int32, next_seq_id: UInt64, active_features: UInt64) -> VkTcpTransport
+    VkTcpTransport.new(
+      kind: TRANSPORT_TCP_STREAM,
+      tcp_stream: Some(net.TcpStream.new(fd: fd)),
+      next_seq_id: next_seq_id,
+      active_features: active_features
+    )
+  end
+
+  # Detaches ownership of the underlying TCP socket fd without closing it on Drop.
+  pub def into_raw_fd! -> Int32
+    fd = match @tcp_stream
+      when Some(s) then
+        mut st = s
+        st.into_raw_fd!
+      when None    then -1_i32
+    end
+    @tcp_stream = None
+    @kind = TRANSPORT_DISCONNECTED
+    fd
+  end
+
   # Sends a synchronous Vulkan RPC packet over TCP and returns the verified reply payload bytes.
   pub def call_rpc!(opcode: UInt16, context_id: UInt64, payload: Bytes) -> Result[Array[UInt8], String]
     stream = match @tcp_stream

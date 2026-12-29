@@ -47,6 +47,25 @@ end
 # 2. Byte-Exact Rust `helios-proto` Vulkan 1.3 Wire Payloads
 # ============================================================================
 
+pub struct VkQueueFamilyInfo
+  queue_flags: UInt32
+  queue_count: UInt32
+  timestamp_valid_bits: UInt32
+  granularity_x: UInt32
+  granularity_y: UInt32
+  granularity_z: UInt32
+end
+
+pub struct VkMemoryTypeInfo
+  property_flags: UInt32
+  heap_index: UInt32
+end
+
+pub struct VkMemoryHeapInfo
+  size: UInt64
+  flags: UInt32
+end
+
 pub struct VkContextSummary
   context_id: UInt64
   api_version: UInt32
@@ -55,13 +74,21 @@ pub struct VkContextSummary
   device_id: UInt32
   device_type: Int32
   device_name: String
+  driver_id: Int32
   driver_name: String
+  driver_info: String
+  pipeline_cache_uuid: FixedArray[UInt8, 16]
+  device_uuid: FixedArray[UInt8, 16]
+  conformance_version: FixedArray[UInt8, 4]
   coherent_shm_enabled: Bool
   coherent_shm_memory_type_index: UInt32
   bda_supported: Bool
   queue_family_count: UInt32
   memory_type_count: UInt32
   host_visible_memory_type_index: UInt32
+  queue_families: Array[VkQueueFamilyInfo]
+  memory_types: Array[VkMemoryTypeInfo]
+  memory_heaps: Array[VkMemoryHeapInfo]
 end
 
 pub struct VkCreateDeviceSummary
@@ -138,26 +165,36 @@ pub def decode_create_context_resp_summary(payload: Bytes) -> Result[VkContextSu
     when Err(_) then return Err("truncated snapshot.device_name")
   end
   # pipeline_cache_uuid (16B) + device_uuid (16B)
-  _ = match br.read_exact!(32_u64)
-    when Ok(_)  then
+  uuids_raw = match br.read_exact!(32_u64)
+    when Ok(b)  then b
     when Err(_) then return Err("truncated snapshot UUIDs")
   end
-  _ = match br.read_i32! # driver_id
-    when Ok(_)  then
+  mut pc_uuid: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  mut dev_uuid: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  for ui in 0...16
+    pc_uuid[ui] = uuids_raw.byte_at(ui.to_size)
+    dev_uuid[ui] = uuids_raw.byte_at((16 + ui).to_size)
+  end
+  drv_id = match br.read_i32!
+    when Ok(v)  then v
     when Err(_) then return Err("truncated snapshot.driver_id")
   end
   drv_name = match br.read_str_capped!(256_u64)
     when Ok(s)  then s.to_string
     when Err(_) then return Err("truncated snapshot.driver_name")
   end
-  _ = match br.read_str_capped!(256_u64) # driver_info
-    when Ok(_)  then
+  drv_info = match br.read_str_capped!(256_u64)
+    when Ok(s)  then s.to_string
     when Err(_) then return Err("truncated snapshot.driver_info")
   end
   # conformance_version(4) + subgroup_size(4) + timestamp_period(4) + max_memory_allocation_count(4) + 6*u64(48) = 64B
-  _ = match br.read_exact!(64_u64)
-    when Ok(_)  then
+  scalars_raw = match br.read_exact!(64_u64)
+    when Ok(b)  then b
     when Err(_) then return Err("truncated snapshot scalar limits")
+  end
+  mut conf_ver: FixedArray[UInt8, 4] = FixedArray.filled(0_u8)
+  for ci in 0...4
+    conf_ver[ci] = scalars_raw.byte_at(ci.to_size)
   end
   coh_en = match br.read_bool!
     when Ok(v)  then v
@@ -182,9 +219,22 @@ pub def decode_create_context_resp_summary(payload: Bytes) -> Result[VkContextSu
     when Err(_) then return Err("truncated snapshot.queue_families len")
   end
   return Err("queue_families len exceeds cap") if qf_len > 64_u32
-  _ = match br.read_exact!(qf_len.to_u64 * 24_u64)
-    when Ok(_)  then
-    when Err(_) then return Err("truncated snapshot.queue_families body")
+  mut qf_list = Array[VkQueueFamilyInfo].with_capacity(qf_len.to_size)
+  for _qi in 0...qf_len.to_i64
+    q_flags = match br.read_u32! when Ok(v) then v when Err(_) then return Err("truncated qf.flags") end
+    q_cnt = match br.read_u32! when Ok(v) then v when Err(_) then return Err("truncated qf.count") end
+    q_ts = match br.read_u32! when Ok(v) then v when Err(_) then return Err("truncated qf.ts") end
+    q_gx = match br.read_u32! when Ok(v) then v when Err(_) then return Err("truncated qf.gx") end
+    q_gy = match br.read_u32! when Ok(v) then v when Err(_) then return Err("truncated qf.gy") end
+    q_gz = match br.read_u32! when Ok(v) then v when Err(_) then return Err("truncated qf.gz") end
+    qf_list.push!(VkQueueFamilyInfo.new(
+      queue_flags: q_flags,
+      queue_count: q_cnt,
+      timestamp_valid_bits: q_ts,
+      granularity_x: q_gx,
+      granularity_y: q_gy,
+      granularity_z: q_gz
+    ))
   end
 
   # memory_types: u32 len + len * (property_flags: u32, heap_index: u32)
@@ -193,24 +243,40 @@ pub def decode_create_context_resp_summary(payload: Bytes) -> Result[VkContextSu
     when Err(_) then return Err("truncated snapshot.memory_types len")
   end
   return Err("memory_types len exceeds cap") if mt_len > 32_u32
+  mut mt_list = Array[VkMemoryTypeInfo].with_capacity(mt_len.to_size)
   host_vis_idx: UInt32 = 1_u32
   found_hv = false
-  mi: UInt32 = 0_u32
-  while mi < mt_len
+  for mi in 0...mt_len.to_i64
     pflags = match br.read_u32!
       when Ok(v)  then v
       when Err(_) then return Err("truncated memory_type.property_flags")
     end
-    _ = match br.read_u32! # heap_index
-      when Ok(_)  then
+    hidx = match br.read_u32!
+      when Ok(v)  then v
       when Err(_) then return Err("truncated memory_type.heap_index")
     end
+    mt_list.push!(VkMemoryTypeInfo.new(property_flags: pflags, heap_index: hidx))
     want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
     if !found_hv && (pflags & want) == want
-      host_vis_idx = mi
+      host_vis_idx = mi.to_u32
       found_hv = true
     end
-    mi += 1_u32
+  end
+
+  # Optional memory_heaps (may be absent in minimal unit-test mocks; decode when >= 4 bytes remain)
+  mut mh_list = Array[VkMemoryHeapInfo].new
+  if br.remaining >= 4_u64
+    mh_len = match br.read_u32!
+      when Ok(v)  then v
+      when Err(_) then 0_u32
+    end
+    if mh_len <= 16_u32 && br.remaining >= mh_len.to_u64 * 12_u64
+      for _hi in 0...mh_len.to_i64
+        h_sz = match br.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+        h_fl = match br.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+        mh_list.push!(VkMemoryHeapInfo.new(size: h_sz, flags: h_fl))
+      end
+    end
   end
 
   Ok(VkContextSummary.new(
@@ -221,13 +287,21 @@ pub def decode_create_context_resp_summary(payload: Bytes) -> Result[VkContextSu
     device_id: device_id,
     device_type: device_type,
     device_name: dev_name,
+    driver_id: drv_id,
     driver_name: drv_name,
+    driver_info: drv_info,
+    pipeline_cache_uuid: pc_uuid,
+    device_uuid: dev_uuid,
+    conformance_version: conf_ver,
     coherent_shm_enabled: coh_en,
     coherent_shm_memory_type_index: coh_idx,
     bda_supported: bda,
     queue_family_count: qf_len,
     memory_type_count: mt_len,
-    host_visible_memory_type_index: host_vis_idx
+    host_visible_memory_type_index: host_vis_idx,
+    queue_families: qf_list,
+    memory_types: mt_list,
+    memory_heaps: mh_list
   ))
 end
 

@@ -513,6 +513,12 @@ def test_loopback_vk_live_session_and_async_transport!
 
     srv.join
   end
+
+  # Verify raw TCP fd handoff roundtrip for cdylib global state persistence
+  mut raw_t = tr.VkTcpTransport.from_raw_fd(77_i32, 11_u64, 15_u64)
+  test.eq!(raw_t.next_seq_id, 11_u64)
+  test.eq!(raw_t.active_features, 15_u64)
+  test.eq!(raw_t.into_raw_fd!, 77_i32)
 end
 
 def main -> Int32

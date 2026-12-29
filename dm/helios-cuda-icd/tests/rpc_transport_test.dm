@@ -385,6 +385,12 @@ def test_shm_broker_and_connect_from_env!
   _ = os.set_env!("HELIOS_TRANSPORT", "tcp")
   _ = os.set_env!("HELIOS_HOST_ADDR", "127.0.0.1:1")
   assert(tr.CudaTransportClient.connect_from_env.err?)
+
+  # Verify raw TCP fd handoff roundtrip for cdylib global state persistence
+  mut raw_c = tr.CudaTransportClient.from_raw_tcp_fd(88_i32, 13_u64, 7_u64)
+  test.eq!(raw_c.next_seq_id, 13_u64)
+  test.eq!(raw_c.active_features, 7_u64)
+  test.eq!(raw_c.into_raw_tcp_fd!, 88_i32)
 end
 
 def main -> Int32

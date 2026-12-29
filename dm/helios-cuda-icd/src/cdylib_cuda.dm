@@ -1,0 +1,1571 @@
+# Helios CUDA Driver API Shim — Live Shared-Library (`libhelios_cuda_icd.so`) C-ABI Entrypoint
+#
+# Compiled via `dm build --shared --verified -O3 -o libhelios_cuda_icd.so src/cdylib_cuda.dm`
+# (pure Demantoid, ZERO `.c` files). Exports ALL 85 canonical CUDA Driver API (`cu*`)
+# C-ABI symbols matching Rust `helios-cuda-icd` byte-for-byte, wired directly to the live
+# `CudaTransportClient` (`HELIOS_HOST_ADDR` TCP HMAC-SHA256+CRC32C or SHM broker) against
+# live `helios-host` (real NVIDIA RTX A5000).
+#
+# Keeps `src/cuda_abi.dm` (`no_alloc`, freestanding) untouched for zero-dep Win64 DLL builds.
+
+module HeliosCudaIcdCdylib
+
+import std.os.ffi as ffi
+import std.core.endian as endian
+import cuda_core as cc
+import module_parser as mp
+import rpc_transport as transport
+
+def cstr_eq?(cstr_ptr: RawPtr, expected: StrView) -> Bool
+  return false if Ffi.null?(cstr_ptr)
+  n = expected.size
+  for i in 0...n
+    return false if Mem.volatile_read_u8(Ffi.ptr_add(cstr_ptr, i)) != expected.byte_at(i)
+  end
+  Mem.volatile_read_u8(Ffi.ptr_add(cstr_ptr, n)) == 0_u8
+end
+
+# ============================================================================
+# 1. Global Thread-Safe Live CUDA Runtime State (Zero Heap Boxing, Zero Leaks)
+# ============================================================================
+
+const CUDA_LOCK_UNLOCKED: Int32 = 0_i32
+const CUDA_LOCK_LOCKED: Int32 = 1_i32
+const CUDA_ERROR_INVALID_IMAGE: UInt32 = 200_u32
+const CUDA_ERROR_INVALID_CONTEXT: UInt32 = 201_u32
+const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: Int32 = 75_i32
+const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: Int32 = 76_i32
+
+static mut G_CUDA_LOCK: Int32 = 0_i32
+static mut G_CUDA_TCP_FD: Int32 = -1_i32
+static mut G_CUDA_NEXT_SEQ: UInt64 = 2_u64
+static mut G_CUDA_ACTIVE_FEATS: UInt64 = 0_u64
+static mut G_CUDA_INITIALIZED: UInt32 = 0_u32
+static mut G_CUDA_DEV_COUNT: Int32 = 0_i32
+
+# Active context stack (depth 0..8) + primary context IDs (up to 16 devices)
+static mut G_CTX_STACK: FixedArray[UInt64, 8] = FixedArray.filled(0_u64)
+static mut G_CTX_DEPTH: UInt64 = 0_u64
+static mut G_CTX_UNBOUND: UInt32 = 0_u32
+static mut G_PRIMARY_CTXS: FixedArray[UInt64, 16] = FixedArray.filled(0_u64)
+static mut G_PRIMARY_REFS: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
+static mut G_PRIMARY_FLAGS: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
+
+# Host pinned memory tracking table (for `cuMemAllocHost` / `cuMemFreeHost` via `CAllocBuf`)
+static mut G_HOST_PTRS: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
+static mut G_HOST_SIZES: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
+
+def lock_cuda!
+  trusted(reason: "atomic CAS spinlock protecting live CUDA ICD global transport state") do
+    p = Mem.addr_of(G_CUDA_LOCK)
+    while !Atomic.cas_i32(p, CUDA_LOCK_UNLOCKED, CUDA_LOCK_LOCKED)
+    end
+  end
+end
+
+def unlock_cuda!
+  trusted(reason: "release atomic spinlock on live CUDA ICD global transport state") do
+    Atomic.store_i32_release(Mem.addr_of(G_CUDA_LOCK), CUDA_LOCK_UNLOCKED)
+  end
+end
+
+def write_cstr_out(dst: RawPtr, max_len: Int32, text: StrView) -> UInt32
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(dst) || max_len <= 0_i32
+  limit = max_len.to_i64 - 1
+  n = if text.size < limit then text.size else limit end
+  src_ptr = text.as_ptr
+  for i in 0...n
+    Mem.volatile_write_u8(Ffi.ptr_add(dst, i), Mem.volatile_read_u8(Ffi.ptr_add(src_ptr, i)))
+  end
+  Mem.volatile_write_u8(Ffi.ptr_add(dst, n), 0_u8)
+  cc.CUDA_SUCCESS
+end
+
+def write_ptr_out(dst: RawPtr, val: RawPtr)
+  return if Ffi.null?(dst)
+  v = val
+  Mem.volatile_write_u64(dst, Mem.volatile_read_u64(Mem.addr_of(v)))
+end
+
+def ptr_to_id(p: RawPtr) -> UInt64
+  v = p
+  Mem.volatile_read_u64(Mem.addr_of(v))
+end
+
+def current_ctx_id -> UInt64
+  trusted(reason: "read current bound CUDA context id from stack") do
+    return 0_u64 if Mem.volatile_read_u32(Mem.addr_of(G_CTX_UNBOUND)) != 0_u32
+    d = Mem.volatile_read_u64(Mem.addr_of(G_CTX_DEPTH))
+    return 0_u64 if d == 0_u64 || d > 8_u64
+    Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_CTX_STACK), (d - 1_u64).to_i64 * 8))
+  end
+end
+
+def push_ctx_id!(cid: UInt64)
+  trusted(reason: "push CUDA context id onto current stack") do
+    d = Mem.volatile_read_u64(Mem.addr_of(G_CTX_DEPTH))
+    if d < 8_u64
+      Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_CTX_STACK), d.to_i64 * 8), cid)
+      Mem.volatile_write_u64(Mem.addr_of(G_CTX_DEPTH), d + 1_u64)
+    else
+      Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_CTX_STACK), 7 * 8), cid)
+    end
+    Mem.volatile_write_u32(Mem.addr_of(G_CTX_UNBOUND), 0_u32)
+  end
+end
+
+def pop_ctx_id! -> UInt64
+  trusted(reason: "pop top CUDA context id from current stack") do
+    d = Mem.volatile_read_u64(Mem.addr_of(G_CTX_DEPTH))
+    return 0_u64 if d == 0_u64
+    top = Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_CTX_STACK), (d - 1_u64).to_i64 * 8))
+    Mem.volatile_write_u64(Mem.addr_of(G_CTX_DEPTH), d - 1_u64)
+    if d == 1_u64
+      Mem.volatile_write_u32(Mem.addr_of(G_CTX_UNBOUND), 1_u32)
+    end
+    top
+  end
+end
+
+def borrow_live_client -> Option[transport.CudaTransportClient]
+  fd = trusted(reason: "read cached CUDA TCP socket fd") do
+    Mem.volatile_read_u32(Mem.addr_of(G_CUDA_TCP_FD)).to_i32
+  end
+  return None if fd < 0_i32
+  seq = trusted(reason: "read CUDA RPC seq") do Mem.volatile_read_u64(Mem.addr_of(G_CUDA_NEXT_SEQ)) end
+  feats = trusted(reason: "read CUDA active features") do Mem.volatile_read_u64(Mem.addr_of(G_CUDA_ACTIVE_FEATS)) end
+  Some(transport.CudaTransportClient.from_raw_tcp_fd(fd, seq, feats))
+end
+
+def return_live_client!(mut cli: transport.CudaTransportClient)
+  seq = cli.next_seq_id
+  _ = cli.into_raw_tcp_fd!
+  trusted(reason: "store updated CUDA RPC seq") do
+    Mem.volatile_write_u64(Mem.addr_of(G_CUDA_NEXT_SEQ), seq)
+  end
+end
+
+def ensure_connected_and_init!(flags: UInt32) -> UInt32
+  return cc.CUDA_ERROR_INVALID_VALUE if !cc.cuda_init_flags_valid?(flags)
+  fd = trusted(reason: "check existing CUDA TCP fd") do
+    Mem.volatile_read_u32(Mem.addr_of(G_CUDA_TCP_FD)).to_i32
+  end
+  if fd < 0_i32
+    match transport.CudaTransportClient.connect_from_env
+      when Ok(c) then
+        mut cli = c
+        rc = cli.live_init!(flags)
+        if rc != cc.CUDA_SUCCESS
+          cli.close!
+          return rc
+        end
+        cnt = match cli.live_device_get_count!
+          when Ok(n)  then n
+          when Err(_) then 0_i32
+        end
+        seq = cli.next_seq_id
+        feats = cli.active_features
+        new_fd = cli.into_raw_tcp_fd!
+        trusted(reason: "cache live CUDA TCP fd and device count") do
+          Mem.volatile_write_u32(Mem.addr_of(G_CUDA_TCP_FD), new_fd.to_u32)
+          Mem.volatile_write_u64(Mem.addr_of(G_CUDA_NEXT_SEQ), seq)
+          Mem.volatile_write_u64(Mem.addr_of(G_CUDA_ACTIVE_FEATS), feats)
+          Mem.volatile_write_u32(Mem.addr_of(G_CUDA_DEV_COUNT), cnt.to_u32)
+          Mem.volatile_write_u32(Mem.addr_of(G_CUDA_INITIALIZED), 1_u32)
+        end
+        return cc.CUDA_SUCCESS
+      when Err(_) then
+        return cc.CUDA_ERROR_NO_DEVICE
+    end
+  end
+  trusted(reason: "mark CUDA initialized") do
+    Mem.volatile_write_u32(Mem.addr_of(G_CUDA_INITIALIZED), 1_u32)
+  end
+  cc.CUDA_SUCCESS
+end
+
+def is_cuda_init? -> Bool
+  trusted(reason: "read CUDA initialized flag") do
+    Mem.volatile_read_u32(Mem.addr_of(G_CUDA_INITIALIZED)) != 0_u32
+  end
+end
+
+# ============================================================================
+# 2. Exported CUDA Driver API C-ABI Surface (All 85 Exact Rust `cu*` Symbols)
+# ============================================================================
+
+#[export("cuInit")]
+#[extern_c(no_unwind)]
+pub def live_cu_init(flags: UInt32) -> UInt32
+  lock_cuda!
+  rc = ensure_connected_and_init!(flags)
+  unlock_cuda!
+  rc
+end
+
+#[export("cuDriverGetVersion")]
+#[extern_c(no_unwind)]
+pub def live_cu_driver_get_version(p_ver: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_ver)
+  Mem.volatile_write_u32(p_ver, cc.HELIOS_CUDA_DRIVER_VERSION.to_u32)
+  cc.CUDA_SUCCESS
+end
+
+#[export("cuGetErrorName")]
+#[extern_c(no_unwind)]
+pub def live_cu_get_error_name(err: UInt32, pp_str: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(pp_str)
+  msg = if err == cc.CUDA_SUCCESS then "CUDA_SUCCESS\0"
+  elsif err == cc.CUDA_ERROR_INVALID_VALUE then "CUDA_ERROR_INVALID_VALUE\0"
+  elsif err == cc.CUDA_ERROR_OUT_OF_MEMORY then "CUDA_ERROR_OUT_OF_MEMORY\0"
+  elsif err == cc.CUDA_ERROR_NOT_INITIALIZED then "CUDA_ERROR_NOT_INITIALIZED\0"
+  elsif err == cc.CUDA_ERROR_NO_DEVICE then "CUDA_ERROR_NO_DEVICE\0"
+  elsif err == cc.CUDA_ERROR_INVALID_DEVICE then "CUDA_ERROR_INVALID_DEVICE\0"
+  elsif err == CUDA_ERROR_INVALID_CONTEXT then "CUDA_ERROR_INVALID_CONTEXT\0"
+  elsif err == cc.CUDA_ERROR_INVALID_HANDLE then "CUDA_ERROR_INVALID_HANDLE\0"
+  elsif err == cc.CUDA_ERROR_NOT_FOUND then "CUDA_ERROR_NOT_FOUND\0"
+  elsif err == cc.CUDA_ERROR_NOT_READY then "CUDA_ERROR_NOT_READY\0"
+  elsif err == cc.CUDA_ERROR_NOT_SUPPORTED then "CUDA_ERROR_NOT_SUPPORTED\0"
+  else "CUDA_ERROR_UNKNOWN\0"
+  end
+  write_ptr_out(pp_str, msg.as_ptr)
+  cc.CUDA_SUCCESS
+end
+
+#[export("cuGetErrorString")]
+#[extern_c(no_unwind)]
+pub def live_cu_get_error_string(err: UInt32, pp_str: RawPtr) -> UInt32
+  live_cu_get_error_name(err, pp_str)
+end
+
+#[export("cuDeviceGetCount")]
+#[extern_c(no_unwind)]
+pub def live_cu_device_get_count(p_count: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_count)
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  res = cli.live_device_get_count!
+  return_live_client!(mut cli)
+  unlock_cuda!
+  match res
+    when Ok(cnt) then
+      trusted(reason: "cache live CUDA device count") do
+        Mem.volatile_write_u32(Mem.addr_of(G_CUDA_DEV_COUNT), cnt.to_u32)
+      end
+      Mem.volatile_write_u32(p_count, cnt.to_u32)
+      cc.CUDA_SUCCESS
+    when Err(e) then e
+  end
+end
+
+#[export("cuDeviceGet")]
+#[extern_c(no_unwind)]
+pub def live_cu_device_get(p_dev: RawPtr, ordinal: Int32) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_dev)
+  cnt = trusted(reason: "read cached CUDA device count") do
+    Mem.volatile_read_u32(Mem.addr_of(G_CUDA_DEV_COUNT)).to_i32
+  end
+  return cc.CUDA_ERROR_INVALID_DEVICE if !cc.cuda_device_ordinal_valid?(ordinal, cnt)
+  Mem.volatile_write_u32(p_dev, ordinal.to_u32)
+  cc.CUDA_SUCCESS
+end
+
+#[export("cuDeviceGetName")]
+#[extern_c(no_unwind)]
+pub def live_cu_device_get_name(dst: RawPtr, max_len: Int32, dev: Int32) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(dst) || max_len <= 0_i32
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  res = cli.live_device_get_name!(dev)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  match res
+    when Ok(name) then write_cstr_out(dst, max_len, name)
+    when Err(e)   then e
+  end
+end
+
+#[export("cuDeviceGetUuid")]
+#[extern_c(no_unwind)]
+pub def live_cu_device_get_uuid(p_uuid: RawPtr, dev: Int32) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_uuid)
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  res = cli.live_device_get_uuid!(dev)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  match res
+    when Ok(bytes) then
+      n = if bytes.size < 16_u64 then bytes.size.to_i64 else 16 end
+      for i in 0...n
+        Mem.volatile_write_u8(Ffi.ptr_add(p_uuid, i), bytes[i])
+      end
+      cc.CUDA_SUCCESS
+    when Err(e) then e
+  end
+end
+
+#[export("cuDeviceGetUuid_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_device_get_uuid_v2(p_uuid: RawPtr, dev: Int32) -> UInt32
+  live_cu_device_get_uuid(p_uuid, dev)
+end
+
+#[export("cuDeviceGetPCIBusId")]
+#[extern_c(no_unwind)]
+pub def live_cu_device_get_pci_bus_id(dst: RawPtr, max_len: Int32, dev: Int32) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(dst) || max_len <= 0_i32
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  res = cli.live_device_get_pci_bus_id!(dev)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  match res
+    when Ok(s)  then write_cstr_out(dst, max_len, s)
+    when Err(e) then e
+  end
+end
+
+#[export("cuDeviceGetAttribute")]
+#[extern_c(no_unwind)]
+pub def live_cu_device_get_attribute(p_val: RawPtr, attr: Int32, dev: Int32) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_val)
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  res = cli.live_device_get_attribute!(dev, attr)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  match res
+    when Ok(v)  then Mem.volatile_write_u32(p_val, v.to_u32); cc.CUDA_SUCCESS
+    when Err(e) then e
+  end
+end
+
+#[export("cuDeviceComputeCapability")]
+#[extern_c(no_unwind)]
+pub def live_cu_device_compute_capability(p_maj: RawPtr, p_min: RawPtr, dev: Int32) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_maj) || Ffi.null?(p_min)
+  rc1 = live_cu_device_get_attribute(p_maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev)
+  return rc1 if rc1 != cc.CUDA_SUCCESS
+  live_cu_device_get_attribute(p_min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev)
+end
+
+#[export("cuDeviceTotalMem_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_device_total_mem_v2(p_bytes: RawPtr, dev: Int32) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_bytes)
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  res = cli.live_device_total_mem!(dev)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  match res
+    when Ok(sz) then Mem.volatile_write_u64(p_bytes, sz); cc.CUDA_SUCCESS
+    when Err(e) then e
+  end
+end
+
+#[export("cuDeviceTotalMem")]
+#[extern_c(no_unwind)]
+pub def live_cu_device_total_mem(p_bytes: RawPtr, dev: Int32) -> UInt32
+  live_cu_device_total_mem_v2(p_bytes, dev)
+end
+
+#[export("cuCtxCreate_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_ctx_create_v2(p_ctx: RawPtr, flags: UInt32, dev: Int32) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_ctx)
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  res = cli.live_ctx_create!(dev, flags)
+  return_live_client!(mut cli)
+  match res
+    when Ok(cid) then
+      push_ctx_id!(cid)
+      Mem.volatile_write_u64(p_ctx, cid)
+      unlock_cuda!
+      cc.CUDA_SUCCESS
+    when Err(e) then
+      unlock_cuda!
+      e
+  end
+end
+
+#[export("cuCtxCreate")]
+#[extern_c(no_unwind)]
+pub def live_cu_ctx_create(p_ctx: RawPtr, flags: UInt32, dev: Int32) -> UInt32
+  live_cu_ctx_create_v2(p_ctx, flags, dev)
+end
+
+#[export("cuCtxDestroy_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_ctx_destroy_v2(ctx: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  cid = ptr_to_id(ctx)
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  rc = cli.live_ctx_destroy!(cid)
+  return_live_client!(mut cli)
+  if current_ctx_id == cid
+    _ = pop_ctx_id!
+  end
+  unlock_cuda!
+  rc
+end
+
+#[export("cuCtxDestroy")]
+#[extern_c(no_unwind)]
+pub def live_cu_ctx_destroy(ctx: RawPtr) -> UInt32
+  live_cu_ctx_destroy_v2(ctx)
+end
+
+#[export("cuCtxSetCurrent")]
+#[extern_c(no_unwind)]
+pub def live_cu_ctx_set_current(ctx: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  cid = ptr_to_id(ctx)
+  lock_cuda!
+  if cid == 0_u64
+    trusted(reason: "unbind current CUDA context") do
+      Mem.volatile_write_u32(Mem.addr_of(G_CTX_UNBOUND), 1_u32)
+    end
+  else
+    push_ctx_id!(cid)
+  end
+  unlock_cuda!
+  cc.CUDA_SUCCESS
+end
+
+#[export("cuCtxGetCurrent")]
+#[extern_c(no_unwind)]
+pub def live_cu_ctx_get_current(p_ctx: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_ctx)
+  Mem.volatile_write_u64(p_ctx, current_ctx_id)
+  cc.CUDA_SUCCESS
+end
+
+#[export("cuCtxPushCurrent_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_ctx_push_current_v2(ctx: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  cid = ptr_to_id(ctx)
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  push_ctx_id!(cid)
+  unlock_cuda!
+  cc.CUDA_SUCCESS
+end
+
+#[export("cuCtxPushCurrent")]
+#[extern_c(no_unwind)]
+pub def live_cu_ctx_push_current(ctx: RawPtr) -> UInt32
+  live_cu_ctx_push_current_v2(ctx)
+end
+
+#[export("cuCtxPopCurrent_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_ctx_pop_current_v2(p_ctx: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  lock_cuda!
+  popped = pop_ctx_id!
+  unlock_cuda!
+  if !Ffi.null?(p_ctx)
+    Mem.volatile_write_u64(p_ctx, popped)
+  end
+  cc.CUDA_SUCCESS
+end
+
+#[export("cuCtxPopCurrent")]
+#[extern_c(no_unwind)]
+pub def live_cu_ctx_pop_current(p_ctx: RawPtr) -> UInt32
+  live_cu_ctx_pop_current_v2(p_ctx)
+end
+
+#[export("cuCtxGetDevice")]
+#[extern_c(no_unwind)]
+pub def live_cu_ctx_get_device(p_dev: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_dev)
+  return CUDA_ERROR_INVALID_CONTEXT if current_ctx_id == 0_u64
+  Mem.volatile_write_u32(p_dev, 0_u32)
+  cc.CUDA_SUCCESS
+end
+
+#[export("cuCtxGetApiVersion")]
+#[extern_c(no_unwind)]
+pub def live_cu_ctx_get_api_version(_ctx: RawPtr, p_ver: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_ver)
+  Mem.volatile_write_u32(p_ver, cc.HELIOS_CUDA_CTX_API_VERSION)
+  cc.CUDA_SUCCESS
+end
+
+#[export("cuCtxGetLimit")]
+#[extern_c(no_unwind)]
+pub def live_cu_ctx_get_limit(p_val: RawPtr, limit: UInt32) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_val)
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  res = cli.live_ctx_get_limit!(cid, limit)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  match res
+    when Ok(v)  then Mem.volatile_write_u64(p_val, v); cc.CUDA_SUCCESS
+    when Err(e) then e
+  end
+end
+
+#[export("cuCtxSetLimit")]
+#[extern_c(no_unwind)]
+pub def live_cu_ctx_set_limit(limit: UInt32, value: UInt64) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  rc = cli.live_ctx_set_limit!(cid, limit, value)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  rc
+end
+
+#[export("cuCtxGetStreamPriorityRange")]
+#[extern_c(no_unwind)]
+pub def live_cu_ctx_get_stream_priority_range(p_least: RawPtr, p_greatest: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  res = cli.live_ctx_get_stream_priority_range!(cid)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  match res
+    when Ok(pr) then
+      if !Ffi.null?(p_least) then Mem.volatile_write_u32(p_least, pr.least_priority.to_u32) end
+      if !Ffi.null?(p_greatest) then Mem.volatile_write_u32(p_greatest, pr.greatest_priority.to_u32) end
+      cc.CUDA_SUCCESS
+    when Err(e) then e
+  end
+end
+
+#[export("cuCtxSynchronize")]
+#[extern_c(no_unwind)]
+pub def live_cu_ctx_synchronize -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  rc = cli.live_ctx_synchronize!(cid)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  rc
+end
+
+#[export("cuDevicePrimaryCtxRetain")]
+#[extern_c(no_unwind)]
+pub def live_cu_device_primary_ctx_retain(p_ctx: RawPtr, dev: Int32) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_ctx)
+  return cc.CUDA_ERROR_INVALID_DEVICE if dev < 0_i32 || dev >= 16_i32
+  lock_cuda!
+  existing = trusted(reason: "read cached primary context id") do
+    Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_PRIMARY_CTXS), dev.to_i64 * 8))
+  end
+  if existing != 0_u64
+    trusted(reason: "increment primary context refcount") do
+      r = Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_PRIMARY_REFS), dev.to_i64 * 4))
+      Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_PRIMARY_REFS), dev.to_i64 * 4), r + 1_u32)
+    end
+    Mem.volatile_write_u64(p_ctx, existing)
+    unlock_cuda!
+    return cc.CUDA_SUCCESS
+  end
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  flags = trusted(reason: "read primary context flags") do
+    Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_PRIMARY_FLAGS), dev.to_i64 * 4))
+  end
+  res = cli.live_ctx_create!(dev, flags)
+  return_live_client!(mut cli)
+  match res
+    when Ok(cid) then
+      trusted(reason: "store primary context id and refcount=1") do
+        Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_PRIMARY_CTXS), dev.to_i64 * 8), cid)
+        Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_PRIMARY_REFS), dev.to_i64 * 4), 1_u32)
+      end
+      Mem.volatile_write_u64(p_ctx, cid)
+      unlock_cuda!
+      cc.CUDA_SUCCESS
+    when Err(e) then
+      unlock_cuda!
+      e
+  end
+end
+
+#[export("cuDevicePrimaryCtxRelease_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_device_primary_ctx_release_v2(dev: Int32) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_DEVICE if dev < 0_i32 || dev >= 16_i32
+  lock_cuda!
+  refs = trusted(reason: "read primary context refcount") do
+    Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_PRIMARY_REFS), dev.to_i64 * 4))
+  end
+  if refs <= 1_u32
+    cid = trusted(reason: "read primary context id before release") do
+      Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_PRIMARY_CTXS), dev.to_i64 * 8))
+    end
+    if cid != 0_u64
+      if c = borrow_live_client
+        mut cli = c
+        _ = cli.live_ctx_destroy!(cid)
+        return_live_client!(mut cli)
+      end
+    end
+    trusted(reason: "clear primary context slot") do
+      Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_PRIMARY_CTXS), dev.to_i64 * 8), 0_u64)
+      Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_PRIMARY_REFS), dev.to_i64 * 4), 0_u32)
+    end
+  else
+    trusted(reason: "decrement primary context refcount") do
+      Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_PRIMARY_REFS), dev.to_i64 * 4), refs - 1_u32)
+    end
+  end
+  unlock_cuda!
+  cc.CUDA_SUCCESS
+end
+
+#[export("cuDevicePrimaryCtxRelease")]
+#[extern_c(no_unwind)]
+pub def live_cu_device_primary_ctx_release(dev: Int32) -> UInt32
+  live_cu_device_primary_ctx_release_v2(dev)
+end
+
+#[export("cuDevicePrimaryCtxGetState")]
+#[extern_c(no_unwind)]
+pub def live_cu_device_primary_ctx_get_state(dev: Int32, p_flags: RawPtr, p_active: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_DEVICE if dev < 0_i32 || dev >= 16_i32
+  trusted(reason: "read primary context state") do
+    if !Ffi.null?(p_flags)
+      Mem.volatile_write_u32(p_flags, Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_PRIMARY_FLAGS), dev.to_i64 * 4)))
+    end
+    if !Ffi.null?(p_active)
+      act = if Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_PRIMARY_REFS), dev.to_i64 * 4)) > 0_u32 then 1_u32 else 0_u32 end
+      Mem.volatile_write_u32(p_active, act)
+    end
+  end
+  cc.CUDA_SUCCESS
+end
+
+#[export("cuDevicePrimaryCtxSetFlags_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_device_primary_ctx_set_flags_v2(dev: Int32, flags: UInt32) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_DEVICE if dev < 0_i32 || dev >= 16_i32
+  trusted(reason: "store primary context flags") do
+    Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_PRIMARY_FLAGS), dev.to_i64 * 4), flags)
+  end
+  cc.CUDA_SUCCESS
+end
+
+#[export("cuDevicePrimaryCtxSetFlags")]
+#[extern_c(no_unwind)]
+pub def live_cu_device_primary_ctx_set_flags(dev: Int32, flags: UInt32) -> UInt32
+  live_cu_device_primary_ctx_set_flags_v2(dev, flags)
+end
+
+#[export("cuDevicePrimaryCtxReset_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_device_primary_ctx_reset_v2(dev: Int32) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_DEVICE if dev < 0_i32 || dev >= 16_i32
+  trusted(reason: "force primary context refcount to 1 before release") do
+    Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_PRIMARY_REFS), dev.to_i64 * 4), 1_u32)
+  end
+  live_cu_device_primary_ctx_release_v2(dev)
+end
+
+#[export("cuDevicePrimaryCtxReset")]
+#[extern_c(no_unwind)]
+pub def live_cu_device_primary_ctx_reset(dev: Int32) -> UInt32
+  live_cu_device_primary_ctx_reset_v2(dev)
+end
+
+#[export("cuMemGetInfo_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_mem_get_info_v2(p_free: RawPtr, p_total: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  res = cli.live_mem_get_info!(cid)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  match res
+    when Ok(mi) then
+      if !Ffi.null?(p_free) then Mem.volatile_write_u64(p_free, mi.free_bytes) end
+      if !Ffi.null?(p_total) then Mem.volatile_write_u64(p_total, mi.total_bytes) end
+      cc.CUDA_SUCCESS
+    when Err(e) then e
+  end
+end
+
+#[export("cuMemGetInfo")]
+#[extern_c(no_unwind)]
+pub def live_cu_mem_get_info(p_free: RawPtr, p_total: RawPtr) -> UInt32
+  live_cu_mem_get_info_v2(p_free, p_total)
+end
+
+#[export("cuMemAlloc_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_mem_alloc_v2(p_dptr: RawPtr, byte_size: UInt64) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_dptr) || byte_size == 0_u64
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  res = cli.live_mem_alloc!(cid, byte_size)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  match res
+    when Ok(dptr) then Mem.volatile_write_u64(p_dptr, dptr); cc.CUDA_SUCCESS
+    when Err(e)   then e
+  end
+end
+
+#[export("cuMemAlloc")]
+#[extern_c(no_unwind)]
+pub def live_cu_mem_alloc(p_dptr: RawPtr, byte_size: UInt64) -> UInt32
+  live_cu_mem_alloc_v2(p_dptr, byte_size)
+end
+
+#[export("cuMemFree_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_mem_free_v2(dptr: UInt64) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_SUCCESS if dptr == 0_u64
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  rc = cli.live_mem_free!(cid, dptr)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  rc
+end
+
+#[export("cuMemFree")]
+#[extern_c(no_unwind)]
+pub def live_cu_mem_free(dptr: UInt64) -> UInt32
+  live_cu_mem_free_v2(dptr)
+end
+
+#[export("cuMemAllocHost_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_mem_alloc_host_v2(pp: RawPtr, byte_size: UInt64) -> UInt32
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(pp) || byte_size == 0_u64
+  match ffi.CAllocBuf.alloc(byte_size.to_size)
+    when Some(b) then
+      mut buf = b
+      raw_p = trusted(reason: "detach CAllocBuf pointer for cuMemAllocHost") do buf.into_raw! end
+      p_u64 = ffi.ptr_to_u64(raw_p)
+      lock_cuda!
+      trusted(reason: "record cuMemAllocHost buffer in table") do
+        for i in 0...64
+          if Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_HOST_PTRS), i * 8)) == 0_u64
+            Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_HOST_PTRS), i * 8), p_u64)
+            Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_HOST_SIZES), i * 8), byte_size)
+            break
+          end
+        end
+      end
+      unlock_cuda!
+      write_ptr_out(pp, raw_p)
+      cc.CUDA_SUCCESS
+    when None then cc.CUDA_ERROR_OUT_OF_MEMORY
+  end
+end
+
+#[export("cuMemAllocHost")]
+#[extern_c(no_unwind)]
+pub def live_cu_mem_alloc_host(pp: RawPtr, byte_size: UInt64) -> UInt32
+  live_cu_mem_alloc_host_v2(pp, byte_size)
+end
+
+#[export("cuMemHostAlloc")]
+#[extern_c(no_unwind)]
+pub def live_cu_mem_host_alloc(pp: RawPtr, byte_size: UInt64, _flags: UInt32) -> UInt32
+  live_cu_mem_alloc_host_v2(pp, byte_size)
+end
+
+#[export("cuMemFreeHost")]
+#[extern_c(no_unwind)]
+pub def live_cu_mem_free_host(p: RawPtr) -> UInt32
+  return cc.CUDA_SUCCESS if Ffi.null?(p)
+  target = ptr_to_id(p)
+  lock_cuda!
+  trusted(reason: "free cuMemAllocHost buffer") do
+    for i in 0...64
+      if Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_HOST_PTRS), i * 8)) == target
+        sz = Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_HOST_SIZES), i * 8))
+        if _b = ffi.CAllocBuf.from_raw(p, sz.to_size)
+        end
+        Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_HOST_PTRS), i * 8), 0_u64)
+        Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_HOST_SIZES), i * 8), 0_u64)
+        break
+      end
+    end
+  end
+  unlock_cuda!
+  cc.CUDA_SUCCESS
+end
+
+def do_memcpy_htod!(dst_dptr: UInt64, src_host: RawPtr, byte_count: UInt64, stream_opt: Option[UInt64]) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_SUCCESS if byte_count == 0_u64
+  return cc.CUDA_ERROR_INVALID_VALUE if dst_dptr == 0_u64 || Ffi.null?(src_host)
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  mut buf = Array[UInt8].with_capacity(byte_count.to_size)
+  for i in 0...byte_count.to_i64
+    buf.push!(Mem.volatile_read_u8(Ffi.ptr_add(src_host, i)))
+  end
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  rc = cli.live_memcpy_htod!(cid, dst_dptr, stream_opt, buf.as_bytes)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  rc
+end
+
+#[export("cuMemcpyHtoD_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_memcpy_htod_v2(dst_dptr: UInt64, src_host: RawPtr, byte_count: UInt64) -> UInt32
+  do_memcpy_htod!(dst_dptr, src_host, byte_count, None)
+end
+
+#[export("cuMemcpyHtoD")]
+#[extern_c(no_unwind)]
+pub def live_cu_memcpy_htod(dst_dptr: UInt64, src_host: RawPtr, byte_count: UInt64) -> UInt32
+  do_memcpy_htod!(dst_dptr, src_host, byte_count, None)
+end
+
+#[export("cuMemcpyHtoDAsync_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_memcpy_htod_async_v2(dst_dptr: UInt64, src_host: RawPtr, byte_count: UInt64, stream: RawPtr) -> UInt32
+  do_memcpy_htod!(dst_dptr, src_host, byte_count, Some(ptr_to_id(stream)))
+end
+
+#[export("cuMemcpyHtoDAsync")]
+#[extern_c(no_unwind)]
+pub def live_cu_memcpy_htod_async(dst_dptr: UInt64, src_host: RawPtr, byte_count: UInt64, stream: RawPtr) -> UInt32
+  do_memcpy_htod!(dst_dptr, src_host, byte_count, Some(ptr_to_id(stream)))
+end
+
+def do_memcpy_dtoh!(dst_host: RawPtr, src_dptr: UInt64, byte_count: UInt64, stream_opt: Option[UInt64]) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_SUCCESS if byte_count == 0_u64
+  return cc.CUDA_ERROR_INVALID_VALUE if src_dptr == 0_u64 || Ffi.null?(dst_host)
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  res = cli.live_memcpy_dtoh!(cid, src_dptr, stream_opt, byte_count)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  match res
+    when Ok(bytes) then
+      n = if bytes.size.to_u64 < byte_count then bytes.size.to_i64 else byte_count.to_i64 end
+      for i in 0...n
+        Mem.volatile_write_u8(Ffi.ptr_add(dst_host, i), bytes[i])
+      end
+      cc.CUDA_SUCCESS
+    when Err(e) then e
+  end
+end
+
+#[export("cuMemcpyDtoH_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_memcpy_dtoh_v2(dst_host: RawPtr, src_dptr: UInt64, byte_count: UInt64) -> UInt32
+  do_memcpy_dtoh!(dst_host, src_dptr, byte_count, None)
+end
+
+#[export("cuMemcpyDtoH")]
+#[extern_c(no_unwind)]
+pub def live_cu_memcpy_dtoh(dst_host: RawPtr, src_dptr: UInt64, byte_count: UInt64) -> UInt32
+  do_memcpy_dtoh!(dst_host, src_dptr, byte_count, None)
+end
+
+#[export("cuMemcpyDtoHAsync_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_memcpy_dtoh_async_v2(dst_host: RawPtr, src_dptr: UInt64, byte_count: UInt64, stream: RawPtr) -> UInt32
+  do_memcpy_dtoh!(dst_host, src_dptr, byte_count, Some(ptr_to_id(stream)))
+end
+
+#[export("cuMemcpyDtoHAsync")]
+#[extern_c(no_unwind)]
+pub def live_cu_memcpy_dtoh_async(dst_host: RawPtr, src_dptr: UInt64, byte_count: UInt64, stream: RawPtr) -> UInt32
+  do_memcpy_dtoh!(dst_host, src_dptr, byte_count, Some(ptr_to_id(stream)))
+end
+
+def do_memcpy_dtod!(dst_dptr: UInt64, src_dptr: UInt64, byte_count: UInt64, stream_opt: Option[UInt64]) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_SUCCESS if byte_count == 0_u64
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  rc = cli.live_memcpy_dtod!(cid, dst_dptr, src_dptr, stream_opt, byte_count)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  rc
+end
+
+#[export("cuMemcpyDtoD_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_memcpy_dtod_v2(dst: UInt64, src: UInt64, n: UInt64) -> UInt32
+  do_memcpy_dtod!(dst, src, n, None)
+end
+
+#[export("cuMemcpyDtoD")]
+#[extern_c(no_unwind)]
+pub def live_cu_memcpy_dtod(dst: UInt64, src: UInt64, n: UInt64) -> UInt32
+  do_memcpy_dtod!(dst, src, n, None)
+end
+
+#[export("cuMemcpyDtoDAsync_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_memcpy_dtod_async_v2(dst: UInt64, src: UInt64, n: UInt64, stream: RawPtr) -> UInt32
+  do_memcpy_dtod!(dst, src, n, Some(ptr_to_id(stream)))
+end
+
+#[export("cuMemcpyDtoDAsync")]
+#[extern_c(no_unwind)]
+pub def live_cu_memcpy_dtod_async(dst: UInt64, src: UInt64, n: UInt64, stream: RawPtr) -> UInt32
+  do_memcpy_dtod!(dst, src, n, Some(ptr_to_id(stream)))
+end
+
+#[export("cuMemsetD8_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_memset_d8_v2(dst: UInt64, val: UInt8, count: UInt64) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  rc = cli.live_memset_d8!(cid, dst, val, count)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  rc
+end
+
+#[export("cuMemsetD8")]
+#[extern_c(no_unwind)]
+pub def live_cu_memset_d8(dst: UInt64, val: UInt8, count: UInt64) -> UInt32
+  live_cu_memset_d8_v2(dst, val, count)
+end
+
+#[export("cuMemsetD32_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_memset_d32_v2(dst: UInt64, val: UInt32, count: UInt64) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  rc = cli.live_memset_d32!(cid, dst, val, count)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  rc
+end
+
+#[export("cuMemsetD32")]
+#[extern_c(no_unwind)]
+pub def live_cu_memset_d32(dst: UInt64, val: UInt32, count: UInt64) -> UInt32
+  live_cu_memset_d32_v2(dst, val, count)
+end
+
+def read_module_image_bytes(image: RawPtr) -> Option[Array[UInt8]]
+  return None if Ffi.null?(image)
+  # Probe first 64 bytes to detect fatbin / ELF64 / NUL-terminated PTX
+  m0 = Mem.volatile_read_u8(image)
+  m1 = Mem.volatile_read_u8(Ffi.ptr_add(image, 1))
+  m2 = Mem.volatile_read_u8(Ffi.ptr_add(image, 2))
+  m3 = Mem.volatile_read_u8(Ffi.ptr_add(image, 3))
+  magic = m0.to_u32 | (m1.to_u32 << 8_u32) | (m2.to_u32 << 16_u32) | (m3.to_u32 << 24_u32)
+  mut img_len: UInt64 = 0_u64
+  if magic == 0xBA55ED50_u32
+    hdr_sz = Mem.volatile_read_u16(Ffi.ptr_add(image, 6)).to_u64
+    fat_sz = Mem.volatile_read_u64(Ffi.ptr_add(image, 8))
+    match cc.cuda_fatbin_total_len_verified(magic, hdr_sz, fat_sz)
+      when Some(t) then img_len = t
+      when None    then return None
+    end
+  else
+    # NUL-terminated PTX text (capped at 16 MiB)
+    mut len: Int64 = 0
+    while len < 16777216
+      b = Mem.volatile_read_u8(Ffi.ptr_add(image, len))
+      len += 1
+      break if b == 0_u8
+    end
+    img_len = len.to_u64
+  end
+  return None if img_len == 0_u64
+  mut out = Array[UInt8].with_capacity(img_len.to_size)
+  for i in 0...img_len.to_i64
+    out.push!(Mem.volatile_read_u8(Ffi.ptr_add(image, i)))
+  end
+  Some(out)
+end
+
+#[export("cuModuleLoadData")]
+#[extern_c(no_unwind)]
+pub def live_cu_module_load_data(p_mod: RawPtr, image: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_mod) || Ffi.null?(image)
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  img = match read_module_image_bytes(image)
+    when Some(b) then b
+    when None    then return CUDA_ERROR_INVALID_IMAGE
+  end
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  res = cli.live_module_load_data!(cid, img.as_bytes)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  match res
+    when Ok(mid) then Mem.volatile_write_u64(p_mod, mid); cc.CUDA_SUCCESS
+    when Err(e)  then e
+  end
+end
+
+#[export("cuModuleLoadDataEx")]
+#[extern_c(no_unwind)]
+pub def live_cu_module_load_data_ex(p_mod: RawPtr, image: RawPtr, _nopts: UInt32, _opts: RawPtr, _optvals: RawPtr) -> UInt32
+  live_cu_module_load_data(p_mod, image)
+end
+
+#[export("cuModuleLoadFatBinary")]
+#[extern_c(no_unwind)]
+pub def live_cu_module_load_fat_binary(p_mod: RawPtr, image: RawPtr) -> UInt32
+  live_cu_module_load_data(p_mod, image)
+end
+
+#[export("cuModuleUnload")]
+#[extern_c(no_unwind)]
+pub def live_cu_module_unload(hmod: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  mid = ptr_to_id(hmod)
+  return cc.CUDA_ERROR_INVALID_HANDLE if mid == 0_u64
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  rc = cli.live_module_unload!(cid, mid)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  rc
+end
+
+def read_cstr_owned(p: RawPtr) -> String
+  return "".to_string if Ffi.null?(p)
+  mut s = String.with_capacity(64)
+  for i in 0...4096
+    b = Mem.volatile_read_u8(Ffi.ptr_add(p, i))
+    break if b == 0_u8
+    s.push_byte!(b)
+  end
+  s
+end
+
+#[export("cuModuleGetFunction")]
+#[extern_c(no_unwind)]
+pub def live_cu_module_get_function(p_func: RawPtr, hmod: RawPtr, p_name: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_func) || Ffi.null?(p_name)
+  mid = ptr_to_id(hmod)
+  return cc.CUDA_ERROR_INVALID_HANDLE if mid == 0_u64
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  name = read_cstr_owned(p_name)
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  res = cli.live_module_get_function!(cid, mid, name)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  match res
+    when Ok(fid) then Mem.volatile_write_u64(p_func, fid); cc.CUDA_SUCCESS
+    when Err(e)  then e
+  end
+end
+
+#[export("cuLaunchKernel")]
+#[extern_c(no_unwind)]
+pub def live_cu_launch_kernel(
+  f: RawPtr,
+  gx: UInt32, gy: UInt32, gz: UInt32,
+  bx: UInt32, by: UInt32, bz: UInt32,
+  shared_mem: UInt32,
+  hstream: RawPtr,
+  kernel_params: RawPtr,
+  _extra: RawPtr
+) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  fid = ptr_to_id(f)
+  return cc.CUDA_ERROR_INVALID_HANDLE if fid == 0_u64
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  return cc.CUDA_ERROR_INVALID_VALUE if !cc.cuda_grid_launch_dims_valid?(
+    gx.to_u64, gy.to_u64, gz.to_u64, bx.to_u64, by.to_u64, bz.to_u64, shared_mem.to_u64
+  )
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  mut packed_params = Array[Array[UInt8]].new
+  if !Ffi.null?(kernel_params)
+    pinfo = match cli.live_func_get_param_info!(cid, fid)
+      when Ok(pi) then pi
+      when Err(e) then return_live_client!(mut cli); unlock_cuda!; return e
+    end
+    for pi in 0...pinfo.sizes.size.to_i64
+      arg_sz = pinfo.sizes[pi].to_i64
+      arg_ptr_u64 = Mem.volatile_read_u64(Ffi.ptr_add(kernel_params, pi * 8))
+      if arg_ptr_u64 == 0_u64
+        return_live_client!(mut cli)
+        unlock_cuda!
+        return cc.CUDA_ERROR_INVALID_VALUE
+      end
+      arg_ptr = trusted(reason: "dereference cuLaunchKernel kernelParams[i] entry") do ffi.u64_to_ptr(arg_ptr_u64) end
+      mut slot_bytes = Array[UInt8].with_capacity(arg_sz.to_size)
+      for bi in 0...arg_sz
+        slot_bytes.push!(Mem.volatile_read_u8(Ffi.ptr_add(arg_ptr, bi)))
+      end
+      packed_params.push!(slot_bytes)
+    end
+  end
+  empty_extra = Array[UInt8].new
+  rc = cli.live_launch_kernel!(cid, fid, gx, gy, gz, bx, by, bz, shared_mem, ptr_to_id(hstream), packed_params, empty_extra.as_bytes)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  rc
+end
+
+#[export("cuStreamCreate")]
+#[extern_c(no_unwind)]
+pub def live_cu_stream_create(p_stream: RawPtr, flags: UInt32) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_stream)
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  res = cli.live_stream_create!(cid, flags)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  match res
+    when Ok(sid) then Mem.volatile_write_u64(p_stream, sid); cc.CUDA_SUCCESS
+    when Err(e)  then e
+  end
+end
+
+#[export("cuStreamDestroy_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_stream_destroy_v2(hstream: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  rc = cli.live_stream_destroy!(cid, ptr_to_id(hstream))
+  return_live_client!(mut cli)
+  unlock_cuda!
+  rc
+end
+
+#[export("cuStreamDestroy")]
+#[extern_c(no_unwind)]
+pub def live_cu_stream_destroy(hstream: RawPtr) -> UInt32
+  live_cu_stream_destroy_v2(hstream)
+end
+
+#[export("cuStreamSynchronize")]
+#[extern_c(no_unwind)]
+pub def live_cu_stream_synchronize(hstream: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  rc = cli.live_stream_synchronize!(cid, ptr_to_id(hstream))
+  return_live_client!(mut cli)
+  unlock_cuda!
+  rc
+end
+
+#[export("cuStreamWaitEvent")]
+#[extern_c(no_unwind)]
+pub def live_cu_stream_wait_event(hstream: RawPtr, hevent: RawPtr, flags: UInt32) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  rc = cli.live_stream_wait_event!(cid, ptr_to_id(hstream), ptr_to_id(hevent), flags)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  rc
+end
+
+#[export("cuStreamQuery")]
+#[extern_c(no_unwind)]
+pub def live_cu_stream_query(hstream: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  rc = cli.live_stream_query!(cid, ptr_to_id(hstream))
+  return_live_client!(mut cli)
+  unlock_cuda!
+  rc
+end
+
+#[export("cuEventCreate")]
+#[extern_c(no_unwind)]
+pub def live_cu_event_create(p_event: RawPtr, flags: UInt32) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_event)
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  res = cli.live_event_create!(cid, flags)
+  return_live_client!(mut cli)
+  unlock_cuda!
+  match res
+    when Ok(eid) then Mem.volatile_write_u64(p_event, eid); cc.CUDA_SUCCESS
+    when Err(e)  then e
+  end
+end
+
+#[export("cuEventDestroy_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_event_destroy_v2(hevent: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  rc = cli.live_event_destroy!(cid, ptr_to_id(hevent))
+  return_live_client!(mut cli)
+  unlock_cuda!
+  rc
+end
+
+#[export("cuEventDestroy")]
+#[extern_c(no_unwind)]
+pub def live_cu_event_destroy(hevent: RawPtr) -> UInt32
+  live_cu_event_destroy_v2(hevent)
+end
+
+#[export("cuEventRecord")]
+#[extern_c(no_unwind)]
+pub def live_cu_event_record(hevent: RawPtr, hstream: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  rc = cli.live_event_record!(cid, ptr_to_id(hevent), ptr_to_id(hstream))
+  return_live_client!(mut cli)
+  unlock_cuda!
+  rc
+end
+
+#[export("cuEventSynchronize")]
+#[extern_c(no_unwind)]
+pub def live_cu_event_synchronize(hevent: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  rc = cli.live_event_synchronize!(cid, ptr_to_id(hevent))
+  return_live_client!(mut cli)
+  unlock_cuda!
+  rc
+end
+
+#[export("cuEventQuery")]
+#[extern_c(no_unwind)]
+pub def live_cu_event_query(hevent: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  rc = cli.live_event_query!(cid, ptr_to_id(hevent))
+  return_live_client!(mut cli)
+  unlock_cuda!
+  rc
+end
+
+#[export("cuEventElapsedTime")]
+#[extern_c(no_unwind)]
+pub def live_cu_event_elapsed_time(p_ms: RawPtr, hstart: RawPtr, hend: RawPtr) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_ms)
+  cid = current_ctx_id
+  return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  mut cli = match borrow_live_client
+    when Some(c) then c
+    when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
+  end
+  res = cli.live_event_elapsed_time!(cid, ptr_to_id(hstart), ptr_to_id(hend))
+  return_live_client!(mut cli)
+  unlock_cuda!
+  match res
+    when Ok(bits) then Mem.volatile_write_u32(p_ms, bits); cc.CUDA_SUCCESS
+    when Err(e)   then e
+  end
+end
+
+def lookup_live_cuda_proc(p_sym: RawPtr, cuda_ver: Int32) -> RawPtr
+  v2 = cc.cuda_use_v2_symbol?(cuda_ver)
+  if cstr_eq?(p_sym, "cuInit") then return Ffi.ptr_add(live_cu_init, 0)
+  elsif cstr_eq?(p_sym, "cuDriverGetVersion") then return Ffi.ptr_add(live_cu_driver_get_version, 0)
+  elsif cstr_eq?(p_sym, "cuGetErrorName") then return Ffi.ptr_add(live_cu_get_error_name, 0)
+  elsif cstr_eq?(p_sym, "cuGetErrorString") then return Ffi.ptr_add(live_cu_get_error_string, 0)
+  elsif cstr_eq?(p_sym, "cuDeviceGetCount") then return Ffi.ptr_add(live_cu_device_get_count, 0)
+  elsif cstr_eq?(p_sym, "cuDeviceGet") then return Ffi.ptr_add(live_cu_device_get, 0)
+  elsif cstr_eq?(p_sym, "cuDeviceGetName") then return Ffi.ptr_add(live_cu_device_get_name, 0)
+  elsif cstr_eq?(p_sym, "cuDeviceGetUuid") || cstr_eq?(p_sym, "cuDeviceGetUuid_v2") then return Ffi.ptr_add(live_cu_device_get_uuid_v2, 0)
+  elsif cstr_eq?(p_sym, "cuDeviceGetPCIBusId") then return Ffi.ptr_add(live_cu_device_get_pci_bus_id, 0)
+  elsif cstr_eq?(p_sym, "cuDeviceComputeCapability") then return Ffi.ptr_add(live_cu_device_compute_capability, 0)
+  elsif cstr_eq?(p_sym, "cuDeviceTotalMem") || cstr_eq?(p_sym, "cuDeviceTotalMem_v2") then return Ffi.ptr_add(if v2 then live_cu_device_total_mem_v2 else live_cu_device_total_mem end, 0)
+  elsif cstr_eq?(p_sym, "cuDeviceGetAttribute") then return Ffi.ptr_add(live_cu_device_get_attribute, 0)
+  elsif cstr_eq?(p_sym, "cuCtxCreate") || cstr_eq?(p_sym, "cuCtxCreate_v2") then return Ffi.ptr_add(live_cu_ctx_create_v2, 0)
+  elsif cstr_eq?(p_sym, "cuCtxDestroy") || cstr_eq?(p_sym, "cuCtxDestroy_v2") then return Ffi.ptr_add(live_cu_ctx_destroy_v2, 0)
+  elsif cstr_eq?(p_sym, "cuCtxSetCurrent") then return Ffi.ptr_add(live_cu_ctx_set_current, 0)
+  elsif cstr_eq?(p_sym, "cuCtxGetCurrent") then return Ffi.ptr_add(live_cu_ctx_get_current, 0)
+  elsif cstr_eq?(p_sym, "cuCtxPushCurrent") || cstr_eq?(p_sym, "cuCtxPushCurrent_v2") then return Ffi.ptr_add(live_cu_ctx_push_current_v2, 0)
+  elsif cstr_eq?(p_sym, "cuCtxPopCurrent") || cstr_eq?(p_sym, "cuCtxPopCurrent_v2") then return Ffi.ptr_add(live_cu_ctx_pop_current_v2, 0)
+  elsif cstr_eq?(p_sym, "cuCtxGetDevice") then return Ffi.ptr_add(live_cu_ctx_get_device, 0)
+  elsif cstr_eq?(p_sym, "cuCtxGetApiVersion") then return Ffi.ptr_add(live_cu_ctx_get_api_version, 0)
+  elsif cstr_eq?(p_sym, "cuCtxGetLimit") then return Ffi.ptr_add(live_cu_ctx_get_limit, 0)
+  elsif cstr_eq?(p_sym, "cuCtxSetLimit") then return Ffi.ptr_add(live_cu_ctx_set_limit, 0)
+  elsif cstr_eq?(p_sym, "cuCtxGetStreamPriorityRange") then return Ffi.ptr_add(live_cu_ctx_get_stream_priority_range, 0)
+  elsif cstr_eq?(p_sym, "cuCtxSynchronize") then
+    f_sync: Fn() -> UInt32 = live_cu_ctx_synchronize
+    return Ffi.ptr_add(f_sync, 0)
+  elsif cstr_eq?(p_sym, "cuDevicePrimaryCtxRetain") then return Ffi.ptr_add(live_cu_device_primary_ctx_retain, 0)
+  elsif cstr_eq?(p_sym, "cuDevicePrimaryCtxRelease") || cstr_eq?(p_sym, "cuDevicePrimaryCtxRelease_v2") then return Ffi.ptr_add(live_cu_device_primary_ctx_release_v2, 0)
+  elsif cstr_eq?(p_sym, "cuDevicePrimaryCtxGetState") then return Ffi.ptr_add(live_cu_device_primary_ctx_get_state, 0)
+  elsif cstr_eq?(p_sym, "cuDevicePrimaryCtxSetFlags") || cstr_eq?(p_sym, "cuDevicePrimaryCtxSetFlags_v2") then return Ffi.ptr_add(live_cu_device_primary_ctx_set_flags_v2, 0)
+  elsif cstr_eq?(p_sym, "cuDevicePrimaryCtxReset") || cstr_eq?(p_sym, "cuDevicePrimaryCtxReset_v2") then return Ffi.ptr_add(live_cu_device_primary_ctx_reset_v2, 0)
+  elsif cstr_eq?(p_sym, "cuMemAlloc") || cstr_eq?(p_sym, "cuMemAlloc_v2") then return Ffi.ptr_add(live_cu_mem_alloc_v2, 0)
+  elsif cstr_eq?(p_sym, "cuMemFree") || cstr_eq?(p_sym, "cuMemFree_v2") then return Ffi.ptr_add(live_cu_mem_free_v2, 0)
+  elsif cstr_eq?(p_sym, "cuMemAllocHost") || cstr_eq?(p_sym, "cuMemAllocHost_v2") then return Ffi.ptr_add(live_cu_mem_alloc_host_v2, 0)
+  elsif cstr_eq?(p_sym, "cuMemHostAlloc") then return Ffi.ptr_add(live_cu_mem_host_alloc, 0)
+  elsif cstr_eq?(p_sym, "cuMemFreeHost") then return Ffi.ptr_add(live_cu_mem_free_host, 0)
+  elsif cstr_eq?(p_sym, "cuMemcpyHtoD") || cstr_eq?(p_sym, "cuMemcpyHtoD_v2") then return Ffi.ptr_add(live_cu_memcpy_htod_v2, 0)
+  elsif cstr_eq?(p_sym, "cuMemcpyHtoDAsync") || cstr_eq?(p_sym, "cuMemcpyHtoDAsync_v2") then return Ffi.ptr_add(live_cu_memcpy_htod_async_v2, 0)
+  elsif cstr_eq?(p_sym, "cuMemcpyDtoH") || cstr_eq?(p_sym, "cuMemcpyDtoH_v2") then return Ffi.ptr_add(live_cu_memcpy_dtoh_v2, 0)
+  elsif cstr_eq?(p_sym, "cuMemcpyDtoHAsync") || cstr_eq?(p_sym, "cuMemcpyDtoHAsync_v2") then return Ffi.ptr_add(live_cu_memcpy_dtoh_async_v2, 0)
+  elsif cstr_eq?(p_sym, "cuMemcpyDtoD") || cstr_eq?(p_sym, "cuMemcpyDtoD_v2") then return Ffi.ptr_add(live_cu_memcpy_dtod_v2, 0)
+  elsif cstr_eq?(p_sym, "cuMemcpyDtoDAsync") || cstr_eq?(p_sym, "cuMemcpyDtoDAsync_v2") then return Ffi.ptr_add(live_cu_memcpy_dtod_async_v2, 0)
+  elsif cstr_eq?(p_sym, "cuMemsetD8") || cstr_eq?(p_sym, "cuMemsetD8_v2") then return Ffi.ptr_add(live_cu_memset_d8_v2, 0)
+  elsif cstr_eq?(p_sym, "cuMemsetD32") || cstr_eq?(p_sym, "cuMemsetD32_v2") then return Ffi.ptr_add(live_cu_memset_d32_v2, 0)
+  elsif cstr_eq?(p_sym, "cuMemGetInfo") || cstr_eq?(p_sym, "cuMemGetInfo_v2") then return Ffi.ptr_add(live_cu_mem_get_info_v2, 0)
+  elsif cstr_eq?(p_sym, "cuModuleLoadData") then return Ffi.ptr_add(live_cu_module_load_data, 0)
+  elsif cstr_eq?(p_sym, "cuModuleLoadDataEx") then return Ffi.ptr_add(live_cu_module_load_data_ex, 0)
+  elsif cstr_eq?(p_sym, "cuModuleLoadFatBinary") then return Ffi.ptr_add(live_cu_module_load_fat_binary, 0)
+  elsif cstr_eq?(p_sym, "cuModuleUnload") then return Ffi.ptr_add(live_cu_module_unload, 0)
+  elsif cstr_eq?(p_sym, "cuModuleGetFunction") then return Ffi.ptr_add(live_cu_module_get_function, 0)
+  elsif cstr_eq?(p_sym, "cuLaunchKernel") then return Ffi.ptr_add(live_cu_launch_kernel, 0)
+  elsif cstr_eq?(p_sym, "cuStreamCreate") then return Ffi.ptr_add(live_cu_stream_create, 0)
+  elsif cstr_eq?(p_sym, "cuStreamDestroy") || cstr_eq?(p_sym, "cuStreamDestroy_v2") then return Ffi.ptr_add(live_cu_stream_destroy_v2, 0)
+  elsif cstr_eq?(p_sym, "cuStreamSynchronize") then return Ffi.ptr_add(live_cu_stream_synchronize, 0)
+  elsif cstr_eq?(p_sym, "cuStreamWaitEvent") then return Ffi.ptr_add(live_cu_stream_wait_event, 0)
+  elsif cstr_eq?(p_sym, "cuStreamQuery") then return Ffi.ptr_add(live_cu_stream_query, 0)
+  elsif cstr_eq?(p_sym, "cuEventCreate") then return Ffi.ptr_add(live_cu_event_create, 0)
+  elsif cstr_eq?(p_sym, "cuEventDestroy") || cstr_eq?(p_sym, "cuEventDestroy_v2") then return Ffi.ptr_add(live_cu_event_destroy_v2, 0)
+  elsif cstr_eq?(p_sym, "cuEventRecord") then return Ffi.ptr_add(live_cu_event_record, 0)
+  elsif cstr_eq?(p_sym, "cuEventSynchronize") then return Ffi.ptr_add(live_cu_event_synchronize, 0)
+  elsif cstr_eq?(p_sym, "cuEventQuery") then return Ffi.ptr_add(live_cu_event_query, 0)
+  elsif cstr_eq?(p_sym, "cuEventElapsedTime") then return Ffi.ptr_add(live_cu_event_elapsed_time, 0)
+  elsif cstr_eq?(p_sym, "cuGetProcAddress") then return Ffi.ptr_add(live_cu_get_proc_address, 0)
+  elsif cstr_eq?(p_sym, "cuGetProcAddress_v2") then return Ffi.ptr_add(live_cu_get_proc_address_v2, 0)
+  end
+  Ffi.null
+end
+
+#[export("cuGetProcAddress")]
+#[extern_c(no_unwind)]
+pub def live_cu_get_proc_address(p_sym: RawPtr, pp_fn: RawPtr, cuda_ver: Int32, _flags: UInt64) -> UInt32
+  return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_sym) || Ffi.null?(pp_fn)
+  fp = lookup_live_cuda_proc(p_sym, cuda_ver)
+  if Ffi.null?(fp)
+    write_ptr_out(pp_fn, Ffi.null)
+    return cc.CUDA_ERROR_NOT_FOUND
+  end
+  write_ptr_out(pp_fn, fp)
+  cc.CUDA_SUCCESS
+end
+
+#[export("cuGetProcAddress_v2")]
+#[extern_c(no_unwind)]
+pub def live_cu_get_proc_address_v2(p_sym: RawPtr, pp_fn: RawPtr, cuda_ver: Int32, flags: UInt64, p_status: RawPtr) -> UInt32
+  rc = live_cu_get_proc_address(p_sym, pp_fn, cuda_ver, flags)
+  if !Ffi.null?(p_status)
+    Mem.volatile_write_u32(p_status, if rc == cc.CUDA_SUCCESS then 0_u32 else 2_u32 end)
+  end
+  rc
+end
+
+# Clean teardown helper for unit tests and graceful process shutdown.
+pub def live_cuda_shutdown!
+  lock_cuda!
+  trusted(reason: "close cached CUDA TCP fd and reset global live state") do
+    fd = Mem.volatile_read_u32(Mem.addr_of(G_CUDA_TCP_FD)).to_i32
+    if fd >= 0_i32
+      mut cli = transport.CudaTransportClient.from_raw_tcp_fd(fd, 2_u64, 0_u64)
+      cli.close!
+      Mem.volatile_write_u32(Mem.addr_of(G_CUDA_TCP_FD), (-1_i32).to_u32)
+    end
+    Mem.volatile_write_u32(Mem.addr_of(G_CUDA_INITIALIZED), 0_u32)
+    Mem.volatile_write_u32(Mem.addr_of(G_CUDA_DEV_COUNT), 0_u32)
+    Mem.volatile_write_u64(Mem.addr_of(G_CTX_DEPTH), 0_u64)
+    Mem.volatile_write_u32(Mem.addr_of(G_CTX_UNBOUND), 0_u32)
+    for i in 0...16
+      Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_PRIMARY_CTXS), i * 8), 0_u64)
+      Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_PRIMARY_REFS), i * 4), 0_u32)
+    end
+  end
+  unlock_cuda!
+end
