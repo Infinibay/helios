@@ -113,6 +113,11 @@ def test_policy_kernels_and_path_safety!
   test.eq!(pol.effective_api_for_dir_kind(pol.API_DX, pol.DIR_GFX_DIRECTX), pol.API_DX)
   assert(!pol.effective_with_d3d9_for_dir_kind(pol.API_DX, true, pol.DIR_GFX_VULKAN_ONLY))
   assert(pol.effective_with_d3d9_for_dir_kind(pol.API_DX, true, pol.DIR_GFX_DIRECTX))
+  assert(pol.pe_section_table_span_verified(392_u64, 8_u64, 65536_u64))
+  assert(!pol.pe_section_table_span_verified(65500_u64, 4_u64, 65536_u64))
+  test.eq!(pol.discover_depth_steps_verified(4_u64, 32_u64), 28_u64)
+  test.eq!(pol.batch_dll_placement_total_verified(10_u64, pol.API_DX, false, false), 50_u64)
+  test.eq!(pol.batch_dll_placement_total_verified(10_u64, pol.API_ALL, false, true), 70_u64)
 
   assert(pol.path_is_safe_rel_name?("dxgi.dll"))
   assert(!pol.path_is_safe_rel_name?("../dxgi.dll"))
@@ -161,6 +166,7 @@ def test_pe_parser_x64_x32_and_file_inspection!
   assert(m.verify_ui_d3d9_suppression_policy)
   assert(m.verify_path_and_ledger_bounds(256_u64, 5_u64))
   assert(m.verify_vulkan_only_narrowing_policy)
+  assert(m.verify_recursive_pe_batch_policy(8_u64, 4_u64))
   assert(m.run_cli_self_test)
 end
 

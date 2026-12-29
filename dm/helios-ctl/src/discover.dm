@@ -75,12 +75,8 @@ pub def is_dir_ui_shell?(dir_path: StrView) -> Bool
     when Ok(list) then list
     when Err(_)   then return false
   end
-  i: Size = 0_u64
-  while i < entries.size
-    if is_ui_shell_marker?(entries[i].name)
-      return true
-    end
-    i += 1_u64
+  for i in 0...entries.size
+    return true if is_ui_shell_marker?(entries[i].name)
   end
   false
 end
@@ -89,12 +85,10 @@ def str_lt?(a: StrView, b: StrView) -> Bool
   na = a.size
   nb = b.size
   lim = if na < nb then na else nb end
-  i = 0
-  while i < lim
+  for i in 0...lim
     ba = a.byte_at(i)
     bb = b.byte_at(i)
     return ba < bb if ba != bb
-    i += 1
   end
   na < nb
 end
@@ -102,8 +96,7 @@ end
 def sort_strings_in_place!(mut arr: Array[String])
   n = arr.size
   return if n <= 1_u64
-  i: Size = 1_u64
-  while i < n
+  for i in 1_u64...n
     j = i
     while j > 0_u64 && str_lt?(arr[j], arr[j - 1_u64])
       tmp = arr[j]
@@ -111,15 +104,13 @@ def sort_strings_in_place!(mut arr: Array[String])
       arr[j - 1_u64] = tmp
       j -= 1_u64
     end
-    i += 1_u64
   end
 end
 
 def sort_exe_entries!(mut arr: Array[ExePeEntry])
   n = arr.size
   return if n <= 1_u64
-  i: Size = 1_u64
-  while i < n
+  for i in 1_u64...n
     j = i
     while j > 0_u64 && str_lt?(arr[j].file_path, arr[j - 1_u64].file_path)
       tmp = arr[j]
@@ -127,7 +118,6 @@ def sort_exe_entries!(mut arr: Array[ExePeEntry])
       arr[j - 1_u64] = tmp
       j -= 1_u64
     end
-    i += 1_u64
   end
 end
 
@@ -139,15 +129,13 @@ pub def inspect_exes_in_dir(dir_path: StrView) -> Result[Array[ExePeEntry], Stri
     when Err(_)   then return Err("failed to read directory: #{dir_path}")
   end
   mut found = Array[ExePeEntry].new
-  i: Size = 0_u64
-  while i < entries.size
+  for i in 0...entries.size
     e = entries[i]
     if e.is_file? && has_ext_ci?(e.name, "exe")
       if info = pe.inspect_pe_file(e.path)
         found.push!(ExePeEntry.new(file_path: e.path, info: info))
       end
     end
-    i += 1_u64
   end
   sort_exe_entries!(mut found)
   Ok(found)
@@ -160,8 +148,7 @@ pub def choose_arch_for_dir(exes: Array[ExePeEntry], prefer_graphics: Bool) -> O
   mut x64_any: UInt64 = 0_u64
   mut x32_any: UInt64 = 0_u64
 
-  i: Size = 0_u64
-  while i < exes.size
+  for i in 0...exes.size
     info = exes[i].info
     if info.arch == pol.ARCH_X64
       x64_any += 1_u64
@@ -174,7 +161,6 @@ pub def choose_arch_for_dir(exes: Array[ExePeEntry], prefer_graphics: Bool) -> O
         x32_gfx += 1_u64
       end
     end
-    i += 1_u64
   end
 
   if x64_gfx > 0_u64 || x32_gfx > 0_u64
@@ -201,8 +187,7 @@ pub def inspect_sibling_engine_dlls(dir_path: StrView) -> Result[Array[pe.PeInfo
     when Err(_)   then return Err("failed to read directory: #{dir_path}")
   end
   mut found = Array[pe.PeInfo].new
-  i: Size = 0_u64
-  while i < entries.size
+  for i in 0...entries.size
     e = entries[i]
     if e.is_file? && has_ext_ci?(e.name, "dll")
       if !is_helios_managed_dll?(e.name) && !is_ui_shell_marker?(e.name) && !pe.ascii_eq_ci?(e.name, "vulkan-1.dll")
@@ -213,7 +198,6 @@ pub def inspect_sibling_engine_dlls(dir_path: StrView) -> Result[Array[pe.PeInfo
         end
       end
     end
-    i += 1_u64
   end
   Ok(found)
 end
@@ -233,8 +217,7 @@ pub def classify_dir_for_recursive_bind(
   mut x64_any: UInt64 = 0_u64
   mut x32_any: UInt64 = 0_u64
 
-  i: Size = 0_u64
-  while i < exes.size
+  for i in 0...exes.size
     info = exes[i].info
     if info.arch == pol.ARCH_X64
       x64_any += 1_u64
@@ -251,15 +234,13 @@ pub def classify_dir_for_recursive_bind(
         x32_vk += 1_u64
       end
     end
-    i += 1_u64
   end
 
   # Fallback to sibling engine DLLs when no `.exe` directly references a graphics API
   # (e.g., Unity launcher stub + `UnityPlayer.dll`).
   if x64_dx == 0_u64 && x32_dx == 0_u64 && x64_vk == 0_u64 && x32_vk == 0_u64
     dlls = try inspect_sibling_engine_dlls(dir_path)
-    j: Size = 0_u64
-    while j < dlls.size
+    for j in 0...dlls.size
       dinfo = dlls[j]
       if dinfo.arch == pol.ARCH_X64
         if dinfo.imports_directx? || dinfo.imports_opengl?
@@ -274,7 +255,6 @@ pub def classify_dir_for_recursive_bind(
           x32_vk += 1_u64
         end
       end
-      j += 1_u64
     end
   end
 
@@ -321,20 +301,16 @@ def discover_walk!(
     when Err(_)   then return Ok(Unit)
   end
   mut subdirs = Array[String].new
-  i: Size = 0_u64
-  while i < entries.size
+  for i in 0...entries.size
     e = entries[i]
     if e.is_dir? && !should_skip_subdir?(e.name)
       subdirs.push!(e.path)
     end
-    i += 1_u64
   end
   sort_strings_in_place!(mut subdirs)
 
-  k: Size = 0_u64
-  while k < subdirs.size
+  for k in 0...subdirs.size
     try discover_walk!(subdirs[k], depth + 1_u64, all_exes, arch_override, mut out)
-    k += 1_u64
   end
   Ok(Unit)
 end

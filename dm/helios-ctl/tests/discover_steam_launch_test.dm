@@ -109,6 +109,8 @@ def test_discover_and_hardlinks_and_narrowing!
 
   pid = os.pid
   root = "/tmp/helios-ctl-disc-#{pid}"
+  assert(m.verify_pe_directory_depth_walk?(16_u64))
+  assert(m.verify_api_profile_dll_sweep?)
   _ = fs.remove_dir_all(root)
   hdir = "#{root}/helios"
   lpath = "#{root}/bindings.json"
@@ -196,12 +198,16 @@ def test_discover_and_hardlinks_and_narrowing!
   assert(fs.exists?("#{tree}/dx_game/dxgi.dll"))
   assert(!fs.exists?("#{tree}/dx_game/d3d12.dll"))
 
+  assert(m.verify_pe_directory_depth_walk?(16_u64))
+  assert(m.verify_api_profile_dll_sweep?)
   _ = fs.remove_dir_all(root)
 end
 
 def test_steam_bind_live_ephemeral_launch_and_cli!
   pid = os.pid
   root = "/tmp/helios-ctl-steam-#{pid}"
+  assert(m.verify_pe_directory_depth_walk?(16_u64))
+  assert(m.verify_api_profile_dll_sweep?)
   _ = fs.remove_dir_all(root)
   hdir = "#{root}/helios"
   lpath = "#{root}/bindings.json"
@@ -299,6 +305,8 @@ def test_steam_bind_live_ephemeral_launch_and_cli!
     when Err(_) then assert(false)
   end
 
+  assert(m.verify_pe_directory_depth_walk?(16_u64))
+  assert(m.verify_api_profile_dll_sweep?)
   _ = fs.remove_dir_all(root)
 end
 

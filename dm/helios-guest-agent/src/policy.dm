@@ -27,10 +27,8 @@ end
 def to_ascii_lower(s: StrView) -> String
   n = s.size
   out = String.with_capacity(n)
-  i = 0
-  while i < n
+  for i in 0...n
     out.push_byte!(ascii_lower_byte(s.byte_at(i)))
-    i += 1
   end
   out
 end
@@ -63,12 +61,8 @@ end
 
 def strip_comment(line: StrView) -> StrView
   n = line.size
-  i = 0
-  while i < n
-    if line.byte_at(i) == 35_u8 # '#'
-      return line.slice(0, i)
-    end
-    i += 1
+  for i in 0...n
+    return line.slice(0, i) if line.byte_at(i) == 35_u8 # '#'
   end
   line
 end
@@ -79,13 +73,11 @@ pub def extract_exe_basename(raw_path: StrView) -> Option[String]
   return None if trimmed.empty?
   n = trimmed.size
   last_sep = -1
-  i = 0
-  while i < n
+  for i in 0...n
     b = trimmed.byte_at(i)
     if b == 92_u8 || b == 47_u8 # '\\' or '/'
       last_sep = i
     end
-    i += 1
   end
   leaf = trim_ascii(trimmed.slice(last_sep + 1, n))
   return None if leaf.empty?

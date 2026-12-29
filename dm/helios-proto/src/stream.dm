@@ -136,15 +136,11 @@ pub def encode_stream_packet(
   hdr_bytes = hdr.to_le_bytes
 
   mut out = Array[UInt8].with_capacity(total)
-  i = 0
-  while i < 32
+  for i in 0...32
     out.push!(hdr_bytes[i])
-    i += 1
   end
-  j: Size = 0_u64
-  while j < plen
-    out.push!(payload.byte_at(j))
-    j += 1_u64
+  for j in 0...plen.to_i64
+    out.push!(payload.byte_at(j.to_size))
   end
   Ok(out)
 end

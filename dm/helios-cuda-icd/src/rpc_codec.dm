@@ -132,10 +132,8 @@ pub def encode_memcpy_htod_req(
     push_u64!(mut p, sid)
   end
   push_u32!(mut p, data.size.to_u32)
-  i: Size = 0_u64
-  while i < data.size
+  for i in 0...data.size
     p.push!(data.byte_at(i))
-    i += 1_u64
   end
   CudaWirePacket.new(opcode: opcode, payload: p)
 end
@@ -182,23 +180,17 @@ pub def encode_launch_kernel_req(
   push_u64!(mut p, stream_id)
   # params: u32 count + per-param (u32 len + bytes)
   push_u32!(mut p, params.size.to_u32)
-  pi: Size = 0_u64
-  while pi < params.size
+  for pi in 0...params.size
     plen = params[pi].size
     push_u32!(mut p, plen.to_u32)
-    pj: Size = 0_u64
-    while pj < plen
+    for pj in 0...plen
       p.push!(params[pi][pj])
-      pj += 1_u64
     end
-    pi += 1_u64
   end
   # extra_buffer: u32 len + bytes
   push_u32!(mut p, extra_buf.size.to_u32)
-  i: Size = 0_u64
-  while i < extra_buf.size
+  for i in 0...extra_buf.size
     p.push!(extra_buf.byte_at(i))
-    i += 1_u64
   end
   CudaWirePacket.new(opcode: op.OP_CUDA_LAUNCH_KERNEL, payload: p)
 end

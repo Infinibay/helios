@@ -290,6 +290,7 @@ impl ShadowBlockStateTable
   ) -> res: UInt64
     requires first_blk <= end_blk && end_blk <= @block_count
     ensures  res <= end_blk - first_blk
+    ensures  forall k in first_blk...end_blk: @states[k] == 0_u8 ==> @host_versions[k] == new_version
 
     written: UInt64 = 0_u64
     i = first_blk
@@ -321,6 +322,7 @@ impl ShadowBlockStateTable
   ) -> res: UInt64
     requires first_blk <= end_blk && end_blk <= @block_count
     ensures  res <= end_blk - first_blk
+    ensures  forall k in first_blk...end_blk: @states[k] == 1_u8
 
     newly_dirty: UInt64 = 0_u64
     i = first_blk

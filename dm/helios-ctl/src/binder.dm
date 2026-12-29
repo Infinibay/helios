@@ -249,10 +249,8 @@ end
 
 def to_nul_bytes(s: StrView) -> Array[UInt8]
   mut buf = Array[UInt8].with_capacity((s.size + 1).to_size)
-  i = 0
-  while i < s.size
+  for i in 0...s.size
     buf.push!(s.byte_at(i))
-    i += 1
   end
   buf.push!(0_u8)
   buf
@@ -308,22 +306,18 @@ def find_existing_ci(dir_path: StrView, file_name: StrView) -> Option[String]
     when Ok(list) then list
     when Err(_)   then return None
   end
-  i: Size = 0_u64
-  while i < entries.size
+  for i in 0...entries.size
     if pe.ascii_eq_ci?(entries[i].name, file_name)
       return Some(entries[i].path)
     end
-    i += 1_u64
   end
   None
 end
 
 def is_binding_healthy?(b: led.DirBinding) -> Bool
   return false if b.files.empty?
-  i: Size = 0_u64
-  while i < b.files.size
+  for i in 0...b.files.size
     return false if !fs.exists?(b.files[i].dest_path)
-    i += 1_u64
   end
   true
 end
@@ -383,8 +377,7 @@ pub def bind_single_dir!(
   mut prev_kept = Array[Bool].new
   if prev_idx = ledger.find_dir_index(dir_key)
     prev_b = ledger.bindings[prev_idx]
-    pi: Size = 0_u64
-    while pi < prev_b.files.size
+    for pi in 0...prev_b.files.size
       prev_dlls.push!(prev_b.files[pi].dll_name.to_string)
       prev_dests.push!(prev_b.files[pi].dest_path.to_string)
       bak_copy: Option[String] = match prev_b.files[pi].backup_path
@@ -393,12 +386,10 @@ pub def bind_single_dir!(
       end
       prev_baks.push!(bak_copy)
       prev_kept.push!(false)
-      pi += 1_u64
     end
   end
 
-  i: Size = 0_u64
-  while i < specs.size
+  for i in 0...specs.size
     sp = specs[i]
     if !pol.path_is_safe_rel_name?(sp.dll_name)
       return Err("unsafe DLL filename: #{sp.dll_name}")
@@ -408,20 +399,17 @@ pub def bind_single_dir!(
       when Some(found_src) then found_src
       when None then
         missing.push!("#{sp.layer}/#{arch_sub}/#{sp.dll_name}")
-        i += 1_u64
         next
     end
     if opts.dry_run
       placed += 1_u64
-      i += 1_u64
       next
     end
 
     dst = path.join(target_dir, sp.dll_name)
     mut bak_opt: Option[String] = None
     already_managed = false
-    pf_i: Size = 0_u64
-    while pf_i < prev_dlls.size
+    for pf_i in 0...prev_dlls.size
       if pe.ascii_eq_ci?(prev_dlls[pf_i], sp.dll_name)
         already_managed = true
         prev_kept[pf_i] = true
@@ -431,7 +419,6 @@ pub def bind_single_dir!(
         end
         break
       end
-      pf_i += 1_u64
     end
 
     if existing_dst = find_existing_ci(target_dir, sp.dll_name)
@@ -463,13 +450,11 @@ pub def bind_single_dir!(
       backup_path: bak_opt,
       mode: mode
     ))
-    i += 1_u64
   end
 
   if !opts.dry_run
     # Remove previously Helios-placed DLLs no longer required by the new profile & restore backups.
-    ob_i: Size = 0_u64
-    while ob_i < prev_dlls.size
+    for ob_i in 0...prev_dlls.size
       if !prev_kept[ob_i]
         ob_dst = prev_dests[ob_i]
         if pol.is_path_traversal_free?(ob_dst) && fs.exists?(ob_dst)
@@ -481,7 +466,6 @@ pub def bind_single_dir!(
           end
         end
       end
-      ob_i += 1_u64
     end
 
     if !bound_files.empty?

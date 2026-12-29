@@ -34,10 +34,8 @@ end
 pub def ascii_eq_ci?(a: StrView, b: StrView) -> Bool
   n = a.size
   return false if n != b.size
-  i = 0
-  while i < n
+  for i in 0...n
     return false if ascii_lower_byte(a.byte_at(i)) != ascii_lower_byte(b.byte_at(i))
-    i += 1
   end
   true
 end
@@ -57,38 +55,28 @@ end
 impl PeInfo
   pub def imports_directx? -> Bool
     return true if @exports_d3d12_agility
-    i: Size = 0_u64
-    while i < @imports.size
+    for i in 0...@imports.size
       return true if is_directx_dll?(@imports[i])
-      i += 1_u64
     end
-    j: Size = 0_u64
-    while j < @dynamic_refs.size
+    for j in 0...@dynamic_refs.size
       return true if is_directx_dll?(@dynamic_refs[j])
-      j += 1_u64
     end
     false
   end
 
   pub def imports_vulkan? -> Bool
-    i: Size = 0_u64
-    while i < @imports.size
+    for i in 0...@imports.size
       return true if ascii_eq_ci?(@imports[i], "vulkan-1.dll")
-      i += 1_u64
     end
-    j: Size = 0_u64
-    while j < @dynamic_refs.size
+    for j in 0...@dynamic_refs.size
       return true if ascii_eq_ci?(@dynamic_refs[j], "vulkan-1.dll")
-      j += 1_u64
     end
     false
   end
 
   pub def imports_opengl? -> Bool
-    i: Size = 0_u64
-    while i < @imports.size
+    for i in 0...@imports.size
       return true if ascii_eq_ci?(@imports[i], "opengl32.dll")
-      i += 1_u64
     end
     false
   end
@@ -99,10 +87,8 @@ impl PeInfo
 end
 
 def push_unique_ci!(mut out: Array[String], name: StrView)
-  i: Size = 0_u64
-  while i < out.size
+  for i in 0...out.size
     return if ascii_eq_ci?(out[i], name)
-    i += 1_u64
   end
   out.push!(name.to_string)
 end
@@ -113,24 +99,20 @@ def read_cstr_at(buf: Bytes, off: UInt64) -> Option[String]
   limit = if rem < 512_u64 then rem else 512_u64 end
   nul: UInt64 = 0_u64
   found = false
-  i: UInt64 = 0_u64
-  while i < limit
+  for i in 0_u64...limit
     if buf.byte_at(off + i) == 0_u8
       nul = i
       found = true
       break
     end
-    i += 1_u64
   end
   return None if !found || nul == 0_u64
   mut out = String.new
-  k: UInt64 = 0_u64
-  while k < nul
+  for k in 0_u64...nul
     b = buf.byte_at(off + k)
     if b >= 32_u8 && b <= 126_u8
       out.push_byte!(b)
     end
-    k += 1_u64
   end
   return None if out.empty?
   Some(out)
@@ -138,8 +120,7 @@ end
 
 def rva_to_file_offset(sections: Array[PeSectionHeader], rva: UInt32, file_len: UInt64) -> Option[UInt64]
   return None if rva == 0_u32 || file_len > pol.MAX_PE_FILE_BYTES
-  i: Size = 0_u64
-  while i < sections.size
+  for i in 0...sections.size
     s = sections[i]
     if off = pol.pe_rva_in_section_verified(
       rva.to_u64,
@@ -151,7 +132,6 @@ def rva_to_file_offset(sections: Array[PeSectionHeader], rva: UInt32, file_len: 
     )
       return Some(off)
     end
-    i += 1_u64
   end
   None
 end
@@ -274,9 +254,9 @@ pub def parse_pe_bytes(data: Bytes) -> Option[PeInfo]
   end
 
   sec_table_off = opt_off + opt_hdr_size
+  return None if !pol.pe_section_table_span_verified(sec_table_off, num_sections, file_len)
   mut sections = Array[PeSectionHeader].with_capacity(num_sections.to_size)
-  s_idx: UInt64 = 0_u64
-  while s_idx < num_sections
+  for s_idx in 0_u64...num_sections
     so = sec_table_off + s_idx * 40_u64
     sections.push!(PeSectionHeader.new(
       virtual_address: endian.read_le_u32(data, so + 12_u64),
@@ -285,7 +265,6 @@ pub def parse_pe_bytes(data: Bytes) -> Option[PeInfo]
       pointer_to_raw_data: endian.read_le_u32(data, so + 20_u64),
       characteristics: endian.read_le_u32(data, so + 36_u64)
     ))
-    s_idx += 1_u64
   end
 
   mut imports = Array[String].new
@@ -356,8 +335,7 @@ pub def parse_pe_bytes(data: Bytes) -> Option[PeInfo]
 
   # 4. Dynamic `LoadLibrary` scan in non-code data sections
   mut dynamic_refs = Array[String].new
-  sc_i: Size = 0_u64
-  while sc_i < sections.size
+  for sc_i in 0...sections.size
     sec = sections[sc_i]
     is_code = (sec.characteristics & 0x0000_0020_u32) != 0_u32
     if !is_code && sec.size_of_raw_data > 0_u32 && sec.size_of_raw_data.to_u64 <= 33554432_u64
@@ -371,7 +349,6 @@ pub def parse_pe_bytes(data: Bytes) -> Option[PeInfo]
         scan_one_dynamic_dll!(data, s_start, s_end, "d3d10core.dll", mut dynamic_refs)
       end
     end
-    sc_i += 1_u64
   end
 
   Some(PeInfo.new(

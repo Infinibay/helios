@@ -137,10 +137,70 @@ pub verified total def verify_status_and_doorbell_invariants?(
   host_active_sleep <= 100_u64
 end
 
+# Proves across ALL `q in 0...queue_count` (verified `invariant` + `decreases`) that every
+# queue's control block, cmd ring, and comp ring remain strictly aligned and pairwise disjoint.
+pub verified total def verify_all_queues_disjoint_loop?(
+  queue_count: UInt64,
+  cmd_cap: UInt64,
+  comp_cap: UInt64
+) -> res: Bool
+  requires queue_count >= 1_u64 && queue_count <= 64_u64
+  requires cmd_cap == 65536_u64 || cmd_cap == 262144_u64 || cmd_cap == 2097152_u64
+  requires comp_cap == 65536_u64 || comp_cap == 262144_u64
+  ensures  res == true
+
+  ok = true
+  q: UInt64 = 0_u64
+  while q < queue_count
+    invariant q <= queue_count
+    invariant ok
+    decreases queue_count - q
+
+    if !verify_queue_ring_disjoint?(queue_count, q, cmd_cap, comp_cap)
+      ok = false
+    end
+    q += 1_u64
+  end
+  ok
+end
+
+# Proves across `steps` repeated inline pushes (verified `invariant` + `decreases`) that
+# SPSC ring cursor alignment (`cursor % 8 == 0`) and wrap-around invariants hold inductively.
+pub verified total def verify_ring_push_sequence_aligned?(
+  steps: UInt64,
+  payload_len: UInt64,
+  cap: UInt64
+) -> res: Bool
+  requires steps <= 256_u64
+  requires cap == 65536_u64 || cap == 262144_u64 || cap == 1048576_u64 || cap == 2097152_u64
+  requires payload_len <= 16352_u64
+  ensures  res == true
+
+  total = layout.shm_packet_total_len(payload_len)
+  cursor: UInt64 = 0_u64
+  ok = true
+  i: UInt64 = 0_u64
+  while i < steps
+    invariant i <= steps
+    invariant (cursor % 8_u64) == 0_u64
+    invariant cursor <= i * 16384_u64
+    invariant ok
+    decreases steps - i
+
+    if !verify_ring_push_wrap_invariants?(cursor, payload_len, cap)
+      ok = false
+    end
+    cursor += total
+    i += 1_u64
+  end
+  ok
+end
+
 # ============================================================================
 # 2. Native Binary Self-Check Entry Point (`dm build --verified -O3`)
 # ============================================================================
 
+#[cfg(not(test))]
 def main -> Int32
   # Verify compile-time ABI struct sizes match Rust `helios-shm` byte-for-byte
   ok = Mem.size_of[layout.ShmSuperblock]() == 4096_u64 &&
@@ -189,12 +249,14 @@ def main -> Int32
     return 1_i32
   end
 
-  # Exercise all 5 cross-module verified composition theorems at runtime
+  # Exercise all 7 cross-module verified composition theorems at runtime
   thms_ok = verify_queue_ring_disjoint?(12_u64, 5_u64, 2097152_u64, 262144_u64) &&
             verify_ring_push_wrap_invariants?(65528_u64, 100_u64, 65536_u64) &&
             verify_arena_fifo_wrap_safe?(130944_u64, 200_u64, 131072_u64) &&
             verify_super_slab_tiling?(0x01C00000_u64, 268435456_u64, 33554432_u64, 0_u64, 1_u64) &&
-            verify_status_and_doorbell_invariants?(42_u64, 50000_u64, 250000_u64)
+            verify_status_and_doorbell_invariants?(42_u64, 50000_u64, 250000_u64) &&
+            verify_all_queues_disjoint_loop?(12_u64, 2097152_u64, 262144_u64) &&
+            verify_ring_push_sequence_aligned?(32_u64, 100_u64, 65536_u64)
   if !thms_ok
     puts("helios-shm: verified theorem runtime check failed!")
     return 1_i32

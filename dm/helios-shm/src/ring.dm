@@ -546,10 +546,8 @@ impl RingProducer
 end
 
 def write_hdr_volatile(dst_addr: UInt64, hdr_bytes: FixedArray[UInt8, 32])
-  i: Size = 0_u64
-  while i < 32_u64
-    Mem.volatile_write_u8(dst_addr + i, hdr_bytes[i])
-    i += 1_u64
+  for i in 0...32
+    Mem.volatile_write_u8(dst_addr + i.to_u64, hdr_bytes[i])
   end
 end
 
@@ -684,10 +682,8 @@ impl RingConsumer
 
       # Step 2: Single volatile copy of 8-byte prefix into private stack FixedArray.
       prefix: FixedArray[UInt8, 8] = FixedArray.filled(0_u8)
-      pi: Size = 0_u64
-      while pi < 8_u64
-        prefix[pi] = Mem.volatile_read_u8(@buf_addr + off + pi)
-        pi += 1_u64
+      for pi in 0...8
+        prefix[pi] = Mem.volatile_read_u8(@buf_addr + off + pi.to_u64)
       end
 
       total_len = endian.pack_le_u32(
@@ -725,10 +721,8 @@ impl RingConsumer
       end
 
       # Step 4: Copy prefix (0..8) + remaining bytes (8..total_len) ONCE into private dst.
-      ki: Size = 0_u64
-      while ki < 8_u64
-        Mem.volatile_write_u8(dst_addr + ki, prefix[ki])
-        ki += 1_u64
+      for ki in 0...8
+        Mem.volatile_write_u8(dst_addr + ki.to_u64, prefix[ki])
       end
       volatile_copy_out_addr(@buf_addr + off + 8_u64, dst_addr + 8_u64, total_u64 - 8_u64)
 
@@ -745,10 +739,8 @@ impl RingConsumer
 
       # Parse full 32-byte header strictly from private `dst_addr`.
       hdr_arr: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
-      hi: Size = 0_u64
-      while hi < 32_u64
-        hdr_arr[hi] = Mem.volatile_read_u8(dst_addr + hi)
-        hi += 1_u64
+      for hi in 0...32
+        hdr_arr[hi] = Mem.volatile_read_u8(dst_addr + hi.to_u64)
       end
       header = layout.HeliosPacketHeader.from_le_bytes(hdr_arr)
 

@@ -96,11 +96,86 @@ pub verified total def verify_vulkan_only_narrowing_policy -> res: Bool
   eff_vk_dx == 2_u32 && !eff_vk_d3d9 && vk_cnt == 1_u64 && eff_vk_gl == 6_u32 && eff_dx_dx == 1_u32
 end
 
+# Theorem 5: Proves PE section-table span and multi-directory batch DLL placement totals
+# compose cleanly across `dir_count` directories without overflow (`invariant` + `decreases`).
+pub verified total def verify_recursive_pe_batch_policy(
+  sec_count: UInt64,
+  dir_count: UInt64
+) -> res: Bool
+  requires sec_count <= 32_u64
+  requires dir_count <= 64_u64
+  ensures  res
+
+  span_ok = pol.pe_section_table_span_verified(392_u64, sec_count, 65536_u64)
+  per_dx = pol.api_profile_dll_count_verified(1_u32, false, false)
+  per_vk = pol.api_profile_dll_count_verified(2_u32, false, false)
+  i: UInt64 = 0_u64
+  acc_dx: UInt64 = 0_u64
+  acc_vk: UInt64 = 0_u64
+  while i < dir_count
+    invariant i <= dir_count
+    invariant acc_dx == i * 5_u64
+    invariant acc_vk == i
+    decreases dir_count - i
+
+    acc_dx += per_dx
+    acc_vk += per_vk
+    i += 1_u64
+  end
+  span_ok && per_dx == 5_u64 && per_vk == 1_u64 && acc_dx == dir_count * 5_u64 && acc_vk == dir_count
+end
+
+# Theorem 6: Proves recursive PE discovery stays strictly within `path_len_and_depth_safe?`
+# across all directory depths `0..=max_depth` (`invariant` + `decreases`).
+pub verified total def verify_pe_directory_depth_walk?(max_depth: UInt64) -> res: Bool
+  requires max_depth <= 32_u64
+  ensures  res
+
+  ok = true
+  d: UInt64 = 0_u64
+  while d <= max_depth
+    invariant d <= max_depth + 1_u64
+    invariant ok
+    decreases max_depth + 1_u64 - d
+
+    if !pol.path_len_and_depth_safe?(16_u64 + d * 32_u64, d)
+      ok = false
+    end
+    d += 1_u64
+  end
+  ok
+end
+
+# Theorem 7: Proves all 7 canonical API profiles `1..=7` yield positive bounded DLL counts (`1..=9`)
+# across both normal and UI-suppressed modes (`invariant` + `decreases`).
+pub verified total def verify_api_profile_dll_sweep? -> res: Bool
+  ensures res
+
+  ok = true
+  prof: UInt32 = 1_u32
+  while prof <= 7_u32
+    invariant prof >= 1_u32 && prof <= 8_u32
+    invariant ok
+    decreases 8_u32 - prof
+
+    c_norm = pol.api_profile_dll_count_verified(prof, false, false)
+    c_ui = pol.api_profile_dll_count_verified(prof, false, true)
+    if c_norm < 1_u64 || c_norm > 9_u64 || c_ui < 1_u64 || c_ui > c_norm
+      ok = false
+    end
+    prof += 1_u32
+  end
+  ok
+end
+
 pub def run_cli_self_test -> Bool
   ok1 = verify_pe_rva_section_walk(4_u64, 65536_u64)
   ok2 = verify_ui_d3d9_suppression_policy
   ok3 = verify_path_and_ledger_bounds(64_u64, 2_u64)
   ok4 = verify_vulkan_only_narrowing_policy
+  ok5 = verify_recursive_pe_batch_policy(8_u64, 4_u64)
+  ok6 = verify_pe_directory_depth_walk?(16_u64)
+  ok7 = verify_api_profile_dll_sweep?
   safe_ok = pol.is_path_traversal_free?("/usr/local/share/helios") &&
             !pol.is_path_traversal_free?("/tmp/../etc/passwd") &&
             pol.path_is_safe_rel_name?("dxgi.dll") &&
@@ -113,7 +188,7 @@ pub def run_cli_self_test -> Bool
     when Ok(l1) then l1.version == pol.LEDGER_VERSION
     when Err(_) then false
   end
-  ok1 && ok2 && ok3 && ok4 && safe_ok && libs.size == 1_u64 && specs.size == 5_u64 && j_ok
+  ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && safe_ok && libs.size == 1_u64 && specs.size == 5_u64 && j_ok
 end
 
 def print_usage
@@ -148,10 +223,8 @@ def print_bind_outcome(helios_dir: StrView, out: bnd.BindOutcome)
   else
     puts("[helios-ctl] Bound #{out.target_dir} (#{an}, api=#{ap}) — #{out.placed} DLL(s) placed (#{out.hardlinked} hardlinked, #{out.copied} copied, #{out.backed_up} backed up)#{ui_note}")
   end
-  mi: Size = 0_u64
-  while mi < out.missing_sources.size
+  for mi in 0...out.missing_sources.size
     puts("[helios-ctl] WARN: runtime source missing in #{helios_dir}: #{out.missing_sources[mi]}")
-    mi += 1_u64
   end
 end
 

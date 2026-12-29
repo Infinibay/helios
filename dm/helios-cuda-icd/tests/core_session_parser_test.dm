@@ -298,6 +298,8 @@ def test_rpc_codec_and_session!
   assert(m.verify_module_binary_bounds(8192_u64, 64_u64, 512_u64))
   assert(m.verify_kernel_launch_invariants(64_u64, 32_u64, 16_u64))
   assert(m.verify_cuda_init_ordinal_and_version(0_i32, 2_i32))
+  assert(m.verify_cuda_device_ordinal_sweep?(4_i32))
+  assert(m.verify_cuda_batch_launch_configs?(8_u64, 16_u64, 16_u64))
 end
 
 def main -> Int32

@@ -7,6 +7,7 @@ import src.constants as c
 import src.layout as layout
 import src.geometry as geom
 import src.doorbell as db
+import src.main as shm_main
 import src.ring as ring
 import src.arena as arena
 
@@ -253,6 +254,13 @@ def test_super_slab_lease_pool_conservation!
   test.eq!(db.initial_poll_backoff_us(1000_u64, true), 250_u64)
   test.eq!(db.next_poll_backoff_us(50_u64, 1000_u64), 100_u64)
   test.eq!(db.next_poll_backoff_us(600_u64, 1000_u64), 1000_u64)
+  assert(shm_main.verify_queue_ring_disjoint?(12_u64, 5_u64, 2097152_u64, 262144_u64))
+  assert(shm_main.verify_ring_push_wrap_invariants?(65528_u64, 100_u64, 65536_u64))
+  assert(shm_main.verify_arena_fifo_wrap_safe?(130944_u64, 200_u64, 131072_u64))
+  assert(shm_main.verify_super_slab_tiling?(0x01C00000_u64, 268435456_u64, 33554432_u64, 0_u64, 1_u64))
+  assert(shm_main.verify_status_and_doorbell_invariants?(42_u64, 50000_u64, 250000_u64))
+  assert(shm_main.verify_all_queues_disjoint_loop?(12_u64, 2097152_u64, 262144_u64))
+  assert(shm_main.verify_ring_push_sequence_aligned?(32_u64, 100_u64, 65536_u64))
   puts("  [ok] SuperSlabLeasePool conservation, recycling & verified kernels")
 end
 

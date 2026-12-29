@@ -112,22 +112,16 @@ def build_ticket_message(vm_id: StrView, jti: StrView, expires_unix_s: UInt64) -
   jbytes = jti.as_bytes
   exp_le = endian.write_le_u64(expires_unix_s)
   mut msg = Array[UInt8].with_capacity(vbytes.size + jbytes.size + 10_u64)
-  i: Size = 0_u64
-  while i < vbytes.size
-    msg.push!(vbytes.byte_at(i))
-    i += 1_u64
+  for i in 0...vbytes.size.to_i64
+    msg.push!(vbytes.byte_at(i.to_size))
   end
   msg.push!(124_u8) # '|'
-  j: Size = 0_u64
-  while j < jbytes.size
-    msg.push!(jbytes.byte_at(j))
-    j += 1_u64
+  for j in 0...jbytes.size.to_i64
+    msg.push!(jbytes.byte_at(j.to_size))
   end
   msg.push!(124_u8) # '|'
-  k = 0
-  while k < 8
+  for k in 0...8
     msg.push!(exp_le[k])
-    k += 1
   end
   msg
 end
@@ -156,10 +150,8 @@ pub def verify_auth_ticket(
   return false if decoded.size != 32_u64
 
   mut provided: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
-  i = 0
-  while i < 32
+  for i in 0...32
     provided[i] = decoded[i]
-    i += 1
   end
 
   msg = build_ticket_message(vm_id, jti, expires_unix_s)

@@ -139,8 +139,7 @@ end
 
 def json_escape(s: StrView) -> String
   mut out = String.new
-  i = 0
-  while i < s.size
+  for i in 0...s.size
     b = s.byte_at(i)
     if b == 34_u8
       out.push_str!("\\\"")
@@ -155,7 +154,6 @@ def json_escape(s: StrView) -> String
     else
       out.push_byte!(b)
     end
-    i += 1
   end
   out
 end
@@ -193,19 +191,15 @@ def find_substr_from(hay: StrView, needle: StrView, from: Int64) -> Int64
   nn = needle.size
   return from if nn == 0
   return -1 if from < 0 || nn > hn
-  i = from
-  while i <= hn - nn
+  for i in from..(hn - nn)
     matched = true
-    j = 0
-    while j < nn
+    for j in 0...nn
       if hay.byte_at(i + j) != needle.byte_at(j)
         matched = false
         break
       end
-      j += 1
     end
     return i if matched
-    i += 1
   end
   -1
 end
@@ -247,29 +241,24 @@ impl BindingsLedger
   pub def binding_count -> UInt64 = @bindings.size.to_u64
 
   pub def find_dir_index(dir_key: StrView) -> Option[Size]
-    i: Size = 0_u64
-    while i < @bindings.size
+    for i in 0...@bindings.size
       return Some(i) if paths_equal?(@bindings[i].target_dir, dir_key)
-      i += 1_u64
     end
     None
   end
 
   pub def upsert!(take binding: DirBinding)
-    i: Size = 0_u64
-    while i < @bindings.size
+    for i in 0...@bindings.size
       if paths_equal?(@bindings[i].target_dir, binding.target_dir)
         @bindings[i] = take binding
         return
       end
-      i += 1_u64
     end
     @bindings.push!(take binding)
   end
 
   pub def remove_dir!(dir_key: StrView) -> Bool
-    i: Size = 0_u64
-    while i < @bindings.size
+    for i in 0...@bindings.size
       if paths_equal?(@bindings[i].target_dir, dir_key)
         last = @bindings.pop!
         if i < @bindings.size
@@ -277,7 +266,6 @@ impl BindingsLedger
         end
         return true
       end
-      i += 1_u64
     end
     false
   end
@@ -286,8 +274,7 @@ impl BindingsLedger
   pub def to_json -> String
     mut out = String.new
     out.push_str!("{\"version\":#{@version},\"bindings\":[")
-    i: Size = 0_u64
-    while i < @bindings.size
+    for i in 0...@bindings.size
       if i > 0_u64
         out.push_str!(",")
       end
@@ -298,8 +285,7 @@ impl BindingsLedger
       wd = if b.with_d3d9 then "true" else "false" end
       sd = if b.skip_d3d9_ui then "true" else "false" end
       out.push_str!("{\"target_dir\":\"#{td}\",\"arch\":\"#{an}\",\"api_profile\":\"#{ap}\",\"with_d3d9\":#{wd},\"skip_d3d9_ui\":#{sd},\"files\":[")
-      j: Size = 0_u64
-      while j < b.files.size
+      for j in 0...b.files.size
         if j > 0_u64
           out.push_str!(",")
         end
@@ -314,10 +300,8 @@ impl BindingsLedger
           out.push_str!(",\"backup_path\":\"#{bp_esc}\"")
         end
         out.push_str!(",\"mode\":\"#{md}\"}")
-        j += 1_u64
       end
       out.push_str!("]}")
-      i += 1_u64
     end
     out.push_str!("]}")
     out

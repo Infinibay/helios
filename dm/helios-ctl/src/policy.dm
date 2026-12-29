@@ -119,7 +119,7 @@ pub verified total def api_profile_dll_count_verified(
   requires profile >= 1_u32 && profile <= 7_u32
   ensures  res >= 1_u64 && res <= 9_u64
   ensures  (profile == 2_u32) ==> res == 1_u64
-  ensures  (profile == 1_u32 && suppress_d3d9) ==> res == 5_u64
+  ensures  (profile == 1_u32 && (!with_d3d9 || suppress_d3d9)) ==> res == 5_u64
   ensures  (profile == 5_u32 && suppress_d3d9) ==> res == 1_u64
   ensures  (profile == 7_u32 && suppress_d3d9) ==> res == 7_u64
   ensures  (profile == 7_u32 && !suppress_d3d9) ==> res == 9_u64
@@ -205,19 +205,94 @@ pub verified total def effective_with_d3d9_for_dir_kind(
   end
 end
 
+# Proves every 40-byte PE section header in `[0, num_sections)` stays strictly inside `file_len`.
+pub verified total def pe_section_table_span_verified(
+  sec_table_off: UInt64,
+  num_sections: UInt64,
+  file_len: UInt64
+) -> res: Bool
+  requires sec_table_off <= 536870912_u64
+  requires num_sections <= 96_u64
+  requires file_len <= 536870912_u64
+  ensures  res == (sec_table_off <= file_len && num_sections * 40_u64 <= file_len - sec_table_off)
+
+  return false if sec_table_off > file_len
+  return false if num_sections * 40_u64 > file_len - sec_table_off
+  idx: UInt64 = 0_u64
+  cur = sec_table_off
+  while idx < num_sections
+    invariant idx <= num_sections
+    invariant cur == sec_table_off + idx * 40_u64
+    invariant cur <= file_len
+    decreases num_sections - idx
+
+    cur += 40_u64
+    idx += 1_u64
+  end
+  cur <= file_len
+end
+
+# Proves recursive directory discovery strictly descends and terminates at `max_depth`.
+pub verified total def discover_depth_steps_verified(
+  start_depth: UInt64,
+  max_depth: UInt64
+) -> res: UInt64
+  requires start_depth <= max_depth && max_depth <= 32_u64
+  ensures  res == max_depth - start_depth && res <= 32_u64
+
+  d = start_depth
+  steps: UInt64 = 0_u64
+  while d < max_depth
+    invariant d >= start_depth && d <= max_depth
+    invariant steps == d - start_depth
+    decreases max_depth - d
+
+    d += 1_u64
+    steps += 1_u64
+  end
+  steps
+end
+
+# Proves total DLL placement count across `dir_count` directories is overflow-free and exact.
+pub verified total def batch_dll_placement_total_verified(
+  dir_count: UInt64,
+  profile: UInt32,
+  with_d3d9: Bool,
+  suppress_d3d9: Bool
+) -> res: UInt64
+  requires dir_count <= 4096_u64
+  requires profile >= 1_u32 && profile <= 7_u32
+  ensures  res >= dir_count && res <= dir_count * 9_u64
+  ensures  (profile == 1_u32 && !with_d3d9) ==> res == dir_count * 5_u64
+  ensures  (profile == 1_u32 && suppress_d3d9) ==> res == dir_count * 5_u64
+  ensures  (profile == 2_u32) ==> res == dir_count
+  ensures  res <= 36864_u64
+
+  per_dir = api_profile_dll_count_verified(profile, with_d3d9, suppress_d3d9)
+  i: UInt64 = 0_u64
+  total: UInt64 = 0_u64
+  while i < dir_count
+    invariant i <= dir_count
+    invariant total == i * per_dir
+    decreases dir_count - i
+
+    total += per_dir
+    i += 1_u64
+  end
+  total
+end
+
 # Single-pass strict filename safety check for DLL/backup names (rejects empty, `/`, `\`, `..`, NUL, leading `.`).
 pub def path_is_safe_rel_name?(name: StrView) -> Bool
   n = name.size
   return false if n == 0 || n > 255
   return false if name.byte_at(0) == 46_u8 # leading '.'
-  i = 0
-  while i < n
+  for i in 0...n
     b = name.byte_at(i)
     return false if b == 0_u8 || b == 47_u8 || b == 92_u8 || b == 58_u8 # NUL, '/', '\', ':'
     if b == 46_u8 && i + 1 < n && name.byte_at(i + 1) == 46_u8
       return false
     end
-    i += 1
   end
   true
 end
@@ -227,8 +302,7 @@ pub def is_path_traversal_free?(p: StrView) -> Bool
   n = p.size
   return false if n == 0 || n > 4096
   comp_start = 0
-  i = 0
-  while i <= n
+  for i in 0..(n)
     at_end = i == n
     is_sep = if at_end then true else (p.byte_at(i) == 47_u8 || p.byte_at(i) == 92_u8) end
     if !at_end && p.byte_at(i) == 0_u8
@@ -241,7 +315,6 @@ pub def is_path_traversal_free?(p: StrView) -> Bool
       end
       comp_start = i + 1
     end
-    i += 1
   end
   true
 end

@@ -107,6 +107,54 @@ pub verified total def verify_cuda_init_ordinal_and_version(
     !cc.cuda_use_v2_symbol?(3010_i32)
 end
 
+# Theorem 5: Proves every device ordinal in `0...dev_count` is accepted by `cuda_device_ordinal_valid?`
+# with verified loop `invariant` + `decreases`.
+pub verified total def verify_cuda_device_ordinal_sweep?(dev_count: Int32) -> res: Bool
+  requires dev_count >= 1_i32 && dev_count <= 16_i32
+  ensures  res
+
+  ok = true
+  ord: Int32 = 0_i32
+  while ord < dev_count
+    invariant ord >= 0_i32 && ord <= dev_count
+    invariant ok
+    decreases dev_count - ord
+
+    if !cc.cuda_device_ordinal_valid?(ord, dev_count)
+      ok = false
+    end
+    ord += 1_i32
+  end
+  ok && !cc.cuda_device_ordinal_valid?(dev_count, dev_count)
+end
+
+# Theorem 6: Proves `batches` repeated CUDA kernel launches with valid grid/block dims pass
+# `cuda_grid_launch_dims_valid?` across every batch index (`invariant` + `decreases`).
+pub verified total def verify_cuda_batch_launch_configs?(
+  batches: UInt64,
+  bx: UInt64,
+  by: UInt64
+) -> res: Bool
+  requires batches >= 1_u64 && batches <= 64_u64
+  requires bx >= 1_u64 && bx <= 32_u64
+  requires by >= 1_u64 && by <= 32_u64
+  ensures  res
+
+  ok = true
+  i: UInt64 = 0_u64
+  while i < batches
+    invariant i <= batches
+    invariant ok
+    decreases batches - i
+
+    if !cc.cuda_grid_launch_dims_valid?(i + 1_u64, 1_u64, 1_u64, bx, by, 1_u64, 49152_u64)
+      ok = false
+    end
+    i += 1_u64
+  end
+  ok
+end
+
 def run_live_cuda_probe -> Int32
   mut cli = match transport.CudaTransportClient.connect_from_env
     when Ok(c)  then c
@@ -147,10 +195,8 @@ def run_live_cuda_probe -> Int32
 
   # 64B VRAM HtoD -> DtoH round-trip check
   mut tx = Array[UInt8].with_capacity(64_u64)
-  i = 0
-  while i < 64
+  for i in 0...64
     tx.push!(((i * 7 + 13) & 255).to_u8)
-    i += 1
   end
   rc_h2d = cli.live_memcpy_htod!(ctx_id, dptr, None, tx.as_bytes)
   if rc_h2d != cc.CUDA_SUCCESS
@@ -165,13 +211,11 @@ def run_live_cuda_probe -> Int32
     puts("helios-cuda-icd live-probe FAIL (dtoh size=#{rx.size})")
     return 1_i32
   end
-  j: Size = 0_u64
-  while j < 64_u64
+  for j in 0...64
     if rx[j] != tx[j]
       puts("helios-cuda-icd live-probe FAIL (vram mismatch at byte #{j})")
       return 1_i32
     end
-    j += 1_u64
   end
 
   # Real PTX kernel execution on GPU: writes 0xCAFEBABE to dptr[0]
@@ -189,10 +233,8 @@ def run_live_cuda_probe -> Int32
 
   mut p0 = Array[UInt8].with_capacity(8_u64)
   dptr_le = endian.write_le_u64(dptr)
-  k = 0
-  while k < 8
+  for k in 0...8
     p0.push!(dptr_le[k])
-    k += 1
   end
   mut kparams = Array[Array[UInt8]].new
   kparams.push!(p0)
@@ -229,6 +271,8 @@ def main -> Int32
   ok2 = verify_module_binary_bounds(4096_u64, 64_u64, 1024_u64)
   ok3 = verify_kernel_launch_invariants(128_u64, 16_u64, 16_u64)
   ok4 = verify_cuda_init_ordinal_and_version(0_i32, 1_i32)
+  ok5 = verify_cuda_device_ordinal_sweep?(2_i32)
+  ok6 = verify_cuda_batch_launch_configs?(8_u64, 16_u64, 16_u64)
 
   # Quick runtime sanity across ABI, RPC codec, parser, and session
   sym_ok = abi.resolve_cuda_symbol_id("cuMemAlloc", 12060_i32) == 8_u32
@@ -239,7 +283,7 @@ def main -> Int32
   ptx.push!(0x2E_u8); ptx.push!(0x76_u8); ptx.push!(0_u8) # ".v\0"
   ptx_ok = mp.detect_module_format(ptx.as_bytes) == mp.MOD_FMT_PTX_TEXT
 
-  if ok1 && ok2 && ok3 && ok4 && sym_ok && pkt.payload.size == 4_u64 && init_ok && ptx_ok
+  if ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && sym_ok && pkt.payload.size == 4_u64 && init_ok && ptx_ok
     puts("helios-cuda-icd 0.1.0-dm self-check PASS (cuda=12.6, ctx_api=3020, exports=85)")
     0_i32
   else

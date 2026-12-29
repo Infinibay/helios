@@ -117,6 +117,9 @@ end
 def test_live_steam_watcher_poll_and_loop!
   pid = os.pid
   root = "/tmp/helios-ga-steam-watch-#{pid}"
+  # Also verify formal loop-invariant conservation theorems in src/main.dm
+  assert(m.verify_lease_queue_conservation_steps?(12_u64, 16_u64))
+  assert(m.verify_slab_chunk_allocation_sweep?(16_u64))
   _ = fs.remove_dir_all(root)
   steam = "#{root}/Steam"
   marker = "#{root}/bound_args.txt"
@@ -158,6 +161,9 @@ def test_live_steam_watcher_poll_and_loop!
   runs = sw.run_steam_watcher_loop!(roots, Some(ctl_script), 10, stop_addr, 2_u64)
   test.eq!(runs, 1_u64)
 
+  # Also verify formal loop-invariant conservation theorems in src/main.dm
+  assert(m.verify_lease_queue_conservation_steps?(12_u64, 16_u64))
+  assert(m.verify_slab_chunk_allocation_sweep?(16_u64))
   _ = fs.remove_dir_all(root)
 end
 

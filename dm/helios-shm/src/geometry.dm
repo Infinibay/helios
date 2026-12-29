@@ -399,8 +399,8 @@ impl ComputedShmGeometry
     ring_cursor = rings_offset
     arena_cursor = if bulk_enabled then bulk_arena_offset + c.BULK_ARENA_HEADER_SIZE else 0_u64 end
 
-    q: UInt32 = 0_u32
-    while q < cfg.queue_count
+    for qi in 0...cfg.queue_count.to_i64
+      q = qi.to_u32
       cmd_off = ring_cursor
       ring_cursor += cfg.cmd_ring_capacity
       comp_off = ring_cursor
@@ -428,7 +428,6 @@ impl ComputedShmGeometry
         h2g_arena_offset: h2g_off,
         h2g_arena_capacity: h2g_cap
       )
-      q += 1_u32
     end
 
     Ok(ComputedShmGeometry.new(

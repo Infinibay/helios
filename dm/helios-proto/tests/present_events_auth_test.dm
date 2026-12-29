@@ -14,6 +14,7 @@ import src.codec as codec
 import src.present as present
 import src.events as events
 import src.auth as auth
+import src.main as proto_main
 
 def test_hprs_ipc_structs_and_golden_vectors!
   # C ABI sizes & alignments matching Rust `helios-shm::layout::wire`
@@ -819,6 +820,19 @@ def test_auth_hmac_sha256_and_control_codecs!
   when Err(_) then assert(false)
   end
 
+  assert(proto_main.proto_handle_roundtrip_valid?(7_u64, 3_u64, 42_u64, 1024_u64))
+  test.eq!(proto_main.proto_handle_gen_cycle_safe(65535_u16, 2_u64), 2_u16)
+  assert(proto_main.proto_stream_frame_consistent?(opcodes.OP_CTRL_PING, opcodes.FLAG_SYNC_REPLY, 64_u64, 16_384_u64))
+  assert(proto_main.proto_shm_frame_aligned?(13_u64))
+  assert(!proto_main.proto_opcode_stream_policy(opcodes.OP_NOP_PAD))
+  assert(proto_main.proto_opcode_stream_policy(opcodes.OP_VK_QUEUE_SUBMIT2))
+  test.eq!(proto_main.proto_hcmd_batch_bytes(3_u64, 16_u64), 88_u64)
+  assert(proto_main.proto_hprs_wire_aligned?(present.HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE, present.REG_FLAG_HAS_DEVICE_UUID))
+  assert(proto_main.proto_codec_zip_bomb_bounded?(100_u64, 4_u64, 65_536_u64))
+  assert(proto_main.proto_auth_version_and_features_ok?(1_u64, 0_u64, 0xFF_u64, 0x0F_u64))
+  assert(proto_main.proto_cache_blob_bounds_ok?(4096_u64))
+  test.eq!(proto_main.proto_stream_batch_wire_bytes(4_u64, 64_u64), 384_u64)
+  test.eq!(proto_main.proto_cursor_batch_rgba_bytes(3_u64, 32_u64, 32_u64), 12288_u64)
   puts("  [ok] auth (HMAC-SHA256 & SHA-256 golden vectors, constant-time verify, AuthHello/Ack/CreateCtx)")
 end
 

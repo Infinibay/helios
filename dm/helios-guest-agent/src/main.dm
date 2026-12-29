@@ -129,6 +129,72 @@ pub verified total def verify_windows_driver_and_scm_invariants?(bar2_size: UInt
   info_ok && map_ok && scm_ok && pipe_ok
 end
 
+# Proves queue lease/quarantine/reclaim conservation across `steps` sequential client handoffs
+# using verified loop `invariant` + `decreases`.
+pub verified total def verify_lease_queue_conservation_steps?(
+  total_queues: UInt64,
+  steps: UInt64
+) -> res: Bool
+  requires total_queues >= 1_u64 && total_queues <= 64_u64
+  requires steps <= 128_u64
+  ensures  res == true
+
+  free_q = total_queues
+  active_q: UInt64 = 0_u64
+  quar_q: UInt64 = 0_u64
+  ok = true
+  i: UInt64 = 0_u64
+  while i < steps
+    invariant i <= steps
+    invariant free_q + active_q + quar_q == total_queues
+    invariant free_q == total_queues && active_q == 0_u64 && quar_q == 0_u64
+    invariant ok
+    decreases steps - i
+
+    # Acquire 1 queue -> reclaim/quarantine -> release back to free
+    free_q -= 1_u64
+    active_q += 1_u64
+    ok1 = lease.queue_conservation_valid?(total_queues, free_q, active_q, quar_q)
+    active_q -= 1_u64
+    quar_q += 1_u64
+    ok2 = lease.queue_conservation_valid?(total_queues, free_q, active_q, quar_q)
+    quar_q -= 1_u64
+    free_q += 1_u64
+    ok3 = lease.queue_conservation_valid?(total_queues, free_q, active_q, quar_q)
+    if !(ok1 && ok2 && ok3)
+      ok = false
+    end
+    i += 1_u64
+  end
+  ok && free_q == total_queues
+end
+
+# Proves on-demand sub-slab chunk conservation across `total_chunks` allocations (`invariant` + `decreases`).
+pub verified total def verify_slab_chunk_allocation_sweep?(total_chunks: UInt64) -> res: Bool
+  requires total_chunks >= 1_u64 && total_chunks <= 64_u64
+  ensures  res == true
+
+  free_c = total_chunks
+  used_c: UInt64 = 0_u64
+  ok = true
+  i: UInt64 = 0_u64
+  while i < total_chunks
+    invariant i <= total_chunks
+    invariant free_c + used_c == total_chunks
+    invariant used_c == i
+    invariant ok
+    decreases total_chunks - i
+
+    free_c -= 1_u64
+    used_c += 1_u64
+    if !lease.slab_chunk_conservation_valid?(total_chunks, free_c, used_c)
+      ok = false
+    end
+    i += 1_u64
+  end
+  ok && used_c == total_chunks && free_c == 0_u64
+end
+
 # ============================================================================
 # 2. CLI Argument Parsing & Self-Check
 # ============================================================================

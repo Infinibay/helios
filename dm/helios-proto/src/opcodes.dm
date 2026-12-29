@@ -382,10 +382,8 @@ end
 pub def packet_header_from_bytes(b: Bytes) -> Option[shm_layout.HeliosPacketHeader]
   return None if b.size < 32_u64
   mut raw: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
-  i = 0
-  while i < 32
+  for i in 0...32
     raw[i] = b.byte_at(i.to_size)
-    i += 1
   end
   Some(shm_layout.HeliosPacketHeader.from_le_bytes(raw))
 end
@@ -401,10 +399,8 @@ end
 pub def decode_bulk_ref(pkt_payload: Bytes) -> Option[shm_layout.BulkArenaRef]
   return None if !bulk_ref_payload_len_valid?(pkt_payload.size)
   mut raw: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
-  i = 0
-  while i < 16
+  for i in 0...16
     raw[i] = pkt_payload.byte_at(i.to_size)
-    i += 1
   end
   Some(shm_layout.BulkArenaRef.from_le_bytes(raw))
 end
@@ -435,10 +431,8 @@ impl WaitQueueSeqPayload
     b_s = endian.write_le_u64(@target_seq)
     out[0] = b_q[0]
     out[1] = b_q[1]
-    i = 0
-    while i < 8
+    for i in 0...8
       out[8 + i] = b_s[i]
-      i += 1
     end
     out
   end

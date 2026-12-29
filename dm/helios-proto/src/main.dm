@@ -159,10 +159,57 @@ pub verified total def proto_cache_blob_bounds_ok?(payload_len: UInt64) -> res: 
   total == 80_u64 + payload_len && total >= 80_u64
 end
 
+# 11. Multi-packet stream framing batch accumulation (verified `invariant` + `decreases`):
+#     proves exact 32-byte header + payload bounds across `packet_count` frames with zero overflow.
+pub verified total def proto_stream_batch_wire_bytes(packet_count: UInt64, payload_len: UInt64) -> res: UInt64
+  requires packet_count <= 256
+  requires payload_len <= 65536
+  ensures  res >= packet_count * 32_u64
+  ensures  res <= packet_count * 65568_u64
+
+  frame_len = stream.stream_wire_frame_len(payload_len)
+  mut total: UInt64 = 0_u64
+  mut i: UInt64 = 0_u64
+  while i < packet_count
+    invariant i <= packet_count
+    invariant total >= i * 32_u64
+    invariant total <= i * 65568_u64
+    decreases packet_count - i
+
+    total += frame_len
+    i += 1_u64
+  end
+  total
+end
+
+# 12. Cursor RGBA byte-length sum across `frames` frames (verified `invariant` + `decreases`):
+#     proves every 4-byte-aligned cursor upload stays within exact bounded total.
+pub verified total def proto_cursor_batch_rgba_bytes(frames: UInt64, width: UInt64, height: UInt64) -> res: UInt64
+  requires frames <= 128
+  requires width <= 128 && height <= 128
+  ensures  res <= frames * 65536_u64
+  ensures  (res % 4_u64) == 0_u64
+
+  per_frame = present.cursor_rgba_byte_len(width, height)
+  mut total: UInt64 = 0_u64
+  mut i: UInt64 = 0_u64
+  while i < frames
+    invariant i <= frames
+    invariant total <= i * 65536_u64
+    invariant (total % 4_u64) == 0_u64
+    decreases frames - i
+
+    total += per_frame
+    i += 1_u64
+  end
+  total
+end
+
 # ============================================================================
 # Entry Point: C ABI Layout & Wire Self-Check
 # ============================================================================
 
+#[cfg(not(test))]
 def main -> Int32
   # Verify exact C ABI sizes matching Rust `helios-proto` + `helios-shm`
   assert(Mem.size_of[handle.HeliosHandle]() == 8_u64)
@@ -195,6 +242,8 @@ def main -> Int32
   assert(proto_codec_zip_bomb_bounded?(100_u64, 4_u64, 65_536_u64))
   assert(proto_auth_version_and_features_ok?(1_u64, 0_u64, 0xFF_u64, 0x0F_u64))
   assert(proto_cache_blob_bounds_ok?(4096_u64))
+  assert(proto_stream_batch_wire_bytes(4_u64, 64_u64) == 384_u64)
+  assert(proto_cursor_batch_rgba_bytes(3_u64, 32_u64, 32_u64) == 12288_u64)
 
   # Live wire round-trip self-check
   h = match handle.HeliosHandle.pack(handle.HandleType::Buffer, 1_u8, 1_u16, 42_u32)
