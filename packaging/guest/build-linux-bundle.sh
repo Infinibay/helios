@@ -114,16 +114,16 @@ echo "[helios-linux-bundle] Verifying & building Demantoid helios-ctl (-O3)..."
 )
 
 DM_SUPPORTS_SHARED=0
-if "${DM_BIN}" --help 2>&1 | grep -q -- '--shared'; then
+if ! "${DM_BIN}" build --shared 2>&1 | grep -q 'unknown option'; then
   DM_SUPPORTS_SHARED=1
 fi
 
 if [[ "${DM_SUPPORTS_SHARED}" -eq 1 && -f "${HELIOS_ROOT}/dm/helios-vk-icd/src/cdylib_vk.dm" ]]; then
-  echo "[helios-linux-bundle] Building Demantoid libhelios_vk_icd.so (--shared -O3)..."
+  echo "[helios-linux-bundle] Building Demantoid libhelios_vk_icd.so (--shared --verified -O3)..."
   (
     cd "${HELIOS_ROOT}/dm/helios-vk-icd"
     "${DM_BIN}" verify --check-lock specs.lock src/main.dm
-    "${DM_BIN}" build --shared -O3 -o "${OUT_DIR}/bin/libhelios_vk_icd.so" src/cdylib_vk.dm
+    "${DM_BIN}" build --shared --verified -O3 -o "${OUT_DIR}/bin/libhelios_vk_icd.so" src/cdylib_vk.dm
   )
 elif [[ -f "${HELIOS_ROOT}/crates/helios-vk-icd/Cargo.toml" ]]; then
   echo "[helios-linux-bundle] Building libhelios_vk_icd.so via Cargo fallback..."
@@ -136,11 +136,11 @@ fi
 
 if [[ "${WITH_CUDA}" -eq 1 ]]; then
   if [[ "${DM_SUPPORTS_SHARED}" -eq 1 && -f "${HELIOS_ROOT}/dm/helios-cuda-icd/src/cdylib_cuda.dm" ]]; then
-    echo "[helios-linux-bundle] Building Demantoid libhelios_cuda_icd.so (--shared -O3)..."
+    echo "[helios-linux-bundle] Building Demantoid libhelios_cuda_icd.so (--shared --verified -O3)..."
     (
       cd "${HELIOS_ROOT}/dm/helios-cuda-icd"
       "${DM_BIN}" verify --check-lock specs.lock src/main.dm
-      "${DM_BIN}" build --shared -O3 -o "${OUT_DIR}/bin/libhelios_cuda_icd.so" src/cdylib_cuda.dm
+      "${DM_BIN}" build --shared --verified -O3 -o "${OUT_DIR}/bin/libhelios_cuda_icd.so" src/cdylib_cuda.dm
     )
   elif [[ -f "${HELIOS_ROOT}/crates/helios-cuda-icd/Cargo.toml" ]]; then
     echo "[helios-linux-bundle] Building libhelios_cuda_icd.so via Cargo fallback..."
