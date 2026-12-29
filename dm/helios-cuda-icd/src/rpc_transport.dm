@@ -341,10 +341,228 @@ pub def connect_raw_shm_from_env -> Result[CudaShmRawTransport, String]
   connect_raw_shm(sock)
 end
 
-pub def raw_shm_call_cuda_rpc!(
+def cuda_shm_adaptive_wait_step(
+  start_ns: Int64,
+  deadline: Int64,
+  mut spin_iters: UInt32,
+  mut yield_iters: UInt32,
+  mut sleep_ns: UInt64
+) -> Bool
+  # Phase 1: 150 us active Cpu.spin_hint (clock polled every 16 iterations -> sub-us RTT)
+  if yield_iters == 0_u32
+    spin_iters += 1_u32
+    if (spin_iters & 15_u32) != 0_u32
+      Cpu.spin_hint
+      return true
+    end
+    now = ostime.monotonic_ns
+    return false if now >= deadline
+    if now - start_ns < 150000
+      Cpu.spin_hint
+      return true
+    end
+    yield_iters = 1_u32
+    sthread.yield_now!
+    return true
+  end
+  # Phase 2: 16 short yields before sleeping
+  if yield_iters < 16_u32
+    yield_iters += 1_u32
+    return false if ostime.monotonic_ns >= deadline
+    sthread.yield_now!
+    return true
+  end
+  # Phase 3: Progressive sleep (50 us -> 200 us -> 1 ms) when idle
+  return false if ostime.monotonic_ns >= deadline
+  sthread.sleep_ns(sleep_ns)
+  if sleep_ns < 1000000_u64
+    nxt = sleep_ns * 2_u64
+    sleep_ns = if nxt > 1000000_u64 then 1000000_u64 else nxt end
+  end
+  true
+end
+
+pub def cuda_shm_max_chunk_bytes(raw: CudaShmRawTransport) -> UInt64
+  if raw.ba_sz >= shm_c.BULK_ARENA_HEADER_SIZE && raw.g2h_cap >= 131072_u64
+    half = (raw.g2h_cap / 2_u64) - 64_u64
+    if half > DEFAULT_TCP_MAX_CHUNK_BYTES then DEFAULT_TCP_MAX_CHUNK_BYTES else half end
+  else
+    DEFAULT_SHM_MAX_CHUNK_BYTES
+  end
+end
+
+# Fire-and-forget async SHM push (NO `FLAG_SYNC_REPLY`, zero completion wait).
+pub def raw_shm_send_cuda_async!(
   raw: CudaShmRawTransport,
   pkt: rpc.CudaWirePacket,
   seq: UInt64
+) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if raw.shm_base == 0_u64 || raw.shm_len == 0_u64
+  ctrl = raw.shm_base + raw.qt_off + raw.queue_id.to_u64 * shm_c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
+  db_cfg = shm_db.DoorbellConfig.for_guest_session(shm_db.DoorbellMode.from_raw(0_u32), 200000_u64)
+  mut cmd_tx = match shm_ring.RingProducer.create(
+    ctrl, raw.shm_base + raw.cmd_off, raw.cmd_cap, raw.max_inline, raw.queue_id,
+    shm_ring.RingDirection::Cmd, db_cfg, shm_db.DoorbellKicker.disabled
+  )
+    when Ok(p)  then p
+    when Err(_) then return cc.CUDA_ERROR_NOT_INITIALIZED
+  end
+  payload = pkt.payload.as_bytes
+  inline_max = if raw.max_inline > 32_u32 then raw.max_inline.to_u64 - 32_u64 else 0_u64 end
+  if payload.size <= inline_max
+    match shm_reg.ring_push_blocking_bytes!(mut cmd_tx, pkt.opcode, 0_u16, seq, 0_u64, payload, true, 15000000000_u64)
+      when Ok(_)  then cc.CUDA_SUCCESS
+      when Err(_) then cc.CUDA_ERROR_NOT_READY
+    end
+  else
+    return cc.CUDA_ERROR_INVALID_VALUE if raw.ba_sz == 0_u64 || raw.g2h_cap == 0_u64
+    q_ctrl = raw.shm_base + raw.ba_off + shm_c.BAH_OFF_QUEUES + raw.queue_id.to_u64 * shm_c.BQC_STRIDE
+    mut btx = match shm_arena.BulkArenaProducer.create(q_ctrl + shm_c.BQC_OFF_G2H, raw.shm_base + raw.g2h_off, raw.g2h_cap)
+      when Ok(p)  then p
+      when Err(_) then return cc.CUDA_ERROR_NOT_INITIALIZED
+    end
+    bref = match shm_reg.arena_write_blocking_bytes!(mut btx, payload, true, 15000000000_u64)
+      when Ok(r)  then r
+      when Err(_) then return cc.CUDA_ERROR_NOT_READY
+    end
+    ref_fixed = op.encode_bulk_ref(bref)
+    mut ref_arr = Array[UInt8].with_capacity(16_u64)
+    ref_arr.resize!(16_u64)
+    trusted(reason: "copy 16-byte BulkArenaRef into ref_arr for async CUDA send") do
+      ffi.memmove!(ref_arr.as_mut_ptr, Mem.addr_of(ref_fixed), 16_u64)
+    end
+    match shm_reg.ring_push_blocking_bytes!(mut cmd_tx, pkt.opcode, op.FLAG_BULK_REF, seq, 0_u64, ref_arr.as_bytes, true, 15000000000_u64)
+      when Ok(_)  then cc.CUDA_SUCCESS
+      when Err(_) then cc.CUDA_ERROR_NOT_READY
+    end
+  end
+end
+
+# Single-copy HtoD transfer directly from caller `src_host: RawPtr` into SHM BulkArena
+# (eliminates intermediate guest Array copies; supports async fire-and-forget when `stream_opt.some?`).
+pub def raw_shm_send_cuda_htod_raw!(
+  raw: CudaShmRawTransport,
+  ctx_id: UInt64,
+  dst_dptr: UInt64,
+  stream_opt: Option[UInt64],
+  src_host: RawPtr,
+  byte_count: UInt64,
+  mut seq: UInt64
+) -> Result[UInt64, UInt32]
+  return Ok(seq) if byte_count == 0_u64
+  return Err(cc.CUDA_ERROR_NOT_INITIALIZED) if raw.shm_base == 0_u64 || raw.shm_len == 0_u64
+  ctrl = raw.shm_base + raw.qt_off + raw.queue_id.to_u64 * shm_c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
+  db_cfg = shm_db.DoorbellConfig.for_guest_session(shm_db.DoorbellMode.from_raw(0_u32), 200000_u64)
+  mut cmd_tx = match shm_ring.RingProducer.create(
+    ctrl, raw.shm_base + raw.cmd_off, raw.cmd_cap, raw.max_inline, raw.queue_id,
+    shm_ring.RingDirection::Cmd, db_cfg, shm_db.DoorbellKicker.disabled
+  )
+    when Ok(p)  then p
+    when Err(_) then return Err(cc.CUDA_ERROR_NOT_INITIALIZED)
+  end
+  comp_max = shm_geom.max_inline_packet_for_cap(raw.comp_cap).to_u32
+  mut comp_rx = match shm_ring.RingConsumer.create(
+    ctrl, raw.shm_base + raw.comp_off, raw.comp_cap, comp_max, raw.queue_id,
+    shm_ring.RingDirection::Comp, db_cfg, shm_db.DoorbellKicker.disabled
+  )
+    when Ok(c)  then c
+    when Err(_) then return Err(cc.CUDA_ERROR_NOT_INITIALIZED)
+  end
+
+  is_async = stream_opt.some?
+  opcode = if is_async then op.OP_CUDA_MEMCPY_HTOD_ASYNC else op.OP_CUDA_MEMCPY_HTOD end
+  max_chunk = cc.cuda_transfer_chunk_size(cuda_shm_max_chunk_bytes(raw))
+  inline_max = if raw.max_inline > 32_u32 then raw.max_inline.to_u64 - 32_u64 else 0_u64 end
+  has_bulk = raw.ba_sz >= shm_c.BULK_ARENA_HEADER_SIZE && raw.g2h_cap >= 131072_u64
+  mut rx_buf = Array[UInt8].with_capacity(256_u64)
+  mut ref_arr = Array[UInt8].with_capacity(16_u64)
+  ref_arr.resize!(16_u64)
+
+  mut off: UInt64 = 0_u64
+  while off < byte_count
+    step = cc.cuda_chunk_step(byte_count - off, max_chunk)
+    dptr = match cc.cuda_devptr_add_safe(dst_dptr, off, byte_count)
+      when Some(p) then p
+      when None    then return Err(cc.CUDA_ERROR_INVALID_VALUE)
+    end
+    hdr = rpc.encode_memcpy_htod_header(ctx_id, dptr, stream_opt, step.to_u32)
+    chunk_ptr = Ffi.ptr_add(src_host, off.to_i64)
+    cur_seq = seq
+    seq += 1_u64
+    sync_flag: UInt16 = if is_async then 0_u16 else op.FLAG_SYNC_REPLY end
+
+    if hdr.size + step <= inline_max
+      mut inline_pkt = Array[UInt8].with_capacity((hdr.size + step).to_size)
+      inline_pkt.extend_bytes!(hdr.as_bytes)
+      old_len = inline_pkt.size
+      inline_pkt.resize!(old_len + step.to_size)
+      trusted(reason: "copy inline HtoD chunk from caller host pointer") do
+        ffi.memmove!(Ffi.ptr_add(inline_pkt.as_mut_ptr, old_len.to_i64), chunk_ptr, step)
+      end
+      match shm_reg.ring_push_blocking_bytes!(mut cmd_tx, opcode, sync_flag, cur_seq, 0_u64, inline_pkt.as_bytes, true, 15000000000_u64)
+        when Ok(_)  then
+        when Err(_) then return Err(cc.CUDA_ERROR_NOT_READY)
+      end
+    else
+      return Err(cc.CUDA_ERROR_INVALID_VALUE) if !has_bulk
+      q_ctrl = raw.shm_base + raw.ba_off + shm_c.BAH_OFF_QUEUES + raw.queue_id.to_u64 * shm_c.BQC_STRIDE
+      mut btx = match shm_arena.BulkArenaProducer.create(q_ctrl + shm_c.BQC_OFF_G2H, raw.shm_base + raw.g2h_off, raw.g2h_cap)
+        when Ok(p)  then p
+        when Err(_) then return Err(cc.CUDA_ERROR_NOT_INITIALIZED)
+      end
+      bref = match shm_reg.arena_write_header_and_raw_blocking!(mut btx, hdr.as_bytes, chunk_ptr, step, true, 15000000000_u64)
+        when Ok(r)  then r
+        when Err(_) then return Err(cc.CUDA_ERROR_NOT_READY)
+      end
+      ref_fixed = op.encode_bulk_ref(bref)
+      trusted(reason: "copy BulkArenaRef for single-copy HtoD") do
+        ffi.memmove!(ref_arr.as_mut_ptr, Mem.addr_of(ref_fixed), 16_u64)
+      end
+      match shm_reg.ring_push_blocking_bytes!(mut cmd_tx, opcode, sync_flag | op.FLAG_BULK_REF, cur_seq, 0_u64, ref_arr.as_bytes, true, 15000000000_u64)
+        when Ok(_)  then
+        when Err(_) then return Err(cc.CUDA_ERROR_NOT_READY)
+      end
+    end
+
+    if !is_async
+      start_ns = ostime.monotonic_ns
+      deadline = start_ns + 15000000000
+      mut spins: UInt32 = 0_u32
+      mut yields: UInt32 = 0_u32
+      mut slp: UInt64 = 50000_u64
+      mut got_reply = false
+      while true
+        match shm_reg.ring_try_pop_array!(mut comp_rx, mut rx_buf)
+          when Ok(pkt_opt) then
+            match pkt_opt
+              when Some(rhdr) then
+                if (rhdr.flags & op.FLAG_ASYNC_EVENT) == 0_u16 && rhdr.seq_id == cur_seq
+                  return Err(cc.CUDA_ERROR_INVALID_VALUE) if rx_buf.size < 32_u64
+                  return Err(cc.CUDA_ERROR_NOT_SUPPORTED) if (rhdr.flags & op.FLAG_ERROR) != 0_u16
+                  r = try rpc.decode_resp(rx_buf.as_bytes.slice(32_u64, rx_buf.size))
+                  return Err(r.cu_result) if r.cu_result != cc.CUDA_SUCCESS
+                  got_reply = true
+                  break
+                end
+              when None then
+                break if !cuda_shm_adaptive_wait_step(start_ns, deadline, mut spins, mut yields, mut slp)
+            end
+          when Err(_) then return Err(cc.CUDA_ERROR_INVALID_VALUE)
+        end
+      end
+      return Err(cc.CUDA_ERROR_NOT_READY) if !got_reply
+    end
+    off += step
+  end
+  Ok(seq)
+end
+
+pub def raw_shm_call_cuda_rpc_into_scratch!(
+  raw: CudaShmRawTransport,
+  pkt: rpc.CudaWirePacket,
+  seq: UInt64,
+  scratch_addr: UInt64,
+  scratch_cap: UInt64
 ) -> Result[rpc.CudaRpcRespDecoded, UInt32]
   return Err(cc.CUDA_ERROR_NOT_INITIALIZED) if raw.shm_base == 0_u64 || raw.shm_len == 0_u64
   ctrl = raw.shm_base + raw.qt_off + raw.queue_id.to_u64 * shm_c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
@@ -395,23 +613,40 @@ pub def raw_shm_call_cuda_rpc!(
     end
   end
 
-  mut rx_buf = Array[UInt8].with_capacity(4096_u64)
-  deadline = ostime.monotonic_ns + 15000000000
+  use_scratch = scratch_addr != 0_u64 && scratch_cap >= comp_max.to_u64
+  mut fallback_rx = if use_scratch then Array[UInt8].new else Array[UInt8].with_capacity(comp_max.to_size) end
+  if !use_scratch
+    fallback_rx.resize!(comp_max.to_size)
+  end
+  rx_addr = if use_scratch then scratch_addr else ffi.ptr_to_u64(fallback_rx.as_mut_ptr) end
+  rx_cap = if use_scratch then scratch_cap else fallback_rx.size.to_u64 end
+
+  start_ns = ostime.monotonic_ns
+  deadline = start_ns + 15000000000
   mut spins: UInt32 = 0_u32
+  mut yields: UInt32 = 0_u32
+  mut slp: UInt64 = 50000_u64
   while true
-    match shm_reg.ring_try_pop_array!(mut comp_rx, mut rx_buf)
+    match comp_rx.try_pop_into!(rx_addr, rx_cap)
       when Ok(pkt_opt) then
         match pkt_opt
           when Some(hdr) then
             if (hdr.flags & op.FLAG_ASYNC_EVENT) == 0_u16 && hdr.seq_id == seq
-              return Err(cc.CUDA_ERROR_INVALID_VALUE) if rx_buf.size < 32_u64
-              inline_slice = rx_buf.as_bytes.slice(32_u64, rx_buf.size)
+              plen = hdr.payload_len.to_u64
+              return Err(cc.CUDA_ERROR_INVALID_VALUE) if 32_u64 + plen > rx_cap
               if (hdr.flags & op.FLAG_ERROR) != 0_u16
                 return Err(cc.CUDA_ERROR_NOT_SUPPORTED)
               end
+              mut inline_arr = Array[UInt8].with_capacity(plen.to_size)
+              if plen > 0_u64
+                inline_arr.resize!(plen.to_size)
+                trusted(reason: "copy inline CUDA reply from reusable rx scratch") do
+                  ffi.memmove!(inline_arr.as_mut_ptr, ffi.u64_to_ptr(rx_addr + 32_u64), plen)
+                end
+              end
               if (hdr.flags & op.FLAG_BULK_REF) != 0_u16
                 return Err(cc.CUDA_ERROR_INVALID_VALUE) if raw.ba_sz == 0_u64 || raw.h2g_cap == 0_u64
-                bref = match op.decode_bulk_ref(inline_slice)
+                bref = match op.decode_bulk_ref(inline_arr.as_bytes)
                   when Some(r) then r
                   when None    then return Err(cc.CUDA_ERROR_INVALID_VALUE)
                 end
@@ -426,23 +661,24 @@ pub def raw_shm_call_cuda_rpc!(
                   when Err(_) then return Err(cc.CUDA_ERROR_INVALID_VALUE)
                 end
               end
-              return rpc.decode_resp(inline_slice)
+              return rpc.decode_resp(inline_arr.as_bytes)
             end
           when None then
-            spins += 1_u32
-            if spins < 64_u32
-              Cpu.spin_hint
-            else
-              spins = 0_u32
-              break if ostime.monotonic_ns >= deadline
-              sthread.yield_now!
-            end
+            break if !cuda_shm_adaptive_wait_step(start_ns, deadline, mut spins, mut yields, mut slp)
         end
       when Err(_) then
         return Err(cc.CUDA_ERROR_INVALID_VALUE)
     end
   end
   Err(cc.CUDA_ERROR_NOT_READY)
+end
+
+pub def raw_shm_call_cuda_rpc!(
+  raw: CudaShmRawTransport,
+  pkt: rpc.CudaWirePacket,
+  seq: UInt64
+) -> Result[rpc.CudaRpcRespDecoded, UInt32]
+  raw_shm_call_cuda_rpc_into_scratch!(raw, pkt, seq, 0_u64, 0_u64)
 end
 
 pub def raw_shm_close!(raw: CudaShmRawTransport)
@@ -466,6 +702,8 @@ pub struct CudaTransportClient
   shm_session: Option[shm_reg.ShmGuestSession]
   queue_channel: Option[shm_reg.GuestQueueChannel]
   raw_shm: Option[CudaShmRawTransport]
+  shm_rx_scratch_addr: UInt64
+  shm_rx_scratch_cap: UInt64
   next_seq_id: UInt64
   max_transfer_bytes: UInt64
   active_features: UInt64
@@ -538,6 +776,8 @@ impl CudaTransportClient
       shm_session: None,
       queue_channel: None,
       raw_shm: None,
+      shm_rx_scratch_addr: 0_u64,
+      shm_rx_scratch_cap: 0_u64,
       next_seq_id: 2_u64,
       max_transfer_bytes: DEFAULT_TCP_MAX_CHUNK_BYTES,
       active_features: ack.active_features
@@ -597,6 +837,8 @@ impl CudaTransportClient
       shm_session: Some(sess),
       queue_channel: Some(qch),
       raw_shm: None,
+      shm_rx_scratch_addr: 0_u64,
+      shm_rx_scratch_cap: 0_u64,
       next_seq_id: 1_u64,
       max_transfer_bytes: DEFAULT_SHM_MAX_CHUNK_BYTES,
       active_features: op.FEAT_COHERENT_SHM | op.FEAT_CUDA_PROXY
@@ -689,7 +931,7 @@ impl CudaTransportClient
       return rpc.decode_resp(step.payload)
     elsif @kind == TRANSPORT_SHM
       if raw = @raw_shm
-        return raw_shm_call_cuda_rpc!(raw, pkt, seq)
+        return raw_shm_call_cuda_rpc_into_scratch!(raw, pkt, seq, @shm_rx_scratch_addr, @shm_rx_scratch_cap)
       end
       mut ch = match @queue_channel
         when Some(c) then c
@@ -706,8 +948,11 @@ impl CudaTransportClient
         return Err(cc.CUDA_ERROR_NOT_READY)
       end
       mut rx_buf = Array[UInt8].with_capacity(4096_u64)
-      deadline = ostime.monotonic_ns + 5000000000
+      start_ns = ostime.monotonic_ns
+      deadline = start_ns + 5000000000
       mut spins: UInt32 = 0_u32
+      mut yields: UInt32 = 0_u32
+      mut slp: UInt64 = 50000_u64
       while true
         match shm_reg.ring_try_pop_array!(mut ch.comp_rx, mut rx_buf)
           when Ok(pkt_opt) then
@@ -724,14 +969,7 @@ impl CudaTransportClient
                   return rpc.decode_resp(rx_buf.as_bytes.slice(32_u64, rx_buf.size))
                 end
               when None then
-                spins += 1_u32
-                if spins < 64_u32
-                  Cpu.spin_hint
-                else
-                  spins = 0_u32
-                  break if ostime.monotonic_ns >= deadline
-                  sthread.yield_now!
-                end
+                break if !cuda_shm_adaptive_wait_step(start_ns, deadline, mut spins, mut yields, mut slp)
             end
           when Err(_) then
             @queue_channel = Some(ch)
@@ -742,6 +980,21 @@ impl CudaTransportClient
       return Err(cc.CUDA_ERROR_NOT_READY)
     end
     Err(cc.CUDA_ERROR_NOT_INITIALIZED)
+  end
+
+  # Fire-and-forget async RPC on SHM (`flags` without `FLAG_SYNC_REPLY`), sync fallback on TCP.
+  pub def call_cuda_async!(pkt: rpc.CudaWirePacket) -> UInt32
+    if @kind == TRANSPORT_SHM
+      if raw = @raw_shm
+        seq = @next_seq_id
+        @next_seq_id += 1_u64
+        return raw_shm_send_cuda_async!(raw, pkt, seq)
+      end
+    end
+    match call_cuda_rpc!(pkt)
+      when Ok(r)  then r.cu_result
+      when Err(e) then e
+    end
   end
 
   # ==========================================================================
@@ -846,10 +1099,7 @@ impl CudaTransportClient
 
   pub def live_mem_free!(ctx_id: UInt64, dptr: UInt64) -> UInt32
     return cc.CUDA_SUCCESS if dptr == 0_u64
-    match call_cuda_rpc!(rpc.encode_mem_free_req(ctx_id, dptr))
-      when Ok(r)  then r.cu_result
-      when Err(e) then e
-    end
+    call_cuda_async!(rpc.encode_mem_free_req(ctx_id, dptr))
   end
 
   # Chunked host-to-device transfer using formally verified chunk sizing (`cuda_transfer_chunk_size`).
@@ -916,24 +1166,23 @@ impl CudaTransportClient
     stream_id: Option[UInt64],
     byte_size: UInt64
   ) -> UInt32
-    match call_cuda_rpc!(rpc.encode_memcpy_dtod_req(ctx_id, dst_dptr, src_dptr, stream_id, byte_size))
-      when Ok(r)  then r.cu_result
-      when Err(e) then e
+    pkt = rpc.encode_memcpy_dtod_req(ctx_id, dst_dptr, src_dptr, stream_id, byte_size)
+    if stream_id.some?
+      call_cuda_async!(pkt)
+    else
+      match call_cuda_rpc!(pkt)
+        when Ok(r)  then r.cu_result
+        when Err(e) then e
+      end
     end
   end
 
   pub def live_memset_d8!(ctx_id: UInt64, dst_dptr: UInt64, value: UInt8, count: UInt64) -> UInt32
-    match call_cuda_rpc!(rpc.encode_memset_d8_req(ctx_id, dst_dptr, value, count))
-      when Ok(r)  then r.cu_result
-      when Err(e) then e
-    end
+    call_cuda_async!(rpc.encode_memset_d8_req(ctx_id, dst_dptr, value, count))
   end
 
   pub def live_memset_d32!(ctx_id: UInt64, dst_dptr: UInt64, value: UInt32, count: UInt64) -> UInt32
-    match call_cuda_rpc!(rpc.encode_memset_d32_req(ctx_id, dst_dptr, value, count))
-      when Ok(r)  then r.cu_result
-      when Err(e) then e
-    end
+    call_cuda_async!(rpc.encode_memset_d32_req(ctx_id, dst_dptr, value, count))
   end
 
   pub def live_module_load_data!(ctx_id: UInt64, image: Bytes) -> Result[UInt64, UInt32]
@@ -985,10 +1234,7 @@ impl CudaTransportClient
     pkt = rpc.encode_launch_kernel_req(
       ctx_id, func_id, gx, gy, gz, bx, by, bz, shared_mem_bytes, stream_id, params, extra_buf
     )
-    match call_cuda_rpc!(pkt)
-      when Ok(r)  then r.cu_result
-      when Err(e) then e
-    end
+    call_cuda_async!(pkt)
   end
 
   pub def live_stream_create!(ctx_id: UInt64, flags: UInt32) -> Result[UInt64, UInt32]
@@ -1012,10 +1258,7 @@ impl CudaTransportClient
   end
 
   pub def live_stream_wait_event!(ctx_id: UInt64, stream_id: UInt64, event_id: UInt64, flags: UInt32) -> UInt32
-    match call_cuda_rpc!(rpc.encode_stream_wait_event_req(ctx_id, stream_id, event_id, flags))
-      when Ok(r)  then r.cu_result
-      when Err(e) then e
-    end
+    call_cuda_async!(rpc.encode_stream_wait_event_req(ctx_id, stream_id, event_id, flags))
   end
 
   pub def live_stream_query!(ctx_id: UInt64, stream_id: UInt64) -> UInt32
@@ -1039,10 +1282,7 @@ impl CudaTransportClient
   end
 
   pub def live_event_record!(ctx_id: UInt64, event_id: UInt64, stream_id: UInt64) -> UInt32
-    match call_cuda_rpc!(rpc.encode_event_record_req(ctx_id, event_id, stream_id))
-      when Ok(r)  then r.cu_result
-      when Err(e) then e
-    end
+    call_cuda_async!(rpc.encode_event_record_req(ctx_id, event_id, stream_id))
   end
 
   pub def live_event_synchronize!(ctx_id: UInt64, event_id: UInt64) -> UInt32
@@ -1074,6 +1314,8 @@ impl CudaTransportClient
       shm_session: None,
       queue_channel: None,
       raw_shm: None,
+      shm_rx_scratch_addr: 0_u64,
+      shm_rx_scratch_cap: 0_u64,
       next_seq_id: next_seq_id,
       max_transfer_bytes: DEFAULT_TCP_MAX_CHUNK_BYTES,
       active_features: active_features
@@ -1082,6 +1324,15 @@ impl CudaTransportClient
 
   # Reconstructs a non-owning SHM `CudaTransportClient` borrowing a persistent `CudaShmRawTransport`.
   pub def from_raw_shm(raw: CudaShmRawTransport, next_seq_id: UInt64) -> CudaTransportClient
+    CudaTransportClient.from_raw_shm_with_scratch(raw, next_seq_id, 0_u64, 0_u64)
+  end
+
+  pub def from_raw_shm_with_scratch(
+    raw: CudaShmRawTransport,
+    next_seq_id: UInt64,
+    scratch_addr: UInt64,
+    scratch_cap: UInt64
+  ) -> CudaTransportClient
     CudaTransportClient.new(
       kind: TRANSPORT_SHM,
       tcp_stream: None,
@@ -1089,8 +1340,10 @@ impl CudaTransportClient
       shm_session: None,
       queue_channel: None,
       raw_shm: Some(raw),
+      shm_rx_scratch_addr: scratch_addr,
+      shm_rx_scratch_cap: scratch_cap,
       next_seq_id: next_seq_id,
-      max_transfer_bytes: DEFAULT_SHM_MAX_CHUNK_BYTES,
+      max_transfer_bytes: cuda_shm_max_chunk_bytes(raw),
       active_features: raw.active_features
     )
   end

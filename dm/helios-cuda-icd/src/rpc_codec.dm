@@ -17,6 +17,7 @@
 module HeliosCudaIcdRpcCodec
 
 import std.core.endian as endian
+import std.os.ffi as ffi
 import helios_proto.opcodes as op
 import cuda_core as cc
 
@@ -118,6 +119,22 @@ pub def encode_mem_free_req(ctx_id: UInt64, dptr: UInt64) -> CudaWirePacket
   CudaWirePacket.new(opcode: op.OP_CUDA_MEM_FREE, payload: p)
 end
 
+pub def encode_memcpy_htod_header(
+  ctx_id: UInt64,
+  dst_dptr: UInt64,
+  stream_id: Option[UInt64],
+  data_len: UInt32
+) -> Array[UInt8]
+  mut p = Array[UInt8].with_capacity(28_u64)
+  push_u64!(mut p, ctx_id)
+  push_u64!(mut p, dst_dptr)
+  if sid = stream_id
+    push_u64!(mut p, sid)
+  end
+  push_u32!(mut p, data_len)
+  p
+end
+
 pub def encode_memcpy_htod_req(
   ctx_id: UInt64,
   dst_dptr: UInt64,
@@ -132,8 +149,8 @@ pub def encode_memcpy_htod_req(
     push_u64!(mut p, sid)
   end
   push_u32!(mut p, data.size.to_u32)
-  for i in 0...data.size
-    p.push!(data.byte_at(i))
+  if data.size > 0_u64
+    p.extend_bytes!(data)
   end
   CudaWirePacket.new(opcode: opcode, payload: p)
 end
@@ -183,16 +200,58 @@ pub def encode_launch_kernel_req(
   for pi in 0...params.size
     plen = params[pi].size
     push_u32!(mut p, plen.to_u32)
-    for pj in 0...plen
-      p.push!(params[pi][pj])
+    if plen > 0_u64
+      p.extend_bytes!(params[pi].as_bytes)
     end
   end
   # extra_buffer: u32 len + bytes
   push_u32!(mut p, extra_buf.size.to_u32)
-  for i in 0...extra_buf.size
-    p.push!(extra_buf.byte_at(i))
+  if extra_buf.size > 0_u64
+    p.extend_bytes!(extra_buf)
   end
   CudaWirePacket.new(opcode: op.OP_CUDA_LAUNCH_KERNEL, payload: p)
+end
+
+# Zero-intermediate-Array kernel launch packer directly from C `void** kernelParams`.
+pub def encode_launch_kernel_raw_ptrs(
+  ctx_id: UInt64,
+  func_id: UInt64,
+  gx: UInt32,
+  gy: UInt32,
+  gz: UInt32,
+  bx: UInt32,
+  by: UInt32,
+  bz: UInt32,
+  shared_mem_bytes: UInt32,
+  stream_id: UInt64,
+  param_count: UInt32,
+  param_sizes: Array[UInt32],
+  kernel_params: RawPtr
+) -> Result[CudaWirePacket, UInt32]
+  mut p = Array[UInt8].with_capacity(128_u64)
+  push_u64!(mut p, ctx_id)
+  push_u64!(mut p, func_id)
+  push_u32!(mut p, gx); push_u32!(mut p, gy); push_u32!(mut p, gz)
+  push_u32!(mut p, bx); push_u32!(mut p, by); push_u32!(mut p, bz)
+  push_u32!(mut p, shared_mem_bytes)
+  push_u64!(mut p, stream_id)
+  cnt = if Ffi.null?(kernel_params) then 0_u32 else param_count end
+  push_u32!(mut p, cnt)
+  for pi in 0...cnt.to_i64
+    arg_sz = param_sizes[pi].to_u64
+    arg_ptr_u64 = Mem.volatile_read_u64(Ffi.ptr_add(kernel_params, pi * 8))
+    return Err(cc.CUDA_ERROR_INVALID_VALUE) if arg_ptr_u64 == 0_u64
+    push_u32!(mut p, arg_sz.to_u32)
+    if arg_sz > 0_u64
+      old_len = p.size
+      p.resize!(old_len + arg_sz.to_size)
+      trusted(reason: "copy cuLaunchKernel kernelParams[i] directly into wire buffer") do
+        ffi.memmove!(Ffi.ptr_add(p.as_mut_ptr, old_len.to_i64), ffi.u64_to_ptr(arg_ptr_u64), arg_sz)
+      end
+    end
+  end
+  push_u32!(mut p, 0_u32) # extra_buffer len = 0
+  Ok(CudaWirePacket.new(opcode: op.OP_CUDA_LAUNCH_KERNEL, payload: p))
 end
 
 pub def encode_memcpy_dtod_req(
@@ -246,10 +305,8 @@ pub def encode_module_load_data_req(ctx_id: UInt64, image: Bytes) -> CudaWirePac
   mut p = Array[UInt8].with_capacity(12_u64 + image.size)
   push_u64!(mut p, ctx_id)
   push_u32!(mut p, image.size.to_u32)
-  i: Size = 0_u64
-  while i < image.size
-    p.push!(image.byte_at(i))
-    i += 1_u64
+  if image.size > 0_u64
+    p.extend_bytes!(image)
   end
   CudaWirePacket.new(opcode: op.OP_CUDA_MODULE_LOAD_DATA, payload: p)
 end
@@ -266,10 +323,8 @@ pub def encode_module_get_function_req(ctx_id: UInt64, module_id: UInt64, name: 
   push_u64!(mut p, ctx_id)
   push_u64!(mut p, module_id)
   push_u32!(mut p, name.size.to_u32)
-  i = 0
-  while i < name.size
-    p.push!(name.byte_at(i))
-    i += 1
+  if name.size > 0
+    p.extend_bytes!(name.as_bytes)
   end
   CudaWirePacket.new(opcode: op.OP_CUDA_MODULE_GET_FUNCTION, payload: p)
 end
@@ -390,10 +445,8 @@ pub def encode_resp_name(cu_result: UInt32, name: StrView) -> Array[UInt8]
   p.push!(RESP_TAG_NAME)
   push_u32!(mut p, cu_result)
   push_u32!(mut p, name.size.to_u32)
-  i = 0
-  while i < name.size
-    p.push!(name.byte_at(i))
-    i += 1
+  if name.size > 0
+    p.extend_bytes!(name.as_bytes)
   end
   p
 end
@@ -403,10 +456,8 @@ pub def encode_resp_data(cu_result: UInt32, data: Bytes) -> Array[UInt8]
   p.push!(RESP_TAG_DATA)
   push_u32!(mut p, cu_result)
   push_u32!(mut p, data.size.to_u32)
-  i: Size = 0_u64
-  while i < data.size
-    p.push!(data.byte_at(i))
-    i += 1_u64
+  if data.size > 0_u64
+    p.extend_bytes!(data)
   end
   p
 end
@@ -500,10 +551,8 @@ pub def decode_resp(buf: Bytes) -> Result[CudaRpcRespDecoded, UInt32]
     return Err(cc.CUDA_ERROR_INVALID_VALUE) if buf.size < 9_u64
     dlen = endian.read_le_u32(buf, 5_u64).to_u64
     return Err(cc.CUDA_ERROR_INVALID_VALUE) if dlen > buf.size - 9_u64
-    i: UInt64 = 0_u64
-    while i < dlen
-      out.data.push!(buf.byte_at(9_u64 + i))
-      i += 1_u64
+    if dlen > 0_u64
+      out.data.extend_bytes!(buf.slice(9_u64, 9_u64 + dlen))
     end
     Ok(out)
   elsif tag == RESP_TAG_F32

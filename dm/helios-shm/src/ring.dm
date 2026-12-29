@@ -162,7 +162,20 @@ pub def volatile_copy_out_addr(src_addr: UInt64, dst_addr: UInt64, len: UInt64)
   dst = dst_addr
   rem = len
 
-  if (src & 7_u64) == 0_u64 && (dst & 7_u64) == 0_u64
+  # Align `dst` to 8 bytes first so 2-part writes (e.g. 20B/28B header + MiB payload)
+  # ALWAYS hit the 64-byte unrolled burst loop instead of falling back to 1B scalar copy!
+  if rem >= 16_u64 && (dst & 7_u64) != 0_u64
+    lead = 8_u64 - (dst & 7_u64)
+    while lead > 0_u64
+      Mem.volatile_write_u8(dst, Mem.volatile_read_u8(src))
+      src += 1_u64
+      dst += 1_u64
+      rem -= 1_u64
+      lead -= 1_u64
+    end
+  end
+
+  if (dst & 7_u64) == 0_u64
     chunks64 = rem / 64_u64
     while chunks64 > 0_u64
       if chunks64 > 4_u64

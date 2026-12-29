@@ -402,6 +402,43 @@ pub def encode_allocate_memory_req(
   bw.buf
 end
 
+pub def encode_write_memory_range_header(
+  mem_handle_raw: UInt64,
+  offset: UInt64,
+  data_len: UInt32
+) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(20_u64)
+  bw.write_u64!(mem_handle_raw)
+  bw.write_u64!(offset)
+  bw.write_u32!(data_len)
+  bw.buf
+end
+
+pub def encode_register_shm_memory_req(
+  size: UInt64,
+  shm_offset_or_ptr: UInt64,
+  type_bits: UInt32
+) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(20_u64)
+  bw.write_u64!(size)
+  bw.write_u64!(shm_offset_or_ptr)
+  bw.write_u32!(type_bits)
+  bw.buf
+end
+
+pub def decode_register_shm_memory_resp(payload: Bytes) -> Result[UInt64, String]
+  mut br = pcodec.BinReader.new(payload)
+  mem_h = match br.read_u64!
+    when Ok(v)  then v
+    when Err(_) then return Err("truncated RegisterShmMemoryResp.handle")
+  end
+  _ = match br.read_bool!
+    when Ok(v)  then v
+    when Err(_) then return Err("truncated RegisterShmMemoryResp.zero_init")
+  end
+  Ok(mem_h)
+end
+
 pub def encode_write_memory_range_req(
   mem_handle_raw: UInt64,
   offset: UInt64,
@@ -439,8 +476,8 @@ pub def decode_read_memory_range_resp(payload: Bytes) -> Result[VkReadMemoryResu
     when Err(_) then return Err("truncated ReadMemoryRangeResp.data")
   end
   mut out = Array[UInt8].with_capacity(raw.size)
-  for i in 0...raw.size.to_i64
-    out.push!(raw.byte_at(i))
+  if raw.size > 0_u64
+    out.extend_bytes!(raw)
   end
   Ok(VkReadMemoryResult.new(vk_result: vk_res, data: out))
 end

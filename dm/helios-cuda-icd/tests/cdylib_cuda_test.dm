@@ -46,6 +46,12 @@ def mock_cuda_resp(opcode: UInt16) -> Array[UInt8]
   elsif opcode == op.OP_CUDA_MEMCPY_DTOH
     mut large = Array[UInt8].filled(24576, 0xEF_u8)
     rcodec.encode_resp_data(cc.CUDA_SUCCESS, large.as_bytes)
+  elsif opcode == op.OP_CUDA_FUNC_GET_PARAM_INFO
+    mut offs = Array[UInt32].with_capacity(1_u64)
+    offs.push!(0_u32)
+    mut szs = Array[UInt32].with_capacity(1_u64)
+    szs.push!(8_u32)
+    rcodec.encode_resp_param_info(cc.CUDA_SUCCESS, offs, szs)
   else
     rcodec.encode_resp_status(cc.CUDA_SUCCESS)
   end
@@ -253,8 +259,10 @@ def test_cdylib_cuda_live_shm_broker_and_bulk_arena!
       mut rx = Array[UInt8].with_capacity(16384_u64)
       mut bulk_rx_buf = Array[UInt8].new
       mut served: UInt32 = 0_u32
+      mut param_info_rpcs: UInt32 = 0_u32
+      mut async_pkts: UInt32 = 0_u32
       pump_deadline = ostime.monotonic_ns + 5000000000
-      while served < 10_u32 && ostime.monotonic_ns < pump_deadline
+      while served < 16_u32 && ostime.monotonic_ns < pump_deadline
         match shm_reg.ring_try_pop_array!(mut hc.cmd_rx, mut rx)
           when Ok(opt) then
             match opt
@@ -269,26 +277,33 @@ def test_cdylib_cuda_live_shm_broker_and_bulk_arena!
                     end
                   end
                 end
-                rep = mock_cuda_resp(hdr.opcode)
-                if rep.size <= 16000_u64
-                  _p1 = shm_reg.ring_try_push_bytes!(mut hc.comp_tx, hdr.opcode, 0_u16, hdr.seq_id, 0_u64, rep.as_bytes)
-                else
-                  if btx0 = take hc.bulk_tx
-                    mut btx = btx0
-                    match shm_reg.arena_try_write_bytes!(mut btx, rep.as_bytes)
-                      when Ok(opt_r) then
-                        if bref = opt_r
-                          rf = op.encode_bulk_ref(bref)
-                          mut ra = Array[UInt8].with_capacity(16_u64)
-                          for ri in 0...16
-                            ra.push!(rf[ri])
+                if hdr.opcode == op.OP_CUDA_FUNC_GET_PARAM_INFO
+                  param_info_rpcs += 1_u32
+                end
+                if (hdr.flags & op.FLAG_SYNC_REPLY) != 0_u16
+                  rep = mock_cuda_resp(hdr.opcode)
+                  if rep.size <= 16000_u64
+                    _p1 = shm_reg.ring_try_push_bytes!(mut hc.comp_tx, hdr.opcode, 0_u16, hdr.seq_id, 0_u64, rep.as_bytes)
+                  else
+                    if btx0 = take hc.bulk_tx
+                      mut btx = btx0
+                      match shm_reg.arena_try_write_bytes!(mut btx, rep.as_bytes)
+                        when Ok(opt_r) then
+                          if bref = opt_r
+                            rf = op.encode_bulk_ref(bref)
+                            mut ra = Array[UInt8].with_capacity(16_u64)
+                            for ri in 0...16
+                              ra.push!(rf[ri])
+                            end
+                            _p2 = shm_reg.ring_try_push_bytes!(mut hc.comp_tx, hdr.opcode, op.FLAG_BULK_REF, hdr.seq_id, 0_u64, ra.as_bytes)
                           end
-                          _p2 = shm_reg.ring_try_push_bytes!(mut hc.comp_tx, hdr.opcode, op.FLAG_BULK_REF, hdr.seq_id, 0_u64, ra.as_bytes)
-                        end
-                      when Err(_) then
+                        when Err(_) then
+                      end
+                      hc.bulk_tx = Some(take btx)
                     end
-                    hc.bulk_tx = Some(take btx)
                   end
+                else
+                  async_pkts += 1_u32
                 end
                 served += 1_u32
               when None then
@@ -297,6 +312,9 @@ def test_cdylib_cuda_live_shm_broker_and_bulk_arena!
           when Err(_) then break
         end
       end
+      # Must have received ONLY 1 ParamInfo RPC across 2 kernel launches & >= 5 async fire-and-forget packets!
+      test.eq!(param_info_rpcs, 1_u32)
+      assert(async_pkts >= 5_u32)
     end
 
     wi = 0
@@ -328,16 +346,27 @@ def test_cdylib_cuda_live_shm_broker_and_bulk_arena!
     test.eq!(ccu.live_cu_mem_alloc_v2(Mem.addr_of(dptr), 24576_u64), cc.CUDA_SUCCESS) # RPC 6
     test.eq!(dptr, 0x70001000_u64)
 
-    # 24 KiB HtoD (G2H FLAG_BULK_REF!) + 24 KiB DtoH (H2G FLAG_BULK_REF!)
+    # 24 KiB sync HtoD + 24 KiB async HtoD (single-copy G2H FLAG_BULK_REF!) + 24 KiB DtoH (H2G FLAG_BULK_REF!)
     mut src_buf = Array[UInt8].filled(24576, 0x77_u8)
     mut dst_buf = Array[UInt8].filled(24576, 0_u8)
-    test.eq!(ccu.live_cu_memcpy_htod_v2(dptr, src_buf.as_ptr, 24576_u64), cc.CUDA_SUCCESS) # RPC 7
-    test.eq!(ccu.live_cu_memcpy_dtoh_v2(dst_buf.as_ptr, dptr, 24576_u64), cc.CUDA_SUCCESS) # RPC 8
+    test.eq!(ccu.live_cu_memcpy_htod_v2(dptr, src_buf.as_ptr, 24576_u64), cc.CUDA_SUCCESS) # RPC 7 (sync)
+    test.eq!(ccu.live_cu_memcpy_htod_async_v2(dptr, src_buf.as_ptr, 24576_u64, Ffi.null), cc.CUDA_SUCCESS) # RPC 8 (async!)
+    test.eq!(ccu.live_cu_memcpy_dtoh_v2(dst_buf.as_ptr, dptr, 24576_u64), cc.CUDA_SUCCESS) # RPC 9 (sync)
     test.eq!(dst_buf[0], 0xEF_u8)
     test.eq!(dst_buf[24575], 0xEF_u8)
 
-    test.eq!(ccu.live_cu_mem_free_v2(dptr), cc.CUDA_SUCCESS) # RPC 9
-    test.eq!(ccu.live_cu_ctx_destroy_v2(ctx), cc.CUDA_SUCCESS) # RPC 10
+    # 2x back-to-back async cuLaunchKernel with kernelParams: ParamInfo MUST be cached after 1st launch!
+    mut arg0: UInt64 = dptr
+    mut kparams: FixedArray[UInt64, 1] = FixedArray.filled(0_u64)
+    kparams[0] = ffi.ptr_to_u64(Mem.addr_of(arg0))
+    fake_fn = trusted(reason: "non-zero mock CUfunction handle for ParamInfo cache test") do ffi.u64_to_ptr(0x9001_u64) end
+    test.eq!(ccu.live_cu_launch_kernel(fake_fn, 1_u32, 1_u32, 1_u32, 32_u32, 1_u32, 1_u32, 0_u32, Ffi.null, Mem.addr_of(kparams), Ffi.null), cc.CUDA_SUCCESS) # RPC 10 (ParamInfo sync) + 11 (Launch async)
+    test.eq!(ccu.live_cu_launch_kernel(fake_fn, 2_u32, 1_u32, 1_u32, 32_u32, 1_u32, 1_u32, 0_u32, Ffi.null, Mem.addr_of(kparams), Ffi.null), cc.CUDA_SUCCESS) # RPC 12 (Launch async ONLY - ParamInfo cached!)
+    test.eq!(ccu.live_cu_memset_d8_v2(dptr, 0x11_u8, 64_u64), cc.CUDA_SUCCESS) # RPC 13 (async!)
+    test.eq!(ccu.live_cu_ctx_synchronize, cc.CUDA_SUCCESS) # RPC 14 (sync barrier!)
+
+    test.eq!(ccu.live_cu_mem_free_v2(dptr), cc.CUDA_SUCCESS) # RPC 15 (async!)
+    test.eq!(ccu.live_cu_ctx_destroy_v2(ctx), cc.CUDA_SUCCESS) # RPC 16 (sync)
     ccu.live_cuda_shutdown!
 
     pump.join
@@ -359,9 +388,31 @@ def test_cdylib_cuda_live_shm_broker_and_bulk_arena!
     h2g_off: 0_u64, h2g_cap: 0_u64, active_features: 0_u64
   )
   assert(tr.raw_shm_call_cuda_rpc!(empty_raw, rcodec.encode_init_req(0_u32), 1_u64).err?)
+  assert(tr.raw_shm_call_cuda_rpc_into_scratch!(empty_raw, rcodec.encode_init_req(0_u32), 1_u64, 0_u64, 0_u64).err?)
+  test.eq!(tr.cuda_shm_max_chunk_bytes(empty_raw), tr.DEFAULT_SHM_MAX_CHUNK_BYTES)
+  test.eq!(tr.raw_shm_send_cuda_async!(empty_raw, rcodec.encode_init_req(0_u32), 1_u64), cc.CUDA_ERROR_NOT_INITIALIZED)
+  mut dummy_seq: UInt64 = 1_u64
+  assert(tr.raw_shm_send_cuda_htod_raw!(empty_raw, 1_u64, 0x1000_u64, None, Ffi.null, 64_u64, mut dummy_seq).err?)
   mut borrowed = tr.CudaTransportClient.from_raw_shm(empty_raw, 1_u64)
   test.eq!(borrowed.kind, tr.TRANSPORT_SHM)
   _ = borrowed.into_raw_tcp_fd!
+  mut borrowed_sc = tr.CudaTransportClient.from_raw_shm_with_scratch(empty_raw, 2_u64, 0_u64, 0_u64)
+  test.eq!(borrowed_sc.call_cuda_async!(rcodec.encode_init_req(0_u32)), cc.CUDA_ERROR_NOT_INITIALIZED)
+  _ = borrowed_sc.into_raw_tcp_fd!
+  # Direct codec coverage for encode_memcpy_htod_header & encode_launch_kernel_raw_ptrs
+  hhdr_sync = rcodec.encode_memcpy_htod_header(1_u64, 0x1000_u64, None, 256_u32)
+  test.eq!(hhdr_sync.size, 20_u64)
+  hhdr_async = rcodec.encode_memcpy_htod_header(1_u64, 0x1000_u64, Some(9_u64), 256_u32)
+  test.eq!(hhdr_async.size, 28_u64)
+  mut psz = Array[UInt32].with_capacity(1_u64)
+  psz.push!(8_u32)
+  mut karg: UInt64 = 0xCAFE_u64
+  mut kptrs: FixedArray[UInt64, 1] = FixedArray.filled(0_u64)
+  kptrs[0] = ffi.ptr_to_u64(Mem.addr_of(karg))
+  match rcodec.encode_launch_kernel_raw_ptrs(1_u64, 2_u64, 1_u32, 1_u32, 1_u32, 32_u32, 1_u32, 1_u32, 0_u32, 0_u64, 1_u32, psz, Mem.addr_of(kptrs))
+    when Ok(kpkt) then test.eq!(kpkt.payload.size, 72_u64)
+    when Err(_)   then assert(false)
+  end
   tr.raw_shm_close!(empty_raw)
 end
 

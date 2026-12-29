@@ -14,6 +14,7 @@ import std.os.ffi as ffi
 import std.core.endian as endian
 import cuda_core as cc
 import module_parser as mp
+import rpc_codec as rpc
 import rpc_transport as transport
 
 def cstr_eq?(cstr_ptr: RawPtr, expected: StrView) -> Bool
@@ -72,6 +73,55 @@ static mut G_PRIMARY_FLAGS: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
 # Host pinned memory tracking table (for `cuMemAllocHost` / `cuMemFreeHost` via `CAllocBuf`)
 static mut G_HOST_PTRS: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
 static mut G_HOST_SIZES: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
+
+# Reusable 64 KiB BSS scratch for zero-alloc SHM completion ring pops (under `G_CUDA_LOCK`)
+static mut G_CUDA_SHM_RX_SCRATCH: FixedArray[UInt8, 65536] = FixedArray.filled(0_u8)
+
+# Per-function `CudaParamInfo` cache (up to 64 functions x 32 params -> 0 repeated ParamInfo RTTs)
+static mut G_PINFO_FIDS: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
+static mut G_PINFO_COUNTS: FixedArray[UInt32, 64] = FixedArray.filled(0_u32)
+static mut G_PINFO_SIZES: FixedArray[UInt32, 2048] = FixedArray.filled(0_u32)
+static mut G_PINFO_NEXT_SLOT: UInt32 = 0_u32
+
+def lookup_cached_param_sizes(fid: UInt64) -> Option[Array[UInt32]]
+  trusted(reason: "lookup cached CUDA function parameter sizes table") do
+    for slot in 0...64
+      if Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_PINFO_FIDS), slot * 8)) == fid
+        cnt = Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_PINFO_COUNTS), slot * 4))
+        mut szs = Array[UInt32].with_capacity(cnt.to_size)
+        base_idx = slot * 32
+        for k in 0...cnt.to_i64
+          szs.push!(Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_PINFO_SIZES), (base_idx + k) * 4)))
+        end
+        return Some(szs)
+      end
+    end
+    None
+  end
+end
+
+def store_cached_param_sizes!(fid: UInt64, sizes: Array[UInt32])
+  return if sizes.size > 32_u64
+  trusted(reason: "cache CUDA function parameter sizes in fixed static table") do
+    slot = (Mem.volatile_read_u32(Mem.addr_of(G_PINFO_NEXT_SLOT)) & 63_u32).to_i64
+    Mem.volatile_write_u32(Mem.addr_of(G_PINFO_NEXT_SLOT), ((slot + 1) & 63).to_u32)
+    Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_PINFO_FIDS), slot * 8), fid)
+    Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_PINFO_COUNTS), slot * 4), sizes.size.to_u32)
+    base_idx = slot * 32
+    for k in 0...sizes.size.to_i64
+      Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_PINFO_SIZES), (base_idx + k) * 4), sizes[k])
+    end
+  end
+end
+
+def clear_cached_param_sizes!
+  trusted(reason: "clear CUDA function parameter cache on module unload or shutdown") do
+    for slot in 0...64
+      Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_PINFO_FIDS), slot * 8), 0_u64)
+      Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_PINFO_COUNTS), slot * 4), 0_u32)
+    end
+  end
+end
 
 def lock_cuda!
   trusted(reason: "atomic CAS spinlock protecting live CUDA ICD global transport state") do
@@ -203,7 +253,10 @@ def borrow_live_client -> Option[transport.CudaTransportClient]
   end
   seq = trusted(reason: "read CUDA RPC seq") do Mem.volatile_read_u64(Mem.addr_of(G_CUDA_NEXT_SEQ)) end
   if kind == transport.TRANSPORT_SHM
-    return Some(transport.CudaTransportClient.from_raw_shm(load_cuda_raw_shm, seq))
+    scratch_addr = trusted(reason: "address of static 64 KiB BSS CUDA SHM rx scratch under G_CUDA_LOCK") do
+      ffi.ptr_to_u64(Mem.addr_of(G_CUDA_SHM_RX_SCRATCH))
+    end
+    return Some(transport.CudaTransportClient.from_raw_shm_with_scratch(load_cuda_raw_shm, seq, scratch_addr, 65536_u64))
   end
   fd = trusted(reason: "read cached CUDA TCP socket fd") do
     Mem.volatile_read_u32(Mem.addr_of(G_CUDA_TCP_FD)).to_i32
@@ -995,12 +1048,32 @@ def do_memcpy_htod!(dst_dptr: UInt64, src_host: RawPtr, byte_count: UInt64, stre
   return cc.CUDA_ERROR_INVALID_VALUE if dst_dptr == 0_u64 || Ffi.null?(src_host)
   cid = current_ctx_id
   return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  lock_cuda!
+  kind = trusted(reason: "check active CUDA transport kind for single-copy HtoD") do
+    Mem.volatile_read_u32(Mem.addr_of(G_CUDA_TRANSPORT_KIND))
+  end
+  if kind == transport.TRANSPORT_SHM
+    seq = trusted(reason: "read CUDA RPC seq for single-copy SHM HtoD") do
+      Mem.volatile_read_u64(Mem.addr_of(G_CUDA_NEXT_SEQ))
+    end
+    res = transport.raw_shm_send_cuda_htod_raw!(load_cuda_raw_shm, cid, dst_dptr, stream_opt, src_host, byte_count, seq)
+    match res
+      when Ok(next_seq) then
+        trusted(reason: "update CUDA RPC seq after SHM HtoD") do
+          Mem.volatile_write_u64(Mem.addr_of(G_CUDA_NEXT_SEQ), next_seq)
+        end
+        unlock_cuda!
+        return cc.CUDA_SUCCESS
+      when Err(e) then
+        unlock_cuda!
+        return e
+    end
+  end
   mut buf = Array[UInt8].with_capacity(byte_count.to_size)
   buf.resize!(byte_count.to_size)
-  trusted(reason: "copy cuMemcpyHtoD host buffer into RPC payload") do
+  trusted(reason: "copy cuMemcpyHtoD host buffer into TCP RPC payload") do
     ffi.memmove!(buf.as_mut_ptr, src_host, byte_count)
   end
-  lock_cuda!
   mut cli = match borrow_live_client
     when Some(c) then c
     when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
@@ -1259,6 +1332,7 @@ pub def live_cu_module_unload(hmod: RawPtr) -> UInt32
   end
   rc = cli.live_module_unload!(cid, mid)
   return_live_client!(mut cli)
+  clear_cached_param_sizes!
   unlock_cuda!
   rc
 end
@@ -1322,30 +1396,27 @@ pub def live_cu_launch_kernel(
     when Some(c) then c
     when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
   end
-  mut packed_params = Array[Array[UInt8]].new
+  mut p_sizes = Array[UInt32].new
   if !Ffi.null?(kernel_params)
-    pinfo = match cli.live_func_get_param_info!(cid, fid)
-      when Ok(pi) then pi
-      when Err(e) then return_live_client!(mut cli); unlock_cuda!; return e
-    end
-    for pi in 0...pinfo.sizes.size.to_i64
-      arg_sz = pinfo.sizes[pi].to_i64
-      arg_ptr_u64 = Mem.volatile_read_u64(Ffi.ptr_add(kernel_params, pi * 8))
-      if arg_ptr_u64 == 0_u64
-        return_live_client!(mut cli)
-        unlock_cuda!
-        return cc.CUDA_ERROR_INVALID_VALUE
-      end
-      arg_ptr = trusted(reason: "dereference cuLaunchKernel kernelParams[i] entry") do ffi.u64_to_ptr(arg_ptr_u64) end
-      mut slot_bytes = Array[UInt8].with_capacity(arg_sz.to_size)
-      for bi in 0...arg_sz
-        slot_bytes.push!(Mem.volatile_read_u8(Ffi.ptr_add(arg_ptr, bi)))
-      end
-      packed_params.push!(slot_bytes)
+    match lookup_cached_param_sizes(fid)
+      when Some(cached) then
+        p_sizes = cached
+      when None then
+        pinfo = match cli.live_func_get_param_info!(cid, fid)
+          when Ok(pi) then pi
+          when Err(e) then return_live_client!(mut cli); unlock_cuda!; return e
+        end
+        store_cached_param_sizes!(fid, pinfo.sizes)
+        p_sizes = pinfo.sizes
     end
   end
-  empty_extra = Array[UInt8].new
-  rc = cli.live_launch_kernel!(cid, fid, gx, gy, gz, bx, by, bz, shared_mem, ptr_to_id(hstream), packed_params, empty_extra.as_bytes)
+  pkt = match rpc.encode_launch_kernel_raw_ptrs(
+    cid, fid, gx, gy, gz, bx, by, bz, shared_mem, ptr_to_id(hstream), p_sizes.size.to_u32, p_sizes, kernel_params
+  )
+    when Ok(w)  then w
+    when Err(e) then return_live_client!(mut cli); unlock_cuda!; return e
+  end
+  rc = cli.call_cuda_async!(pkt)
   return_live_client!(mut cli)
   unlock_cuda!
   rc
@@ -1683,5 +1754,6 @@ pub def live_cuda_shutdown!
       Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_PRIMARY_REFS), i * 4), 0_u32)
     end
   end
+  clear_cached_param_sizes!
   unlock_cuda!
 end

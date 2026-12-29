@@ -597,6 +597,76 @@ def test_bulk_arena_wrap_underflow_epoch_and_resync!
   puts("  [ok] Bulk Arena G2H/H2G wrap-around, underflow guard, L2 epoch & resync")
 end
 
+def test_bulk_arena_zero_copy_peek_commit_and_two_part_write!
+  # Verified helper edge cases
+  assert(arena.arena_two_part_total_len(0_u64, 0_u64, 4096_u64).none?)
+  assert(arena.arena_two_part_total_len(4097_u64, 0_u64, 4096_u64).none?)
+  assert(arena.arena_two_part_total_len(3000_u64, 2000_u64, 4096_u64).none?)
+  match arena.arena_two_part_total_len(28_u64, 1024_u64, 4096_u64)
+    when Some(t) then test.eq!(t, 1052_u64)
+    when None    then assert(false)
+  end
+
+  region = reg.ShmRegion.create_memfd("helios-shm-dm-zc-arena", 4194304_u64) or do assert(false); return end
+  host_reg = region.clone_region
+  host = reg.ShmHostSession.init(take host_reg, geom.ShmLayoutConfig.compact_for_testing(1_u32)) or do assert(false); return end
+  guest_reg = region.clone_region
+  guest_res = task_scope do |scope|
+    gt = scope.spawn do
+      reg.ShmGuestSession.attach(take guest_reg, c.FEAT_BULK_ARENA, 1_u32, 2000000000_u64)
+    end
+    _ = host.wait_guest_handshake(2000000000_u64) or do assert(false); return end
+    gt.join
+  end
+  guest = guest_res or do assert(false); return end
+
+  hq = host.take_queue_channel!(0_u32) or do assert(false); return end
+  gq = guest.take_queue_channel!(0_u32) or do assert(false); return end
+  mut prod = gq.bulk_tx or do assert(false); return end
+  mut cons = hq.bulk_rx or do assert(false); return end
+  g2h_cap = prod.capacity
+
+  # Write header (16B) + payload (1024B) directly via zero-copy 2-part write
+  mut hdr = Array[UInt8].filled(16, 0xAA_u8)
+  mut pay = Array[UInt8].filled(1024, 0x55_u8)
+  pay[0] = 0x12_u8
+  pay[1023] = 0x34_u8
+  bref = reg.arena_write_header_and_raw_blocking!(
+    mut prod, hdr.as_bytes, pay.as_ptr, 1024_u64, true, 1000000000_u64
+  ) or do assert(false); return end
+  test.eq!(bref.len, 1040_u32)
+
+  # Zero-copy peek_slice_ptr -> verify bytes in-place BEFORE commit_tail!
+  sl = reg.arena_peek_slice(cons, bref) or do assert(false); return end
+  test.eq!(sl.len, 1040_u64)
+  test.eq!(Mem.volatile_read_u8(sl.addr), 0xAA_u8)
+  test.eq!(Mem.volatile_read_u8(sl.addr + 15_u64), 0xAA_u8)
+  test.eq!(Mem.volatile_read_u8(sl.addr + 16_u64), 0x12_u8)
+  test.eq!(Mem.volatile_read_u8(sl.addr + 1039_u64), 0x34_u8)
+  # Tail MUST still be 0 before commit_tail!
+  test.eq!(cons.local_tail, 0_u64)
+  _ = reg.arena_commit_tail!(mut cons, sl) or do assert(false); return end
+  test.eq!(cons.local_tail, sl.new_tail)
+
+  # Guard paths: double-commit rejected, unaligned commit rejected, empty/oversized 2-part write rejected
+  assert(cons.commit_tail!(sl).err?)
+  bad_unaligned = arena.BulkArenaSlice.new(addr: sl.addr, len: 64_u64, new_tail: sl.new_tail + 7_u64)
+  assert(cons.commit_tail!(bad_unaligned).err?)
+  assert(prod.try_write_header_and_raw!(0_u64, 0_u64, 0_u64, 0_u64).err?)
+  assert(prod.try_write_header_and_raw!(0_u64, 16_u64, 0_u64, g2h_cap).err?)
+
+  # Direct no_alloc write_header_and_raw_ptr! round-trip + guard
+  bref2 = prod.write_header_and_raw_ptr!(
+    ffi.ptr_to_u64(hdr.as_ptr), 16_u64, ffi.ptr_to_u64(pay.as_ptr), 128_u64, true, 1000000000_u64
+  ) or do assert(false); return end
+  test.eq!(bref2.len, 144_u32)
+  sl2 = cons.peek_slice_ptr(bref2) or do assert(false); return end
+  test.eq!(Mem.volatile_read_u8(sl2.addr + 16_u64), 0x12_u8)
+  _ = cons.commit_tail!(sl2) or do assert(false); return end
+  assert(prod.write_header_and_raw_ptr!(0_u64, 0_u64, 0_u64, 0_u64, true, 1000_u64).err?)
+  puts("  [ok] Zero-copy BulkArena peek_slice_ptr/commit_tail! & 2-part header+raw write")
+end
+
 def main
   puts("=== Helios SHM Ring & Bulk Arena Test Suite ===")
   test_handshake_and_spsc_wrap_around!
@@ -604,5 +674,6 @@ def main
   test_ring_validation_errors_backpressure_and_crc_faults!
   test_adversarial_corrupt_headers_resync_and_toctou_mutator!
   test_bulk_arena_wrap_underflow_epoch_and_resync!
+  test_bulk_arena_zero_copy_peek_commit_and_two_part_write!
   puts("OK all ring & bulk arena tests passed")
 end

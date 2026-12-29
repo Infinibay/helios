@@ -1169,3 +1169,33 @@ pub def arena_read_copy_out_array!(
   _ = try cons.read_copy_out_raw!(arena_ref, dst_addr, len_u64)
   Ok(Unit)
 end
+
+pub def arena_peek_slice(
+  cons: arena.BulkArenaConsumer,
+  arena_ref: layout.BulkArenaRef
+) -> Result[arena.BulkArenaSlice, ring.ShmFault]
+  cons.peek_slice_ptr(arena_ref)
+end
+
+pub def arena_commit_tail!(
+  mut cons: arena.BulkArenaConsumer,
+  slice: arena.BulkArenaSlice
+) -> Result[Unit, ring.ShmFault]
+  cons.commit_tail!(slice)
+end
+
+pub def arena_write_header_and_raw_blocking!(
+  mut prod: arena.BulkArenaProducer,
+  header: Bytes,
+  payload_ptr: RawPtr,
+  payload_len: UInt64,
+  has_timeout: Bool,
+  timeout_ns: UInt64
+) -> Result[layout.BulkArenaRef, ShmError]
+  h_addr = if header.size == 0_u64 then 0_u64 else ffi.ptr_to_u64(header.as_ptr) end
+  p_addr = if payload_len == 0_u64 then 0_u64 else ffi.ptr_to_u64(payload_ptr) end
+  match prod.write_header_and_raw_ptr!(h_addr, header.size, p_addr, payload_len, has_timeout, timeout_ns)
+    when Ok(r)  then Ok(r)
+    when Err(e) then Err(from_push_err(e))
+  end
+end

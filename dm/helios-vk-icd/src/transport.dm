@@ -603,12 +603,218 @@ pub def connect_raw_shm_from_env -> Result[ShmRawTransport, String]
   connect_raw_shm(sock)
 end
 
-pub def raw_shm_call_rpc!(
+def vk_shm_adaptive_wait_step(
+  start_ns: Int64,
+  deadline: Int64,
+  mut spin_iters: UInt32,
+  mut yield_iters: UInt32,
+  mut sleep_ns: UInt64
+) -> Bool
+  # Phase 1: 150 us active Cpu.spin_hint (clock polled every 16 iterations -> sub-us RTT)
+  if yield_iters == 0_u32
+    spin_iters += 1_u32
+    if (spin_iters & 15_u32) != 0_u32
+      Cpu.spin_hint
+      return true
+    end
+    now = ostime.monotonic_ns
+    return false if now >= deadline
+    if now - start_ns < 150000
+      Cpu.spin_hint
+      return true
+    end
+    yield_iters = 1_u32
+    sthread.yield_now!
+    return true
+  end
+  # Phase 2: 16 short yields before progressive sleep
+  if yield_iters < 16_u32
+    yield_iters += 1_u32
+    return false if ostime.monotonic_ns >= deadline
+    sthread.yield_now!
+    return true
+  end
+  # Phase 3: Progressive sleep (50 us -> 200 us -> 1 ms) when idle
+  return false if ostime.monotonic_ns >= deadline
+  sthread.sleep_ns(sleep_ns)
+  if sleep_ns < 1000000_u64
+    nxt = sleep_ns * 2_u64
+    sleep_ns = if nxt > 1000000_u64 then 1000000_u64 else nxt end
+  end
+  true
+end
+
+# On-demand 16-byte COHERENT_SHM super-slab chunk lease acquire over raw broker Unix fd.
+pub def raw_shm_request_chunk!(
+  raw: ShmRawTransport,
+  req_id: UInt16,
+  min_bytes: UInt64
+) -> Result[ChunkLeaseGrant, String]
+  return Err("SHM broker fd not open") if raw.broker_fd < 0_i32
+  clamped = if min_bytes > 0xFFFFFFFF_u64 then 0xFFFFFFFF_u32 else min_bytes.to_u32 end
+  req = ga_proto.BrokerChunkReq.acquire(clamped, req_id)
+  return Err("failed to write raw chunk acquire RPC") if !ga_unix.write_all_16(raw.broker_fd, req.to_le_bytes)
+  resp_buf: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  return Err("failed to read raw chunk acquire reply") if ga_unix.read_exact_16(raw.broker_fd, mut resp_buf) != 1_i32
+  resp = ga_proto.BrokerChunkResp.from_le_bytes(resp_buf)
+  return Err("invalid raw chunk acquire reply") if !resp.valid_magic? || resp.req_id != req_id
+  return Err("raw chunk acquire denied status=#{resp.status}") if resp.status != ga_proto.BROKER_CHUNK_STATUS_GRANTED
+  Ok(ChunkLeaseGrant.new(
+    slab_id: resp.slab_id,
+    chunk_count: resp.chunk_count,
+    base_offset: resp.base_offset,
+    size_bytes: resp.chunk_count.to_u64 * ga_proto.SUB_SLAB_CHUNK_SIZE
+  ))
+end
+
+# On-demand 16-byte COHERENT_SHM super-slab chunk release over raw broker Unix fd.
+pub def raw_shm_release_chunk!(
+  raw: ShmRawTransport,
+  req_id: UInt16,
+  slab_id: UInt16,
+  chunk_count: UInt16,
+  base_offset: UInt32
+) -> Result[Unit, String]
+  return Err("SHM broker fd not open") if raw.broker_fd < 0_i32
+  req = ga_proto.BrokerChunkReq.release(slab_id, chunk_count, base_offset, req_id)
+  return Err("failed to write raw chunk release RPC") if !ga_unix.write_all_16(raw.broker_fd, req.to_le_bytes)
+  resp_buf: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  return Err("failed to read raw chunk release reply") if ga_unix.read_exact_16(raw.broker_fd, mut resp_buf) != 1_i32
+  resp = ga_proto.BrokerChunkResp.from_le_bytes(resp_buf)
+  return Err("raw chunk release failed") if !resp.valid_magic? || resp.req_id != req_id || resp.status != ga_proto.BROKER_CHUNK_STATUS_GRANTED
+  Ok(Unit)
+end
+
+# Fire-and-forget async SHM push (NO `FLAG_SYNC_REPLY`, zero completion wait).
+pub def raw_shm_send_async!(
   raw: ShmRawTransport,
   opcode: UInt16,
   seq_id: UInt64,
   context_id: UInt64,
   payload: Bytes
+) -> Result[Unit, String]
+  return Err("SHM transport not mapped") if raw.shm_base == 0_u64 || raw.shm_len == 0_u64
+  ctrl = raw.shm_base + raw.qt_off + raw.queue_id.to_u64 * shm_c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
+  db_cfg = shm_db.DoorbellConfig.for_guest_session(shm_db.DoorbellMode.from_raw(0_u32), 200000_u64)
+  mut cmd_tx = match shm_ring.RingProducer.create(
+    ctrl,
+    raw.shm_base + raw.cmd_off,
+    raw.cmd_cap,
+    raw.max_inline,
+    raw.queue_id,
+    shm_ring.RingDirection::Cmd,
+    db_cfg,
+    shm_db.DoorbellKicker.disabled
+  )
+    when Ok(p)  then p
+    when Err(_) then return Err("SHM RingProducer.create failed")
+  end
+  inline_max = if raw.max_inline > 32_u32 then raw.max_inline.to_u64 - 32_u64 else 0_u64 end
+  if payload.size <= inline_max
+    match shm_reg.ring_push_blocking_bytes!(mut cmd_tx, opcode, 0_u16, seq_id, context_id, payload, true, 15000000000_u64)
+      when Ok(_)  then Ok(Unit)
+      when Err(_) then Err("SHM async inline cmd push failed")
+    end
+  else
+    return Err("payload exceeds inline cap without BulkArena") if raw.ba_sz == 0_u64 || raw.g2h_cap == 0_u64
+    q_ctrl = raw.shm_base + raw.ba_off + shm_c.BAH_OFF_QUEUES + raw.queue_id.to_u64 * shm_c.BQC_STRIDE
+    mut btx = match shm_arena.BulkArenaProducer.create(q_ctrl + shm_c.BQC_OFF_G2H, raw.shm_base + raw.g2h_off, raw.g2h_cap)
+      when Ok(p)  then p
+      when Err(_) then return Err("SHM BulkArenaProducer.create failed")
+    end
+    bref = match shm_reg.arena_write_blocking_bytes!(mut btx, payload, true, 15000000000_u64)
+      when Ok(r)  then r
+      when Err(_) then return Err("SHM BulkArena G2H async write failed")
+    end
+    ref_fixed = op.encode_bulk_ref(bref)
+    mut ref_arr = Array[UInt8].with_capacity(16_u64)
+    ref_arr.resize!(16_u64)
+    trusted(reason: "copy 16-byte BulkArenaRef into ref_arr for async Vulkan send") do
+      ffi.memmove!(ref_arr.as_mut_ptr, Mem.addr_of(ref_fixed), 16_u64)
+    end
+    match shm_reg.ring_push_blocking_bytes!(mut cmd_tx, opcode, op.FLAG_BULK_REF, seq_id, context_id, ref_arr.as_bytes, true, 15000000000_u64)
+      when Ok(_)  then Ok(Unit)
+      when Err(_) then Err("SHM async bulk-ref cmd push failed")
+    end
+  end
+end
+
+# Single-copy async SHM send writing `header` + `payload_ptr[0..payload_len]` straight into BulkArena.
+pub def raw_shm_send_header_and_raw_async!(
+  raw: ShmRawTransport,
+  opcode: UInt16,
+  seq_id: UInt64,
+  context_id: UInt64,
+  header: Bytes,
+  payload_ptr: RawPtr,
+  payload_len: UInt64
+) -> Result[Unit, String]
+  return Err("SHM transport not mapped") if raw.shm_base == 0_u64 || raw.shm_len == 0_u64
+  ctrl = raw.shm_base + raw.qt_off + raw.queue_id.to_u64 * shm_c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
+  db_cfg = shm_db.DoorbellConfig.for_guest_session(shm_db.DoorbellMode.from_raw(0_u32), 200000_u64)
+  mut cmd_tx = match shm_ring.RingProducer.create(
+    ctrl,
+    raw.shm_base + raw.cmd_off,
+    raw.cmd_cap,
+    raw.max_inline,
+    raw.queue_id,
+    shm_ring.RingDirection::Cmd,
+    db_cfg,
+    shm_db.DoorbellKicker.disabled
+  )
+    when Ok(p)  then p
+    when Err(_) then return Err("SHM RingProducer.create failed")
+  end
+  inline_max = if raw.max_inline > 32_u32 then raw.max_inline.to_u64 - 32_u64 else 0_u64 end
+  total = header.size + payload_len
+  if total <= inline_max
+    mut inline_pkt = Array[UInt8].with_capacity(total.to_size)
+    if header.size > 0_u64
+      inline_pkt.extend_bytes!(header)
+    end
+    if payload_len > 0_u64
+      old_len = inline_pkt.size
+      inline_pkt.resize!(old_len + payload_len.to_size)
+      trusted(reason: "copy inline Vulkan range payload from mapped shadow ptr") do
+        ffi.memmove!(Ffi.ptr_add(inline_pkt.as_mut_ptr, old_len.to_i64), payload_ptr, payload_len)
+      end
+    end
+    match shm_reg.ring_push_blocking_bytes!(mut cmd_tx, opcode, 0_u16, seq_id, context_id, inline_pkt.as_bytes, true, 15000000000_u64)
+      when Ok(_)  then Ok(Unit)
+      when Err(_) then Err("SHM async inline header+raw push failed")
+    end
+  else
+    return Err("header+raw exceeds inline cap without BulkArena") if raw.ba_sz == 0_u64 || raw.g2h_cap == 0_u64
+    q_ctrl = raw.shm_base + raw.ba_off + shm_c.BAH_OFF_QUEUES + raw.queue_id.to_u64 * shm_c.BQC_STRIDE
+    mut btx = match shm_arena.BulkArenaProducer.create(q_ctrl + shm_c.BQC_OFF_G2H, raw.shm_base + raw.g2h_off, raw.g2h_cap)
+      when Ok(p)  then p
+      when Err(_) then return Err("SHM BulkArenaProducer.create failed")
+    end
+    bref = match shm_reg.arena_write_header_and_raw_blocking!(mut btx, header, payload_ptr, payload_len, true, 15000000000_u64)
+      when Ok(r)  then r
+      when Err(_) then return Err("SHM BulkArena G2H header+raw write failed")
+    end
+    ref_fixed = op.encode_bulk_ref(bref)
+    mut ref_arr = Array[UInt8].with_capacity(16_u64)
+    ref_arr.resize!(16_u64)
+    trusted(reason: "copy 16-byte BulkArenaRef for single-copy Vulkan flush") do
+      ffi.memmove!(ref_arr.as_mut_ptr, Mem.addr_of(ref_fixed), 16_u64)
+    end
+    match shm_reg.ring_push_blocking_bytes!(mut cmd_tx, opcode, op.FLAG_BULK_REF, seq_id, context_id, ref_arr.as_bytes, true, 15000000000_u64)
+      when Ok(_)  then Ok(Unit)
+      when Err(_) then Err("SHM async bulk-ref header+raw push failed")
+    end
+  end
+end
+
+pub def raw_shm_call_rpc_into_scratch!(
+  raw: ShmRawTransport,
+  opcode: UInt16,
+  seq_id: UInt64,
+  context_id: UInt64,
+  payload: Bytes,
+  scratch_addr: UInt64,
+  scratch_cap: UInt64
 ) -> Result[Array[UInt8], String]
   return Err("SHM transport not mapped") if raw.shm_base == 0_u64 || raw.shm_len == 0_u64
   ctrl = raw.shm_base + raw.qt_off + raw.queue_id.to_u64 * shm_c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
@@ -679,21 +885,36 @@ pub def raw_shm_call_rpc!(
     end
   end
 
-  mut rx_buf = Array[UInt8].with_capacity(4096_u64)
-  deadline = ostime.monotonic_ns + 15000000000
+  use_scratch = scratch_addr != 0_u64 && scratch_cap >= comp_max.to_u64
+  mut fallback_rx = if use_scratch then Array[UInt8].new else Array[UInt8].with_capacity(comp_max.to_size) end
+  if !use_scratch
+    fallback_rx.resize!(comp_max.to_size)
+  end
+  rx_addr = if use_scratch then scratch_addr else ffi.ptr_to_u64(fallback_rx.as_mut_ptr) end
+  rx_cap = if use_scratch then scratch_cap else fallback_rx.size.to_u64 end
+
+  start_ns = ostime.monotonic_ns
+  deadline = start_ns + 15000000000
   mut spins: UInt32 = 0_u32
+  mut yields: UInt32 = 0_u32
+  mut slp: UInt64 = 50000_u64
   while true
-    match shm_reg.ring_try_pop_array!(mut comp_rx, mut rx_buf)
+    match comp_rx.try_pop_into!(rx_addr, rx_cap)
       when Ok(pkt_opt) then
         match pkt_opt
           when Some(hdr) then
             if (hdr.flags & op.FLAG_ASYNC_EVENT) == 0_u16 && hdr.seq_id == seq_id
-              return Err("SHM reply shorter than 32B header") if rx_buf.size < 32_u64
-              inline_slice = rx_buf.as_bytes.slice(32_u64, rx_buf.size)
+              plen = hdr.payload_len.to_u64
+              return Err("SHM reply exceeds rx buffer") if 32_u64 + plen > rx_cap
               mut rep_arr = Array[UInt8].new
               if (hdr.flags & op.FLAG_BULK_REF) != 0_u16
                 return Err("SHM reply FLAG_BULK_REF without H2G BulkArena") if raw.ba_sz == 0_u64 || raw.h2g_cap == 0_u64
-                bref = match op.decode_bulk_ref(inline_slice)
+                mut bref_arr = Array[UInt8].with_capacity(plen.to_size)
+                bref_arr.resize!(plen.to_size)
+                trusted(reason: "copy 16-byte BulkArenaRef from rx scratch") do
+                  ffi.memmove!(bref_arr.as_mut_ptr, ffi.u64_to_ptr(rx_addr + 32_u64), plen)
+                end
+                bref = match op.decode_bulk_ref(bref_arr.as_bytes)
                   when Some(r) then r
                   when None    then return Err("SHM reply invalid BulkArenaRef")
                 end
@@ -707,8 +928,11 @@ pub def raw_shm_call_rpc!(
                   when Err(_) then return Err("SHM BulkArena H2G read failed")
                 end
               else
-                if inline_slice.size > 0_u64
-                  rep_arr.extend_bytes!(inline_slice)
+                if plen > 0_u64
+                  rep_arr.resize!(plen.to_size)
+                  trusted(reason: "copy inline SHM reply payload from reusable scratch") do
+                    ffi.memmove!(rep_arr.as_mut_ptr, ffi.u64_to_ptr(rx_addr + 32_u64), plen)
+                  end
                 end
               end
               if (hdr.flags & op.FLAG_ERROR) != 0_u16
@@ -720,20 +944,23 @@ pub def raw_shm_call_rpc!(
               return Ok(rep_arr)
             end
           when None then
-            spins += 1_u32
-            if spins < 64_u32
-              Cpu.spin_hint
-            else
-              spins = 0_u32
-              break if ostime.monotonic_ns >= deadline
-              sthread.yield_now!
-            end
+            break if !vk_shm_adaptive_wait_step(start_ns, deadline, mut spins, mut yields, mut slp)
         end
       when Err(_) then
         return Err("SHM comp_rx ring fault")
     end
   end
   Err("SHM RPC timeout waiting for seq=#{seq_id}")
+end
+
+pub def raw_shm_call_rpc!(
+  raw: ShmRawTransport,
+  opcode: UInt16,
+  seq_id: UInt64,
+  context_id: UInt64,
+  payload: Bytes
+) -> Result[Array[UInt8], String]
+  raw_shm_call_rpc_into_scratch!(raw, opcode, seq_id, context_id, payload, 0_u64, 0_u64)
 end
 
 pub def raw_shm_close!(raw: ShmRawTransport)

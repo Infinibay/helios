@@ -111,24 +111,62 @@ static mut G_SNAP_MH_COUNT: UInt32 = 1_u32
 static mut G_SNAP_MH_SIZES: FixedArray[UInt64, 16] = FixedArray.filled(0_u64)
 static mut G_SNAP_MH_FLAGS: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
 
-# Shadow allocation table (up to 64 live mapped/allocated `VkDeviceMemory` handles backed by `CAllocBuf`)
+# Shadow / COHERENT_SHM allocation table (up to 64 live `VkDeviceMemory` handles)
 static mut G_MEM_HANDLES: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
 static mut G_MEM_PTRS: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
 static mut G_MEM_SIZES: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
+static mut G_MEM_IS_SHM: FixedArray[UInt32, 64] = FixedArray.filled(0_u32)
+
+# COHERENT_SHM direct Write-Back BAR2 sub-slab lease cache
+static mut G_COHERENT_SHM_ENABLED: UInt32 = 0_u32
+static mut G_COHERENT_SHM_MT: UInt32 = 0xFFFFFFFF_u32
+static mut G_SHM_SLAB_ID: UInt32 = 0_u32
+static mut G_SHM_SLAB_CHUNKS: UInt32 = 0_u32
+static mut G_SHM_SLAB_BASE: UInt64 = 0_u64
+static mut G_SHM_SLAB_SIZE: UInt64 = 0_u64
+static mut G_SHM_SLAB_CURSOR: UInt64 = 0_u64
+static mut G_BROKER_REQ_ID: UInt32 = 1_u32
+
+# Reusable 64 KiB BSS scratch for zero-alloc SHM completion ring pops (under `G_LIVE_VK_LOCK`)
+static mut G_VK_SHM_RX_SCRATCH: FixedArray[UInt8, 65536] = FixedArray.filled(0_u8)
 
 # Buffer -> bound memory table (up to 64 buffers)
 static mut G_BUF_HANDLES: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
 static mut G_BUF_MEM_HANDLES: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
 static mut G_BUF_MEM_OFFS: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
 
-# Active recorded HCMD scratch buffer (up to 16 KiB per command buffer slot)
+# Active local CmdRecorder ring (0 RPCs during vkCmd* recording, 1 async OP_VK_QUEUE_SUBMIT2!)
+const REC_OP_FILL_BUFFER: UInt32 = 1_u32
+const REC_OP_COPY_BUFFER: UInt32 = 2_u32
+const REC_OP_BIND_PIPELINE: UInt32 = 3_u32
+const REC_OP_DRAW: UInt32 = 4_u32
+const REC_OP_DRAW_INDEXED: UInt32 = 5_u32
+const REC_OP_DISPATCH: UInt32 = 6_u32
+
 static mut G_CMD_RECORDING: UInt32 = 0_u32
-static mut G_CMD_LAST_FILL_BUF: UInt64 = 0_u64
-static mut G_CMD_LAST_FILL_MEM: UInt64 = 0_u64
-static mut G_CMD_LAST_FILL_OFF: UInt64 = 0_u64
-static mut G_CMD_LAST_FILL_SIZE: UInt64 = 0_u64
-static mut G_CMD_LAST_FILL_DATA: UInt32 = 0_u32
-static mut G_CMD_HAS_FILL: UInt32 = 0_u32
+static mut G_CMD_COUNT: UInt32 = 0_u32
+static mut G_CMD_OPS: FixedArray[UInt32, 64] = FixedArray.filled(0_u32)
+static mut G_CMD_A0: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
+static mut G_CMD_A1: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
+static mut G_CMD_A2: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
+static mut G_CMD_A3: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
+static mut G_CMD_A4: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
+
+def push_recorded_cmd!(op_kind: UInt32, a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, a4: UInt64)
+  trusted(reason: "append Vulkan command into fixed local CmdRecorder staging ring") do
+    cnt = Mem.volatile_read_u32(Mem.addr_of(G_CMD_COUNT))
+    if cnt < 64_u32
+      idx = cnt.to_i64
+      Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_CMD_OPS), idx * 4), op_kind)
+      Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_CMD_A0), idx * 8), a0)
+      Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_CMD_A1), idx * 8), a1)
+      Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_CMD_A2), idx * 8), a2)
+      Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_CMD_A3), idx * 8), a3)
+      Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_CMD_A4), idx * 8), a4)
+      Mem.volatile_write_u32(Mem.addr_of(G_CMD_COUNT), cnt + 1_u32)
+    end
+  end
+end
 
 def acquire_lock!
   trusted(reason: "atomic CAS spinlock protecting live Vulkan ICD global transport state") do
@@ -227,6 +265,8 @@ def store_live_snapshot!(s: vks.VkContextSummary)
     Mem.volatile_write_u32(Mem.addr_of(G_SNAP_DEVICE_TYPE), s.device_type.to_u32)
     Mem.volatile_write_u32(Mem.addr_of(G_SNAP_DRV_ID), vks.resolve_driver_id_for_vendor(s.driver_id, s.vendor_id))
     Mem.volatile_write_u32(Mem.addr_of(G_HV_MEM_TYPE), s.host_visible_memory_type_index)
+    Mem.volatile_write_u32(Mem.addr_of(G_COHERENT_SHM_ENABLED), if s.coherent_shm_enabled then 1_u32 else 0_u32 end)
+    Mem.volatile_write_u32(Mem.addr_of(G_COHERENT_SHM_MT), s.coherent_shm_memory_type_index)
     write_cstr_to_ptr(Mem.addr_of(G_SNAP_DEV_NAME), 256, s.device_name)
     write_cstr_to_ptr(Mem.addr_of(G_SNAP_DRV_NAME), 256, if s.driver_name.empty? then "Helios" else s.driver_name end)
     write_cstr_to_ptr(Mem.addr_of(G_SNAP_DRV_INFO), 256, if s.driver_info.empty? then "Helios Demantoid Vulkan 1.3 ICD" else s.driver_info end)
@@ -341,7 +381,10 @@ def live_call_rpc!(opcode: UInt16, ctx_id: UInt64, payload: Bytes) -> Result[Arr
       Mem.volatile_write_u64(Mem.addr_of(G_NEXT_SEQ), s + 1_u64)
       s
     end
-    return tr.raw_shm_call_rpc!(load_raw_shm, opcode, seq, ctx_id, payload)
+    scratch_addr = trusted(reason: "address of static 64 KiB BSS SHM rx scratch under G_LIVE_VK_LOCK") do
+      ffi.ptr_to_u64(Mem.addr_of(G_VK_SHM_RX_SCRATCH))
+    end
+    return tr.raw_shm_call_rpc_into_scratch!(load_raw_shm, opcode, seq, ctx_id, payload, scratch_addr, 65536_u64)
   end
   fd = trusted(reason: "read cached TCP socket fd") do
     Mem.volatile_read_u32(Mem.addr_of(G_TCP_FD)).to_i32
@@ -363,10 +406,61 @@ def live_call_rpc!(opcode: UInt16, ctx_id: UInt64, payload: Bytes) -> Result[Arr
   res
 end
 
+# Fire-and-forget async RPC over SHM (or TCP send_async!), eliminating needless RTT stalls.
+def live_send_async!(opcode: UInt16, ctx_id: UInt64, payload: Bytes) -> Result[Unit, String]
+  kind = trusted(reason: "read active transport kind for async send") do
+    Mem.volatile_read_u32(Mem.addr_of(G_TRANSPORT_KIND))
+  end
+  if kind == tr.TRANSPORT_SHM_LEASED
+    seq = trusted(reason: "allocate next SHM async sequence number") do
+      s = Mem.volatile_read_u64(Mem.addr_of(G_NEXT_SEQ))
+      Mem.volatile_write_u64(Mem.addr_of(G_NEXT_SEQ), s + 1_u64)
+      s
+    end
+    return tr.raw_shm_send_async!(load_raw_shm, opcode, seq, ctx_id, payload)
+  end
+  fd = trusted(reason: "read cached TCP socket fd for async send") do
+    Mem.volatile_read_u32(Mem.addr_of(G_TCP_FD)).to_i32
+  end
+  return Err("no live helios-host connection") if fd < 0_i32
+  seq = trusted(reason: "read next RPC sequence number for async TCP") do
+    Mem.volatile_read_u64(Mem.addr_of(G_NEXT_SEQ))
+  end
+  feats = trusted(reason: "read active negotiated features") do
+    Mem.volatile_read_u64(Mem.addr_of(G_ACTIVE_FEATS))
+  end
+  mut tcp = tr.VkTcpTransport.from_raw_fd(fd, seq, feats)
+  res = tcp.send_async!(opcode, ctx_id, payload)
+  new_seq = tcp.next_seq_id
+  _ = tcp.into_raw_fd!
+  trusted(reason: "store updated RPC sequence number after async TCP") do
+    Mem.volatile_write_u64(Mem.addr_of(G_NEXT_SEQ), new_seq)
+  end
+  match res
+    when Ok(_)  then Ok(Unit)
+    when Err(e) then Err(e)
+  end
+end
+
 def close_live_transport_and_shadows!
   trusted(reason: "close live SHM/TCP transport and free mapped shadow allocations") do
     kind = Mem.volatile_read_u32(Mem.addr_of(G_TRANSPORT_KIND))
     if kind == tr.TRANSPORT_SHM_LEASED
+      slab_sz = Mem.volatile_read_u64(Mem.addr_of(G_SHM_SLAB_SIZE))
+      if slab_sz > 0_u64
+        rid = Mem.volatile_read_u32(Mem.addr_of(G_BROKER_REQ_ID)).to_u16
+        Mem.volatile_write_u32(Mem.addr_of(G_BROKER_REQ_ID), if rid == 65535_u16 then 1_u32 else (rid + 1_u16).to_u32 end)
+        _ = tr.raw_shm_release_chunk!(
+          load_raw_shm,
+          rid,
+          Mem.volatile_read_u32(Mem.addr_of(G_SHM_SLAB_ID)).to_u16,
+          Mem.volatile_read_u32(Mem.addr_of(G_SHM_SLAB_CHUNKS)).to_u16,
+          Mem.volatile_read_u64(Mem.addr_of(G_SHM_SLAB_BASE)).to_u32
+        )
+        Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_SIZE), 0_u64)
+        Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_BASE), 0_u64)
+        Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_CURSOR), 0_u64)
+      end
       tr.raw_shm_close!(load_raw_shm)
       Mem.volatile_write_u32(Mem.addr_of(G_SHM_BROKER_FD), (-1_i32).to_u32)
       Mem.volatile_write_u32(Mem.addr_of(G_SHM_BAR2_FD), (-1_i32).to_u32)
@@ -383,10 +477,13 @@ def close_live_transport_and_shadows!
     Mem.volatile_write_u64(Mem.addr_of(G_INST_CTX_ID), 0_u64)
     Mem.volatile_write_u32(Mem.addr_of(G_LIVE_VK_DEV_SLOT), 0_u32)
     Mem.volatile_write_u64(Mem.addr_of(G_DEV_CTX_ID), 0_u64)
+    Mem.volatile_write_u32(Mem.addr_of(G_COHERENT_SHM_ENABLED), 0_u32)
+    Mem.volatile_write_u32(Mem.addr_of(G_COHERENT_SHM_MT), 0xFFFFFFFF_u32)
     for i in 0...64
       p_u64 = Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_PTRS), i * 8))
       sz = Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_SIZES), i * 8))
-      if p_u64 != 0_u64 && sz > 0_u64
+      is_shm = Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_MEM_IS_SHM), i * 4))
+      if is_shm == 0_u32 && p_u64 != 0_u64 && sz > 0_u64
         if _buf = ffi.CAllocBuf.from_raw(ffi.u64_to_ptr(p_u64), sz.to_size)
           # dropped cleanly at end of block
         end
@@ -394,6 +491,7 @@ def close_live_transport_and_shadows!
       Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_HANDLES), i * 8), 0_u64)
       Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_PTRS), i * 8), 0_u64)
       Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_SIZES), i * 8), 0_u64)
+      Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_MEM_IS_SHM), i * 4), 0_u32)
       Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_BUF_HANDLES), i * 8), 0_u64)
       Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_BUF_MEM_HANDLES), i * 8), 0_u64)
       Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_BUF_MEM_OFFS), i * 8), 0_u64)
@@ -897,41 +995,106 @@ def live_vk_allocate_memory(_dev: RawPtr, p_ai: RawPtr, _p_alloc: RawPtr, p_mem:
   dev_ctx = trusted(reason: "read active device ctx id") do
     Mem.volatile_read_u64(Mem.addr_of(G_DEV_CTX_ID))
   end
-  if dev_ctx != 0_u64
-    req = vks.encode_allocate_memory_req(mem_h, safe_sz, req_mt, 0_u32, 0_u64, 0_u64)
-    match live_call_rpc!(op.OP_VK_ALLOCATE_MEMORY, dev_ctx, req.as_bytes)
-      when Ok(rep) then
-        match vks.decode_vk_result_resp(rep.as_bytes)
-          when Ok(rc) then
-            if rc != sc.VK_SUCCESS
-              release_lock!
-              return rc
-            end
-          when Err(_) then
-        end
-      when Err(_) then
+
+  # Fast path: COHERENT_SHM zero-copy Write-Back BAR2 sub-slab allocation (`OP_VK_REGISTER_SHM_MEMORY`)
+  mut used_coherent_shm = false
+  mut final_mem_h = mem_h
+  mut final_ptr_u64: UInt64 = 0_u64
+  kind = trusted(reason: "check SHM transport for COHERENT_SHM allocation") do
+    Mem.volatile_read_u32(Mem.addr_of(G_TRANSPORT_KIND))
+  end
+  coh_en = trusted(reason: "check COHERENT_SHM capability") do
+    Mem.volatile_read_u32(Mem.addr_of(G_COHERENT_SHM_ENABLED))
+  end
+  coh_mt = trusted(reason: "read COHERENT_SHM memory type index") do
+    Mem.volatile_read_u32(Mem.addr_of(G_COHERENT_SHM_MT))
+  end
+  if dev_ctx != 0_u64 && kind == tr.TRANSPORT_SHM_LEASED && coh_en != 0_u32 && req_mt == coh_mt && safe_sz >= 4096_u64 && safe_sz <= 8388608_u64
+    aligned_sz = (safe_sz + 4095_u64) & 0xFFFFFFFFFFFFF000_u64
+    raw_shm = load_raw_shm
+    slab_sz = trusted(reason: "read cached BAR2 sub-slab size") do Mem.volatile_read_u64(Mem.addr_of(G_SHM_SLAB_SIZE)) end
+    if slab_sz == 0_u64
+      rid = trusted(reason: "increment broker chunk request id") do
+        r = Mem.volatile_read_u32(Mem.addr_of(G_BROKER_REQ_ID)).to_u16
+        Mem.volatile_write_u32(Mem.addr_of(G_BROKER_REQ_ID), if r == 65535_u16 then 1_u32 else (r + 1_u16).to_u32 end)
+        r
+      end
+      match tr.raw_shm_request_chunk!(raw_shm, rid, 8388608_u64)
+        when Ok(grant) then
+          trusted(reason: "cache leased BAR2 COHERENT_SHM sub-slab") do
+            Mem.volatile_write_u32(Mem.addr_of(G_SHM_SLAB_ID), grant.slab_id.to_u32)
+            Mem.volatile_write_u32(Mem.addr_of(G_SHM_SLAB_CHUNKS), grant.chunk_count.to_u32)
+            Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_BASE), grant.base_offset.to_u64)
+            Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_SIZE), grant.size_bytes)
+            Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_CURSOR), 0_u64)
+          end
+        when Err(_) then
+      end
+    end
+    cur_slab_sz = trusted(reason: "re-read BAR2 sub-slab size") do Mem.volatile_read_u64(Mem.addr_of(G_SHM_SLAB_SIZE)) end
+    cur_slab_cur = trusted(reason: "re-read BAR2 sub-slab cursor") do Mem.volatile_read_u64(Mem.addr_of(G_SHM_SLAB_CURSOR)) end
+    cur_slab_base = trusted(reason: "read BAR2 sub-slab base offset") do Mem.volatile_read_u64(Mem.addr_of(G_SHM_SLAB_BASE)) end
+    if cur_slab_sz > 0_u64 && cur_slab_cur <= cur_slab_sz && aligned_sz <= cur_slab_sz - cur_slab_cur && cur_slab_base + cur_slab_cur + aligned_sz <= raw_shm.shm_len
+      shm_off = cur_slab_base + cur_slab_cur
+      type_bits: UInt32 = if req_mt < 32_u32 then (1_u32 << req_mt) else 0xFFFFFFFF_u32 end
+      reg_req = vks.encode_register_shm_memory_req(aligned_sz, shm_off, type_bits)
+      match live_call_rpc!(op.OP_VK_REGISTER_SHM_MEMORY, dev_ctx, reg_req.as_bytes)
+        when Ok(rep) then
+          match vks.decode_register_shm_memory_resp(rep.as_bytes)
+            when Ok(reg_h) then
+              if reg_h != 0_u64
+                trusted(reason: "advance BAR2 COHERENT_SHM sub-slab cursor") do
+                  Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_CURSOR), cur_slab_cur + aligned_sz)
+                end
+                final_mem_h = reg_h
+                final_ptr_u64 = raw_shm.shm_base + shm_off
+                used_coherent_shm = true
+              end
+            when Err(_) then
+          end
+        when Err(_) then
+      end
     end
   end
-  # Allocate local HostShadow backing buffer for `vkMapMemory`
-  shadow_ptr_u64 = match ffi.CAllocBuf.alloc(safe_sz.to_size)
-    when Some(b) then
-      mut buf = b
-      raw_p = trusted(reason: "detach CAllocBuf raw pointer for HostShadow table") do buf.into_raw! end
-      Mem.volatile_zero(raw_p, safe_sz)
-      ffi.ptr_to_u64(raw_p)
-    when None    then 0_u64
+
+  if !used_coherent_shm
+    if dev_ctx != 0_u64
+      req = vks.encode_allocate_memory_req(mem_h, safe_sz, req_mt, 0_u32, 0_u64, 0_u64)
+      match live_call_rpc!(op.OP_VK_ALLOCATE_MEMORY, dev_ctx, req.as_bytes)
+        when Ok(rep) then
+          match vks.decode_vk_result_resp(rep.as_bytes)
+            when Ok(rc) then
+              if rc != sc.VK_SUCCESS
+                release_lock!
+                return rc
+              end
+            when Err(_) then
+          end
+        when Err(_) then
+      end
+    end
+    # Allocate local HostShadow backing buffer for `vkMapMemory`
+    final_ptr_u64 = match ffi.CAllocBuf.alloc(safe_sz.to_size)
+      when Some(b) then
+        mut buf = b
+        raw_p = trusted(reason: "detach CAllocBuf raw pointer for HostShadow table") do buf.into_raw! end
+        Mem.volatile_zero(raw_p, safe_sz)
+        ffi.ptr_to_u64(raw_p)
+      when None    then 0_u64
+    end
   end
-  trusted(reason: "record HostShadow allocation in global memory table") do
+  trusted(reason: "record HostShadow or COHERENT_SHM allocation in global memory table") do
     for i in 0...64
       if Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_HANDLES), i * 8)) == 0_u64
-        Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_HANDLES), i * 8), mem_h)
-        Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_PTRS), i * 8), shadow_ptr_u64)
+        Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_HANDLES), i * 8), final_mem_h)
+        Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_PTRS), i * 8), final_ptr_u64)
         Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_SIZES), i * 8), safe_sz)
+        Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_MEM_IS_SHM), i * 4), if used_coherent_shm then 1_u32 else 0_u32 end)
         break
       end
     end
   end
-  Mem.volatile_write_u64(p_mem, mem_h)
+  Mem.volatile_write_u64(p_mem, final_mem_h)
   release_lock!
   sc.VK_SUCCESS
 end
@@ -945,14 +1108,15 @@ def live_vk_free_memory(_dev: RawPtr, mem_h: UInt64, _p_alloc: RawPtr)
   end
   if dev_ctx != 0_u64
     req = vks.encode_destroy_handle_req(mem_h)
-    _ = live_call_rpc!(op.OP_VK_FREE_MEMORY, dev_ctx, req.as_bytes)
+    _ = live_send_async!(op.OP_VK_FREE_MEMORY, dev_ctx, req.as_bytes)
   end
   idx = find_mem_slot(mem_h)
   if idx >= 0
     trusted(reason: "free CAllocBuf shadow allocation for destroyed VkDeviceMemory") do
       p_u64 = Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_PTRS), idx * 8))
       sz = Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_SIZES), idx * 8))
-      if p_u64 != 0_u64 && sz > 0_u64
+      is_shm = Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_MEM_IS_SHM), idx * 4))
+      if is_shm == 0_u32 && p_u64 != 0_u64 && sz > 0_u64
         if _b = ffi.CAllocBuf.from_raw(ffi.u64_to_ptr(p_u64), sz.to_size)
           # freed on drop
         end
@@ -960,6 +1124,7 @@ def live_vk_free_memory(_dev: RawPtr, mem_h: UInt64, _p_alloc: RawPtr)
       Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_HANDLES), idx * 8), 0_u64)
       Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_PTRS), idx * 8), 0_u64)
       Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_SIZES), idx * 8), 0_u64)
+      Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_MEM_IS_SHM), idx * 4), 0_u32)
     end
   end
   release_lock!
@@ -1029,23 +1194,44 @@ def live_vk_flush_mapped_memory_ranges(_dev: RawPtr, count: UInt32, p_ranges: Ra
       m_sz = Mem.volatile_read_u64(Ffi.ptr_add(base, off + 16))
       slot = find_mem_slot(mem_h)
       if slot >= 0
+        is_shm = trusted(reason: "check if memory slot is direct COHERENT_SHM") do
+          Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_MEM_IS_SHM), slot * 4))
+        end
+        if is_shm != 0_u32
+          next
+        end
         p_u64 = trusted(reason: "read shadow base ptr") do Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_PTRS), slot * 8)) end
         alloc_sz = trusted(reason: "read shadow size") do Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_SIZES), slot * 8)) end
         if p_u64 != 0_u64 && m_off < alloc_sz
           eff_sz = if m_sz == sc.VK_WHOLE_SIZE || m_sz > alloc_sz - m_off then alloc_sz - m_off else m_sz end
-          mut bytes = Array[UInt8].with_capacity(eff_sz.to_size)
           src_p = trusted(reason: "compute HostShadow flush source pointer") do
             Ffi.ptr_add(ffi.u64_to_ptr(p_u64), m_off.to_i64)
           end
-          if eff_sz > 0_u64
-            bytes.resize!(eff_sz.to_size)
-            trusted(reason: "copy mapped HostShadow range into flush RPC payload") do
-              ffi.memmove!(bytes.as_mut_ptr, src_p, eff_sz)
-            end
+          kind = trusted(reason: "check SHM transport for single-copy async flush") do
+            Mem.volatile_read_u32(Mem.addr_of(G_TRANSPORT_KIND))
           end
-          match vks.encode_write_memory_range_req(mem_h, m_off, bytes.as_bytes)
-            when Ok(wreq) then _ = live_call_rpc!(op.OP_VK_WRITE_MEMORY_RANGE, dev_ctx, wreq.as_bytes)
-            when Err(_)   then
+          if kind == tr.TRANSPORT_SHM_LEASED && eff_sz <= 0xFFFFFFFF_u64
+            hdr = vks.encode_write_memory_range_header(mem_h, m_off, eff_sz.to_u32)
+            seq = trusted(reason: "allocate next SHM seq for single-copy async flush") do
+              s = Mem.volatile_read_u64(Mem.addr_of(G_NEXT_SEQ))
+              Mem.volatile_write_u64(Mem.addr_of(G_NEXT_SEQ), s + 1_u64)
+              s
+            end
+            _ = tr.raw_shm_send_header_and_raw_async!(
+              load_raw_shm, op.OP_VK_WRITE_MEMORY_RANGE, seq, dev_ctx, hdr.as_bytes, src_p, eff_sz
+            )
+          else
+            mut bytes = Array[UInt8].with_capacity(eff_sz.to_size)
+            if eff_sz > 0_u64
+              bytes.resize!(eff_sz.to_size)
+              trusted(reason: "copy mapped HostShadow range into flush RPC payload") do
+                ffi.memmove!(bytes.as_mut_ptr, src_p, eff_sz)
+              end
+            end
+            match vks.encode_write_memory_range_req(mem_h, m_off, bytes.as_bytes)
+              when Ok(wreq) then _ = live_send_async!(op.OP_VK_WRITE_MEMORY_RANGE, dev_ctx, wreq.as_bytes)
+              when Err(_)   then
+            end
           end
         end
       end
@@ -1072,6 +1258,12 @@ def live_vk_invalidate_mapped_memory_ranges(_dev: RawPtr, count: UInt32, p_range
       m_sz = Mem.volatile_read_u64(Ffi.ptr_add(base, off + 16))
       slot = find_mem_slot(mem_h)
       if slot >= 0
+        is_shm = trusted(reason: "check if memory slot is direct COHERENT_SHM for invalidate") do
+          Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_MEM_IS_SHM), slot * 4))
+        end
+        if is_shm != 0_u32
+          next
+        end
         p_u64 = trusted(reason: "read shadow base ptr") do Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_PTRS), slot * 8)) end
         alloc_sz = trusted(reason: "read shadow size") do Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_MEM_SIZES), slot * 8)) end
         if p_u64 != 0_u64 && m_off < alloc_sz
@@ -1131,18 +1323,7 @@ def live_vk_create_buffer(_dev: RawPtr, p_ci: RawPtr, _p_alloc: RawPtr, p_buf: R
   dev_ctx = trusted(reason: "read device ctx") do Mem.volatile_read_u64(Mem.addr_of(G_DEV_CTX_ID)) end
   if dev_ctx != 0_u64
     req = vks.encode_create_buffer_req(buf_h, flags, size, usage, sharing, 0_u64)
-    match live_call_rpc!(op.OP_VK_CREATE_BUFFER, dev_ctx, req.as_bytes)
-      when Ok(rep) then
-        match vks.decode_vk_result_resp(rep.as_bytes)
-          when Ok(rc) then
-            if rc != sc.VK_SUCCESS
-              release_lock!
-              return rc
-            end
-          when Err(_) then
-        end
-      when Err(_) then
-    end
+    _ = live_send_async!(op.OP_VK_CREATE_BUFFER, dev_ctx, req.as_bytes)
   end
   trusted(reason: "register buffer handle in binding table") do
     for i in 0...64
@@ -1166,7 +1347,7 @@ def live_vk_destroy_buffer(_dev: RawPtr, buf_h: UInt64, _p_alloc: RawPtr)
   end
   if dev_ctx != 0_u64
     req = vks.encode_destroy_handle_req(buf_h)
-    _ = live_call_rpc!(op.OP_VK_DESTROY_BUFFER, dev_ctx, req.as_bytes)
+    _ = live_send_async!(op.OP_VK_DESTROY_BUFFER, dev_ctx, req.as_bytes)
   end
   idx = find_buf_slot(buf_h)
   if idx >= 0
@@ -1187,18 +1368,7 @@ def live_vk_bind_buffer_memory(_dev: RawPtr, buf_h: UInt64, mem_h: UInt64, mem_o
   end
   if dev_ctx != 0_u64
     req = vks.encode_bind_buffer_memory_req(buf_h, mem_h, mem_off)
-    match live_call_rpc!(op.OP_VK_BIND_BUFFER_MEMORY2, dev_ctx, req.as_bytes)
-      when Ok(rep) then
-        match vks.decode_vk_result_resp(rep.as_bytes)
-          when Ok(rc) then
-            if rc != sc.VK_SUCCESS
-              release_lock!
-              return rc
-            end
-          when Err(_) then
-        end
-      when Err(_) then
-    end
+    _ = live_send_async!(op.OP_VK_BIND_BUFFER_MEMORY2, dev_ctx, req.as_bytes)
   end
   idx = find_buf_slot(buf_h)
   if idx >= 0
@@ -1250,18 +1420,7 @@ def live_vk_create_fence(_dev: RawPtr, p_ci: RawPtr, _p_alloc: RawPtr, p_fence: 
   dev_ctx = trusted(reason: "read device ctx") do Mem.volatile_read_u64(Mem.addr_of(G_DEV_CTX_ID)) end
   if dev_ctx != 0_u64
     req = vks.encode_create_fence_req(fence_h, signaled, h.INVALID_SYNC_SLOT)
-    match live_call_rpc!(op.OP_VK_CREATE_FENCE, dev_ctx, req.as_bytes)
-      when Ok(rep) then
-        match vks.decode_vk_result_resp(rep.as_bytes)
-          when Ok(rc) then
-            if rc != sc.VK_SUCCESS
-              release_lock!
-              return rc
-            end
-          when Err(_) then
-        end
-      when Err(_) then
-    end
+    _ = live_send_async!(op.OP_VK_CREATE_FENCE, dev_ctx, req.as_bytes)
   end
   Mem.volatile_write_u64(p_fence, fence_h)
   release_lock!
@@ -1277,7 +1436,7 @@ def live_vk_destroy_fence(_dev: RawPtr, fence_h: UInt64, _p_alloc: RawPtr)
   end
   if dev_ctx != 0_u64
     req = vks.encode_destroy_handle_req(fence_h)
-    _ = live_call_rpc!(op.OP_VK_DESTROY_FENCE, dev_ctx, req.as_bytes)
+    _ = live_send_async!(op.OP_VK_DESTROY_FENCE, dev_ctx, req.as_bytes)
   end
   release_lock!
 end
@@ -1310,9 +1469,9 @@ end
 #[extern_c(no_unwind)]
 def live_vk_begin_command_buffer(_cb: RawPtr, _p_bi: RawPtr) -> Int32
   acquire_lock!
-  trusted(reason: "mark command buffer recording") do
+  trusted(reason: "reset local CmdRecorder staging ring for recording") do
     Mem.volatile_write_u32(Mem.addr_of(G_CMD_RECORDING), 1_u32)
-    Mem.volatile_write_u32(Mem.addr_of(G_CMD_HAS_FILL), 0_u32)
+    Mem.volatile_write_u32(Mem.addr_of(G_CMD_COUNT), 0_u32)
   end
   release_lock!
   sc.VK_SUCCESS
@@ -1327,14 +1486,49 @@ def live_vk_cmd_fill_buffer(_cb: RawPtr, dst_buf: UInt64, dst_off: UInt64, size:
   else
     0_u64
   end
-  trusted(reason: "record vkCmdFillBuffer parameters for live HCMD submit") do
-    Mem.volatile_write_u64(Mem.addr_of(G_CMD_LAST_FILL_BUF), dst_buf)
-    Mem.volatile_write_u64(Mem.addr_of(G_CMD_LAST_FILL_MEM), mem_h)
-    Mem.volatile_write_u64(Mem.addr_of(G_CMD_LAST_FILL_OFF), dst_off)
-    Mem.volatile_write_u64(Mem.addr_of(G_CMD_LAST_FILL_SIZE), size)
-    Mem.volatile_write_u32(Mem.addr_of(G_CMD_LAST_FILL_DATA), data)
-    Mem.volatile_write_u32(Mem.addr_of(G_CMD_HAS_FILL), 1_u32)
+  push_recorded_cmd!(REC_OP_FILL_BUFFER, dst_buf, mem_h, dst_off, size, data.to_u64)
+  release_lock!
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_copy_buffer(_cb: RawPtr, src_buf: UInt64, dst_buf: UInt64, region_cnt: UInt32, p_regions: RawPtr)
+  return if region_cnt == 0_u32 || Ffi.null?(p_regions)
+  acquire_lock!
+  for ri in 0...region_cnt.to_i64
+    base = Ffi.ptr_add(p_regions, ri * 24)
+    src_off = Mem.volatile_read_u64(base)
+    dst_off = Mem.volatile_read_u64(Ffi.ptr_add(base, 8))
+    sz = Mem.volatile_read_u64(Ffi.ptr_add(base, 16))
+    push_recorded_cmd!(REC_OP_COPY_BUFFER, src_buf, dst_buf, src_off, dst_off, sz)
   end
+  release_lock!
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_bind_pipeline(_cb: RawPtr, bind_point: UInt32, pipeline: UInt64)
+  acquire_lock!
+  push_recorded_cmd!(REC_OP_BIND_PIPELINE, bind_point.to_u64, pipeline, 0_u64, 0_u64, 0_u64)
+  release_lock!
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_draw(_cb: RawPtr, vtx_cnt: UInt32, inst_cnt: UInt32, first_vtx: UInt32, first_inst: UInt32)
+  acquire_lock!
+  push_recorded_cmd!(REC_OP_DRAW, vtx_cnt.to_u64, inst_cnt.to_u64, first_vtx.to_u64, first_inst.to_u64, 0_u64)
+  release_lock!
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_draw_indexed(_cb: RawPtr, idx_cnt: UInt32, inst_cnt: UInt32, first_idx: UInt32, vtx_off: Int32, first_inst: UInt32)
+  acquire_lock!
+  push_recorded_cmd!(REC_OP_DRAW_INDEXED, idx_cnt.to_u64, inst_cnt.to_u64, first_idx.to_u64, vtx_off.to_u32.to_u64, first_inst.to_u64)
+  release_lock!
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_dispatch(_cb: RawPtr, gx: UInt32, gy: UInt32, gz: UInt32)
+  acquire_lock!
+  push_recorded_cmd!(REC_OP_DISPATCH, gx.to_u64, gy.to_u64, gz.to_u64, 0_u64, 0_u64)
   release_lock!
 end
 
@@ -1351,36 +1545,45 @@ end
 #[extern_c(no_unwind)]
 def live_vk_queue_submit(_queue: RawPtr, _submit_cnt: UInt32, _p_submits: RawPtr, fence_h: UInt64) -> Int32
   acquire_lock!
-  dev_ctx = trusted(reason: "read device ctx for OP_VK_QUEUE_SUBMIT2") do
+  dev_ctx = trusted(reason: "read device ctx for async OP_VK_QUEUE_SUBMIT2") do
     Mem.volatile_read_u64(Mem.addr_of(G_DEV_CTX_ID))
   end
   if dev_ctx != 0_u64
     mut rec = cmd.CmdRecorder.create(false, sc.VK_QUEUE_GRAPHICS_BIT)
     _ = rec.begin!(0_u16)
-    has_fill = trusted(reason: "check recorded fill") do Mem.volatile_read_u32(Mem.addr_of(G_CMD_HAS_FILL)) end
-    if has_fill != 0_u32
-      fb = trusted(reason: "read fill buf") do Mem.volatile_read_u64(Mem.addr_of(G_CMD_LAST_FILL_BUF)) end
-      fm = trusted(reason: "read fill mem") do Mem.volatile_read_u64(Mem.addr_of(G_CMD_LAST_FILL_MEM)) end
-      fo = trusted(reason: "read fill off") do Mem.volatile_read_u64(Mem.addr_of(G_CMD_LAST_FILL_OFF)) end
-      fsz = trusted(reason: "read fill sz") do Mem.volatile_read_u64(Mem.addr_of(G_CMD_LAST_FILL_SIZE)) end
-      fd = trusted(reason: "read fill data") do Mem.volatile_read_u32(Mem.addr_of(G_CMD_LAST_FILL_DATA)) end
-      _ = rec.fill_buffer!(fb, fm, fo, fsz, fd)
+    cnt = trusted(reason: "read recorded command count") do Mem.volatile_read_u32(Mem.addr_of(G_CMD_COUNT)) end
+    for ci in 0...cnt.to_i64
+      opk = trusted(reason: "read recorded op kind") do Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_CMD_OPS), ci * 4)) end
+      a0 = trusted(reason: "read recorded arg0") do Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_CMD_A0), ci * 8)) end
+      a1 = trusted(reason: "read recorded arg1") do Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_CMD_A1), ci * 8)) end
+      a2 = trusted(reason: "read recorded arg2") do Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_CMD_A2), ci * 8)) end
+      a3 = trusted(reason: "read recorded arg3") do Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_CMD_A3), ci * 8)) end
+      a4 = trusted(reason: "read recorded arg4") do Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_CMD_A4), ci * 8)) end
+      if opk == REC_OP_FILL_BUFFER
+        _ = rec.fill_buffer!(a0, a1, a2, a3, a4.to_u32)
+      elsif opk == REC_OP_COPY_BUFFER
+        b_idx = find_buf_slot(a1)
+        dst_mem = if b_idx >= 0
+          trusted(reason: "read copy dst memory handle") do Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_BUF_MEM_HANDLES), b_idx * 8)) end
+        else
+          0_u64
+        end
+        _ = rec.copy_buffer!(a0, a1, dst_mem, a2, a3, a4)
+      elsif opk == REC_OP_BIND_PIPELINE
+        _ = rec.bind_pipeline!(a0.to_u32, a1)
+      elsif opk == REC_OP_DRAW
+        _ = rec.draw!(a0.to_u32, a1.to_u32, a2.to_u32, a3.to_u32)
+      elsif opk == REC_OP_DRAW_INDEXED
+        _ = rec.draw_indexed!(a0.to_u32, a1.to_u32, a2.to_u32, a3.to_u32.to_i32, a4.to_u32)
+      elsif opk == REC_OP_DISPATCH
+        _ = rec.dispatch!(a0.to_u32, a1.to_u32, a2.to_u32)
+      end
     end
     match rec.end_recording!
       when Ok(hcmd) then
         match vks.encode_queue_submit2_req(0_u32, 0_u32, fence_h, 1_u64, hcmd.as_bytes)
-          when Ok(sreq) then
-            match live_call_rpc!(op.OP_VK_QUEUE_SUBMIT2, dev_ctx, sreq.as_bytes)
-              when Ok(rep) then
-                match vks.decode_vk_result_resp(rep.as_bytes)
-                  when Ok(rc) then
-                    release_lock!
-                    return rc
-                  when Err(_) then
-                end
-              when Err(_) then
-            end
-          when Err(_) then
+          when Ok(sreq) then _ = live_send_async!(op.OP_VK_QUEUE_SUBMIT2, dev_ctx, sreq.as_bytes)
+          when Err(_)   then
         end
       when Err(_) then
     end
@@ -1776,6 +1979,16 @@ def resolve_live_dev_proc(p_name: RawPtr) -> RawPtr
     return Ffi.ptr_add(live_vk_begin_command_buffer, 0)
   elsif cstr_eq?(p_name, "vkCmdFillBuffer")
     return Ffi.ptr_add(live_vk_cmd_fill_buffer, 0)
+  elsif cstr_eq?(p_name, "vkCmdCopyBuffer")
+    return Ffi.ptr_add(live_vk_cmd_copy_buffer, 0)
+  elsif cstr_eq?(p_name, "vkCmdBindPipeline")
+    return Ffi.ptr_add(live_vk_cmd_bind_pipeline, 0)
+  elsif cstr_eq?(p_name, "vkCmdDraw")
+    return Ffi.ptr_add(live_vk_cmd_draw, 0)
+  elsif cstr_eq?(p_name, "vkCmdDrawIndexed")
+    return Ffi.ptr_add(live_vk_cmd_draw_indexed, 0)
+  elsif cstr_eq?(p_name, "vkCmdDispatch")
+    return Ffi.ptr_add(live_vk_cmd_dispatch, 0)
   elsif cstr_eq?(p_name, "vkEndCommandBuffer")
     return Ffi.ptr_add(live_vk_end_command_buffer, 0)
   elsif cstr_eq?(p_name, "vkQueueSubmit") || cstr_eq?(p_name, "vkQueueSubmit2") || cstr_eq?(p_name, "vkQueueSubmit2KHR")
