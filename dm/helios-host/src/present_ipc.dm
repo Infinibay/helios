@@ -150,7 +150,10 @@ impl WsiSyncSlotPool
   pub def available_pairs -> UInt64 = @free_pairs.size.to_u64
 
   pub def alloc_pair! -> Option[WsiSyncPair]
-    @free_pairs.pop!
+    return None if @free_pairs.empty?
+    p = @free_pairs[@free_pairs.size - 1]
+    _ = @free_pairs.pop!
+    Some(p)
   end
 
   pub def free_pair!(pair: WsiSyncPair) -> Bool

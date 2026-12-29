@@ -230,7 +230,7 @@ pub def encode_error_payload(vk_result: Int32, code: op.HeliosErrorCode, msg: St
   mut w = codec.BinWriter.create
   err = events.ErrorReplyPayload.new(
     vk_result: vk_result,
-    helios_err: op.error_code_to_u32(code),
+    helios_err: op.helios_error_code_to_u32(code),
     message: msg.to_string
   )
   _ = err.encode(mut w)
@@ -616,7 +616,7 @@ impl VmSession
           return DispatchOutcome.ok_reply(w.to_array)
         when AuthVerdict::Rejected(code, msg)
           mut w = codec.BinWriter.create
-          ack = auth.AuthAckResp.new(accepted: false, active_features: 0_u64, error_code: op.error_code_to_u32(code), message: msg)
+          ack = auth.AuthAckResp.new(accepted: false, active_features: 0_u64, error_code: op.helios_error_code_to_u32(code), message: msg)
           _ = ack.encode(mut w)
           return DispatchOutcome.new(has_reply: true, reply_flags: op.FLAG_ERROR, reply_payload: w.to_array, async_event: None)
       end
@@ -765,7 +765,7 @@ impl VmSession
           return DispatchOutcome.ok_reply(w.to_array)
         when AuthVerdict::Rejected(code, msg)
           mut w = codec.BinWriter.create
-          ack = auth.AuthAckResp.new(accepted: false, active_features: 0_u64, error_code: op.error_code_to_u32(code), message: msg)
+          ack = auth.AuthAckResp.new(accepted: false, active_features: 0_u64, error_code: op.helios_error_code_to_u32(code), message: msg)
           _ = ack.encode(mut w)
           return DispatchOutcome.new(has_reply: true, reply_flags: op.FLAG_ERROR, reply_payload: w.to_array, async_event: None)
       end
@@ -1037,17 +1037,18 @@ impl VmSession
     mut drr: sched.DrrScheduler
   ) -> DispatchOutcome
     decision = drr.admit_submission!(@vm_id, now_mono_ns)
-    mut stream_reader = match cmd_stream.CmdStreamReader.open(payload)
+    mut stream_reader = match cmd_stream.CmdStreamReader.from_bytes(payload)
       when Ok(sr) then sr
       when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "malformed HCMD stream")
     end
     mut rec_count: UInt64 = 0_u64
     while rec_count < MAX_HCMD_RECORDS_PER_SUBMIT
       match stream_reader.next_record!
-        when Ok(Some(_))
-          rec_count += 1_u64
-        when Ok(None)
-          break
+        when Ok(opt)
+          match opt
+            when Some(_) then rec_count += 1_u64
+            when None    then break
+          end
         when Err(_)
           return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "corrupted HCMD record")
       end

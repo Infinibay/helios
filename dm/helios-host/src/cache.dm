@@ -117,14 +117,18 @@ def blake3_rotr32(v: UInt32, n: UInt32) -> UInt32
   (v >> n) | (v << (32_u32 - n))
 end
 
+def blake3_add32(a: UInt32, b: UInt32) -> UInt32
+  ((a.to_u64 + b.to_u64) & 0xFFFF_FFFF_u64).to_u32
+end
+
 def blake3_g!(mut st: FixedArray[UInt32, 16], a: Int64, b: Int64, c: Int64, d: Int64, mx: UInt32, my: UInt32)
-  st[a] = st[a].wrapping_add(st[b]).wrapping_add(mx)
+  st[a] = blake3_add32(blake3_add32(st[a], st[b]), mx)
   st[d] = blake3_rotr32(st[d] ^ st[a], 16_u32)
-  st[c] = st[c].wrapping_add(st[d])
+  st[c] = blake3_add32(st[c], st[d])
   st[b] = blake3_rotr32(st[b] ^ st[c], 12_u32)
-  st[a] = st[a].wrapping_add(st[b]).wrapping_add(my)
+  st[a] = blake3_add32(blake3_add32(st[a], st[b]), my)
   st[d] = blake3_rotr32(st[d] ^ st[a], 8_u32)
-  st[c] = st[c].wrapping_add(st[d])
+  st[c] = blake3_add32(st[c], st[d])
   st[b] = blake3_rotr32(st[b] ^ st[c], 7_u32)
 end
 
@@ -326,9 +330,11 @@ def blake3_pop_cv!(mut stack: Array[UInt32]) -> FixedArray[UInt32, 8]
   mut cv: FixedArray[UInt32, 8] = FixedArray.filled(0_u32)
   mut i: Int64 = 7
   while i >= 0
-    cv[i] = match stack.pop!
-      when Some(w) then w
-      when None    then 0_u32
+    if stack.size > 0
+      cv[i] = stack[stack.size - 1]
+      _ = stack.pop!
+    else
+      cv[i] = 0_u32
     end
     i -= 1
   end
@@ -768,8 +774,8 @@ impl PipelineCas
     match @cache_dir
       when None then Ok(true)
       when Some(dir)
-        match fs.create_dir_all(dir)
-          when Err(e) then return Err("create_dir_all failed: #{e.message}")
+        match fs.mkdir_all(dir, 493_i32)
+          when Err(e) then return Err("mkdir_all failed: #{e.message}")
           when Ok(_)  then ()
         end
         encoded = encode_hlpc_blob(@partition_fingerprint, payload)

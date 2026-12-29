@@ -31,30 +31,30 @@ end
 def test_gpu_backend_invariants_and_live_probe
   # `helios-ops` buffer usage sanitization
   all_bits: UInt32 = 0x0002_0203_u32 # TRANSFER_SRC|DST + CONDITIONAL_RENDERING + BDA
-  t.assert_eq!(gpu.sanitize_buffer_usage(all_bits, false, false), 0x0000_0003_u32)
-  t.assert_eq!(gpu.sanitize_buffer_usage(all_bits, true, false),  0x0000_0203_u32)
-  t.assert_eq!(gpu.sanitize_buffer_usage(all_bits, false, true),  0x0002_0003_u32)
-  t.assert_eq!(gpu.sanitize_buffer_usage(all_bits, true, true),   all_bits)
+  t.eq!(gpu.sanitize_buffer_usage(all_bits, false, false), 0x0000_0003_u32)
+  t.eq!(gpu.sanitize_buffer_usage(all_bits, true, false),  0x0000_0203_u32)
+  t.eq!(gpu.sanitize_buffer_usage(all_bits, false, true),  0x0002_0003_u32)
+  t.eq!(gpu.sanitize_buffer_usage(all_bits, true, true),   all_bits)
 
   # Timestamp query gating (NEVER pure TRANSFER queues)
-  t.assert!(gpu.queue_supports_timestamps?(gpu.VK_QUEUE_GRAPHICS_BIT, 64_u32))
-  t.assert!(gpu.queue_supports_timestamps?(gpu.VK_QUEUE_COMPUTE_BIT, 64_u32))
-  t.assert!(!gpu.queue_supports_timestamps?(gpu.VK_QUEUE_TRANSFER_BIT, 64_u32))
-  t.assert!(!gpu.queue_supports_timestamps?(gpu.VK_QUEUE_GRAPHICS_BIT, 0_u32))
+  assert(gpu.queue_supports_timestamps?(gpu.VK_QUEUE_GRAPHICS_BIT, 64_u32))
+  assert(gpu.queue_supports_timestamps?(gpu.VK_QUEUE_COMPUTE_BIT, 64_u32))
+  assert(!gpu.queue_supports_timestamps?(gpu.VK_QUEUE_TRANSFER_BIT, 64_u32))
+  assert(!gpu.queue_supports_timestamps?(gpu.VK_QUEUE_GRAPHICS_BIT, 0_u32))
 
   # Zero-init fallback HOST_VISIBLE policy
-  t.assert!(gpu.memory_requires_zero_init?(true, false))
-  t.assert!(!gpu.memory_requires_zero_init?(true, true))
-  t.assert!(!gpu.memory_requires_zero_init?(false, false))
+  assert(gpu.memory_requires_zero_init?(true, false))
+  assert(!gpu.memory_requires_zero_init?(true, true))
+  assert(!gpu.memory_requires_zero_init?(false, false))
 
   # Safe VK_EXT_device_fault count clamping
-  t.assert_eq!(gpu.clamp_device_fault_count(12_u32), 12_u32)
-  t.assert_eq!(gpu.clamp_device_fault_count(999999_u32), 4096_u32)
+  t.eq!(gpu.clamp_device_fault_count(12_u32), 12_u32)
+  t.eq!(gpu.clamp_device_fault_count(999999_u32), 4096_u32)
 
   # Headless host extension filter MUST block VK_KHR_swapchain & mutable_format
-  t.assert!(gpu.is_forbidden_headless_extension?("VK_KHR_swapchain"))
-  t.assert!(gpu.is_forbidden_headless_extension?("VK_KHR_swapchain_mutable_format"))
-  t.assert!(!gpu.is_forbidden_headless_extension?("VK_KHR_external_memory_fd"))
+  assert(gpu.is_forbidden_headless_extension?("VK_KHR_swapchain"))
+  assert(gpu.is_forbidden_headless_extension?("VK_KHR_swapchain_mutable_format"))
+  assert(!gpu.is_forbidden_headless_extension?("VK_KHR_external_memory_fd"))
 
   mut avail = Array[String].new
   avail.push!("VK_KHR_swapchain")
@@ -71,12 +71,12 @@ def test_gpu_backend_invariants_and_live_probe
   req.push!("VK_KHR_external_memory_fd") # duplicate
 
   filtered_no_bda = gpu.filter_host_device_extensions(avail, req, false)
-  t.assert_eq!(filtered_no_bda.size, 1_u64)
+  t.eq!(filtered_no_bda.size, 1_u64)
   ext0 = filtered_no_bda[0].clone
-  t.assert_eq!(ext0, "VK_KHR_external_memory_fd")
+  t.eq!(ext0, "VK_KHR_external_memory_fd")
 
   filtered_with_bda = gpu.filter_host_device_extensions(avail, req, true)
-  t.assert_eq!(filtered_with_bda.size, 2_u64)
+  t.eq!(filtered_with_bda.size, 2_u64)
 
   # Multi-vendor selection ranking: discrete AMD (24G) > integrated Intel (8G) > llvmpipe CPU (64G)
   z_uuid: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
@@ -113,21 +113,21 @@ def test_gpu_backend_invariants_and_live_probe
     when Some(i) then i
     when None    then 99_u32
   end
-  t.assert_eq!(best0, 2_u32)
-  t.assert_eq!(best1, 1_u32)
-  t.assert_eq!(gpu.format_vk_version(gpu.VK_API_VERSION_1_3), "1.3.0")
-  t.assert_eq!(gpu.gpu_device_type_name(gpu.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU), "discrete")
+  t.eq!(best0, 2_u32)
+  t.eq!(best1, 1_u32)
+  t.eq!(gpu.format_vk_version(gpu.VK_API_VERSION_1_3), "1.3.0")
+  t.eq!(gpu.gpu_device_type_name(gpu.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU), "discrete")
 
   # Live host probe (Vulkan + dynamic dlopen CUDA)
   live_gpus = gpu.probe_host_gpus
-  t.assert!(live_gpus.size >= 1_u64)
+  assert(live_gpus.size >= 1_u64)
   _ = gpu.probe_cuda_driver
 end
 
 def test_auth_manager_and_session_dispatch
   secret = "super-secret-helios-key-2026"
   mut auth_mgr = sess.AuthManager.create(secret)
-  t.assert!(auth_mgr.requires_auth?)
+  assert(auth_mgr.requires_auth?)
 
   now_s: UInt64 = 1700000000_u64
   exp_s: UInt64 = now_s + 300_u64
@@ -144,9 +144,9 @@ def test_auth_manager_and_session_dispatch
     when sess.AuthVerdict::Rejected(code, _)
       match code
         when op.HeliosErrorCode::ViewerClientRejected then ()
-        when _ then t.assert!(false)
+        when _ then assert(false)
       end
-    when _ then t.assert!(false)
+    when _ then assert(false)
   end
 
   # Valid GPU guest hello succeeds once, replay fails!
@@ -158,7 +158,7 @@ def test_auth_manager_and_session_dispatch
 
   # Unauthenticated PING rejected
   unauth_out = s.dispatch_packet!(op.OP_CTRL_PING, 0_u64, 1_u64, false, "hi".as_bytes, now_s, 100_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
-  t.assert_eq!(unauth_out.reply_flags, op.FLAG_ERROR)
+  t.eq!(unauth_out.reply_flags, op.FLAG_ERROR)
 
   # Authenticate via OP_CTRL_AUTH_HELLO
   hello_req = auth.AuthHelloReq.new(
@@ -170,36 +170,36 @@ def test_auth_manager_and_session_dispatch
   mut hw = codec.BinWriter.create
   _ = hello_req.encode(mut hw)
   auth_out = s.dispatch_packet!(op.OP_CTRL_AUTH_HELLO, 0_u64, 1_u64, false, hw.as_bytes, now_s, 100_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
-  t.assert_eq!(auth_out.reply_flags, 0_u16)
-  t.assert!(s.is_authenticated?)
-  t.assert_eq!(auth_mgr.tracked_jti_count, 1_u64)
+  t.eq!(auth_out.reply_flags, 0_u16)
+  assert(s.is_authenticated?)
+  t.eq!(auth_mgr.tracked_jti_count, 1_u64)
 
   # Replay with same jti rejected!
   replay_out = s.dispatch_packet!(op.OP_CTRL_AUTH_HELLO, 0_u64, 1_u64, false, hw.as_bytes, now_s, 100_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
-  t.assert_eq!(replay_out.reply_flags, op.FLAG_ERROR)
+  t.eq!(replay_out.reply_flags, op.FLAG_ERROR)
 
   # PING echo
   ping_out = s.dispatch_packet!(op.OP_CTRL_PING, 0_u64, 1_u64, true, "helios".as_bytes, now_s, 200_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
-  t.assert_eq!(ping_out.reply_flags, 0_u16)
-  t.assert_eq!(ping_out.reply_payload.size, 6_u64)
+  t.eq!(ping_out.reply_flags, 0_u16)
+  t.eq!(ping_out.reply_payload.size, 6_u64)
 
   # OP_CTRL_SHUTDOWN forbidden on shared SHM queue!
   shut_shm = s.dispatch_packet!(op.OP_CTRL_SHUTDOWN, 0_u64, 1_u64, true, "".as_bytes, now_s, 250_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
-  t.assert_eq!(shut_shm.reply_flags, op.FLAG_ERROR)
-  t.assert!(!s.shutdown_requested?)
+  t.eq!(shut_shm.reply_flags, op.FLAG_ERROR)
+  assert(!s.shutdown_requested?)
 
   # Create Vulkan context
   mut cw = codec.BinWriter.create
   cc_req = auth.CreateContextReq.new(app_name: "vkcube", api_version: gpu.VK_API_VERSION_1_3)
   _ = cc_req.encode(mut cw)
   ctx_out = s.dispatch_packet!(op.OP_CTRL_CREATE_CONTEXT, 0_u64, 10_u64, true, cw.as_bytes, now_s, 300_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
-  t.assert_eq!(ctx_out.reply_flags, 0_u16)
+  t.eq!(ctx_out.reply_flags, 0_u16)
   mut cr = codec.BinReader.from_bytes(ctx_out.reply_payload.as_bytes)
   ctx_id = match cr.read_u64!
     when Ok(v) then v
     when Err(_) then 0_u64
   end
-  t.assert_eq!(ctx_id, 1_u64)
+  t.eq!(ctx_id, 1_u64)
 
   # Cross-owner access denied!
   mut bw = codec.BinWriter.create
@@ -207,37 +207,37 @@ def test_auth_manager_and_session_dispatch
   bw.write_u32!(0x0002_0203_u32)
   bw.write_u32!(0_u32)
   cross_out = s.dispatch_packet!(op.OP_VK_CREATE_BUFFER, ctx_id, 99_u64, true, bw.as_bytes, now_s, 310_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
-  t.assert_eq!(cross_out.reply_flags, op.FLAG_ERROR)
+  t.eq!(cross_out.reply_flags, op.FLAG_ERROR)
 
   # Valid buffer creation sanitizes CONDITIONAL_RENDERING + BDA bits
   buf_out = s.dispatch_packet!(op.OP_VK_CREATE_BUFFER, ctx_id, 10_u64, true, bw.as_bytes, now_s, 320_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
-  t.assert_eq!(buf_out.reply_flags, 0_u16)
+  t.eq!(buf_out.reply_flags, 0_u16)
   mut br = codec.BinReader.from_bytes(buf_out.reply_payload.as_bytes)
   buf_h = match br.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
   buf_usage = match br.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
-  t.assert_eq!(buf_usage, 0x0000_0003_u32)
+  t.eq!(buf_usage, 0x0000_0003_u32)
 
   # Allocate DEVICE_LOCAL memory -> triggers Elevated pressure at 1200/2000 (>= 1000 soft)
   mut mw = codec.BinWriter.create
   mw.write_u64!(1200_u64)
   mw.write_u32!(gpu.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | gpu.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
   mem_out = s.dispatch_packet!(op.OP_VK_ALLOCATE_MEMORY, ctx_id, 10_u64, true, mw.as_bytes, now_s, 330_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
-  t.assert_eq!(mem_out.reply_flags, 0_u16)
-  t.assert!(mem_out.async_event.some?)
+  t.eq!(mem_out.reply_flags, 0_u16)
+  assert(mem_out.async_event.some?)
 
   # Shader module validation
   mut sw = codec.BinWriter.create
   spv = make_valid_spirv
   _ = sw.write_bytes!(spv.as_bytes)
   sh_out = s.dispatch_packet!(op.OP_VK_CREATE_SHADER_MODULE, ctx_id, 10_u64, true, sw.as_bytes, now_s, 340_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
-  t.assert_eq!(sh_out.reply_flags, 0_u16)
+  t.eq!(sh_out.reply_flags, 0_u16)
 
   # HCMD command stream submit + DRR admission
   mut hcmd = cmd_stream.CmdStreamWriter.create(0_u16)
   hcmd.push_draw!(0_u16, cmd_stream.CmdDrawArgs.new(vertex_count: 3_u32, instance_count: 1_u32, first_vertex: 0_u32, first_instance: 0_u32))
   hcmd_bytes = hcmd.finish!
   sub_out = s.dispatch_packet!(op.OP_VK_QUEUE_SUBMIT2, ctx_id, 10_u64, true, hcmd_bytes, now_s, 350_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
-  t.assert_eq!(sub_out.reply_flags, 0_u16)
+  t.eq!(sub_out.reply_flags, 0_u16)
 
   # WSI Swapchain create -> present -> destroy
   mut wsc = codec.BinWriter.create
@@ -253,7 +253,7 @@ def test_auth_manager_and_session_dispatch
   )
   _ = sc_req.encode(mut wsc)
   sc_out = s.dispatch_packet!(op.OP_WSI_CREATE_SWAPCHAIN, ctx_id, 10_u64, true, wsc.as_bytes, now_s, 360_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
-  t.assert_eq!(sc_out.reply_flags, 0_u16)
+  t.eq!(sc_out.reply_flags, 0_u16)
 
   # CUDA proxy shares the same HeliosVramLedger! (1200 + 500 = 1700 <= 2000; +400 -> OOM!)
   mut cuw = codec.BinWriter.create
@@ -262,31 +262,31 @@ def test_auth_manager_and_session_dispatch
   mut cur = codec.BinReader.from_bytes(cu_out.reply_payload.as_bytes)
   cu_res = match cur.read_u32! when Ok(v) then v when Err(_) then 999_u32 end
   cu_ptr = match cur.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
-  t.assert_eq!(cu_res, gpu.CUDA_SUCCESS)
-  t.assert!(cu_ptr > 0_u64)
-  t.assert_eq!(vram.total_allocated, 1700_u64)
+  t.eq!(cu_res, gpu.CUDA_SUCCESS)
+  assert(cu_ptr > 0_u64)
+  t.eq!(vram.total_allocated, 1700_u64)
 
   # Free CUDA alloc
   mut cfw = codec.BinWriter.create
   cfw.write_u64!(cu_ptr)
   _ = s.dispatch_packet!(op.OP_CUDA_MEM_FREE, 0_u64, 10_u64, true, cfw.as_bytes, now_s, 380_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
-  t.assert_eq!(vram.total_allocated, 1200_u64)
+  t.eq!(vram.total_allocated, 1200_u64)
 
   # Destroy buffer, reclaim owner group (frees remaining 1200 VRAM!)
   mut dbw = codec.BinWriter.create
   dbw.write_u64!(buf_h)
   _ = s.dispatch_packet!(op.OP_VK_DESTROY_BUFFER, ctx_id, 10_u64, true, dbw.as_bytes, now_s, 390_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
   _ = s.dispatch_packet!(op.OP_CTRL_DESTROY_CONTEXT, sess.RECLAIM_QUEUE_CONTEXT_ID, 10_u64, true, "".as_bytes, now_s, 400_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
-  t.assert_eq!(vram.total_allocated, 0_u64)
-  t.assert_eq!(s.context_count, 0_u64)
+  t.eq!(vram.total_allocated, 0_u64)
+  t.eq!(s.context_count, 0_u64)
 
   # Direct coverage for bundled `HostServices` + `dispatch_with_services!`
   mut svc = sess.HostServices.create("", 4096_u64, 512_u64)
   mut s2 = sess.VmSession.create("vm-svc", true, true, false)
   s2.set_shm_hypervisor_bound!(true)
   svc_ping = s2.dispatch_with_services!(op.OP_CTRL_PING, 0_u64, 1_u64, true, "svc-ok".as_bytes, now_s, 410_u64, mut svc, None)
-  t.assert_eq!(svc_ping.reply_flags, 0_u16)
-  t.assert_eq!(svc_ping.reply_payload.size, 6_u64)
+  t.eq!(svc_ping.reply_flags, 0_u16)
+  t.eq!(svc_ping.reply_payload.size, 6_u64)
 end
 
 def main -> Int32

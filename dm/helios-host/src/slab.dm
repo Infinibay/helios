@@ -248,10 +248,11 @@ impl[T: Clone] GenSlab[T]
     if @free_list.empty?
       try grow_chunk!
     end
-    slot_u32 = match @free_list.pop!
-      when Some(s) then s
-      when None then return Err(SlabError::CapExceeded(@max_cap))
+    if @free_list.empty?
+      return Err(SlabError::CapExceeded(@max_cap))
     end
+    slot_u32 = @free_list[@free_list.size - 1]
+    _ = @free_list.pop!
     slot_u64 = slot_u32.to_u64
     c_idx = slab_chunk_index(slot_u64)
     l_idx = slab_local_index(slot_u64)

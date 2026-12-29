@@ -185,6 +185,7 @@ pub def pump_shm_queue_burst!(
           end
         when None then ()
       end
+      ch.cmd_rx.publish_consumed_seq!(pkt_hdr.seq_id)
       next
     end
 
@@ -303,6 +304,7 @@ pub def pump_shm_queue_burst!(
         end
       end
     end
+    ch.cmd_rx.publish_consumed_seq!(pkt_hdr.seq_id)
   end
 
   Ok(stats)
