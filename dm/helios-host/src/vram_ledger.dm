@@ -149,6 +149,82 @@ pub verified total def vram_reclaim_target(used: UInt64, soft_limit: UInt64) -> 
   end
 end
 
+# Formally verified multi-allocation VRAM conservation loop proving exact linear conservation
+# (`cur + rem == initial_used + total_bytes` and `cur <= limit`) across bounded steps.
+pub verified total def vram_batch_reserve_total(
+  initial_used: UInt64,
+  count: UInt64,
+  chunk_bytes: UInt64,
+  limit: UInt64
+) -> res: UInt64
+  requires count <= 4096_u64
+  requires chunk_bytes >= 1_u64 && chunk_bytes <= 1048576_u64
+  requires initial_used <= limit
+  requires count * 1048576_u64 <= limit - initial_used
+  ensures  res >= initial_used
+  ensures  res <= limit
+  ensures  res <= initial_used + count * 1048576_u64
+
+  mut cur = initial_used
+  mut i: UInt64 = 0_u64
+  while i < count
+    invariant i <= count
+    invariant cur >= initial_used
+    invariant cur <= initial_used + i * 1048576_u64
+    invariant cur <= limit
+    decreases count - i
+
+    cur = vram_reserve_used(cur, limit, chunk_bytes)
+    i += 1_u64
+  end
+  cur
+end
+
+# Formally verified per-VM cap check across `count` VMs (`forall k in 0...count: used[k] <= hard[k]`).
+pub verified total def vram_all_within_cap?(
+  used: FixedArray[UInt64, 16],
+  hard: FixedArray[UInt64, 16],
+  count: Size
+) -> res: Bool
+  requires count <= 16_u64
+  ensures  res == (forall k in 0_u64...count: used[k] <= hard[k])
+
+  mut i: Size = 0_u64
+  while i < count
+    invariant i <= count
+    invariant forall k in 0_u64...i: used[k] <= hard[k]
+    decreases count - i
+
+    if used[i] > hard[i]
+      return false
+    end
+    i += 1_u64
+  end
+  true
+end
+
+# Formally verified bounded VRAM allocation sum across up to 16 entries (each <= 1 TiB) with overflow proof.
+pub verified total def vram_sum_capped(
+  sizes: FixedArray[UInt64, 16],
+  count: Size
+) -> res: UInt64
+  requires count <= 16_u64
+  requires forall k in 0_u64...count: sizes[k] <= 1099511627776_u64
+  ensures  res <= count * 1099511627776_u64
+
+  mut acc: UInt64 = 0_u64
+  mut i: Size = 0_u64
+  while i < count
+    invariant i <= count
+    invariant acc <= i * 1099511627776_u64
+    decreases count - i
+
+    acc += sizes[i]
+    i += 1_u64
+  end
+  acc
+end
+
 pub def pressure_from_code(code: UInt32) -> events.VramPressureLevel
   match code
     when 1_u32 then events.VramPressureLevel::Elevated
@@ -220,13 +296,10 @@ impl HeliosVramLedger
   pub def vm_count -> UInt64 = @vms.size.to_u64
 
   def find_vm_idx(vm_id: StrView) -> Option[UInt64]
-    mut i: UInt64 = 0_u64
-    n = @vms.size.to_u64
-    while i < n
+    for i in 0_u64...@vms.size.to_u64
       if @vms[i].vm_id == vm_id
         return Some(i)
       end
-      i += 1_u64
     end
     None
   end
@@ -429,9 +502,7 @@ impl HeliosVramLedger
 
   pub def all_vm_snapshots -> Array[VmVramSnapshot]
     mut out = Array[VmVramSnapshot].with_capacity(@vms.size)
-    mut i: UInt64 = 0_u64
-    n = @vms.size.to_u64
-    while i < n
+    for i in 0_u64...@vms.size.to_u64
       e = @vms[i]
       capped_hard = if e.hard_limit_bytes > 1099511627776_u64 then 1099511627776_u64 else e.hard_limit_bytes end
       capped_soft = clamp_soft_limit(e.soft_limit_bytes, capped_hard)
@@ -445,7 +516,6 @@ impl HeliosVramLedger
         pressure_level_u32: code,
         active_sessions: e.active_sessions
       ))
-      i += 1_u64
     end
     out
   end

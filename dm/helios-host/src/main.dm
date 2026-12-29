@@ -16,6 +16,8 @@ import gpu_backend as gpu
 import session as sess
 import control_api as api
 import transport as xport
+import vk_exec as vk_exec
+import cuda_exec as cuda_exec
 import helios_proto.opcodes as op
 import helios_proto.handle as handle
 
@@ -150,6 +152,175 @@ pub verified total def host_wait_queue_self_rejected(qid: UInt16, queue_count: U
   xport.wait_queue_seq_target_valid?(qid, qid, queue_count)
 end
 
+# End-to-end WSI GPU readback staging proof: format bpp + readback buffer size never overflow.
+pub verified total def host_wsi_readback_bytes(width: UInt32, height: UInt32, vk_format: Int32) -> res: UInt64
+  requires width >= 1_u32 && width <= 8192_u32
+  requires height >= 1_u32 && height <= 8192_u32
+  ensures  res >= 2_u64 && res <= 1073741824_u64
+
+  bpp = pipc.vk_format_bpp(vk_format)
+  vk_exec.vk_readback_buffer_bytes(width, height, bpp)
+end
+
+# End-to-end Vulkan compute dispatch bounds proof: zero-dimension dispatches are ALWAYS rejected.
+pub verified total def host_vk_zero_dispatch_rejected(gx: UInt32, gy: UInt32) -> res: Bool
+  ensures res == false
+
+  vk_exec.vk_dispatch_groups_valid?(gx, gy, 0_u32)
+end
+
+# End-to-end CUDA kernel launch bounds proof: block threads > 1024 or zero grid is ALWAYS rejected.
+pub verified total def host_cuda_oversized_block_rejected(gx: UInt32, bx: UInt32) -> res: Bool
+  requires bx > 1024_u32
+  ensures  res == false
+
+  cuda_exec.cuda_launch_dims_valid?(gx, 1_u32, 1_u32, bx, 1_u32, 1_u32)
+end
+
+# End-to-end CUDA response tag & memsetD32 byte sizing proof.
+pub verified total def host_cuda_memset_d32_within_1gib(count: UInt64) -> res: UInt64
+  requires count <= 268435456_u64
+  ensures  res == count * 4_u64 && res <= 1073741824_u64
+
+  cuda_exec.cuda_memset_d32_bytes(count)
+end
+
+# End-to-end verified loop composition: multi-round DRR fairness stays in [-16ms, +16ms].
+pub verified total def host_drr_multi_round_bounded(
+  init_deficit: Int64,
+  raw_weight: UInt32,
+  cost_ns: Int64,
+  rounds: UInt64
+) -> res: Int64
+  requires init_deficit >= -16000000 && init_deficit <= 16000000
+  requires cost_ns >= 0 && cost_ns <= 50000000
+  requires rounds <= 1000_u64
+  ensures  res >= -16000000 && res <= 16000000
+
+  w = sched.drr_clamp_weight(raw_weight)
+  mut def_ns = init_deficit
+  mut i: UInt64 = 0_u64
+  while i < rounds
+    invariant i <= rounds
+    invariant def_ns >= -16000000 && def_ns <= 16000000
+    decreases rounds - i
+
+    refilled = sched.drr_refill_deficit(def_ns, w)
+    def_ns = sched.drr_charge_deficit(refilled, cost_ns)
+    i += 1_u64
+  end
+  def_ns
+end
+
+# End-to-end verified loop composition: multi-slot slab reservation preserves live <= cap.
+pub verified total def host_slab_batch_reserve_bounded(
+  initial_live: UInt64,
+  count: UInt64,
+  cap: UInt64
+) -> res: UInt64
+  requires cap >= 1_u64 && cap <= 1048576_u64
+  requires initial_live <= cap
+  requires count <= cap - initial_live
+  ensures  res == initial_live + count
+  ensures  res <= cap
+
+  mut live = initial_live
+  mut i: UInt64 = 0_u64
+  while i < count
+    invariant i <= count
+    invariant live == initial_live + i
+    invariant live <= cap
+    decreases count - i
+
+    live = slab.slab_next_live_after_insert(live, cap)
+    i += 1_u64
+  end
+  live
+end
+
+# End-to-end verified loop composition: multi-chunk VRAM reservation preserves ledger cap.
+pub verified total def host_vram_batch_reserve_bounded(
+  initial_used: UInt64,
+  count: UInt64,
+  chunk_bytes: UInt64,
+  limit: UInt64
+) -> res: UInt64
+  requires count <= 4096_u64
+  requires chunk_bytes >= 1_u64 && chunk_bytes <= 1048576_u64
+  requires initial_used <= limit
+  requires count * 1048576_u64 <= limit - initial_used
+  ensures  res >= initial_used && res <= limit
+
+  mut cur = initial_used
+  mut i: UInt64 = 0_u64
+  while i < count
+    invariant i <= count
+    invariant cur >= initial_used
+    invariant cur <= initial_used + i * 1048576_u64
+    invariant cur <= limit
+    decreases count - i
+
+    cur = ledger.vram_reserve_used(cur, limit, chunk_bytes)
+    i += 1_u64
+  end
+  cur
+end
+
+# End-to-end verified loop composition: Vulkan memory-type selection always satisfies type & flag bits.
+pub verified total def host_vk_mem_type_select_matches(
+  type_bits: UInt32,
+  props: FixedArray[UInt32, 32],
+  type_count: Size,
+  req_flags: UInt32
+) -> res: Option[Size]
+  ensures match res
+    when Some(idx)
+      idx < 32_u64 && idx < type_count &&
+      vk_exec.vk_memory_type_matches?(type_bits, idx.to_u32, props[idx], req_flags)
+    when None
+      true
+  end
+
+  limit: Size = if type_count > 32_u64 then 32_u64 else type_count end
+  mut i: Size = 0_u64
+  while i < limit
+    invariant i <= limit
+    invariant limit <= 32_u64
+    invariant limit <= type_count
+    decreases limit - i
+
+    if vk_exec.vk_memory_type_matches?(type_bits, i.to_u32, props[i], req_flags)
+      return Some(i)
+    end
+    i += 1_u64
+  end
+  None
+end
+
+# End-to-end verified loop composition: CUDA 64 MiB chunked transfer always covers total_bytes.
+pub verified total def host_cuda_chunk_transfer_covers(total_bytes: UInt64) -> res: UInt64
+  requires total_bytes <= 1073741824_u64
+  ensures  (total_bytes == 0_u64 ==> res == 0_u64)
+  ensures  (total_bytes > 0_u64 ==> res >= 1_u64)
+  ensures  res <= 16_u64 && res * 67108864_u64 >= total_bytes
+
+  mut rem = total_bytes
+  mut steps: UInt64 = 0_u64
+  while rem > 0_u64
+    invariant rem <= total_bytes
+    invariant (total_bytes == 0_u64 ==> steps == 0_u64)
+    invariant (rem > 0_u64 ==> steps * 67108864_u64 + rem == total_bytes)
+    invariant (rem == 0_u64 ==> steps <= 16_u64 && steps * 67108864_u64 >= total_bytes)
+    invariant (rem < total_bytes ==> steps >= 1_u64)
+    decreases rem
+
+    step = if rem > cuda_exec.CUDA_MAX_TRANSFER_BYTES then cuda_exec.CUDA_MAX_TRANSFER_BYTES else rem end
+    rem -= step
+    steps += 1_u64
+  end
+  steps
+end
+
 # ============================================================================
 # 2. CLI Help, Self-Test / Live GPU Probe, and Control-Plane Daemon Loop
 # ============================================================================
@@ -198,6 +369,10 @@ pub def run_self_test(host_cfg: cfg.HostConfig) -> Int32
   if host_shm_shutdown_blocked(true) || host_shm_shutdown_blocked(false) then return 1_i32 end
   if !host_control_mutation_guarded(true) || host_control_mutation_guarded(false) then return 1_i32 end
   if host_wait_queue_self_rejected(1_u16, 4_u32) then return 1_i32 end
+  if host_wsi_readback_bytes(64_u32, 64_u32, pipc.VK_FORMAT_R8G8B8A8_UNORM) != 16384_u64 then return 1_i32 end
+  if host_vk_zero_dispatch_rejected(1_u32, 1_u32) then return 1_i32 end
+  if host_cuda_oversized_block_rejected(1_u32, 2048_u32) then return 1_i32 end
+  if host_cuda_memset_d32_within_1gib(256_u64) != 1024_u64 then return 1_i32 end
   if h_resp.status != 200_u16 || g_resp.status != 200_u16 then return 1_i32 end
   0_i32
 end

@@ -133,6 +133,69 @@ pub verified total def slab_chunks_needed(total_slots: UInt64) -> res: UInt64
   end
 end
 
+# Formally verified chunk scan: finds the first free (`!used[i]`) slot in a 1024-slot chunk,
+# proving every earlier index `0...idx` is occupied (or all 1024 slots are occupied when `None`).
+pub verified total def slab_find_first_free_slot(used: FixedArray[Bool, 1024]) -> res: Option[Size]
+  ensures match res
+    when Some(idx) then idx < 1024_u64 && !used[idx] && (forall k in 0_u64...idx: used[k])
+    when None      then forall k in 0_u64...1024_u64: used[k]
+  end
+
+  mut i: Size = 0_u64
+  while i < 1024_u64
+    invariant i <= 1024_u64
+    invariant forall k in 0_u64...i: used[k]
+    decreases 1024_u64 - i
+
+    if !used[i]
+      return Some(i)
+    end
+    i += 1_u64
+  end
+  None
+end
+
+# Formally verified chunk live-slot counter bounded by `SLAB_CHUNK_SIZE = 1024`.
+pub verified total def slab_count_live_in_chunk(used: FixedArray[Bool, 1024]) -> res: Size
+  ensures res <= 1024_u64
+
+  mut cnt: Size = 0_u64
+  mut i: Size = 0_u64
+  while i < 1024_u64
+    invariant i <= 1024_u64
+    invariant cnt <= i
+    decreases 1024_u64 - i
+
+    if used[i]
+      cnt += 1_u64
+    end
+    i += 1_u64
+  end
+  cnt
+end
+
+# Formally verified batch slot reservation loop preserving `live <= cap` at every step.
+pub verified total def slab_batch_reserve_live(initial_live: UInt64, count: UInt64, cap: UInt64) -> res: UInt64
+  requires cap >= 1_u64 && cap <= 1048576_u64
+  requires initial_live <= cap
+  requires count <= cap - initial_live
+  ensures  res == initial_live + count
+  ensures  res <= cap
+
+  mut live = initial_live
+  mut i: UInt64 = 0_u64
+  while i < count
+    invariant i <= count
+    invariant live == initial_live + i
+    invariant live <= cap
+    decreases count - i
+
+    live = slab_next_live_after_insert(live, cap)
+    i += 1_u64
+  end
+  live
+end
+
 # ============================================================================
 # 3. Generational Slot State & Chunked `GenSlab[T]`
 # ============================================================================
@@ -201,10 +264,8 @@ impl[T: Clone] GenSlab[T]
     rem = @max_cap - @total_slots
     chunk_len = if rem < SLAB_CHUNK_SIZE then rem else SLAB_CHUNK_SIZE end
     mut chunk = Array[SlabSlot[T]].with_capacity(chunk_len)
-    mut i: UInt64 = 0_u64
-    while i < chunk_len
+    for i in 0_u64...chunk_len
       chunk.push!(SlabSlot[T].new(state: SLOT_EMPTY, generation: 1_u16, value: None))
-      i += 1_u64
     end
     base_slot = @total_slots
     @chunks.push!(take chunk)
@@ -372,12 +433,8 @@ impl[T: Clone] GenSlab[T]
   # Deterministically drains every live entry (used on VkDevice/session teardown).
   pub def drain_live! -> Array[SlabEntry[T]]
     mut out = Array[SlabEntry[T]].with_capacity(@live_count)
-    mut c_idx: UInt64 = 0_u64
-    nc = @chunks.size.to_u64
-    while c_idx < nc
-      mut l_idx: UInt64 = 0_u64
-      nl = @chunks[c_idx].size.to_u64
-      while l_idx < nl
+    for c_idx in 0_u64...@chunks.size.to_u64
+      for l_idx in 0_u64...@chunks[c_idx].size.to_u64
         if @chunks[c_idx][l_idx].state == SLOT_LIVE
           gen = @chunks[c_idx][l_idx].generation
           slot_u32 = slab_slot_from_coords(c_idx, l_idx).to_u32
@@ -395,9 +452,7 @@ impl[T: Clone] GenSlab[T]
           @chunks[c_idx][l_idx].generation = slab_advance_generation(gen)
           @free_list.push!(slot_u32)
         end
-        l_idx += 1_u64
       end
-      c_idx += 1_u64
     end
     @live_count = 0_u64
     out

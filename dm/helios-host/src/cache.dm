@@ -96,6 +96,44 @@ pub verified total def hlpc_total_file_bytes(payload_len: UInt64) -> res: UInt64
   80_u64 + payload_len
 end
 
+# Formally verified 32-byte BLAKE3 digest equality loop (`forall k in 0...32: a[k] == b[k]`).
+pub verified total def blake3_digest_eq?(a: FixedArray[UInt8, 32], b: FixedArray[UInt8, 32]) -> res: Bool
+  ensures res == (forall k in 0_u64...32_u64: a[k] == b[k])
+
+  mut i: Size = 0_u64
+  while i < 32_u64
+    invariant i <= 32_u64
+    invariant forall k in 0_u64...i: a[k] == b[k]
+    decreases 32_u64 - i
+
+    if a[i] != b[i]
+      return false
+    end
+    i += 1_u64
+  end
+  true
+end
+
+# Formally verified SPIR-V instruction stream walker (starting after 5-word header):
+# proves strict forward progress and bounded instruction count with `invariant` + `decreases`.
+pub verified total def spirv_walk_fixed_insts(total_words: UInt64, inst_words: UInt64) -> res: UInt64
+  requires total_words >= 5_u64 && total_words <= 4194304_u64
+  requires inst_words >= 1_u64 && inst_words <= 65535_u64
+  ensures  res <= total_words - 5_u64
+
+  mut pos: UInt64 = 5_u64
+  mut insts: UInt64 = 0_u64
+  while pos < total_words && spirv_inst_step_valid?(pos, inst_words, total_words)
+    invariant pos >= 5_u64 && pos <= total_words
+    invariant insts <= pos - 5_u64
+    decreases total_words - pos
+
+    pos += inst_words
+    insts += 1_u64
+  end
+  insts
+end
+
 # ============================================================================
 # 3. Pure-Demantoid Standard BLAKE3 (Official Spec, Zero Unsafe)
 # ============================================================================
@@ -173,10 +211,8 @@ def blake3_compress(
 ) -> FixedArray[UInt32, 16]
   iv = blake3_iv
   mut st: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
-  mut i: Int64 = 0
-  while i < 8
+  for i in 0...8
     st[i] = cv[i]
-    i += 1
   end
   st[8]  = iv[0]
   st[9]  = iv[1]
@@ -188,30 +224,24 @@ def blake3_compress(
   st[15] = flags
 
   mut m = block_words
-  mut r: Int64 = 0
-  while r < 7
+  for r in 0...7
     blake3_round!(mut st, m)
     if r != 6
       m = blake3_permute(m)
     end
-    r += 1
   end
 
-  mut k: Int64 = 0
-  while k < 8
+  for k in 0...8
     st[k] = st[k] ^ st[k + 8]
     st[k + 8] = st[k + 8] ^ cv[k]
-    k += 1
   end
   st
 end
 
 def blake3_first8(st: FixedArray[UInt32, 16]) -> FixedArray[UInt32, 8]
   out: FixedArray[UInt32, 8] = FixedArray.filled(0_u32)
-  mut i: Int64 = 0
-  while i < 8
+  for i in 0...8
     out[i] = st[i]
-    i += 1
   end
   out
 end
@@ -224,15 +254,13 @@ def blake3_block_words_from_slice(input: Bytes, start: UInt64, len: UInt64) -> F
     i += 1_u64
   end
   mut words: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
-  mut w: Int64 = 0
-  while w < 16
+  for w in 0...16
     b = w * 4
     w0 = blk[b].to_u32
     w1 = blk[b + 1].to_u32 << 8_u32
     w2 = blk[b + 2].to_u32 << 16_u32
     w3 = blk[b + 3].to_u32 << 24_u32
     words[w] = w0 | w1 | w2 | w3
-    w += 1
   end
   words
 end
@@ -253,14 +281,12 @@ impl Blake3Output
   def root_hash -> FixedArray[UInt8, 32]
     words = blake3_first8(blake3_compress(@input_cv, @block_words, 0_u64, @block_len, @flags | BLAKE3_ROOT))
     mut out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
-    mut i: Int64 = 0
-    while i < 8
+    for i in 0...8
       le = endian.write_le_u32(words[i])
       out[i * 4]     = le[0]
       out[i * 4 + 1] = le[1]
       out[i * 4 + 2] = le[2]
       out[i * 4 + 3] = le[3]
-      i += 1
     end
     out
   end
@@ -268,11 +294,9 @@ end
 
 def blake3_parent_output(left: FixedArray[UInt32, 8], right: FixedArray[UInt32, 8]) -> Blake3Output
   mut bw: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
-  mut i: Int64 = 0
-  while i < 8
+  for i in 0...8
     bw[i] = left[i]
     bw[i + 8] = right[i]
-    i += 1
   end
   Blake3Output.new(
     input_cv: blake3_iv,
@@ -319,10 +343,8 @@ def blake3_chunk_output(input: Bytes, chunk_start: UInt64, chunk_len: UInt64, ch
 end
 
 def blake3_push_cv!(mut stack: Array[UInt32], cv: FixedArray[UInt32, 8])
-  mut i: Int64 = 0
-  while i < 8
+  for i in 0...8
     stack.push!(cv[i])
-    i += 1
   end
 end
 
@@ -376,10 +398,8 @@ pub def blake3_hex(input: Bytes) -> String
 end
 
 def fixed32_is_zero?(h: FixedArray[UInt8, 32]) -> Bool
-  mut i: Int64 = 0
-  while i < 32
+  for i in 0...32
     return false if h[i] != 0_u8
-    i += 1
   end
   true
 end
@@ -441,10 +461,8 @@ end
 def clone_u32_array(src: Array[UInt32]) -> Array[UInt32]
   n = src.size.to_u64
   mut out = Array[UInt32].with_capacity(n)
-  mut i: UInt64 = 0_u64
-  while i < n
+  for i in 0_u64...n
     out.push!(src[i])
-    i += 1_u64
   end
   out
 end
@@ -452,10 +470,8 @@ end
 def clone_u8_array(src: Array[UInt8]) -> Array[UInt8]
   n = src.size.to_u64
   mut out = Array[UInt8].with_capacity(n)
-  mut i: UInt64 = 0_u64
-  while i < n
+  for i in 0_u64...n
     out.push!(src[i])
-    i += 1_u64
   end
   out
 end
@@ -496,13 +512,11 @@ impl SpirvCas
   end
 
   def find_idx(hash: FixedArray[UInt8, 32]) -> Option[UInt64]
-    mut i: UInt64 = 0_u64
     n = @entries.size.to_u64
-    while i < n
+    for i in 0_u64...n
       if fixed32_eq?(@entries[i].blake3_hash, hash)
         return Some(i)
       end
-      i += 1_u64
     end
     None
   end
@@ -544,11 +558,9 @@ impl SpirvCas
       evicted_bytes = @entries[0].words.size.to_u64 * 4_u64
       @used_bytes = if evicted_bytes <= @used_bytes then @used_bytes - evicted_bytes else 0_u64 end
       # Shift left to preserve FIFO order
-      mut k: UInt64 = 1_u64
       n = @entries.size.to_u64
-      while k < n
+      for k in 1_u64...n
         @entries[k - 1_u64] = @entries[k].clone
-        k += 1_u64
       end
       _ = @entries.pop!
     end
@@ -581,18 +593,12 @@ impl DriverCachePartition
     b2 = endian.write_le_u32(@driver_version)
     b3 = endian.write_le_u64(@robustness_mask)
     b4 = endian.write_le_u32(@abi_version)
-    mut i: Int64 = 0
-    while i < 4; buf.push!(b0[i]); i += 1; end
-    i = 0
-    while i < 4; buf.push!(b1[i]); i += 1; end
-    i = 0
-    while i < 4; buf.push!(b2[i]); i += 1; end
-    i = 0
-    while i < 16; buf.push!(@pipeline_cache_uuid[i]); i += 1; end
-    i = 0
-    while i < 8; buf.push!(b3[i]); i += 1; end
-    i = 0
-    while i < 4; buf.push!(b4[i]); i += 1; end
+    for i in 0...4; buf.push!(b0[i]); end
+    for i in 0...4; buf.push!(b1[i]); end
+    for i in 0...4; buf.push!(b2[i]); end
+    for i in 0...16; buf.push!(@pipeline_cache_uuid[i]); end
+    for i in 0...8; buf.push!(b3[i]); end
+    for i in 0...4; buf.push!(b4[i]); end
     blake3_hash(buf.as_bytes)
   end
 end
@@ -623,11 +629,8 @@ end
 
 def bytes_equal?(a: Bytes, b: Bytes) -> Bool
   return false if a.size != b.size
-  mut i: UInt64 = 0_u64
-  n = a.size
-  while i < n
+  for i in 0_u64...a.size
     return false if a[i] != b[i]
-    i += 1_u64
   end
   true
 end
@@ -649,10 +652,8 @@ pub def decode_verified_hlpc_blob(
   digest = blake3_hash(payload_slice)
   return None if !fixed32_eq?(digest, hdr.blob_digest_blake3)
   mut out = Array[UInt8].with_capacity(hdr.payload_len)
-  mut i: UInt64 = 0_u64
-  while i < hdr.payload_len
+  for i in 0_u64...hdr.payload_len
     out.push!(payload_slice[i])
-    i += 1_u64
   end
   Some(out)
 end
@@ -661,15 +662,11 @@ pub def encode_hlpc_blob(fp: FixedArray[UInt8, 32], payload: Bytes) -> Array[UIn
   hdr = events.HeliosCacheBlobHeader.create(fp, blake3_hash(payload), payload.size)
   hdr_bytes = hdr.to_le_bytes
   mut out = Array[UInt8].with_capacity(80_u64 + payload.size)
-  mut i: Int64 = 0
-  while i < 80
+  for i in 0...80
     out.push!(hdr_bytes[i])
-    i += 1
   end
-  mut j: UInt64 = 0_u64
-  while j < payload.size
+  for j in 0_u64...payload.size
     out.push!(payload[j])
-    j += 1_u64
   end
   out
 end
@@ -718,40 +715,32 @@ impl PipelineCas
     plen = payload.size
     return if !cache_blob_size_allowed?(plen, MAX_VERIFIED_GUEST_BLOB_BYTES)
     digest = crypto.sha256(payload)
-    mut i: UInt64 = 0_u64
-    while i < @verified_blobs.size.to_u64
+    for i in 0_u64...@verified_blobs.size.to_u64
       return if fixed32_eq?(@verified_blobs[i].sha256, digest)
-      i += 1_u64
     end
     while (@verified_blobs.size.to_u64 >= MAX_VERIFIED_GUEST_BLOBS || @verified_total_bytes + plen > MAX_VERIFIED_GUEST_BLOB_BYTES) && !@verified_blobs.empty?
       evicted = @verified_blobs[0].payload.size.to_u64
       @verified_total_bytes = if evicted <= @verified_total_bytes then @verified_total_bytes - evicted else 0_u64 end
-      mut k: UInt64 = 1_u64
       n = @verified_blobs.size.to_u64
-      while k < n
+      for k in 1_u64...n
         @verified_blobs[k - 1_u64] = @verified_blobs[k].clone
-        k += 1_u64
       end
       _ = @verified_blobs.pop!
     end
     mut copy = Array[UInt8].with_capacity(plen)
-    mut j: UInt64 = 0_u64
-    while j < plen
+    for j in 0_u64...plen
       copy.push!(payload[j])
-      j += 1_u64
     end
     @verified_total_bytes += plen
     @verified_blobs.push!(VerifiedBlobEntry.new(sha256: digest, payload: take copy))
   end
 
   pub def lookup_verified_blob(sha256: FixedArray[UInt8, 32]) -> Option[Array[UInt8]]
-    mut i: UInt64 = 0_u64
     n = @verified_blobs.size.to_u64
-    while i < n
+    for i in 0_u64...n
       if fixed32_eq?(@verified_blobs[i].sha256, sha256)
         return Some(clone_u8_array(@verified_blobs[i].payload))
       end
-      i += 1_u64
     end
     None
   end
@@ -764,10 +753,8 @@ impl PipelineCas
       return Ok(false)
     end
     mut copy = Array[UInt8].with_capacity(plen)
-    mut i: UInt64 = 0_u64
-    while i < plen
+    for i in 0_u64...plen
       copy.push!(payload[i])
-      i += 1_u64
     end
     @in_memory_blob = take copy
 

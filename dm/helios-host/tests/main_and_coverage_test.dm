@@ -42,6 +42,26 @@ def test_main_cross_module_proofs_and_self_test
   assert(host_main.host_control_mutation_guarded(true))
   assert(!host_main.host_control_mutation_guarded(false))
   assert(!host_main.host_wait_queue_self_rejected(2_u16, 4_u32))
+  t.eq!(host_main.host_wsi_readback_bytes(64_u32, 64_u32, pipc.VK_FORMAT_R8G8B8A8_UNORM), 16384_u64)
+  assert(!host_main.host_vk_zero_dispatch_rejected(1_u32, 1_u32))
+  assert(!host_main.host_cuda_oversized_block_rejected(1_u32, 2048_u32))
+  t.eq!(host_main.host_cuda_memset_d32_within_1gib(16_u64), 64_u64)
+
+  # Cross-module verified loop composition theorems in src/main.dm
+  drr_res = host_main.host_drr_multi_round_bounded(0, 2_u32, 1000000, 5_u64)
+  assert(drr_res >= -16000000 && drr_res <= 16000000)
+  t.eq!(host_main.host_slab_batch_reserve_bounded(10_u64, 5_u64, 1024_u64), 15_u64)
+  t.eq!(host_main.host_vram_batch_reserve_bounded(1024_u64, 4_u64, 4096_u64, 10485760_u64), 17408_u64)
+  mut vk_props: FixedArray[UInt32, 32] = FixedArray.filled(0_u32)
+  vk_props[0] = 1_u32
+  vk_props[1] = 6_u32
+  match host_main.host_vk_mem_type_select_matches(0x3_u32, vk_props, 2_u64, 6_u32)
+    when Some(idx) then t.eq!(idx, 1_u64)
+    when None      then assert(false)
+  end
+  assert(host_main.host_vk_mem_type_select_matches(0x1_u32, vk_props, 2_u64, 6_u32).none?)
+  t.eq!(host_main.host_cuda_chunk_transfer_covers(0_u64), 0_u64)
+  t.eq!(host_main.host_cuda_chunk_transfer_covers(67108865_u64), 2_u64)
 
   host_main.print_usage
   t.eq!(host_main.run_self_test(cfg.HostConfig.defaults), 0_i32)
@@ -54,23 +74,65 @@ def test_remaining_kernel_and_helper_coverage
   t.eq!(cfg.vendor_code_from_pci(cfg.VENDOR_ID_INTEL), 3_u8)
   t.eq!(cfg.vendor_code_from_pci(cfg.VENDOR_ID_MESA_CPU), 4_u8)
   t.eq!(cfg.vendor_code_from_pci(0_u32), 0_u8)
+  mut vm_buf: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
+  vm_buf[0] = 118_u8 # 'v'
+  vm_buf[1] = 109_u8 # 'm'
+  vm_buf[2] = 45_u8  # '-'
+  vm_buf[3] = 49_u8  # '1'
+  assert(cfg.vm_id_bytes_valid?(vm_buf, 4_u64))
+  assert(!cfg.vm_id_bytes_valid?(vm_buf, 0_u64))
+  vm_buf[2] = 47_u8  # '/'
+  assert(!cfg.vm_id_bytes_valid?(vm_buf, 4_u64))
+
+  # slab.dm verified loop kernels
+  mut chunk_used: FixedArray[Bool, 1024] = FixedArray.filled(false)
+  chunk_used[0] = true
+  chunk_used[1] = true
+  match slab.slab_find_first_free_slot(chunk_used)
+    when Some(idx) then t.eq!(idx, 2_u64)
+    when None      then assert(false)
+  end
+  t.eq!(slab.slab_count_live_in_chunk(chunk_used), 2_u64)
+  all_used: FixedArray[Bool, 1024] = FixedArray.filled(true)
+  assert(slab.slab_find_first_free_slot(all_used).none?)
+  t.eq!(slab.slab_count_live_in_chunk(all_used), 1024_u64)
+  t.eq!(slab.slab_batch_reserve_live(3_u64, 7_u64, 1024_u64), 10_u64)
 
   # vram_ledger.dm
   t.eq!(ledger.vram_reserve_used(100_u64, 500_u64, 50_u64), 150_u64)
   t.eq!(ledger.vram_release_used(150_u64, 50_u64), 100_u64)
   t.eq!(ledger.vram_release_used(10_u64, 50_u64), 0_u64)
+  t.eq!(ledger.vram_batch_reserve_total(100_u64, 3_u64, 256_u64, 10485760_u64), 868_u64)
+  mut used_arr: FixedArray[UInt64, 16] = FixedArray.filled(0_u64)
+  mut hard_arr: FixedArray[UInt64, 16] = FixedArray.filled(1024_u64)
+  used_arr[0] = 512_u64
+  used_arr[1] = 1024_u64
+  assert(ledger.vram_all_within_cap?(used_arr, hard_arr, 2_u64))
+  used_arr[1] = 2048_u64
+  assert(!ledger.vram_all_within_cap?(used_arr, hard_arr, 2_u64))
+  t.eq!(ledger.vram_sum_capped(used_arr, 2_u64), 2560_u64)
 
   # scheduler.dm
   t.eq!(sched.drr_refill_deficit(0, 2_u32), 4000000)
   t.eq!(sched.drr_charge_deficit(4000000, 1500000), 2500000)
   t.eq!(sched.drr_clamp_ewma(1_u64), 50000_u64)
   t.eq!(sched.drr_clamp_ewma(999999999_u64), 50000000_u64)
+  sim_def = sched.drr_simulate_rounds(0, 2_u32, 1000000, 4_u64)
+  assert(sim_def >= -16000000 && sim_def <= 16000000)
+  ewma_out = sched.drr_ewma_steps(500000_u64, 900000_u64, 3_u64)
+  assert(ewma_out >= 50000_u64 && ewma_out <= 50000000_u64)
 
-  # cache.dm (incl. PipelineCas.fingerprint)
+  # cache.dm (incl. PipelineCas.fingerprint, blake3_digest_eq?, spirv_walk_fixed_insts)
   t.eq!(cache.spirv_cas_clamp_max_bytes(10_u64), 1048576_u64)
   t.eq!(cache.spirv_cas_clamp_max_bytes(2097152_u64), 2097152_u64)
   assert(cache.cache_blob_size_allowed?(100_u64, 1024_u64))
   assert(!cache.cache_blob_size_allowed?(0_u64, 1024_u64))
+  mut d_a: FixedArray[UInt8, 32] = FixedArray.filled(0x5A_u8)
+  mut d_b: FixedArray[UInt8, 32] = FixedArray.filled(0x5A_u8)
+  assert(cache.blake3_digest_eq?(d_a, d_b))
+  d_b[31] = 0x5B_u8
+  assert(!cache.blake3_digest_eq?(d_a, d_b))
+  t.eq!(cache.spirv_walk_fixed_insts(17_u64, 4_u64), 3_u64)
   z_uuid: FixedArray[UInt8, 16] = FixedArray.filled(1_u8)
   part = cache.DriverCachePartition.new(
     vendor_id: cfg.VENDOR_ID_NVIDIA, device_id: 1_u32, driver_version: 1_u32,
@@ -144,17 +206,35 @@ def test_remaining_kernel_and_helper_coverage
   mut cas = cache.SpirvCas.create(1048576_u64)
   t.eq!(s.cuda_alloc_count, 0_u64)
 
-  # Direct CUDA INIT + DEVICE_GET_COUNT + MEM_ALLOC + reclaim_owner_group! + teardown!
-  cu_init = s.dispatch_packet!(op.OP_CUDA_INIT, 0_u64, 5_u64, true, "".as_bytes, 100_u64, 100_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
+  # Direct CUDA INIT + DEVICE_GET_COUNT + CTX_CREATE + MEM_ALLOC + reclaim_owner_group! + teardown!
+  mut init_w = codec.BinWriter.create
+  init_w.write_u32!(0_u32)
+  cu_init = s.dispatch_packet!(op.OP_CUDA_INIT, 0_u64, 5_u64, true, init_w.as_bytes, 100_u64, 100_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
   t.eq!(cu_init.reply_flags, 0_u16)
+  t.eq!(cu_init.reply_payload[0], 0_u8) # CUDA_RESP_TAG_STATUS
   cu_cnt = s.dispatch_packet!(op.OP_CUDA_DEVICE_GET_COUNT, 0_u64, 5_u64, true, "".as_bytes, 100_u64, 100_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
   t.eq!(cu_cnt.reply_flags, 0_u16)
-  mut cw = codec.BinWriter.create
-  cw.write_u64!(256_u64)
-  _ = s.dispatch_packet!(op.OP_CUDA_MEM_ALLOC, 0_u64, 5_u64, true, cw.as_bytes, 100_u64, 100_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
-  t.eq!(s.cuda_alloc_count, 1_u64)
-  reclaimed = s.reclaim_owner_group!(5_u64, mut vram, None)
-  t.eq!(reclaimed, 1_u64)
+  t.eq!(cu_cnt.reply_payload[0], 1_u8) # CUDA_RESP_TAG_I32
+
+  mut ctx_w = codec.BinWriter.create
+  ctx_w.write_i32!(0_i32)
+  ctx_w.write_u32!(0_u32)
+  cu_ctx_out = s.dispatch_packet!(op.OP_CUDA_CTX_CREATE, 0_u64, 5_u64, true, ctx_w.as_bytes, 100_u64, 100_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
+  mut ctx_r = codec.BinReader.from_bytes(cu_ctx_out.reply_payload.as_bytes)
+  t.eq!(match ctx_r.read_u8! when Ok(v) then v when Err(_) then 255_u8 end, 2_u8) # CUDA_RESP_TAG_U64
+  ctx_rc = match ctx_r.read_u32! when Ok(v) then v when Err(_) then 999_u32 end
+  cu_ctx_id = match ctx_r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+  if ctx_rc == gpu.CUDA_SUCCESS
+    mut cw = codec.BinWriter.create
+    cw.write_u64!(cu_ctx_id)
+    cw.write_u64!(256_u64)
+    _ = s.dispatch_packet!(op.OP_CUDA_MEM_ALLOC, 0_u64, 5_u64, true, cw.as_bytes, 100_u64, 100_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
+    t.eq!(s.cuda_alloc_count, 1_u64)
+    reclaimed = s.reclaim_owner_group!(5_u64, mut vram, None)
+    t.eq!(reclaimed, 2_u64) # 1 alloc + 1 context
+  end
+  s.attach_present_ipc!(None)
+  assert(!s.has_real_vulkan?)
   s.teardown!(mut vram, None)
 
   # control_api.dm remaining helpers

@@ -123,6 +123,26 @@ pub verified total def vendor_code_from_pci(vendor_id: UInt32) -> res: UInt8
   end
 end
 
+# Formally verified VM ID byte-array validator (`1..=64` allowed ASCII bytes, `forall` proof).
+pub verified total def vm_id_bytes_valid?(buf: FixedArray[UInt8, 64], len: Size) -> res: Bool
+  requires len <= 64_u64
+  ensures  res == (len >= 1_u64 && (forall k in 0_u64...len: vm_id_byte_allowed?(buf[k])))
+
+  return false if len == 0_u64
+  mut i: Size = 0_u64
+  while i < len
+    invariant i <= len
+    invariant forall k in 0_u64...i: vm_id_byte_allowed?(buf[k])
+    decreases len - i
+
+    if !vm_id_byte_allowed?(buf[i])
+      return false
+    end
+    i += 1_u64
+  end
+  true
+end
+
 # ============================================================================
 # 3. Enums & Runtime Structs
 # ============================================================================
@@ -179,14 +199,12 @@ pub def is_valid_shm_path?(p: StrView) -> Bool
   return false if n < 2 || n > 255
   # Must be an absolute POSIX path without NUL bytes or ".." traversal components
   return false if p.byte_at(0) != 47_u8
-  mut i: Int64 = 0
-  while i < n
+  for i in 0...n
     b = p.byte_at(i)
     return false if b == 0_u8
     if b == 46_u8 && (i + 1) < n && p.byte_at(i + 1) == 46_u8
       return false
     end
-    i += 1
   end
   true
 end
@@ -196,15 +214,13 @@ pub def is_valid_vm_id?(id: StrView) -> Bool
   return false if !vm_id_len_valid?(len)
   return false if id == "." || id == ".."
   # Reject path traversal substrings ("..") as in Rust control_api.rs
-  mut i: Int64 = 0
   n = id.size
-  while i < n
+  for i in 0...n
     b = id.byte_at(i)
     return false if !vm_id_byte_allowed?(b)
     if b == 46_u8 && (i + 1) < n && id.byte_at(i + 1) == 46_u8
       return false
     end
-    i += 1
   end
   true
 end
@@ -234,13 +250,11 @@ pub def parse_host_port(bind: StrView) -> Option[HostPort]
   end
   port_sv = bind.slice(colon + 1, n)
   mut port: Int64 = 0
-  mut j: Int64 = 0
-  while j < port_sv.size
+  for j in 0...port_sv.size
     ch = port_sv.byte_at(j)
     return None if ch < 48_u8 || ch > 57_u8
     port = port * 10 + (ch - 48_u8).to_i64
     return None if port > 65535
-    j += 1
   end
   return None if port < 0 || port > 65535
   Some(HostPort.new(host: host_sv.to_string, port: port))
@@ -250,14 +264,12 @@ pub def parse_u64_decimal(s: StrView) -> Option[UInt64]
   n = s.size
   return None if n == 0 || n > 20
   mut acc: UInt64 = 0_u64
-  mut i: Int64 = 0
-  while i < n
+  for i in 0...n
     b = s.byte_at(i)
     return None if b < 48_u8 || b > 57_u8
     d = (b - 48_u8).to_u64
     return None if acc > (UInt64::MAX - d) / 10_u64
     acc = acc * 10_u64 + d
-    i += 1
   end
   Some(acc)
 end

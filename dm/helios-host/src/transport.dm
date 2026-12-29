@@ -280,10 +280,8 @@ pub def pump_shm_queue_burst!(
             ch.bulk_tx = Some(take btx)
             ref_fixed = op.encode_bulk_ref(bref)
             mut ref_arr = Array[UInt8].with_capacity(16_u64)
-            mut ri: Int64 = 0
-            while ri < 16
+            for ri in 0...16
               ref_arr.push!(ref_fixed[ri])
-              ri += 1
             end
             match shm_region.ring_try_push_bytes!(
               mut ch.comp_tx,
@@ -336,20 +334,16 @@ def read_one_stream_frame!(
   end
   payload_len = (total_len - 32_u32).to_i64
   mut frame = Array[UInt8].with_capacity(total_len.to_u64)
-  mut i: Int64 = 0
-  while i < 32
+  for i in 0...32
     frame.push!(hdr_arr[i])
-    i += 1
   end
   if payload_len > 0
     body = match stream.read_exact!(payload_len)
       when Ok(b)  then b
       when Err(_) then return Err("unexpected EOF reading stream payload")
     end
-    mut j: Int64 = 0
-    while j < payload_len
+    for j in 0...payload_len
       frame.push!(body[j])
-      j += 1
     end
   end
   Ok(Some(frame))
@@ -468,7 +462,16 @@ pub def serve_tcp_stream_session_locked!(
   cuda_ok = locked_reg.lock! do |reg|
     reg.cuda_available
   end
+  has_real_gpus = locked_reg.lock! do |reg|
+    reg.gpu_count > 0_u64
+  end
+  pref_gpu = locked_reg.lock! do |reg|
+    reg.host_cfg.gpu_index
+  end
   mut vm_sess = sess.VmSession.create(vm_id, bda_allowed, false, cuda_ok)
+  if has_real_gpus
+    _ = vm_sess.enable_real_vulkan!(pref_gpu)
+  end
   mut stats = TcpStreamStats.new(
     packets_handled: 0_u64,
     replies_sent: 0_u64,

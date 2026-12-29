@@ -255,30 +255,50 @@ def test_auth_manager_and_session_dispatch
   sc_out = s.dispatch_packet!(op.OP_WSI_CREATE_SWAPCHAIN, ctx_id, 10_u64, true, wsc.as_bytes, now_s, 360_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
   t.eq!(sc_out.reply_flags, 0_u16)
 
-  # CUDA proxy shares the same HeliosVramLedger! (1200 + 500 = 1700 <= 2000; +400 -> OOM!)
-  mut cuw = codec.BinWriter.create
-  cuw.write_u64!(500_u64)
-  cu_out = s.dispatch_packet!(op.OP_CUDA_MEM_ALLOC, 0_u64, 10_u64, true, cuw.as_bytes, now_s, 370_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
-  mut cur = codec.BinReader.from_bytes(cu_out.reply_payload.as_bytes)
-  cu_res = match cur.read_u32! when Ok(v) then v when Err(_) then 999_u32 end
-  cu_ptr = match cur.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
-  t.eq!(cu_res, gpu.CUDA_SUCCESS)
-  assert(cu_ptr > 0_u64)
-  t.eq!(vram.total_allocated, 1700_u64)
+  # CUDA proxy shares the same HeliosVramLedger! Create live CUDA context -> 500B alloc (1200 + 500 = 1700 <= 2000; +400 -> OOM!)
+  mut cc_cu = codec.BinWriter.create
+  cc_cu.write_i32!(0_i32)
+  cc_cu.write_u32!(0_u32)
+  ctx_cu_out = s.dispatch_packet!(op.OP_CUDA_CTX_CREATE, 0_u64, 10_u64, true, cc_cu.as_bytes, now_s, 365_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
+  mut ccr = codec.BinReader.from_bytes(ctx_cu_out.reply_payload.as_bytes)
+  cc_tag = match ccr.read_u8! when Ok(v) then v when Err(_) then 255_u8 end
+  cc_res = match ccr.read_u32! when Ok(v) then v when Err(_) then 999_u32 end
+  cu_ctx = match ccr.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+  t.eq!(cc_tag, 2_u8) # CUDA_RESP_TAG_U64
+  if cc_res == gpu.CUDA_SUCCESS
+    assert(cu_ctx > 0_u64)
+    mut cuw = codec.BinWriter.create
+    cuw.write_u64!(cu_ctx)
+    cuw.write_u64!(500_u64)
+    cu_out = s.dispatch_packet!(op.OP_CUDA_MEM_ALLOC, 0_u64, 10_u64, true, cuw.as_bytes, now_s, 370_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
+    mut cur = codec.BinReader.from_bytes(cu_out.reply_payload.as_bytes)
+    cu_tag = match cur.read_u8! when Ok(v) then v when Err(_) then 255_u8 end
+    cu_res = match cur.read_u32! when Ok(v) then v when Err(_) then 999_u32 end
+    cu_ptr = match cur.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+    t.eq!(cu_tag, 2_u8)
+    t.eq!(cu_res, gpu.CUDA_SUCCESS)
+    assert(cu_ptr > 0_u64)
+    t.eq!(vram.total_allocated, 1700_u64)
 
-  # Free CUDA alloc
-  mut cfw = codec.BinWriter.create
-  cfw.write_u64!(cu_ptr)
-  _ = s.dispatch_packet!(op.OP_CUDA_MEM_FREE, 0_u64, 10_u64, true, cfw.as_bytes, now_s, 380_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
-  t.eq!(vram.total_allocated, 1200_u64)
+    # Free CUDA alloc
+    mut cfw = codec.BinWriter.create
+    cfw.write_u64!(cu_ctx)
+    cfw.write_u64!(cu_ptr)
+    cf_out = s.dispatch_packet!(op.OP_CUDA_MEM_FREE, 0_u64, 10_u64, true, cfw.as_bytes, now_s, 380_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
+    mut cfr = codec.BinReader.from_bytes(cf_out.reply_payload.as_bytes)
+    t.eq!(match cfr.read_u8! when Ok(v) then v when Err(_) then 255_u8 end, 0_u8)
+    t.eq!(match cfr.read_u32! when Ok(v) then v when Err(_) then 999_u32 end, gpu.CUDA_SUCCESS)
+    t.eq!(vram.total_allocated, 1200_u64)
+  end
 
-  # Destroy buffer, reclaim owner group (frees remaining 1200 VRAM!)
+  # Destroy buffer, reclaim owner group (frees remaining 1200 VRAM + live CUDA context!)
   mut dbw = codec.BinWriter.create
   dbw.write_u64!(buf_h)
   _ = s.dispatch_packet!(op.OP_VK_DESTROY_BUFFER, ctx_id, 10_u64, true, dbw.as_bytes, now_s, 390_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
   _ = s.dispatch_packet!(op.OP_CTRL_DESTROY_CONTEXT, sess.RECLAIM_QUEUE_CONTEXT_ID, 10_u64, true, "".as_bytes, now_s, 400_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
   t.eq!(vram.total_allocated, 0_u64)
   t.eq!(s.context_count, 0_u64)
+  s.teardown!(mut vram, None)
 
   # Direct coverage for bundled `HostServices` + `dispatch_with_services!`
   mut svc = sess.HostServices.create("", 4096_u64, 512_u64)

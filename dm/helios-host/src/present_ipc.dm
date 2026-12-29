@@ -208,10 +208,8 @@ end
 def clone_u8_buf(src: Array[UInt8]) -> Array[UInt8]
   n = src.size.to_u64
   mut out = Array[UInt8].with_capacity(n)
-  mut i: UInt64 = 0_u64
-  while i < n
+  for i in 0_u64...n
     out.push!(src[i])
-    i += 1_u64
   end
   out
 end
@@ -238,10 +236,8 @@ impl Clone for HostSwapchainEntry
 end
 
 def rows_equal?(a: Bytes, b: Bytes, off: UInt64, row_bytes: UInt64) -> Bool
-  mut i: UInt64 = 0_u64
-  while i < row_bytes
+  for i in 0_u64...row_bytes
     return false if a[off + i] != b[off + i]
-    i += 1_u64
   end
   true
 end
@@ -322,23 +318,19 @@ impl HostSwapchainEntry
     if @prev_readback_frame.size.to_u64 != total_bytes
       # First frame or resize: snapshot entire frame
       @prev_readback_frame = Array[UInt8].with_capacity(total_bytes)
-      mut i: UInt64 = 0_u64
-      while i < total_bytes
+      for i in 0_u64...total_bytes
         @prev_readback_frame.push!(frame_buf[i])
-        i += 1_u64
       end
       @consecutive_full_dirty = 0_u32
     else
       # Find first differing row from top
       mut y0: UInt64 = h
-      mut y: UInt64 = 0_u64
-      while y < h
+      for y in 0_u64...h
         off = y * row_bytes
         if !rows_equal?(frame_buf.as_bytes, @prev_readback_frame.as_bytes, off, row_bytes)
           y0 = y
           break
         end
-        y += 1_u64
       end
 
       if y0 == h
@@ -406,10 +398,8 @@ impl HostSwapchainEntry
           when Some(rle)
             rle_len = rle.size.to_u64
             if rle_len <= frame_buf.size.to_u64
-              mut j: UInt64 = 0_u64
-              while j < rle_len
+              for j in 0_u64...rle_len
                 frame_buf[j] = rle[j]
-                j += 1_u64
               end
               return ReadbackShmDelta.new(
                 pixel_encoding: present.PIXEL_ENCODING_RLE4,
@@ -476,10 +466,8 @@ def connect_seqpacket_fd(sock_path: StrView) -> Result[Int32, String]
   # Configure 2-second bounded SO_RCVTIMEO / SO_SNDTIMEO (`struct timeval` = 16 bytes on LP64)
   mut tv = Array[UInt8].filled(16_u64, 0_u8)
   sec_le = endian.write_le_u64(2_u64)
-  mut i: Int64 = 0
-  while i < 8
+  for i in 0...8
     tv[i] = sec_le[i]
-    i += 1
   end
   trusted(reason: "tv is a 16-byte Linux struct timeval for setsockopt SO_RCVTIMEO/SO_SNDTIMEO") do
     _ = libc.hprs_c_setsockopt(fd, POSIX_SOL_SOCKET, POSIX_SO_RCVTIMEO, tv.as_ptr, 16_u32)
@@ -490,10 +478,8 @@ def connect_seqpacket_fd(sock_path: StrView) -> Result[Int32, String]
   mut sa = Array[UInt8].filled(110_u64, 0_u8)
   sa[0] = 1_u8  # AF_UNIX LE low byte
   sa[1] = 0_u8
-  mut k: Int64 = 0
-  while k < plen
+  for k in 0...plen
     sa[2 + k] = sock_path.byte_at(k)
-    k += 1
   end
   addrlen = (2 + plen + 1).to_u32
 
@@ -604,10 +590,8 @@ impl PresentIpcClient
   pub def send_present_slot!(slot: shm_layout.PresentSlot) -> Result[Option[shm_layout.PresentAck], String]
     raw_arr = present.present_slot_to_le_bytes(slot)
     mut vec = Array[UInt8].with_capacity(64_u64)
-    mut i: Int64 = 0
-    while i < 64
+    for i in 0...64
       vec.push!(raw_arr[i])
-      i += 1
     end
     try send_raw!(vec.as_bytes)
 
@@ -634,10 +618,8 @@ impl PresentIpcClient
   pub def send_unregister_surface!(msg: shm_layout.UnregisterSurface) -> Result[Unit, String]
     raw_arr = present.unregister_surface_to_le_bytes(msg)
     mut vec = Array[UInt8].with_capacity(24_u64)
-    mut i: Int64 = 0
-    while i < 24
+    for i in 0...24
       vec.push!(raw_arr[i])
-      i += 1
     end
     send_raw!(vec.as_bytes)
   end

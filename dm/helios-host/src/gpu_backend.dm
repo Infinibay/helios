@@ -185,45 +185,31 @@ pub def filter_host_device_extensions(
   bda_allowed: Bool
 ) -> Array[String]
   mut enabled = Array[String].new
-  mut i: UInt64 = 0_u64
-  n = requested.size.to_u64
-  while i < n
+  for i in 0_u64...requested.size.to_u64
     name = requested[i]
-    if is_forbidden_headless_extension?(name)
-      i += 1_u64
-      next
-    end
-    if !bda_allowed && is_bda_extension?(name)
-      i += 1_u64
-      next
-    end
+    next if is_forbidden_headless_extension?(name)
+    next if !bda_allowed && is_bda_extension?(name)
     # Check if host physical device supports `name`
     mut supported = false
-    mut j: UInt64 = 0_u64
-    na = available.size.to_u64
-    while j < na
+    for j in 0_u64...available.size.to_u64
       if available[j] == name
         supported = true
         break
       end
-      j += 1_u64
     end
     if supported
       # Avoid duplicates
       mut dup = false
-      mut k: UInt64 = 0_u64
-      while k < enabled.size.to_u64
+      for k in 0_u64...enabled.size.to_u64
         if enabled[k] == name
           dup = true
           break
         end
-        k += 1_u64
       end
       if !dup
         enabled.push!(name.clone)
       end
     end
-    i += 1_u64
   end
   enabled
 end
@@ -274,20 +260,17 @@ pub def select_best_gpu_index(gpus: Array[HostGpuInfo], explicit_index: Option[U
   return None if n == 0_u64
   match explicit_index
     when Some(req)
-      mut i: UInt64 = 0_u64
-      while i < n
+      for i in 0_u64...n
         if gpus[i].index == req
           return Some(req)
         end
-        i += 1_u64
       end
       None
     when None
       mut best_idx: UInt64 = 0_u64
       mut best_rank = gpu_type_rank(gpus[0].device_type)
       mut best_vram = gpus[0].vram_total_bytes
-      mut i: UInt64 = 1_u64
-      while i < n
+      for i in 1_u64...n
         rank = gpu_type_rank(gpus[i].device_type)
         vram = gpus[i].vram_total_bytes
         if rank > best_rank || (rank == best_rank && vram > best_vram)
@@ -295,7 +278,6 @@ pub def select_best_gpu_index(gpus: Array[HostGpuInfo], explicit_index: Option[U
           best_rank = rank
           best_vram = vram
         end
-        i += 1_u64
       end
       Some(gpus[best_idx].index)
   end
@@ -408,10 +390,8 @@ end
 
 def write_u64_le_into!(mut buf: Array[UInt8], off: Int64, val: UInt64)
   le = endian.write_le_u64(val)
-  mut i: Int64 = 0
-  while i < 8
+  for i in 0...8
     buf[off + i] = le[i]
-    i += 1
   end
 end
 
@@ -478,8 +458,7 @@ pub def probe_host_gpus -> Array[HostGpuInfo]
       mut props_buf = Array[UInt8].filled(824_u64, 0_u8)
       mut mem_buf = Array[UInt8].filled(520_u64, 0_u8)
       mut qcnt_buf = Array[UInt8].filled(4_u64, 0_u8)
-      mut idx: UInt32 = 0_u32
-      while idx < limit
+      for idx in 0_u32...limit
         pdev_u64 = endian.read_le_u64(devs_buf.as_bytes, idx.to_u64 * 8_u64)
         if pdev_u64 != 0_u64
           pdev_ptr = trusted(reason: "non-null VkPhysicalDevice handle from vkEnumeratePhysicalDevices") do
@@ -500,10 +479,8 @@ pub def probe_host_gpus -> Array[HostGpuInfo]
           name    = read_cstr_from_array(pb, 20_u64, 256_u64)
 
           mut uuid: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
-          mut u: Int64 = 0
-          while u < 16
+          for u in 0...16
             uuid[u] = pb[276_u64 + u.to_u64]
-            u += 1
           end
 
           # Sum DEVICE_LOCAL memory heaps (`memoryHeapCount` at offset 260, `memoryHeaps[16]` at 264, stride 16)
@@ -511,15 +488,13 @@ pub def probe_host_gpus -> Array[HostGpuInfo]
           raw_hcnt = endian.read_le_u32(mb, 260_u64)
           hcnt = if raw_hcnt > 16_u32 then 16_u32 else raw_hcnt end
           mut vram_total: UInt64 = 0_u64
-          mut hi: UInt32 = 0_u32
-          while hi < hcnt
+          for hi in 0_u32...hcnt
             hoff = 264_u64 + hi.to_u64 * 16_u64
             hsize = endian.read_le_u64(mb, hoff)
             hflags = endian.read_le_u32(mb, hoff + 8_u64)
             if (hflags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0_u32
               vram_total += hsize
             end
-            hi += 1_u32
           end
 
           # Inspect queue families (`VkQueueFamilyProperties` = 24 bytes: flags@0, count@4, tsBits@8)
@@ -535,15 +510,13 @@ pub def probe_host_gpus -> Array[HostGpuInfo]
               vulkan.vk_get_physical_device_queue_family_properties(pdev_ptr, qcnt_buf.as_mut_ptr, qprops_buf.as_mut_ptr)
             end
             qb = qprops_buf.as_bytes
-            mut qi: UInt32 = 0_u32
-            while qi < qcnt
+            for qi in 0_u32...qcnt
               qoff = qi.to_u64 * 24_u64
               qflags = endian.read_le_u32(qb, qoff)
               tsbits = endian.read_le_u32(qb, qoff + 8_u64)
               if (qflags & VK_QUEUE_GRAPHICS_BIT) != 0_u32 then has_gfx = true end
               if (qflags & VK_QUEUE_COMPUTE_BIT) != 0_u32 then has_cmp = true end
               if queue_supports_timestamps?(qflags, tsbits) then has_ts = true end
-              qi += 1_u32
             end
           end
 
@@ -568,8 +541,7 @@ pub def probe_host_gpus -> Array[HostGpuInfo]
                 got_ec = endian.read_le_u32(ext_cnt_buf.as_bytes, 0_u64)
                 el = if got_ec < ec then got_ec else ec end
                 eb = ext_buf.as_bytes
-                mut ei: UInt32 = 0_u32
-                while ei < el
+                for ei in 0_u32...el
                   ename = read_cstr_from_array(eb, ei.to_u64 * 260_u64, 256_u64)
                   if ename == "VK_EXT_external_memory_host"
                     sup_ext_mem_host = true
@@ -578,7 +550,6 @@ pub def probe_host_gpus -> Array[HostGpuInfo]
                   elsif ename == "VK_EXT_device_fault"
                     sup_dev_fault = true
                   end
-                  ei += 1_u32
                 end
               end
             end
@@ -606,7 +577,6 @@ pub def probe_host_gpus -> Array[HostGpuInfo]
             cuda_available: is_nvidia && cuda_ok
           ))
         end
-        idx += 1_u32
       end
     end
   end

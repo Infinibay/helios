@@ -29,6 +29,8 @@ import scheduler as sched
 import cache as cache
 import gpu_backend as gpu
 import present_ipc as pipc
+import vk_exec as vk_exec
+import cuda_exec as cuda_exec
 
 # ============================================================================
 # 1. Constants & Verified Auth/Dispatch Invariants
@@ -123,25 +125,19 @@ impl AuthManager
 
   def prune_expired!(now_unix_s: UInt64)
     mut kept = Array[JtiRecord].new
-    mut i: UInt64 = 0_u64
-    n = @used_jtis.size.to_u64
-    while i < n
+    for i in 0_u64...@used_jtis.size.to_u64
       if @used_jtis[i].expires_unix_s > now_unix_s
         kept.push!(@used_jtis[i].clone)
       end
-      i += 1_u64
     end
     @used_jtis = take kept
   end
 
   def jti_already_used?(jti: StrView) -> Bool
-    mut i: UInt64 = 0_u64
-    n = @used_jtis.size.to_u64
-    while i < n
+    for i in 0_u64...@used_jtis.size.to_u64
       if @used_jtis[i].jti == jti
         return true
       end
-      i += 1_u64
     end
     false
   end
@@ -251,7 +247,7 @@ impl DispatchOutcome
     DispatchOutcome.new(
       has_reply: true,
       reply_flags: 0_u16,
-      reply_payload: take payload,
+      reply_payload: payload,
       async_event: None
     )
   end
@@ -260,8 +256,8 @@ impl DispatchOutcome
     DispatchOutcome.new(
       has_reply: true,
       reply_flags: 0_u16,
-      reply_payload: take payload,
-      async_event: Some(AsyncEventPacket.new(opcode: evt_opcode, payload: take evt_payload))
+      reply_payload: payload,
+      async_event: Some(AsyncEventPacket.new(opcode: evt_opcode, payload: evt_payload))
     )
   end
 
@@ -284,6 +280,7 @@ pub struct BufferResource
   sanitized_usage: UInt32
   flags: UInt32
   bound_memory: UInt64
+  vk_handle: UInt64
 end
 
 impl Clone for BufferResource
@@ -292,7 +289,8 @@ impl Clone for BufferResource
       size: @size,
       sanitized_usage: @sanitized_usage,
       flags: @flags,
-      bound_memory: @bound_memory
+      bound_memory: @bound_memory,
+      vk_handle: @vk_handle
     )
   end
 end
@@ -302,6 +300,7 @@ pub struct MemoryResource
   is_device_local: Bool
   is_host_visible: Bool
   zero_initialized: Bool
+  vk_handle: UInt64
 end
 
 impl Clone for MemoryResource
@@ -310,7 +309,8 @@ impl Clone for MemoryResource
       size: @size,
       is_device_local: @is_device_local,
       is_host_visible: @is_host_visible,
-      zero_initialized: @zero_initialized
+      zero_initialized: @zero_initialized,
+      vk_handle: @vk_handle
     )
   end
 end
@@ -318,35 +318,94 @@ end
 pub struct ShaderResource
   blake3_hash: FixedArray[UInt8, 32]
   word_count: UInt64
+  vk_handle: UInt64
 end
 
 impl Clone for ShaderResource
   pub def clone -> ShaderResource
     ShaderResource.new(
       blake3_hash: @blake3_hash,
-      word_count: @word_count
+      word_count: @word_count,
+      vk_handle: @vk_handle
     )
   end
 end
 
-pub struct CudaAllocResource
-  device_ptr: UInt64
+pub struct ImageResource
+  width: UInt32
+  height: UInt32
+  vk_format: UInt32
+  usage: UInt32
+  bound_memory: UInt64
+  vk_handle: UInt64
+end
+
+impl Clone for ImageResource
+  pub def clone -> ImageResource
+    ImageResource.new(
+      width: @width,
+      height: @height,
+      vk_format: @vk_format,
+      usage: @usage,
+      bound_memory: @bound_memory,
+      vk_handle: @vk_handle
+    )
+  end
+end
+
+pub struct FenceResource
+  signaled: Bool
+  vk_handle: UInt64
+end
+
+impl Clone for FenceResource
+  pub def clone -> FenceResource
+    FenceResource.new(
+      signaled: @signaled,
+      vk_handle: @vk_handle
+    )
+  end
+end
+
+pub struct VkObjResource
+  vk_handle: UInt64
+end
+
+impl Clone for VkObjResource
+  pub def clone -> VkObjResource
+    VkObjResource.new(vk_handle: @vk_handle)
+  end
+end
+
+pub struct IcdBufferEntry
+  guest_handle: UInt64
+  alive: Bool
   size: UInt64
-  owner_group_id: UInt64
+  sanitized_usage: UInt32
+  bound_memory: UInt64
+  vk_handle: UInt64
 end
 
-impl Clone for CudaAllocResource
-  pub def clone -> CudaAllocResource
-    CudaAllocResource.new(
-      device_ptr: @device_ptr,
-      size: @size,
-      owner_group_id: @owner_group_id
-    )
-  end
+pub struct IcdMemoryEntry
+  guest_handle: UInt64
+  alive: Bool
+  size: UInt64
+  is_device_local: Bool
+  is_host_visible: Bool
+  zero_initialized: Bool
+  vk_handle: UInt64
+end
+
+pub struct IcdFenceEntry
+  guest_handle: UInt64
+  alive: Bool
+  signaled: Bool
+  vk_handle: UInt64
 end
 
 pub struct VmContextEntry
   alive: Bool
+  icd_wire_mode: Bool
   context_id: UInt64
   device_slot: UInt8
   owner_group_id: UInt64
@@ -354,8 +413,26 @@ pub struct VmContextEntry
   api_version: UInt32
   buffers: slab.GenSlab[BufferResource]
   memories: slab.GenSlab[MemoryResource]
+  images: slab.GenSlab[ImageResource]
+  image_views: slab.GenSlab[VkObjResource]
+  samplers: slab.GenSlab[VkObjResource]
   shaders: slab.GenSlab[ShaderResource]
+  desc_set_layouts: slab.GenSlab[VkObjResource]
+  desc_pools: slab.GenSlab[VkObjResource]
+  desc_sets: slab.GenSlab[VkObjResource]
+  pipeline_layouts: slab.GenSlab[VkObjResource]
+  pipelines: slab.GenSlab[VkObjResource]
+  render_passes: slab.GenSlab[VkObjResource]
+  framebuffers: slab.GenSlab[VkObjResource]
+  fences: slab.GenSlab[FenceResource]
+  semaphores: slab.GenSlab[VkObjResource]
+  query_pools: slab.GenSlab[VkObjResource]
   swapchains: slab.GenSlab[pipc.HostSwapchainEntry]
+  icd_buffers: Array[IcdBufferEntry]
+  icd_memories: Array[IcdMemoryEntry]
+  icd_fences: Array[IcdFenceEntry]
+  replay_table: vk_exec.VkReplayTable
+  wsi_vk_image: UInt64
   submitted_batches: UInt64
   submitted_records: UInt64
 end
@@ -364,6 +441,7 @@ impl VmContextEntry
   pub def create(context_id: UInt64, device_slot: UInt8, owner_group_id: UInt64, app_name: StrView, api_version: UInt32) -> VmContextEntry
     VmContextEntry.new(
       alive: true,
+      icd_wire_mode: false,
       context_id: context_id,
       device_slot: device_slot,
       owner_group_id: owner_group_id,
@@ -371,8 +449,26 @@ impl VmContextEntry
       api_version: api_version,
       buffers: slab.GenSlab[BufferResource].create_default(handle.HandleType::Buffer, device_slot),
       memories: slab.GenSlab[MemoryResource].create_default(handle.HandleType::DeviceMemory, device_slot),
+      images: slab.GenSlab[ImageResource].create_default(handle.HandleType::Image, device_slot),
+      image_views: slab.GenSlab[VkObjResource].create_default(handle.HandleType::ImageView, device_slot),
+      samplers: slab.GenSlab[VkObjResource].create_default(handle.HandleType::Sampler, device_slot),
       shaders: slab.GenSlab[ShaderResource].create_default(handle.HandleType::ShaderModule, device_slot),
+      desc_set_layouts: slab.GenSlab[VkObjResource].create_default(handle.HandleType::DescriptorSetLayout, device_slot),
+      desc_pools: slab.GenSlab[VkObjResource].create_default(handle.HandleType::DescriptorPool, device_slot),
+      desc_sets: slab.GenSlab[VkObjResource].create_default(handle.HandleType::DescriptorSet, device_slot),
+      pipeline_layouts: slab.GenSlab[VkObjResource].create_default(handle.HandleType::PipelineLayout, device_slot),
+      pipelines: slab.GenSlab[VkObjResource].create_default(handle.HandleType::Pipeline, device_slot),
+      render_passes: slab.GenSlab[VkObjResource].create_default(handle.HandleType::RenderPass, device_slot),
+      framebuffers: slab.GenSlab[VkObjResource].create_default(handle.HandleType::Framebuffer, device_slot),
+      fences: slab.GenSlab[FenceResource].create_default(handle.HandleType::Fence, device_slot),
+      semaphores: slab.GenSlab[VkObjResource].create_default(handle.HandleType::Semaphore, device_slot),
+      query_pools: slab.GenSlab[VkObjResource].create_default(handle.HandleType::QueryPool, device_slot),
       swapchains: slab.GenSlab[pipc.HostSwapchainEntry].create_default(handle.HandleType::Swapchain, device_slot),
+      icd_buffers: Array[IcdBufferEntry].new,
+      icd_memories: Array[IcdMemoryEntry].new,
+      icd_fences: Array[IcdFenceEntry].new,
+      replay_table: vk_exec.VkReplayTable.create,
+      wsi_vk_image: 0_u64,
       submitted_batches: 0_u64,
       submitted_records: 0_u64
     )
@@ -412,9 +508,10 @@ pub struct VmSession
   has_shm_heap: Bool
   cuda_available: Bool
   next_context_id: UInt64
-  next_cuda_ptr: UInt64
   contexts: Array[VmContextEntry]
-  cuda_allocs: Array[CudaAllocResource]
+  vk_dev: vk_exec.VkExecDevice
+  cuda_engine: cuda_exec.CudaSessionEngine
+  present_ipc: pipc.PresentIpcClient
   wsi_pool: pipc.WsiSyncSlotPool
   last_pressure_ack_seq: UInt64
   total_packets: UInt64
@@ -423,10 +520,8 @@ end
 def pressure_event_to_array(evt: events.VramPressureEvent) -> Array[UInt8]
   arr = evt.to_le_bytes
   mut out = Array[UInt8].with_capacity(48_u64)
-  mut i: Int64 = 0
-  while i < 48
+  for i in 0...48
     out.push!(arr[i])
-    i += 1
   end
   out
 end
@@ -444,13 +539,34 @@ impl VmSession
       has_shm_heap: has_shm_heap,
       cuda_available: cuda_available,
       next_context_id: 1_u64,
-      next_cuda_ptr: 0x0000_7000_0000_0000_u64,
       contexts: Array[VmContextEntry].new,
-      cuda_allocs: Array[CudaAllocResource].new,
+      vk_dev: vk_exec.VkExecDevice.empty,
+      cuda_engine: cuda_exec.CudaSessionEngine.create(cuda_available),
+      present_ipc: pipc.PresentIpcClient.connect_optional(None),
       wsi_pool: pipc.WsiSyncSlotPool.create,
       last_pressure_ack_seq: 0_u64,
       total_packets: 0_u64
     )
+  end
+
+  # Activates the real physical headless Vulkan 1.3 execution engine (`libvulkan.so.1`) on this VM session.
+  pub def enable_real_vulkan!(preferred_gpu: Option[UInt32]) -> Result[Int32, Int32]
+    if @vk_dev.alive?
+      return Ok(0_i32)
+    end
+    dev = match vk_exec.VkExecDevice.open(preferred_gpu, @bda_allowed)
+      when Ok(d)   then d
+      when Err(rc) then return Err(rc)
+    end
+    @vk_dev = take dev
+    Ok(0_i32)
+  end
+
+  pub def has_real_vulkan? -> Bool = @vk_dev.alive?
+
+  pub def attach_present_ipc!(socket_path: Option[String])
+    @present_ipc.close!
+    @present_ipc = pipc.PresentIpcClient.connect_optional(socket_path)
   end
 
   pub def set_shm_hypervisor_bound!(bound: Bool)
@@ -465,26 +581,20 @@ impl VmSession
   pub def shutdown_requested? -> Bool = @shutdown_requested
   pub def context_count -> UInt64
     mut cnt: UInt64 = 0_u64
-    mut i: UInt64 = 0_u64
-    n = @contexts.size.to_u64
-    while i < n
+    for i in 0_u64...@contexts.size.to_u64
       if @contexts[i].alive
         cnt += 1_u64
       end
-      i += 1_u64
     end
     cnt
   end
-  pub def cuda_alloc_count -> UInt64 = @cuda_allocs.size.to_u64
+  pub def cuda_alloc_count -> UInt64 = @cuda_engine.live_alloc_count
 
   def find_context_idx(context_id: UInt64) -> Option[UInt64]
-    mut i: UInt64 = 0_u64
-    n = @contexts.size.to_u64
-    while i < n
+    for i in 0_u64...@contexts.size.to_u64
       if @contexts[i].alive && @contexts[i].context_id == context_id
         return Some(i)
       end
-      i += 1_u64
     end
     None
   end
@@ -496,25 +606,112 @@ impl VmSession
   )
     return if !@contexts[idx].alive
     @contexts[idx].alive = false
-    # Release all DEVICE_LOCAL memories back into HeliosVramLedger
+    if @vk_dev.alive?
+      _ = @vk_dev.device_wait_idle!
+    end
+    # Destroy native Vulkan objects in strict dependency order before freeing bound memory
+    fbs = @contexts[idx].framebuffers.drain_live!
+    for fbi in 0_u64...fbs.size.to_u64
+      if @vk_dev.alive? && fbs[fbi].value.vk_handle != 0_u64 then @vk_dev.destroy_framebuffer!(fbs[fbi].value.vk_handle) end
+    end
+    pipes = @contexts[idx].pipelines.drain_live!
+    for pi in 0_u64...pipes.size.to_u64
+      if @vk_dev.alive? && pipes[pi].value.vk_handle != 0_u64 then @vk_dev.destroy_pipeline!(pipes[pi].value.vk_handle) end
+    end
+    plays = @contexts[idx].pipeline_layouts.drain_live!
+    for pli in 0_u64...plays.size.to_u64
+      if @vk_dev.alive? && plays[pli].value.vk_handle != 0_u64 then @vk_dev.destroy_pipeline_layout!(plays[pli].value.vk_handle) end
+    end
+    rps = @contexts[idx].render_passes.drain_live!
+    for rpi in 0_u64...rps.size.to_u64
+      if @vk_dev.alive? && rps[rpi].value.vk_handle != 0_u64 then @vk_dev.destroy_render_pass!(rps[rpi].value.vk_handle) end
+    end
+    _ = @contexts[idx].desc_sets.drain_live!
+    dpools = @contexts[idx].desc_pools.drain_live!
+    for dpi in 0_u64...dpools.size.to_u64
+      if @vk_dev.alive? && dpools[dpi].value.vk_handle != 0_u64 then @vk_dev.destroy_descriptor_pool!(dpools[dpi].value.vk_handle) end
+    end
+    dsls = @contexts[idx].desc_set_layouts.drain_live!
+    for dli in 0_u64...dsls.size.to_u64
+      if @vk_dev.alive? && dsls[dli].value.vk_handle != 0_u64 then @vk_dev.destroy_descriptor_set_layout!(dsls[dli].value.vk_handle) end
+    end
+    iviews = @contexts[idx].image_views.drain_live!
+    for ivi in 0_u64...iviews.size.to_u64
+      if @vk_dev.alive? && iviews[ivi].value.vk_handle != 0_u64 then @vk_dev.destroy_image_view!(iviews[ivi].value.vk_handle) end
+    end
+    samps = @contexts[idx].samplers.drain_live!
+    for smpi in 0_u64...samps.size.to_u64
+      if @vk_dev.alive? && samps[smpi].value.vk_handle != 0_u64 then @vk_dev.destroy_sampler!(samps[smpi].value.vk_handle) end
+    end
+    shs = @contexts[idx].shaders.drain_live!
+    for shi in 0_u64...shs.size.to_u64
+      if @vk_dev.alive? && shs[shi].value.vk_handle != 0_u64 then @vk_dev.destroy_shader_module!(shs[shi].value.vk_handle) end
+    end
+    bufs = @contexts[idx].buffers.drain_live!
+    for bi in 0_u64...bufs.size.to_u64
+      if @vk_dev.alive? && bufs[bi].value.vk_handle != 0_u64 then @vk_dev.destroy_buffer!(bufs[bi].value.vk_handle) end
+    end
+    imgs = @contexts[idx].images.drain_live!
+    for ii in 0_u64...imgs.size.to_u64
+      if @vk_dev.alive? && imgs[ii].value.vk_handle != 0_u64 then @vk_dev.destroy_image!(imgs[ii].value.vk_handle) end
+    end
+    qps = @contexts[idx].query_pools.drain_live!
+    for qpi in 0_u64...qps.size.to_u64
+      if @vk_dev.alive? && qps[qpi].value.vk_handle != 0_u64 then @vk_dev.destroy_query_pool!(qps[qpi].value.vk_handle) end
+    end
+    fns = @contexts[idx].fences.drain_live!
+    for fi in 0_u64...fns.size.to_u64
+      if @vk_dev.alive? && fns[fi].value.vk_handle != 0_u64 then @vk_dev.destroy_fence!(fns[fi].value.vk_handle) end
+    end
+    sems = @contexts[idx].semaphores.drain_live!
+    for smi in 0_u64...sems.size.to_u64
+      if @vk_dev.alive? && sems[smi].value.vk_handle != 0_u64 then @vk_dev.destroy_semaphore!(sems[smi].value.vk_handle) end
+    end
+    # Release all DEVICE_LOCAL memories back into HeliosVramLedger & free native VkDeviceMemory
     mems = @contexts[idx].memories.drain_live!
-    mut mi: UInt64 = 0_u64
-    while mi < mems.size.to_u64
+    for mi in 0_u64...mems.size.to_u64
+      if @vk_dev.alive? && mems[mi].value.vk_handle != 0_u64
+        @vk_dev.free_memory!(mems[mi].value.vk_handle)
+      end
       if mems[mi].value.is_device_local
         _ = vram.release!(@vm_id, mems[mi].value.size)
       end
-      mi += 1_u64
     end
-    # Return WSI sync slots back to WsiSyncSlotPool
+    # Release ICD client-handle GPU resources in dependency order (buffers/fences before memories)
+    for ibi in 0_u64...@contexts[idx].icd_buffers.size.to_u64
+      if @contexts[idx].icd_buffers[ibi].alive
+        vh = @contexts[idx].icd_buffers[ibi].vk_handle
+        @contexts[idx].icd_buffers[ibi].alive = false
+        if @vk_dev.alive? && vh != 0_u64 then @vk_dev.destroy_buffer!(vh) end
+      end
+    end
+    for ifi in 0_u64...@contexts[idx].icd_fences.size.to_u64
+      if @contexts[idx].icd_fences[ifi].alive
+        vh = @contexts[idx].icd_fences[ifi].vk_handle
+        @contexts[idx].icd_fences[ifi].alive = false
+        if @vk_dev.alive? && vh != 0_u64 then @vk_dev.destroy_fence!(vh) end
+      end
+    end
+    for imi in 0_u64...@contexts[idx].icd_memories.size.to_u64
+      if @contexts[idx].icd_memories[imi].alive
+        vh = @contexts[idx].icd_memories[imi].vk_handle
+        is_dl = @contexts[idx].icd_memories[imi].is_device_local
+        msz = @contexts[idx].icd_memories[imi].size
+        @contexts[idx].icd_memories[imi].alive = false
+        if @vk_dev.alive? && vh != 0_u64 then @vk_dev.free_memory!(vh) end
+        if is_dl then _ = vram.release!(@vm_id, msz) end
+      end
+    end
+    # Return WSI sync slots back to WsiSyncSlotPool & notify PresentIPC
     swaps = @contexts[idx].swapchains.drain_live!
-    mut si: UInt64 = 0_u64
-    while si < swaps.size.to_u64
+    for si in 0_u64...swaps.size.to_u64
       e = swaps[si].value
+      if @present_ipc.connected?
+        _ = @present_ipc.send_unregister_surface!(present.unregister_surface_new(0_u16, @contexts[idx].context_id, e.surface_id))
+      end
       _ = @wsi_pool.free_pair!(pipc.WsiSyncPair.new(acquire_slot: e.acquire_sync_slot, present_slot: e.present_sync_slot))
-      si += 1_u64
     end
-    _ = @contexts[idx].buffers.drain_live!
-    _ = @contexts[idx].shaders.drain_live!
+    @contexts[idx].wsi_vk_image = 0_u64
     match sb
       when Some(status_view) then _ = vram.mirror_to_status_block(@vm_id, status_view)
       when None              then ()
@@ -527,29 +724,15 @@ impl VmSession
     sb: Option[shm_layout.StatusBlockView]
   ) -> UInt64
     mut reclaimed: UInt64 = 0_u64
-    mut i: UInt64 = 0_u64
-    n = @contexts.size.to_u64
-    while i < n
+    for i in 0_u64...@contexts.size.to_u64
       if @contexts[i].alive && @contexts[i].owner_group_id == owner_group_id
         release_context_at!(i, mut vram, sb)
         reclaimed += 1_u64
       end
-      i += 1_u64
     end
 
-    # Also reclaim CUDA allocations owned by this group
-    mut kept_cuda = Array[CudaAllocResource].new
-    mut ci: UInt64 = 0_u64
-    while ci < @cuda_allocs.size.to_u64
-      if @cuda_allocs[ci].owner_group_id == owner_group_id
-        _ = vram.release!(@vm_id, @cuda_allocs[ci].size)
-        reclaimed += 1_u64
-      else
-        kept_cuda.push!(@cuda_allocs[ci].clone)
-      end
-      ci += 1_u64
-    end
-    @cuda_allocs = take kept_cuda
+    # Also reclaim real CUDA contexts/allocations/streams/events/modules owned by this group
+    reclaimed += @cuda_engine.reclaim_owner_group!(@vm_id, owner_group_id, mut vram, sb)
     match sb
       when Some(status_view) then _ = vram.mirror_to_status_block(@vm_id, status_view)
       when None              then ()
@@ -561,24 +744,160 @@ impl VmSession
     mut vram: ledger.HeliosVramLedger,
     sb: Option[shm_layout.StatusBlockView]
   )
-    mut i: UInt64 = 0_u64
-    n = @contexts.size.to_u64
-    while i < n
+    for i in 0_u64...@contexts.size.to_u64
       if @contexts[i].alive
         release_context_at!(i, mut vram, sb)
       end
-      i += 1_u64
     end
 
-    mut ci: UInt64 = 0_u64
-    while ci < @cuda_allocs.size.to_u64
-      _ = vram.release!(@vm_id, @cuda_allocs[ci].size)
-      ci += 1_u64
-    end
-    @cuda_allocs = Array[CudaAllocResource].new
+    @cuda_engine.teardown!(@vm_id, mut vram, sb)
+    @vk_dev.destroy!
+    @present_ipc.close!
     match sb
       when Some(status_view) then _ = vram.mirror_to_status_block(@vm_id, status_view)
       when None              then ()
+    end
+  end
+
+  def vk_result_ok_reply(rc: Int32) -> DispatchOutcome
+    mut w = codec.BinWriter.create
+    w.write_i32!(rc)
+    DispatchOutcome.ok_reply(w.to_array)
+  end
+
+  def handle_create_context_or_instance!(
+    opcode: UInt16,
+    owner_group_id: UInt64,
+    payload: Bytes
+  ) -> DispatchOutcome
+    if !context_slot_available?(context_count)
+      return DispatchOutcome.err_reply(slab.VK_ERROR_OUT_OF_HOST_MEMORY, op.HeliosErrorCode::HandleCapExceeded, "max VM contexts exceeded")
+    end
+    mut r = codec.BinReader.from_bytes(payload)
+    req = match auth.CreateContextReq.decode(mut r)
+      when Ok(v)  then v
+      when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "malformed CreateContextReq")
+    end
+    cid = @next_context_id
+    @next_context_id += 1_u64
+    dev_slot = ((cid - 1_u64) % 256_u64).to_u8
+    mut entry = VmContextEntry.create(cid, dev_slot, owner_group_id, req.app_name, req.api_version)
+    entry.icd_wire_mode = (opcode == op.OP_VK_CREATE_INSTANCE)
+    @contexts.push!(take entry)
+    mut w = codec.BinWriter.create
+    w.write_u64!(cid)
+    @vk_dev.encode_physical_device_snapshot(mut w, @has_shm_heap)
+    DispatchOutcome.ok_reply(w.to_array)
+  end
+
+  def handle_vk_create_device!(
+    context_id: UInt64,
+    owner_group_id: UInt64,
+    payload: Bytes
+  ) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    dev_handle_raw = match r.read_u64!
+      when Ok(v)  then v
+      when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateDevice missing device_handle")
+    end
+    _phys_idx = match r.read_u32!
+      when Ok(v)  then v
+      when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateDevice missing physical_device_index")
+    end
+    ext_len = match r.read_u32!
+      when Ok(v)  then v
+      when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateDevice missing enabled_extensions len")
+    end
+    return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "too many device extensions") if ext_len > 256_u32
+    for _ei in 0_u32...ext_len
+      _ = match r.read_str_capped!(256_u64)
+        when Ok(_)  then ()
+        when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateDevice truncated extension")
+      end
+    end
+    qf_len = match r.read_u32!
+      when Ok(v)  then v
+      when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateDevice missing queue_families len")
+    end
+    return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "too many queue families") if qf_len > 64_u32
+    for _qi in 0_u32...qf_len
+      _ = match r.read_u32! when Ok(_) then () when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateDevice truncated qfi") end
+      _ = match r.read_u32! when Ok(_) then () when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateDevice truncated qcnt") end
+    end
+    request_bda = match r.read_bool!
+      when Ok(v)  then v
+      when Err(_) then false
+    end
+    dev_slot = handle.HeliosHandle.from_raw(dev_handle_raw).device_slot
+    if dev_slot == 0_u8
+      return DispatchOutcome.err_reply(-3_i32, op.HeliosErrorCode::InvalidHandle, "CreateDevice device_slot must be in 1..=255")
+    end
+    match find_context_idx(context_id)
+      when Some(existing_idx)
+        if @contexts[existing_idx].owner_group_id != owner_group_id
+          return DispatchOutcome.err_reply(-3_i32, op.HeliosErrorCode::AuthRejected, "CreateDevice target key belongs to another queue")
+        end
+        @contexts[existing_idx].icd_wire_mode = true
+      when None
+        if !context_slot_available?(context_count)
+          return DispatchOutcome.err_reply(slab.VK_ERROR_OUT_OF_HOST_MEMORY, op.HeliosErrorCode::HandleCapExceeded, "max VM contexts exceeded")
+        end
+        mut dev_entry = VmContextEntry.create(context_id, dev_slot, owner_group_id, "vk-device", gpu.VK_API_VERSION_1_3)
+        dev_entry.icd_wire_mode = true
+        @contexts.push!(take dev_entry)
+    end
+    mut w = codec.BinWriter.create
+    w.write_i32!(gpu.VK_SUCCESS)
+    w.write_bool!(@has_shm_heap && @vk_dev.supports_external_memory_host?)
+    w.write_u64!(0_u64) # super_slab_size
+    w.write_u32!(0_u32) # super_slab_count
+    w.write_bool!(@bda_allowed && request_bda)
+    DispatchOutcome.ok_reply(w.to_array)
+  end
+
+  def handle_destroy_context_or_instance!(
+    opcode: UInt16,
+    context_id: UInt64,
+    owner_group_id: UInt64,
+    mut vram: ledger.HeliosVramLedger,
+    sb: Option[shm_layout.StatusBlockView]
+  ) -> DispatchOutcome
+    if is_reclaim_context_sentinel?(context_id)
+      reclaimed = reclaim_owner_group!(owner_group_id, mut vram, sb)
+      mut w = codec.BinWriter.create
+      w.write_u64!(reclaimed)
+      return DispatchOutcome.ok_reply(w.to_array)
+    end
+    if opcode == op.OP_VK_DESTROY_INSTANCE
+      for ci in 0_u64...@contexts.size.to_u64
+        if @contexts[ci].alive && @contexts[ci].owner_group_id == owner_group_id
+          c = @contexts[ci].context_id
+          if c == context_id || (context_id != 0_u64 && (c / 256_u64) == context_id)
+            release_context_at!(ci, mut vram, sb)
+          end
+        end
+      end
+      return vk_result_ok_reply(gpu.VK_SUCCESS)
+    end
+    if opcode == op.OP_VK_DESTROY_DEVICE
+      match find_context_idx(context_id)
+        when Some(idx)
+          if @contexts[idx].owner_group_id == owner_group_id
+            release_context_at!(idx, mut vram, sb)
+          end
+        when None then ()
+      end
+      return vk_result_ok_reply(gpu.VK_SUCCESS)
+    end
+    match find_context_idx(context_id)
+      when None
+        DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::InvalidHandle, "unknown context_id")
+      when Some(idx)
+        if @contexts[idx].owner_group_id != owner_group_id
+          return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::AuthRejected, "cross-owner context destroy rejected")
+        end
+        release_context_at!(idx, mut vram, sb)
+        DispatchOutcome.ok_reply(Array[UInt8].new)
     end
   end
 
@@ -628,10 +947,8 @@ impl VmSession
 
     if opcode == op.OP_CTRL_PING
       mut echo = Array[UInt8].with_capacity(payload.size)
-      mut i: UInt64 = 0_u64
-      while i < payload.size
+      for i in 0_u64...payload.size
         echo.push!(payload[i])
-        i += 1_u64
       end
       return DispatchOutcome.ok_reply(take echo)
     end
@@ -644,42 +961,16 @@ impl VmSession
       return DispatchOutcome.ok_reply(Array[UInt8].new)
     end
 
-    if opcode == op.OP_CTRL_CREATE_CONTEXT
-      if !context_slot_available?(context_count)
-        return DispatchOutcome.err_reply(slab.VK_ERROR_OUT_OF_HOST_MEMORY, op.HeliosErrorCode::HandleCapExceeded, "max VM contexts exceeded")
-      end
-      mut r = codec.BinReader.from_bytes(payload)
-      req = match auth.CreateContextReq.decode(mut r)
-        when Ok(v)  then v
-        when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "malformed CreateContextReq")
-      end
-      cid = @next_context_id
-      @next_context_id += 1_u64
-      dev_slot = ((cid - 1_u64) % 256_u64).to_u8
-      @contexts.push!(VmContextEntry.create(cid, dev_slot, owner_group_id, req.app_name, req.api_version))
-      mut w = codec.BinWriter.create
-      w.write_u64!(cid)
-      w.write_u8!(dev_slot)
-      return DispatchOutcome.ok_reply(w.to_array)
+    if opcode == op.OP_CTRL_CREATE_CONTEXT || opcode == op.OP_VK_CREATE_INSTANCE
+      return handle_create_context_or_instance!(opcode, owner_group_id, payload)
     end
 
-    if opcode == op.OP_CTRL_DESTROY_CONTEXT
-      if is_reclaim_context_sentinel?(context_id)
-        reclaimed = reclaim_owner_group!(owner_group_id, mut svc.vram_ledger, sb)
-        mut w = codec.BinWriter.create
-        w.write_u64!(reclaimed)
-        return DispatchOutcome.ok_reply(w.to_array)
-      end
-      match find_context_idx(context_id)
-        when None
-          return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::InvalidHandle, "unknown context_id")
-        when Some(idx)
-          if @contexts[idx].owner_group_id != owner_group_id
-            return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::AuthRejected, "cross-owner context destroy rejected")
-          end
-          release_context_at!(idx, mut svc.vram_ledger, sb)
-          return DispatchOutcome.ok_reply(Array[UInt8].new)
-      end
+    if opcode == op.OP_VK_CREATE_DEVICE
+      return handle_vk_create_device!(context_id, owner_group_id, payload)
+    end
+
+    if opcode == op.OP_CTRL_DESTROY_CONTEXT || opcode == op.OP_VK_DESTROY_INSTANCE || opcode == op.OP_VK_DESTROY_DEVICE
+      return handle_destroy_context_or_instance!(opcode, context_id, owner_group_id, mut svc.vram_ledger, sb)
     end
 
     if opcode == op.OP_EVT_VRAM_PRESSURE_ACK
@@ -705,11 +996,7 @@ impl VmSession
       return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::AuthRejected, "cross-queue context access denied")
     end
 
-    if opcode == op.OP_VK_CREATE_BUFFER
-      dispatch_vk_create_buffer!(ctx_idx, payload)
-    elsif opcode == op.OP_VK_DESTROY_BUFFER
-      dispatch_vk_destroy_buffer!(ctx_idx, payload)
-    elsif opcode == op.OP_VK_ALLOCATE_MEMORY
+    if opcode == op.OP_VK_ALLOCATE_MEMORY
       dispatch_vk_allocate_memory!(ctx_idx, payload, mut svc.vram_ledger, sb)
     elsif opcode == op.OP_VK_FREE_MEMORY
       dispatch_vk_free_memory!(ctx_idx, payload, mut svc.vram_ledger, sb)
@@ -717,14 +1004,8 @@ impl VmSession
       dispatch_vk_create_shader!(ctx_idx, payload, mut svc.spirv_cas)
     elsif opcode == op.OP_VK_QUEUE_SUBMIT2
       dispatch_vk_queue_submit!(ctx_idx, payload, now_mono_ns, mut svc.drr)
-    elsif opcode == op.OP_WSI_CREATE_SWAPCHAIN
-      dispatch_wsi_create_swapchain!(ctx_idx, payload)
-    elsif opcode == op.OP_WSI_DESTROY_SWAPCHAIN
-      dispatch_wsi_destroy_swapchain!(ctx_idx, payload)
-    elsif opcode == op.OP_WSI_PRESENT
-      dispatch_wsi_present!(ctx_idx, payload)
     else
-      DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::UnknownOpcode, "unhandled opcode")
+      dispatch_context_vk_local_op!(ctx_idx, opcode, payload)
     end
   end
 
@@ -779,10 +1060,8 @@ impl VmSession
     # 2. Control opcodes
     if opcode == op.OP_CTRL_PING
       mut echo = Array[UInt8].with_capacity(payload.size)
-      mut i: UInt64 = 0_u64
-      while i < payload.size
+      for i in 0_u64...payload.size
         echo.push!(payload[i])
-        i += 1_u64
       end
       return DispatchOutcome.ok_reply(take echo)
     end
@@ -795,42 +1074,16 @@ impl VmSession
       return DispatchOutcome.ok_reply(Array[UInt8].new)
     end
 
-    if opcode == op.OP_CTRL_CREATE_CONTEXT
-      if !context_slot_available?(context_count)
-        return DispatchOutcome.err_reply(slab.VK_ERROR_OUT_OF_HOST_MEMORY, op.HeliosErrorCode::HandleCapExceeded, "max VM contexts exceeded")
-      end
-      mut r = codec.BinReader.from_bytes(payload)
-      req = match auth.CreateContextReq.decode(mut r)
-        when Ok(v)  then v
-        when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "malformed CreateContextReq")
-      end
-      cid = @next_context_id
-      @next_context_id += 1_u64
-      dev_slot = ((cid - 1_u64) % 256_u64).to_u8
-      @contexts.push!(VmContextEntry.create(cid, dev_slot, owner_group_id, req.app_name, req.api_version))
-      mut w = codec.BinWriter.create
-      w.write_u64!(cid)
-      w.write_u8!(dev_slot)
-      return DispatchOutcome.ok_reply(w.to_array)
+    if opcode == op.OP_CTRL_CREATE_CONTEXT || opcode == op.OP_VK_CREATE_INSTANCE
+      return handle_create_context_or_instance!(opcode, owner_group_id, payload)
     end
 
-    if opcode == op.OP_CTRL_DESTROY_CONTEXT
-      if is_reclaim_context_sentinel?(context_id)
-        reclaimed = reclaim_owner_group!(owner_group_id, mut vram, sb)
-        mut w = codec.BinWriter.create
-        w.write_u64!(reclaimed)
-        return DispatchOutcome.ok_reply(w.to_array)
-      end
-      match find_context_idx(context_id)
-        when None
-          return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::InvalidHandle, "unknown context_id")
-        when Some(idx)
-          if @contexts[idx].owner_group_id != owner_group_id
-            return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::AuthRejected, "cross-owner context destroy rejected")
-          end
-          release_context_at!(idx, mut vram, sb)
-          return DispatchOutcome.ok_reply(Array[UInt8].new)
-      end
+    if opcode == op.OP_VK_CREATE_DEVICE
+      return handle_vk_create_device!(context_id, owner_group_id, payload)
+    end
+
+    if opcode == op.OP_CTRL_DESTROY_CONTEXT || opcode == op.OP_VK_DESTROY_INSTANCE || opcode == op.OP_VK_DESTROY_DEVICE
+      return handle_destroy_context_or_instance!(opcode, context_id, owner_group_id, mut vram, sb)
     end
 
     # 3. Event ACK (`OP_EVT_VRAM_PRESSURE_ACK`)
@@ -859,30 +1112,155 @@ impl VmSession
       return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::AuthRejected, "cross-queue context access denied")
     end
 
-    if opcode == op.OP_VK_CREATE_BUFFER
-      return dispatch_vk_create_buffer!(ctx_idx, payload)
-    elsif opcode == op.OP_VK_DESTROY_BUFFER
-      return dispatch_vk_destroy_buffer!(ctx_idx, payload)
-    elsif opcode == op.OP_VK_ALLOCATE_MEMORY
-      return dispatch_vk_allocate_memory!(ctx_idx, payload, mut vram, sb)
+    if opcode == op.OP_VK_ALLOCATE_MEMORY
+      dispatch_vk_allocate_memory!(ctx_idx, payload, mut vram, sb)
     elsif opcode == op.OP_VK_FREE_MEMORY
-      return dispatch_vk_free_memory!(ctx_idx, payload, mut vram, sb)
+      dispatch_vk_free_memory!(ctx_idx, payload, mut vram, sb)
     elsif opcode == op.OP_VK_CREATE_SHADER_MODULE
-      return dispatch_vk_create_shader!(ctx_idx, payload, mut spirv_cas)
+      dispatch_vk_create_shader!(ctx_idx, payload, mut spirv_cas)
     elsif opcode == op.OP_VK_QUEUE_SUBMIT2
-      return dispatch_vk_queue_submit!(ctx_idx, payload, now_mono_ns, mut drr)
+      dispatch_vk_queue_submit!(ctx_idx, payload, now_mono_ns, mut drr)
+    else
+      dispatch_context_vk_local_op!(ctx_idx, opcode, payload)
+    end
+  end
+
+  def dispatch_context_vk_local_op!(
+    ctx_idx: UInt64,
+    opcode: UInt16,
+    payload: Bytes
+  ) -> DispatchOutcome
+    if opcode == op.OP_VK_CREATE_BUFFER
+      dispatch_vk_create_buffer!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_DESTROY_BUFFER
+      dispatch_vk_destroy_buffer!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_GET_BUFFER_MEM_REQS
+      dispatch_vk_get_buffer_mem_reqs!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_BIND_BUFFER_MEMORY2
+      dispatch_vk_bind_buffer_memory!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_REGISTER_SHM_MEMORY
+      dispatch_vk_register_shm_memory!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_WRITE_MEMORY_RANGE
+      dispatch_vk_write_memory_range!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_READ_MEMORY_RANGE
+      dispatch_vk_read_memory_range!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_CREATE_IMAGE
+      dispatch_vk_create_image!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_DESTROY_IMAGE
+      dispatch_vk_destroy_image!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_GET_IMAGE_MEM_REQS
+      dispatch_vk_get_image_mem_reqs!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_BIND_IMAGE_MEMORY2
+      dispatch_vk_bind_image_memory!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_CREATE_IMAGE_VIEW
+      dispatch_vk_create_image_view!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_DESTROY_IMAGE_VIEW
+      dispatch_vk_destroy_image_view!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_CREATE_SAMPLER
+      dispatch_vk_create_sampler!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_DESTROY_SAMPLER
+      dispatch_vk_destroy_sampler!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_DESTROY_SHADER_MODULE
+      dispatch_vk_destroy_shader!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_CREATE_DESC_SET_LAYOUT
+      dispatch_vk_create_desc_set_layout!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_DESTROY_DESC_SET_LAYOUT
+      dispatch_vk_destroy_desc_set_layout!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_CREATE_DESC_POOL
+      dispatch_vk_create_desc_pool!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_DESTROY_DESC_POOL
+      dispatch_vk_destroy_desc_pool!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_RESET_DESC_POOL
+      dispatch_vk_reset_desc_pool!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_ALLOCATE_DESC_SETS
+      dispatch_vk_allocate_desc_sets!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_UPDATE_DESC_SETS
+      dispatch_vk_update_desc_sets!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_CREATE_PIPELINE_LAYOUT
+      dispatch_vk_create_pipeline_layout!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_DESTROY_PIPELINE_LAYOUT
+      dispatch_vk_destroy_pipeline_layout!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_CREATE_COMPUTE_PIPELINES
+      dispatch_vk_create_compute_pipeline!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_CREATE_GRAPHICS_PIPELINES
+      dispatch_vk_create_graphics_pipeline!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_DESTROY_PIPELINE
+      dispatch_vk_destroy_pipeline!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_CREATE_RENDER_PASS2
+      dispatch_vk_create_render_pass!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_DESTROY_RENDER_PASS
+      dispatch_vk_destroy_render_pass!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_CREATE_FRAMEBUFFER
+      dispatch_vk_create_framebuffer!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_DESTROY_FRAMEBUFFER
+      dispatch_vk_destroy_framebuffer!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_CREATE_FENCE
+      dispatch_vk_create_fence!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_DESTROY_FENCE
+      dispatch_vk_destroy_fence!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_RESET_FENCES
+      dispatch_vk_reset_fences!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_WAIT_FOR_FENCES
+      dispatch_vk_wait_for_fences!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_GET_FENCE_STATUS
+      dispatch_vk_get_fence_status!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_CREATE_SEMAPHORE
+      dispatch_vk_create_semaphore!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_DESTROY_SEMAPHORE
+      dispatch_vk_destroy_semaphore!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_CREATE_QUERY_POOL
+      dispatch_vk_create_query_pool!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_DESTROY_QUERY_POOL
+      dispatch_vk_destroy_query_pool!(ctx_idx, payload)
+    elsif opcode == op.OP_VK_QUEUE_WAIT_IDLE
+      dispatch_vk_queue_wait_idle!
+    elsif opcode == op.OP_VK_DEVICE_WAIT_IDLE
+      dispatch_vk_device_wait_idle!
     elsif opcode == op.OP_WSI_CREATE_SWAPCHAIN
-      return dispatch_wsi_create_swapchain!(ctx_idx, payload)
+      dispatch_wsi_create_swapchain!(ctx_idx, payload)
     elsif opcode == op.OP_WSI_DESTROY_SWAPCHAIN
-      return dispatch_wsi_destroy_swapchain!(ctx_idx, payload)
+      dispatch_wsi_destroy_swapchain!(ctx_idx, payload)
     elsif opcode == op.OP_WSI_PRESENT
-      return dispatch_wsi_present!(ctx_idx, payload)
+      dispatch_wsi_present!(ctx_idx, payload)
     else
       DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::UnknownOpcode, "unhandled opcode")
     end
   end
 
   def dispatch_vk_create_buffer!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    if @contexts[ctx_idx].icd_wire_mode
+      mut r = codec.BinReader.from_bytes(payload)
+      buf_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateBuffer(ICD) missing handle") end
+      flags = match r.read_u32! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateBuffer(ICD) missing flags") end
+      size = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateBuffer(ICD) missing size") end
+      usage = match r.read_u32! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateBuffer(ICD) missing usage") end
+      _sharing = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+      qfi_len = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+      if qfi_len > 64_u32 then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateBuffer(ICD) qfi_len exceeded") end
+      for _qi in 0_u32...qfi_len
+        _ = r.read_u32!
+      end
+      sanitized = gpu.sanitize_buffer_usage(usage, @conditional_rendering_enabled, @bda_allowed)
+      mut vk_h: UInt64 = 0_u64
+      if @vk_dev.alive?
+        vk_h = match @vk_dev.create_buffer!(size, sanitized, flags)
+          when Ok(b)   then b
+          when Err(rc) then return vk_result_ok_reply(rc)
+        end
+      end
+      @contexts[ctx_idx].icd_buffers.push!(IcdBufferEntry.new(
+        guest_handle: buf_h,
+        alive: true,
+        size: size,
+        sanitized_usage: sanitized,
+        bound_memory: 0_u64,
+        vk_handle: vk_h
+      ))
+      if vk_h != 0_u64
+        @contexts[ctx_idx].replay_table.add_buffer!(buf_h, vk_h)
+      end
+      return vk_result_ok_reply(gpu.VK_SUCCESS)
+    end
     mut r = codec.BinReader.from_bytes(payload)
     size = match r.read_u64!
       when Ok(v)  then v
@@ -897,19 +1275,45 @@ impl VmSession
       when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateBuffer missing flags")
     end
     sanitized = gpu.sanitize_buffer_usage(usage, @conditional_rendering_enabled, @bda_allowed)
-    res = BufferResource.new(size: size, sanitized_usage: sanitized, flags: flags, bound_memory: 0_u64)
+    mut vk_h: UInt64 = 0_u64
+    if @vk_dev.alive?
+      vk_h = match @vk_dev.create_buffer!(size, sanitized, flags)
+        when Ok(b)   then b
+        when Err(rc) then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkCreateBuffer failed")
+      end
+    end
+    res = BufferResource.new(size: size, sanitized_usage: sanitized, flags: flags, bound_memory: 0_u64, vk_handle: vk_h)
     match @contexts[ctx_idx].buffers.insert!(res)
       when Ok(h)
+        if vk_h != 0_u64
+          @contexts[ctx_idx].replay_table.add_buffer!(h.raw, vk_h)
+        end
         mut w = codec.BinWriter.create
         w.write_u64!(h.raw)
         w.write_u32!(sanitized)
         DispatchOutcome.ok_reply(w.to_array)
       when Err(e)
+        if @vk_dev.alive? && vk_h != 0_u64
+          @vk_dev.destroy_buffer!(vk_h)
+        end
         DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "buffer handle cap exceeded")
     end
   end
 
   def dispatch_vk_destroy_buffer!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    if @contexts[ctx_idx].icd_wire_mode
+      mut r = codec.BinReader.from_bytes(payload)
+      raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      for bi in 0_u64...@contexts[ctx_idx].icd_buffers.size.to_u64
+        if @contexts[ctx_idx].icd_buffers[bi].alive && @contexts[ctx_idx].icd_buffers[bi].guest_handle == raw_h
+          vh = @contexts[ctx_idx].icd_buffers[bi].vk_handle
+          @contexts[ctx_idx].icd_buffers[bi].alive = false
+          if @vk_dev.alive? && vh != 0_u64 then @vk_dev.destroy_buffer!(vh) end
+          break
+        end
+      end
+      return vk_result_ok_reply(gpu.VK_SUCCESS)
+    end
     mut r = codec.BinReader.from_bytes(payload)
     raw_h = match r.read_u64!
       when Ok(v)  then v
@@ -917,9 +1321,103 @@ impl VmSession
     end
     h = handle.HeliosHandle.from_raw(raw_h)
     match @contexts[ctx_idx].buffers.remove!(h)
-      when Ok(_)  then DispatchOutcome.ok_reply(Array[UInt8].new)
+      when Ok(res)
+        if @vk_dev.alive? && res.vk_handle != 0_u64
+          @vk_dev.destroy_buffer!(res.vk_handle)
+        end
+        DispatchOutcome.ok_reply(Array[UInt8].new)
       when Err(e) then DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid buffer handle")
     end
+  end
+
+  def dispatch_vk_get_buffer_mem_reqs!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64!
+      when Ok(v)  then v
+      when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "GetBufferMemReqs missing handle")
+    end
+    buf = match @contexts[ctx_idx].buffers.get_clone(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(b)  then b
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid buffer handle")
+    end
+    mut w = codec.BinWriter.create
+    if @vk_dev.alive? && buf.vk_handle != 0_u64
+      reqs = @vk_dev.get_buffer_mem_reqs(buf.vk_handle)
+      w.write_u64!(reqs.size)
+      w.write_u64!(reqs.alignment)
+      w.write_u32!(reqs.memory_type_bits)
+    else
+      aligned = if buf.size == 0_u64 then 256_u64 else ((buf.size + 255_u64) / 256_u64) * 256_u64 end
+      w.write_u64!(aligned)
+      w.write_u64!(256_u64)
+      w.write_u32!(0xFFFF_FFFF_u32)
+    end
+    DispatchOutcome.ok_reply(w.to_array)
+  end
+
+  def dispatch_vk_bind_buffer_memory!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    if @contexts[ctx_idx].icd_wire_mode
+      mut r = codec.BinReader.from_bytes(payload)
+      binds_len = match r.read_u32! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) if binds_len > 256_u32
+      for _bi in 0_u32...binds_len
+        buf_h = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+        mem_h = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+        off = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+        mut found_buf = false
+        mut buf_idx: UInt64 = 0_u64
+        mut buf_vk: UInt64 = 0_u64
+        for j in 0_u64...@contexts[ctx_idx].icd_buffers.size.to_u64
+          if @contexts[ctx_idx].icd_buffers[j].alive && @contexts[ctx_idx].icd_buffers[j].guest_handle == buf_h
+            found_buf = true
+            buf_idx = j
+            buf_vk = @contexts[ctx_idx].icd_buffers[j].vk_handle
+            break
+          end
+        end
+        mut found_mem = false
+        mut mem_vk: UInt64 = 0_u64
+        for k in 0_u64...@contexts[ctx_idx].icd_memories.size.to_u64
+          if @contexts[ctx_idx].icd_memories[k].alive && @contexts[ctx_idx].icd_memories[k].guest_handle == mem_h
+            found_mem = true
+            mem_vk = @contexts[ctx_idx].icd_memories[k].vk_handle
+            break
+          end
+        end
+        if !found_buf || !found_mem
+          return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN)
+        end
+        if @vk_dev.alive? && buf_vk != 0_u64 && mem_vk != 0_u64
+          rc = @vk_dev.bind_buffer_memory2!(buf_vk, mem_vk, off)
+          if rc != gpu.VK_SUCCESS then return vk_result_ok_reply(rc) end
+        end
+        @contexts[ctx_idx].icd_buffers[buf_idx].bound_memory = mem_h
+      end
+      return vk_result_ok_reply(gpu.VK_SUCCESS)
+    end
+    mut r = codec.BinReader.from_bytes(payload)
+    buf_h_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "BindBufferMemory missing buffer") end
+    mem_h_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "BindBufferMemory missing memory") end
+    off = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "BindBufferMemory missing offset") end
+    buf_h = handle.HeliosHandle.from_raw(buf_h_raw)
+    mem_h = handle.HeliosHandle.from_raw(mem_h_raw)
+    mut buf = match @contexts[ctx_idx].buffers.get_clone(buf_h)
+      when Ok(b)  then b
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid buffer handle")
+    end
+    mem = match @contexts[ctx_idx].memories.get_clone(mem_h)
+      when Ok(m)  then m
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid memory handle")
+    end
+    if @vk_dev.alive? && buf.vk_handle != 0_u64 && mem.vk_handle != 0_u64
+      rc = @vk_dev.bind_buffer_memory2!(buf.vk_handle, mem.vk_handle, off)
+      if rc != gpu.VK_SUCCESS
+        return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkBindBufferMemory2 failed")
+      end
+    end
+    buf.bound_memory = mem_h_raw
+    _ = @contexts[ctx_idx].buffers.replace!(buf_h, take buf)
+    DispatchOutcome.ok_reply(Array[UInt8].new)
   end
 
   def dispatch_vk_allocate_memory!(
@@ -928,6 +1426,56 @@ impl VmSession
     mut vram: ledger.HeliosVramLedger,
     sb: Option[shm_layout.StatusBlockView]
   ) -> DispatchOutcome
+    if @contexts[ctx_idx].icd_wire_mode
+      mut r = codec.BinReader.from_bytes(payload)
+      mem_h = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      alloc_sz = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      mt_idx = match r.read_u32! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      _alloc_flags = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+      _ded_img = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+      _ded_buf = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+      prop_flags = @vk_dev.memory_type_flags(mt_idx)
+      is_dev_local = (prop_flags & gpu.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0_u32
+      is_host_vis = (prop_flags & gpu.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0_u32
+      zero_init = gpu.memory_requires_zero_init?(is_host_vis, false)
+      mut pressure_evt: Option[events.VramPressureEvent] = None
+      if is_dev_local
+        match vram.try_reserve!(@vm_id, alloc_sz)
+          when Ok(outcome) then pressure_evt = outcome.pressure_event
+          when Err(_)      then return vk_result_ok_reply(-2_i32)
+        end
+      end
+      mut vk_mem: UInt64 = 0_u64
+      if @vk_dev.alive?
+        vk_mem = match @vk_dev.allocate_memory_by_type!(alloc_sz, mt_idx)
+          when Ok(m) then m
+          when Err(rc)
+            if is_dev_local then _ = vram.release!(@vm_id, alloc_sz) end
+            return vk_result_ok_reply(rc)
+        end
+      end
+      @contexts[ctx_idx].icd_memories.push!(IcdMemoryEntry.new(
+        guest_handle: mem_h,
+        alive: true,
+        size: alloc_sz,
+        is_device_local: is_dev_local,
+        is_host_visible: is_host_vis,
+        zero_initialized: zero_init,
+        vk_handle: vk_mem
+      ))
+      match sb
+        when Some(status_view) then _ = vram.mirror_to_status_block(@vm_id, status_view)
+        when None              then ()
+      end
+      mut w = codec.BinWriter.create
+      w.write_i32!(gpu.VK_SUCCESS)
+      match pressure_evt
+        when Some(evt)
+          return DispatchOutcome.ok_reply_with_event(w.to_array, op.OP_EVT_VRAM_PRESSURE, pressure_event_to_array(evt))
+        when None
+          return DispatchOutcome.ok_reply(w.to_array)
+      end
+    end
     mut r = codec.BinReader.from_bytes(payload)
     size = match r.read_u64!
       when Ok(v)  then v
@@ -951,11 +1499,23 @@ impl VmSession
       end
     end
 
+    mut vk_mem: UInt64 = 0_u64
+    if @vk_dev.alive?
+      req_props = if is_host_vis then (vk_exec.VK_MEM_PROP_HOST_VISIBLE | vk_exec.VK_MEM_PROP_HOST_COHERENT) else prop_flags end
+      vk_mem = match @vk_dev.allocate_memory!(size, 0xFFFF_FFFF_u32, req_props, 0_u64)
+        when Ok(m) then m
+        when Err(rc)
+          if is_dev_local then _ = vram.release!(@vm_id, size) end
+          return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkAllocateMemory failed")
+      end
+    end
+
     mem = MemoryResource.new(
       size: size,
       is_device_local: is_dev_local,
       is_host_visible: is_host_vis,
-      zero_initialized: zero_init
+      zero_initialized: zero_init,
+      vk_handle: vk_mem
     )
     match @contexts[ctx_idx].memories.insert!(mem)
       when Ok(h)
@@ -973,9 +1533,47 @@ impl VmSession
             DispatchOutcome.ok_reply(w.to_array)
         end
       when Err(e)
+        if @vk_dev.alive? && vk_mem != 0_u64
+          @vk_dev.free_memory!(vk_mem)
+        end
         if is_dev_local
           _ = vram.release!(@vm_id, size)
         end
+        DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "device memory handle cap exceeded")
+    end
+  end
+
+  def dispatch_vk_register_shm_memory!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    size = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "RegisterShmMemory missing size") end
+    host_ptr = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "RegisterShmMemory missing host_ptr") end
+    type_bits = match r.read_u32! when Ok(v) then v when Err(_) then 0xFFFF_FFFF_u32 end
+    if !vk_exec.vk_host_ptr_aligned?(host_ptr, 4096_u64)
+      return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "RegisterShmMemory requires 4 KiB-aligned host pointer")
+    end
+    mut vk_mem: UInt64 = 0_u64
+    if @vk_dev.alive?
+      compat_bits = match @vk_dev.query_host_pointer_memory_type_bits(host_ptr)
+        when Ok(bits) then (bits & type_bits)
+        when Err(_)   then type_bits
+      end
+      eff_bits = if compat_bits != 0_u32 then compat_bits else type_bits end
+      vk_mem = match @vk_dev.allocate_memory!(size, eff_bits, vk_exec.VK_MEM_PROP_HOST_VISIBLE | vk_exec.VK_MEM_PROP_HOST_COHERENT, host_ptr)
+        when Ok(m)   then m
+        when Err(rc) then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "COHERENT_SHM host-pointer vkAllocateMemory failed")
+      end
+    end
+    # COHERENT_SHM allocations are NEVER zero-filled (`memory_requires_zero_init?(true, true) == false`)
+    zero_init = gpu.memory_requires_zero_init?(true, true)
+    mem = MemoryResource.new(size: size, is_device_local: false, is_host_visible: true, zero_initialized: zero_init, vk_handle: vk_mem)
+    match @contexts[ctx_idx].memories.insert!(mem)
+      when Ok(h)
+        mut w = codec.BinWriter.create
+        w.write_u64!(h.raw)
+        w.write_bool!(zero_init)
+        DispatchOutcome.ok_reply(w.to_array)
+      when Err(e)
+        if @vk_dev.alive? && vk_mem != 0_u64 then @vk_dev.free_memory!(vk_mem) end
         DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "device memory handle cap exceeded")
     end
   end
@@ -986,6 +1584,28 @@ impl VmSession
     mut vram: ledger.HeliosVramLedger,
     sb: Option[shm_layout.StatusBlockView]
   ) -> DispatchOutcome
+    if @contexts[ctx_idx].icd_wire_mode
+      mut r = codec.BinReader.from_bytes(payload)
+      raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      for mi in 0_u64...@contexts[ctx_idx].icd_memories.size.to_u64
+        if @contexts[ctx_idx].icd_memories[mi].alive && @contexts[ctx_idx].icd_memories[mi].guest_handle == raw_h
+          vh = @contexts[ctx_idx].icd_memories[mi].vk_handle
+          is_dl = @contexts[ctx_idx].icd_memories[mi].is_device_local
+          msz = @contexts[ctx_idx].icd_memories[mi].size
+          @contexts[ctx_idx].icd_memories[mi].alive = false
+          if @vk_dev.alive? && vh != 0_u64 then @vk_dev.free_memory!(vh) end
+          if is_dl
+            _ = vram.release!(@vm_id, msz)
+            match sb
+              when Some(status_view) then _ = vram.mirror_to_status_block(@vm_id, status_view)
+              when None              then ()
+            end
+          end
+          break
+        end
+      end
+      return vk_result_ok_reply(gpu.VK_SUCCESS)
+    end
     mut r = codec.BinReader.from_bytes(payload)
     raw_h = match r.read_u64!
       when Ok(v)  then v
@@ -994,6 +1614,9 @@ impl VmSession
     h = handle.HeliosHandle.from_raw(raw_h)
     match @contexts[ctx_idx].memories.remove!(h)
       when Ok(mem)
+        if @vk_dev.alive? && mem.vk_handle != 0_u64
+          @vk_dev.free_memory!(mem.vk_handle)
+        end
         if mem.is_device_local
           _ = vram.release!(@vm_id, mem.size)
           match sb
@@ -1004,6 +1627,715 @@ impl VmSession
         DispatchOutcome.ok_reply(Array[UInt8].new)
       when Err(e)
         DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid device memory handle")
+    end
+  end
+
+  def dispatch_vk_write_memory_range!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    if @contexts[ctx_idx].icd_wire_mode
+      mut r = codec.BinReader.from_bytes(payload)
+      mem_h = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      off = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      data = match r.read_bytes_capped!(MAX_SHADER_UPLOAD_BYTES) when Ok(b) then b when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      for mi in 0_u64...@contexts[ctx_idx].icd_memories.size.to_u64
+        if @contexts[ctx_idx].icd_memories[mi].alive && @contexts[ctx_idx].icd_memories[mi].guest_handle == mem_h
+          msz = @contexts[ctx_idx].icd_memories[mi].size
+          if !@contexts[ctx_idx].icd_memories[mi].is_host_visible || off > msz || data.size > (msz - off)
+            return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN)
+          end
+          vh = @contexts[ctx_idx].icd_memories[mi].vk_handle
+          if @vk_dev.alive? && vh != 0_u64
+            rc = @vk_dev.write_memory_range!(vh, off, data)
+            return vk_result_ok_reply(rc)
+          end
+          return vk_result_ok_reply(gpu.VK_SUCCESS)
+        end
+      end
+      return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN)
+    end
+    mut r = codec.BinReader.from_bytes(payload)
+    mem_h_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "WriteMemoryRange missing handle") end
+    off = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "WriteMemoryRange missing offset") end
+    data = match r.read_bytes_capped!(MAX_SHADER_UPLOAD_BYTES) when Ok(b) then b when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "WriteMemoryRange missing data") end
+    mem = match @contexts[ctx_idx].memories.get_clone(handle.HeliosHandle.from_raw(mem_h_raw))
+      when Ok(m)  then m
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid memory handle")
+    end
+    if !mem.is_host_visible || off > mem.size || data.size > (mem.size - off)
+      return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "WriteMemoryRange out of bounds")
+    end
+    if @vk_dev.alive? && mem.vk_handle != 0_u64
+      rc = @vk_dev.write_memory_range!(mem.vk_handle, off, data)
+      if rc != gpu.VK_SUCCESS
+        return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkMapMemory/write failed")
+      end
+    end
+    DispatchOutcome.ok_reply(Array[UInt8].new)
+  end
+
+  def dispatch_vk_read_memory_range!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    if @contexts[ctx_idx].icd_wire_mode
+      mut r = codec.BinReader.from_bytes(payload)
+      mem_h = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      off = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      sz = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      for mi in 0_u64...@contexts[ctx_idx].icd_memories.size.to_u64
+        if @contexts[ctx_idx].icd_memories[mi].alive && @contexts[ctx_idx].icd_memories[mi].guest_handle == mem_h
+          msz = @contexts[ctx_idx].icd_memories[mi].size
+          if !@contexts[ctx_idx].icd_memories[mi].is_host_visible || sz > MAX_SHADER_UPLOAD_BYTES || off > msz || sz > (msz - off)
+            mut ew = codec.BinWriter.create
+            ew.write_i32!(slab.VK_ERROR_UNKNOWN)
+            _ = ew.write_bytes!("".as_bytes)
+            return DispatchOutcome.ok_reply(ew.to_array)
+          end
+          vh = @contexts[ctx_idx].icd_memories[mi].vk_handle
+          mut w = codec.BinWriter.create
+          if @vk_dev.alive? && vh != 0_u64
+            match @vk_dev.read_memory_range!(vh, off, sz)
+              when Ok(bytes)
+                w.write_i32!(gpu.VK_SUCCESS)
+                _ = w.write_bytes!(bytes.as_bytes)
+                return DispatchOutcome.ok_reply(w.to_array)
+              when Err(rc)
+                w.write_i32!(rc)
+                _ = w.write_bytes!("".as_bytes)
+                return DispatchOutcome.ok_reply(w.to_array)
+            end
+          end
+          zeros = Array[UInt8].filled(sz, 0_u8)
+          w.write_i32!(gpu.VK_SUCCESS)
+          _ = w.write_bytes!(zeros.as_bytes)
+          return DispatchOutcome.ok_reply(w.to_array)
+        end
+      end
+      mut ew2 = codec.BinWriter.create
+      ew2.write_i32!(slab.VK_ERROR_UNKNOWN)
+      _ = ew2.write_bytes!("".as_bytes)
+      return DispatchOutcome.ok_reply(ew2.to_array)
+    end
+    mut r = codec.BinReader.from_bytes(payload)
+    mem_h_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "ReadMemoryRange missing handle") end
+    off = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "ReadMemoryRange missing offset") end
+    sz = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "ReadMemoryRange missing size") end
+    mem = match @contexts[ctx_idx].memories.get_clone(handle.HeliosHandle.from_raw(mem_h_raw))
+      when Ok(m)  then m
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid memory handle")
+    end
+    if !mem.is_host_visible || sz > MAX_SHADER_UPLOAD_BYTES || off > mem.size || sz > (mem.size - off)
+      return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "ReadMemoryRange out of bounds")
+    end
+    if @vk_dev.alive? && mem.vk_handle != 0_u64
+      match @vk_dev.read_memory_range!(mem.vk_handle, off, sz)
+        when Ok(bytes) then return DispatchOutcome.ok_reply(take bytes)
+        when Err(rc)   then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkMapMemory/read failed")
+      end
+    end
+    DispatchOutcome.ok_reply(Array[UInt8].filled(sz, 0_u8))
+  end
+
+  def dispatch_vk_create_image!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    width = match r.read_u32! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateImage missing width") end
+    height = match r.read_u32! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateImage missing height") end
+    vk_fmt = match r.read_u32! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateImage missing format") end
+    usage = match r.read_u32! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateImage missing usage") end
+    if !vk_exec.vk_image_extent_valid?(width, height, 1_u32)
+      return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateImage invalid extent")
+    end
+    mut vk_img: UInt64 = 0_u64
+    if @vk_dev.alive?
+      vk_img = match @vk_dev.create_image_2d!(width, height, vk_fmt, usage, vk_exec.VK_IMAGE_TILING_OPTIMAL)
+        when Ok(img) then img
+        when Err(rc) then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkCreateImage failed")
+      end
+    end
+    res = ImageResource.new(width: width, height: height, vk_format: vk_fmt, usage: usage, bound_memory: 0_u64, vk_handle: vk_img)
+    match @contexts[ctx_idx].images.insert!(res)
+      when Ok(h)
+        if vk_img != 0_u64
+          @contexts[ctx_idx].replay_table.add_image!(h.raw, vk_img)
+        end
+        mut w = codec.BinWriter.create
+        w.write_u64!(h.raw)
+        DispatchOutcome.ok_reply(w.to_array)
+      when Err(e)
+        if @vk_dev.alive? && vk_img != 0_u64 then @vk_dev.destroy_image!(vk_img) end
+        DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "image handle cap exceeded")
+    end
+  end
+
+  def dispatch_vk_destroy_image!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyImage missing handle") end
+    match @contexts[ctx_idx].images.remove!(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(res)
+        if @vk_dev.alive? && res.vk_handle != 0_u64 then @vk_dev.destroy_image!(res.vk_handle) end
+        DispatchOutcome.ok_reply(Array[UInt8].new)
+      when Err(e) then DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid image handle")
+    end
+  end
+
+  def dispatch_vk_get_image_mem_reqs!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "GetImageMemReqs missing handle") end
+    img = match @contexts[ctx_idx].images.get_clone(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(im) then im
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid image handle")
+    end
+    mut w = codec.BinWriter.create
+    if @vk_dev.alive? && img.vk_handle != 0_u64
+      reqs = @vk_dev.get_image_mem_reqs(img.vk_handle)
+      w.write_u64!(reqs.size)
+      w.write_u64!(reqs.alignment)
+      w.write_u32!(reqs.memory_type_bits)
+    else
+      bpp = pipc.vk_format_bpp(img.vk_format.to_i32)
+      sz = img.width.to_u64 * img.height.to_u64 * bpp.to_u64
+      w.write_u64!(sz)
+      w.write_u64!(4096_u64)
+      w.write_u32!(0xFFFF_FFFF_u32)
+    end
+    DispatchOutcome.ok_reply(w.to_array)
+  end
+
+  def dispatch_vk_bind_image_memory!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    img_h_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "BindImageMemory missing image") end
+    mem_h_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "BindImageMemory missing memory") end
+    off = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "BindImageMemory missing offset") end
+    img_h = handle.HeliosHandle.from_raw(img_h_raw)
+    mut img = match @contexts[ctx_idx].images.get_clone(img_h)
+      when Ok(im) then im
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid image handle")
+    end
+    mem = match @contexts[ctx_idx].memories.get_clone(handle.HeliosHandle.from_raw(mem_h_raw))
+      when Ok(m)  then m
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid memory handle")
+    end
+    if @vk_dev.alive? && img.vk_handle != 0_u64 && mem.vk_handle != 0_u64
+      rc = @vk_dev.bind_image_memory2!(img.vk_handle, mem.vk_handle, off)
+      if rc != gpu.VK_SUCCESS
+        return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkBindImageMemory2 failed")
+      end
+    end
+    img.bound_memory = mem_h_raw
+    _ = @contexts[ctx_idx].images.replace!(img_h, take img)
+    DispatchOutcome.ok_reply(Array[UInt8].new)
+  end
+
+  def dispatch_vk_create_image_view!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    img_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateImageView missing image") end
+    vk_fmt = match r.read_u32! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateImageView missing format") end
+    aspect = match r.read_u32! when Ok(v) then v when Err(_) then vk_exec.VK_IMAGE_ASPECT_COLOR_BIT end
+    img = match @contexts[ctx_idx].images.get_clone(handle.HeliosHandle.from_raw(img_raw))
+      when Ok(im) then im
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid image handle")
+    end
+    mut vk_h: UInt64 = 0_u64
+    if @vk_dev.alive? && img.vk_handle != 0_u64
+      vk_h = match @vk_dev.create_image_view_2d!(img.vk_handle, vk_fmt, aspect)
+        when Ok(v)   then v
+        when Err(rc) then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkCreateImageView failed")
+      end
+    end
+    match @contexts[ctx_idx].image_views.insert!(VkObjResource.new(vk_handle: vk_h))
+      when Ok(h)
+        mut w = codec.BinWriter.create
+        w.write_u64!(h.raw)
+        DispatchOutcome.ok_reply(w.to_array)
+      when Err(e)
+        if @vk_dev.alive? && vk_h != 0_u64 then @vk_dev.destroy_image_view!(vk_h) end
+        DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "image view handle cap exceeded")
+    end
+  end
+
+  def dispatch_vk_destroy_image_view!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyImageView missing handle") end
+    match @contexts[ctx_idx].image_views.remove!(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(v)
+        if @vk_dev.alive? && v.vk_handle != 0_u64 then @vk_dev.destroy_image_view!(v.vk_handle) end
+        DispatchOutcome.ok_reply(Array[UInt8].new)
+      when Err(e) then DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid image view handle")
+    end
+  end
+
+  def dispatch_vk_create_sampler!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    mag = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+    min_f = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+    addr = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+    mut vk_h: UInt64 = 0_u64
+    if @vk_dev.alive?
+      vk_h = match @vk_dev.create_sampler_basic!(mag, min_f, addr)
+        when Ok(s)   then s
+        when Err(rc) then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkCreateSampler failed")
+      end
+    end
+    match @contexts[ctx_idx].samplers.insert!(VkObjResource.new(vk_handle: vk_h))
+      when Ok(h)
+        mut w = codec.BinWriter.create
+        w.write_u64!(h.raw)
+        DispatchOutcome.ok_reply(w.to_array)
+      when Err(e)
+        if @vk_dev.alive? && vk_h != 0_u64 then @vk_dev.destroy_sampler!(vk_h) end
+        DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "sampler handle cap exceeded")
+    end
+  end
+
+  def dispatch_vk_destroy_sampler!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroySampler missing handle") end
+    match @contexts[ctx_idx].samplers.remove!(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(s)
+        if @vk_dev.alive? && s.vk_handle != 0_u64 then @vk_dev.destroy_sampler!(s.vk_handle) end
+        DispatchOutcome.ok_reply(Array[UInt8].new)
+      when Err(e) then DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid sampler handle")
+    end
+  end
+
+  def dispatch_vk_create_desc_set_layout!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    cnt = match r.read_u32! when Ok(v) then v.to_u64 when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateDescSetLayout missing count") end
+    if cnt > 64_u64 then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "too many descriptor bindings") end
+    mut bindings = Array[vk_exec.VkDescLayoutBinding].with_capacity(cnt)
+    for i in 0_u64...cnt
+      b = match r.read_u32! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "truncated binding") end
+      dt = match r.read_u32! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "truncated desc_type") end
+      dc = match r.read_u32! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "truncated desc_count") end
+      sf = match r.read_u32! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "truncated stage_flags") end
+      bindings.push!(vk_exec.VkDescLayoutBinding.new(binding: b, descriptor_type: dt, descriptor_count: dc, stage_flags: sf))
+    end
+    mut vk_h: UInt64 = 0_u64
+    if @vk_dev.alive?
+      vk_h = match @vk_dev.create_descriptor_set_layout!(bindings)
+        when Ok(l)   then l
+        when Err(rc) then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkCreateDescriptorSetLayout failed")
+      end
+    end
+    match @contexts[ctx_idx].desc_set_layouts.insert!(VkObjResource.new(vk_handle: vk_h))
+      when Ok(h)
+        mut w = codec.BinWriter.create
+        w.write_u64!(h.raw)
+        DispatchOutcome.ok_reply(w.to_array)
+      when Err(e)
+        if @vk_dev.alive? && vk_h != 0_u64 then @vk_dev.destroy_descriptor_set_layout!(vk_h) end
+        DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "descriptor set layout handle cap exceeded")
+    end
+  end
+
+  def dispatch_vk_destroy_desc_set_layout!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyDescSetLayout missing handle") end
+    match @contexts[ctx_idx].desc_set_layouts.remove!(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(l)
+        if @vk_dev.alive? && l.vk_handle != 0_u64 then @vk_dev.destroy_descriptor_set_layout!(l.vk_handle) end
+        DispatchOutcome.ok_reply(Array[UInt8].new)
+      when Err(e) then DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid descriptor set layout handle")
+    end
+  end
+
+  def dispatch_vk_create_desc_pool!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    max_sets = match r.read_u32! when Ok(v) then v when Err(_) then 4_u32 end
+    dtype = match r.read_u32! when Ok(v) then v when Err(_) then vk_exec.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER end
+    dcnt = match r.read_u32! when Ok(v) then v when Err(_) then 4_u32 end
+    mut vk_h: UInt64 = 0_u64
+    if @vk_dev.alive?
+      vk_h = match @vk_dev.create_descriptor_pool!(max_sets, dtype, dcnt)
+        when Ok(p)   then p
+        when Err(rc) then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkCreateDescriptorPool failed")
+      end
+    end
+    match @contexts[ctx_idx].desc_pools.insert!(VkObjResource.new(vk_handle: vk_h))
+      when Ok(h)
+        mut w = codec.BinWriter.create
+        w.write_u64!(h.raw)
+        DispatchOutcome.ok_reply(w.to_array)
+      when Err(e)
+        if @vk_dev.alive? && vk_h != 0_u64 then @vk_dev.destroy_descriptor_pool!(vk_h) end
+        DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "descriptor pool handle cap exceeded")
+    end
+  end
+
+  def dispatch_vk_destroy_desc_pool!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyDescPool missing handle") end
+    match @contexts[ctx_idx].desc_pools.remove!(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(p)
+        if @vk_dev.alive? && p.vk_handle != 0_u64 then @vk_dev.destroy_descriptor_pool!(p.vk_handle) end
+        DispatchOutcome.ok_reply(Array[UInt8].new)
+      when Err(e) then DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid descriptor pool handle")
+    end
+  end
+
+  def dispatch_vk_reset_desc_pool!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "ResetDescPool missing handle") end
+    pool = match @contexts[ctx_idx].desc_pools.get_clone(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(p)  then p
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid descriptor pool handle")
+    end
+    rc = if @vk_dev.alive? && pool.vk_handle != 0_u64 then @vk_dev.reset_descriptor_pool!(pool.vk_handle) else gpu.VK_SUCCESS end
+    mut w = codec.BinWriter.create
+    w.write_i32!(rc)
+    DispatchOutcome.ok_reply(w.to_array)
+  end
+
+  def dispatch_vk_allocate_desc_sets!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    pool_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "AllocateDescSets missing pool") end
+    dsl_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "AllocateDescSets missing layout") end
+    pool = match @contexts[ctx_idx].desc_pools.get_clone(handle.HeliosHandle.from_raw(pool_raw))
+      when Ok(p)  then p
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid descriptor pool handle")
+    end
+    dsl = match @contexts[ctx_idx].desc_set_layouts.get_clone(handle.HeliosHandle.from_raw(dsl_raw))
+      when Ok(l)  then l
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid descriptor set layout handle")
+    end
+    mut vk_h: UInt64 = 0_u64
+    if @vk_dev.alive? && pool.vk_handle != 0_u64 && dsl.vk_handle != 0_u64
+      vk_h = match @vk_dev.allocate_descriptor_set!(pool.vk_handle, dsl.vk_handle)
+        when Ok(ds)  then ds
+        when Err(rc) then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkAllocateDescriptorSets failed")
+      end
+    end
+    match @contexts[ctx_idx].desc_sets.insert!(VkObjResource.new(vk_handle: vk_h))
+      when Ok(h)
+        if vk_h != 0_u64 then @contexts[ctx_idx].replay_table.add_desc_set!(h.raw, vk_h) end
+        mut w = codec.BinWriter.create
+        w.write_u64!(h.raw)
+        DispatchOutcome.ok_reply(w.to_array)
+      when Err(e)
+        DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "descriptor set handle cap exceeded")
+    end
+  end
+
+  def dispatch_vk_update_desc_sets!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    ds_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "UpdateDescSets missing set") end
+    binding = match r.read_u32! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "UpdateDescSets missing binding") end
+    dtype = match r.read_u32! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "UpdateDescSets missing desc_type") end
+    buf_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "UpdateDescSets missing buffer") end
+    off = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+    rng = match r.read_u64! when Ok(v) then v when Err(_) then vk_exec.VK_WHOLE_SIZE end
+    ds = match @contexts[ctx_idx].desc_sets.get_clone(handle.HeliosHandle.from_raw(ds_raw))
+      when Ok(s)  then s
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid descriptor set handle")
+    end
+    buf = match @contexts[ctx_idx].buffers.get_clone(handle.HeliosHandle.from_raw(buf_raw))
+      when Ok(b)  then b
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid buffer handle")
+    end
+    if @vk_dev.alive? && ds.vk_handle != 0_u64 && buf.vk_handle != 0_u64
+      @vk_dev.update_descriptor_set_buffer!(ds.vk_handle, binding, dtype, buf.vk_handle, off, rng)
+    end
+    DispatchOutcome.ok_reply(Array[UInt8].new)
+  end
+
+  def dispatch_vk_create_pipeline_layout!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    cnt = match r.read_u32! when Ok(v) then v.to_u64 when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreatePipelineLayout missing count") end
+    if cnt > 16_u64 then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "too many set layouts") end
+    mut host_dsls = Array[UInt64].with_capacity(cnt)
+    for i in 0_u64...cnt
+      dsl_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "truncated set layout") end
+      dsl = match @contexts[ctx_idx].desc_set_layouts.get_clone(handle.HeliosHandle.from_raw(dsl_raw))
+        when Ok(l)  then l
+        when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid descriptor set layout handle")
+      end
+      host_dsls.push!(dsl.vk_handle)
+    end
+    push_stages = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+    push_size = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+    mut vk_h: UInt64 = 0_u64
+    if @vk_dev.alive?
+      vk_h = match @vk_dev.create_pipeline_layout!(host_dsls, push_stages, push_size)
+        when Ok(pl)  then pl
+        when Err(rc) then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkCreatePipelineLayout failed")
+      end
+    end
+    match @contexts[ctx_idx].pipeline_layouts.insert!(VkObjResource.new(vk_handle: vk_h))
+      when Ok(h)
+        if vk_h != 0_u64 then @contexts[ctx_idx].replay_table.add_pipeline_layout!(h.raw, vk_h) end
+        mut w = codec.BinWriter.create
+        w.write_u64!(h.raw)
+        DispatchOutcome.ok_reply(w.to_array)
+      when Err(e)
+        if @vk_dev.alive? && vk_h != 0_u64 then @vk_dev.destroy_pipeline_layout!(vk_h) end
+        DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "pipeline layout handle cap exceeded")
+    end
+  end
+
+  def dispatch_vk_destroy_pipeline_layout!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyPipelineLayout missing handle") end
+    match @contexts[ctx_idx].pipeline_layouts.remove!(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(pl)
+        if @vk_dev.alive? && pl.vk_handle != 0_u64 then @vk_dev.destroy_pipeline_layout!(pl.vk_handle) end
+        DispatchOutcome.ok_reply(Array[UInt8].new)
+      when Err(e) then DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid pipeline layout handle")
+    end
+  end
+
+  def dispatch_vk_create_compute_pipeline!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    sh_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateComputePipeline missing shader") end
+    pl_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateComputePipeline missing layout") end
+    entry = match r.read_str_capped!(256_u64) when Ok(s) then s when Err(_) then "main" end
+    sh = match @contexts[ctx_idx].shaders.get_clone(handle.HeliosHandle.from_raw(sh_raw))
+      when Ok(s)  then s
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid shader handle")
+    end
+    pl = match @contexts[ctx_idx].pipeline_layouts.get_clone(handle.HeliosHandle.from_raw(pl_raw))
+      when Ok(l)  then l
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid pipeline layout handle")
+    end
+    mut vk_h: UInt64 = 0_u64
+    if @vk_dev.alive? && sh.vk_handle != 0_u64 && pl.vk_handle != 0_u64
+      vk_h = match @vk_dev.create_compute_pipeline!(sh.vk_handle, entry, pl.vk_handle)
+        when Ok(p)   then p
+        when Err(rc) then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkCreateComputePipelines failed")
+      end
+    end
+    match @contexts[ctx_idx].pipelines.insert!(VkObjResource.new(vk_handle: vk_h))
+      when Ok(h)
+        if vk_h != 0_u64 then @contexts[ctx_idx].replay_table.add_pipeline!(h.raw, vk_h) end
+        mut w = codec.BinWriter.create
+        w.write_u64!(h.raw)
+        DispatchOutcome.ok_reply(w.to_array)
+      when Err(e)
+        if @vk_dev.alive? && vk_h != 0_u64 then @vk_dev.destroy_pipeline!(vk_h) end
+        DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "pipeline handle cap exceeded")
+    end
+  end
+
+  def dispatch_vk_create_graphics_pipeline!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    vs_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateGraphicsPipeline missing vs") end
+    fs_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateGraphicsPipeline missing fs") end
+    pl_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateGraphicsPipeline missing layout") end
+    rp_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateGraphicsPipeline missing render_pass") end
+    entry = match r.read_str_capped!(256_u64) when Ok(s) then s when Err(_) then "main" end
+    vs = match @contexts[ctx_idx].shaders.get_clone(handle.HeliosHandle.from_raw(vs_raw))
+      when Ok(s)  then s
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid vert shader handle")
+    end
+    fs = match @contexts[ctx_idx].shaders.get_clone(handle.HeliosHandle.from_raw(fs_raw))
+      when Ok(s)  then s
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid frag shader handle")
+    end
+    pl = match @contexts[ctx_idx].pipeline_layouts.get_clone(handle.HeliosHandle.from_raw(pl_raw))
+      when Ok(l)  then l
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid pipeline layout handle")
+    end
+    rp = match @contexts[ctx_idx].render_passes.get_clone(handle.HeliosHandle.from_raw(rp_raw))
+      when Ok(p)  then p
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid render pass handle")
+    end
+    mut vk_h: UInt64 = 0_u64
+    if @vk_dev.alive? && vs.vk_handle != 0_u64 && fs.vk_handle != 0_u64 && pl.vk_handle != 0_u64 && rp.vk_handle != 0_u64
+      vk_h = match @vk_dev.create_graphics_pipeline!(vs.vk_handle, fs.vk_handle, entry, pl.vk_handle, rp.vk_handle)
+        when Ok(p)   then p
+        when Err(rc) then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkCreateGraphicsPipelines failed")
+      end
+    end
+    match @contexts[ctx_idx].pipelines.insert!(VkObjResource.new(vk_handle: vk_h))
+      when Ok(h)
+        if vk_h != 0_u64 then @contexts[ctx_idx].replay_table.add_pipeline!(h.raw, vk_h) end
+        mut w = codec.BinWriter.create
+        w.write_u64!(h.raw)
+        DispatchOutcome.ok_reply(w.to_array)
+      when Err(e)
+        if @vk_dev.alive? && vk_h != 0_u64 then @vk_dev.destroy_pipeline!(vk_h) end
+        DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "pipeline handle cap exceeded")
+    end
+  end
+
+  def dispatch_vk_destroy_pipeline!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyPipeline missing handle") end
+    match @contexts[ctx_idx].pipelines.remove!(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(p)
+        if @vk_dev.alive? && p.vk_handle != 0_u64 then @vk_dev.destroy_pipeline!(p.vk_handle) end
+        DispatchOutcome.ok_reply(Array[UInt8].new)
+      when Err(e) then DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid pipeline handle")
+    end
+  end
+
+  def dispatch_vk_create_render_pass!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    vk_fmt = match r.read_u32! when Ok(v) then v when Err(_) then vk_exec.VK_FORMAT_R8G8B8A8_UNORM end
+    final_lay = match r.read_u32! when Ok(v) then v when Err(_) then vk_exec.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL end
+    mut vk_h: UInt64 = 0_u64
+    if @vk_dev.alive?
+      vk_h = match @vk_dev.create_color_render_pass!(vk_fmt, final_lay)
+        when Ok(rp)  then rp
+        when Err(rc) then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkCreateRenderPass failed")
+      end
+    end
+    match @contexts[ctx_idx].render_passes.insert!(VkObjResource.new(vk_handle: vk_h))
+      when Ok(h)
+        if vk_h != 0_u64 then @contexts[ctx_idx].replay_table.add_render_pass!(h.raw, vk_h) end
+        mut w = codec.BinWriter.create
+        w.write_u64!(h.raw)
+        DispatchOutcome.ok_reply(w.to_array)
+      when Err(e)
+        if @vk_dev.alive? && vk_h != 0_u64 then @vk_dev.destroy_render_pass!(vk_h) end
+        DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "render pass handle cap exceeded")
+    end
+  end
+
+  def dispatch_vk_destroy_render_pass!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyRenderPass missing handle") end
+    match @contexts[ctx_idx].render_passes.remove!(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(rp)
+        if @vk_dev.alive? && rp.vk_handle != 0_u64 then @vk_dev.destroy_render_pass!(rp.vk_handle) end
+        DispatchOutcome.ok_reply(Array[UInt8].new)
+      when Err(e) then DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid render pass handle")
+    end
+  end
+
+  def dispatch_vk_create_framebuffer!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    rp_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateFramebuffer missing render_pass") end
+    iv_raw = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateFramebuffer missing image_view") end
+    width = match r.read_u32! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateFramebuffer missing width") end
+    height = match r.read_u32! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateFramebuffer missing height") end
+    rp = match @contexts[ctx_idx].render_passes.get_clone(handle.HeliosHandle.from_raw(rp_raw))
+      when Ok(p)  then p
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid render pass handle")
+    end
+    iv = match @contexts[ctx_idx].image_views.get_clone(handle.HeliosHandle.from_raw(iv_raw))
+      when Ok(v)  then v
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid image view handle")
+    end
+    mut vk_h: UInt64 = 0_u64
+    if @vk_dev.alive? && rp.vk_handle != 0_u64 && iv.vk_handle != 0_u64
+      vk_h = match @vk_dev.create_framebuffer!(rp.vk_handle, iv.vk_handle, width, height)
+        when Ok(fb)  then fb
+        when Err(rc) then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkCreateFramebuffer failed")
+      end
+    end
+    match @contexts[ctx_idx].framebuffers.insert!(VkObjResource.new(vk_handle: vk_h))
+      when Ok(h)
+        if vk_h != 0_u64 then @contexts[ctx_idx].replay_table.add_framebuffer!(h.raw, vk_h) end
+        mut w = codec.BinWriter.create
+        w.write_u64!(h.raw)
+        DispatchOutcome.ok_reply(w.to_array)
+      when Err(e)
+        if @vk_dev.alive? && vk_h != 0_u64 then @vk_dev.destroy_framebuffer!(vk_h) end
+        DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "framebuffer handle cap exceeded")
+    end
+  end
+
+  def dispatch_vk_destroy_framebuffer!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyFramebuffer missing handle") end
+    match @contexts[ctx_idx].framebuffers.remove!(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(fb)
+        if @vk_dev.alive? && fb.vk_handle != 0_u64 then @vk_dev.destroy_framebuffer!(fb.vk_handle) end
+        DispatchOutcome.ok_reply(Array[UInt8].new)
+      when Err(e) then DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid framebuffer handle")
+    end
+  end
+
+  def dispatch_vk_reset_fences!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "ResetFences missing handle") end
+    fh = handle.HeliosHandle.from_raw(raw_h)
+    mut f = match @contexts[ctx_idx].fences.get_clone(fh)
+      when Ok(v)  then v
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid fence handle")
+    end
+    rc = if @vk_dev.alive? && f.vk_handle != 0_u64 then @vk_dev.reset_fence!(f.vk_handle) else gpu.VK_SUCCESS end
+    f.signaled = false
+    _ = @contexts[ctx_idx].fences.replace!(fh, take f)
+    mut w = codec.BinWriter.create
+    w.write_i32!(rc)
+    DispatchOutcome.ok_reply(w.to_array)
+  end
+
+  def dispatch_vk_get_fence_status!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "GetFenceStatus missing handle") end
+    f = match @contexts[ctx_idx].fences.get_clone(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(v)  then v
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid fence handle")
+    end
+    rc = if @vk_dev.alive? && f.vk_handle != 0_u64
+      @vk_dev.get_fence_status(f.vk_handle)
+    else
+      if f.signaled then gpu.VK_SUCCESS else vk_exec.VK_NOT_READY end
+    end
+    mut w = codec.BinWriter.create
+    w.write_i32!(rc)
+    DispatchOutcome.ok_reply(w.to_array)
+  end
+
+  def dispatch_vk_create_semaphore!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    _ = payload
+    mut vk_h: UInt64 = 0_u64
+    if @vk_dev.alive?
+      vk_h = match @vk_dev.create_semaphore!
+        when Ok(s)   then s
+        when Err(rc) then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkCreateSemaphore failed")
+      end
+    end
+    match @contexts[ctx_idx].semaphores.insert!(VkObjResource.new(vk_handle: vk_h))
+      when Ok(h)
+        mut w = codec.BinWriter.create
+        w.write_u64!(h.raw)
+        DispatchOutcome.ok_reply(w.to_array)
+      when Err(e)
+        if @vk_dev.alive? && vk_h != 0_u64 then @vk_dev.destroy_semaphore!(vk_h) end
+        DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "semaphore handle cap exceeded")
+    end
+  end
+
+  def dispatch_vk_destroy_semaphore!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroySemaphore missing handle") end
+    match @contexts[ctx_idx].semaphores.remove!(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(s)
+        if @vk_dev.alive? && s.vk_handle != 0_u64 then @vk_dev.destroy_semaphore!(s.vk_handle) end
+        DispatchOutcome.ok_reply(Array[UInt8].new)
+      when Err(e) then DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid semaphore handle")
+    end
+  end
+
+  def dispatch_vk_create_query_pool!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    qcnt = match r.read_u32! when Ok(v) then v when Err(_) then 2_u32 end
+    mut vk_h: UInt64 = 0_u64
+    if @vk_dev.alive?
+      vk_h = match @vk_dev.create_timestamp_query_pool!(qcnt)
+        when Ok(qp)  then qp
+        when Err(rc) then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::UnsupportedFeature, "vkCreateQueryPool failed or timestamps unsupported")
+      end
+    end
+    match @contexts[ctx_idx].query_pools.insert!(VkObjResource.new(vk_handle: vk_h))
+      when Ok(h)
+        if vk_h != 0_u64 then @contexts[ctx_idx].replay_table.add_query_pool!(h.raw, vk_h) end
+        mut w = codec.BinWriter.create
+        w.write_u64!(h.raw)
+        DispatchOutcome.ok_reply(w.to_array)
+      when Err(e)
+        if @vk_dev.alive? && vk_h != 0_u64 then @vk_dev.destroy_query_pool!(vk_h) end
+        DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "query pool handle cap exceeded")
+    end
+  end
+
+  def dispatch_vk_destroy_query_pool!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyQueryPool missing handle") end
+    match @contexts[ctx_idx].query_pools.remove!(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(qp)
+        if @vk_dev.alive? && qp.vk_handle != 0_u64 then @vk_dev.destroy_query_pool!(qp.vk_handle) end
+        DispatchOutcome.ok_reply(Array[UInt8].new)
+      when Err(e) then DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid query pool handle")
     end
   end
 
@@ -1018,7 +2350,14 @@ impl VmSession
       when Ok(v)  then v
       when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::SpirvValidationFailed, "SPIR-V structural validation failed")
     end
-    shader = ShaderResource.new(blake3_hash: validated.blake3_hash, word_count: validated.words.size.to_u64)
+    mut vk_sm: UInt64 = 0_u64
+    if @vk_dev.alive?
+      vk_sm = match @vk_dev.create_shader_module!(code)
+        when Ok(sm)  then sm
+        when Err(rc) then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::SpirvValidationFailed, "vkCreateShaderModule failed")
+      end
+    end
+    shader = ShaderResource.new(blake3_hash: validated.blake3_hash, word_count: validated.words.size.to_u64, vk_handle: vk_sm)
     match @contexts[ctx_idx].shaders.insert!(shader)
       when Ok(h)
         mut w = codec.BinWriter.create
@@ -1026,8 +2365,132 @@ impl VmSession
         w.write_u64!(validated.words.size.to_u64)
         DispatchOutcome.ok_reply(w.to_array)
       when Err(e)
+        if @vk_dev.alive? && vk_sm != 0_u64 then @vk_dev.destroy_shader_module!(vk_sm) end
         DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "shader handle cap exceeded")
     end
+  end
+
+  def dispatch_vk_destroy_shader!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyShaderModule missing handle") end
+    match @contexts[ctx_idx].shaders.remove!(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(sh)
+        if @vk_dev.alive? && sh.vk_handle != 0_u64 then @vk_dev.destroy_shader_module!(sh.vk_handle) end
+        DispatchOutcome.ok_reply(Array[UInt8].new)
+      when Err(e) then DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid shader handle")
+    end
+  end
+
+  def dispatch_vk_create_fence!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    if @contexts[ctx_idx].icd_wire_mode
+      mut r = codec.BinReader.from_bytes(payload)
+      fence_h = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      signaled = match r.read_bool! when Ok(v) then v when Err(_) then false end
+      _sync_slot = match r.read_u16! when Ok(v) then v when Err(_) then 0xFFFF_u16 end
+      mut vk_f: UInt64 = 0_u64
+      if @vk_dev.alive?
+        vk_f = match @vk_dev.create_fence!(signaled)
+          when Ok(f)   then f
+          when Err(rc) then return vk_result_ok_reply(rc)
+        end
+      end
+      @contexts[ctx_idx].icd_fences.push!(IcdFenceEntry.new(
+        guest_handle: fence_h,
+        alive: true,
+        signaled: signaled,
+        vk_handle: vk_f
+      ))
+      return vk_result_ok_reply(gpu.VK_SUCCESS)
+    end
+    mut r = codec.BinReader.from_bytes(payload)
+    flags = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+    signaled = (flags & 1_u32) != 0_u32
+    mut vk_f: UInt64 = 0_u64
+    if @vk_dev.alive?
+      vk_f = match @vk_dev.create_fence!(signaled)
+        when Ok(f)   then f
+        when Err(rc) then return DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkCreateFence failed")
+      end
+    end
+    match @contexts[ctx_idx].fences.insert!(FenceResource.new(signaled: signaled, vk_handle: vk_f))
+      when Ok(h)
+        mut w = codec.BinWriter.create
+        w.write_u64!(h.raw)
+        DispatchOutcome.ok_reply(w.to_array)
+      when Err(e)
+        if @vk_dev.alive? && vk_f != 0_u64 then @vk_dev.destroy_fence!(vk_f) end
+        DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "fence handle cap exceeded")
+    end
+  end
+
+  def dispatch_vk_destroy_fence!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    if @contexts[ctx_idx].icd_wire_mode
+      mut r = codec.BinReader.from_bytes(payload)
+      raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      for fi in 0_u64...@contexts[ctx_idx].icd_fences.size.to_u64
+        if @contexts[ctx_idx].icd_fences[fi].alive && @contexts[ctx_idx].icd_fences[fi].guest_handle == raw_h
+          vh = @contexts[ctx_idx].icd_fences[fi].vk_handle
+          @contexts[ctx_idx].icd_fences[fi].alive = false
+          if @vk_dev.alive? && vh != 0_u64 then @vk_dev.destroy_fence!(vh) end
+          break
+        end
+      end
+      return vk_result_ok_reply(gpu.VK_SUCCESS)
+    end
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyFence missing handle") end
+    match @contexts[ctx_idx].fences.remove!(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(f)
+        if @vk_dev.alive? && f.vk_handle != 0_u64 then @vk_dev.destroy_fence!(f.vk_handle) end
+        DispatchOutcome.ok_reply(Array[UInt8].new)
+      when Err(e) then DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid fence handle")
+    end
+  end
+
+  def dispatch_vk_wait_for_fences!(ctx_idx: UInt64, payload: Bytes) -> DispatchOutcome
+    if @contexts[ctx_idx].icd_wire_mode
+      mut r = codec.BinReader.from_bytes(payload)
+      f_cnt = match r.read_u32! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) if f_cnt > 64_u32
+      mut f_handles = Array[UInt64].with_capacity(f_cnt.to_u64)
+      for _i in 0_u32...f_cnt
+        fh = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+        f_handles.push!(fh)
+      end
+      _wait_all = match r.read_bool! when Ok(v) then v when Err(_) then true end
+      timeout_ns = match r.read_u64! when Ok(v) then v when Err(_) then 1_000_000_000_u64 end
+      for hi in 0_u64...f_handles.size.to_u64
+        target = f_handles[hi]
+        for fi in 0_u64...@contexts[ctx_idx].icd_fences.size.to_u64
+          if @contexts[ctx_idx].icd_fences[fi].alive && @contexts[ctx_idx].icd_fences[fi].guest_handle == target
+            vh = @contexts[ctx_idx].icd_fences[fi].vk_handle
+            rc = if @vk_dev.alive? && vh != 0_u64
+              @vk_dev.wait_for_fence!(vh, timeout_ns)
+            else
+              if @contexts[ctx_idx].icd_fences[fi].signaled then gpu.VK_SUCCESS else vk_exec.VK_TIMEOUT end
+            end
+            if rc != gpu.VK_SUCCESS then return vk_result_ok_reply(rc) end
+            break
+          end
+        end
+      end
+      return vk_result_ok_reply(gpu.VK_SUCCESS)
+    end
+    mut r = codec.BinReader.from_bytes(payload)
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "WaitForFences missing handle") end
+    timeout_ns = match r.read_u64! when Ok(v) then v when Err(_) then 1_000_000_000_u64 end
+    f = match @contexts[ctx_idx].fences.get_clone(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(v)  then v
+      when Err(e) then return DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid fence handle")
+    end
+    rc = if @vk_dev.alive? && f.vk_handle != 0_u64
+      @vk_dev.wait_for_fence!(f.vk_handle, timeout_ns)
+    else
+      if f.signaled then gpu.VK_SUCCESS else vk_exec.VK_TIMEOUT end
+    end
+    mut w = codec.BinWriter.create
+    w.write_i32!(rc)
+    DispatchOutcome.ok_reply(w.to_array)
   end
 
   def dispatch_vk_queue_submit!(
@@ -1036,21 +2499,99 @@ impl VmSession
     now_mono_ns: UInt64,
     mut drr: sched.DrrScheduler
   ) -> DispatchOutcome
-    decision = drr.admit_submission!(@vm_id, now_mono_ns)
-    mut stream_reader = match cmd_stream.CmdStreamReader.from_bytes(payload)
-      when Ok(sr) then sr
-      when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "malformed HCMD stream")
-    end
-    mut rec_count: UInt64 = 0_u64
-    while rec_count < MAX_HCMD_RECORDS_PER_SUBMIT
-      match stream_reader.next_record!
-        when Ok(opt)
-          match opt
-            when Some(_) then rec_count += 1_u64
-            when None    then break
+    if @contexts[ctx_idx].icd_wire_mode
+      _ = drr.admit_submission!(@vm_id, now_mono_ns)
+      mut r = codec.BinReader.from_bytes(payload)
+      _qf_idx = match r.read_u32! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      _q_idx = match r.read_u32! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      fence_h = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      _fence_epoch = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+      wait_cnt = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+      return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) if wait_cnt > 64_u32
+      for _wi in 0_u32...wait_cnt
+        _ = r.read_exact!(24_u64) # SemaphoreSubmitInfo (handle:u64 + value:u64 + stage_mask:u64)
+      end
+      sig_cnt = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+      return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) if sig_cnt > 64_u32
+      for _si in 0_u32...sig_cnt
+        _ = r.read_exact!(24_u64)
+      end
+      cs_cnt = match r.read_u32! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+      return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) if cs_cnt > 64_u32
+
+      mut fence_vk: UInt64 = 0_u64
+      mut fence_idx_opt: Option[UInt64] = None
+      if fence_h != 0_u64
+        for fi in 0_u64...@contexts[ctx_idx].icd_fences.size.to_u64
+          if @contexts[ctx_idx].icd_fences[fi].alive && @contexts[ctx_idx].icd_fences[fi].guest_handle == fence_h
+            fence_vk = @contexts[ctx_idx].icd_fences[fi].vk_handle
+            fence_idx_opt = Some(fi)
+            break
           end
-        when Err(_)
-          return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "corrupted HCMD record")
+        end
+      end
+
+      mut total_recs: UInt64 = 0_u64
+      for ci in 0_u32...cs_cnt
+        cs_bytes = match r.read_bytes_capped!(MAX_SHADER_UPLOAD_BYTES)
+          when Ok(b)  then b
+          when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN)
+        end
+        pass_fence = if (ci + 1_u32) == cs_cnt then fence_vk else 0_u64 end
+        if @vk_dev.alive?
+          stats = @vk_dev.replay_hcmd_and_submit_with_fence!(cs_bytes, @contexts[ctx_idx].replay_table, pass_fence)
+          if stats.vk_result != gpu.VK_SUCCESS
+            return vk_result_ok_reply(stats.vk_result)
+          end
+          total_recs += stats.records_replayed
+        else
+          mut sr = match cmd_stream.CmdStreamReader.from_bytes(cs_bytes)
+            when Ok(s)  then s
+            when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN)
+          end
+          while total_recs < MAX_HCMD_RECORDS_PER_SUBMIT
+            match sr.next_record!
+              when Ok(opt)
+                match opt
+                  when Some(_) then total_recs += 1_u64
+                  when None    then break
+                end
+              when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN)
+            end
+          end
+        end
+      end
+      match fence_idx_opt
+        when Some(fi) then @contexts[ctx_idx].icd_fences[fi].signaled = true
+        when None     then ()
+      end
+      @contexts[ctx_idx].submitted_batches += 1_u64
+      @contexts[ctx_idx].submitted_records += total_recs
+      return vk_result_ok_reply(gpu.VK_SUCCESS)
+    end
+    decision = drr.admit_submission!(@vm_id, now_mono_ns)
+    mut rec_count: UInt64 = 0_u64
+    if @vk_dev.alive?
+      stats = @vk_dev.replay_hcmd_and_submit!(payload, @contexts[ctx_idx].replay_table)
+      if stats.vk_result != gpu.VK_SUCCESS
+        return DispatchOutcome.err_reply(stats.vk_result, op.HeliosErrorCode::DeviceLost, "vkQueueSubmit2 failed")
+      end
+      rec_count = stats.records_replayed
+    else
+      mut stream_reader = match cmd_stream.CmdStreamReader.from_bytes(payload)
+        when Ok(sr) then sr
+        when Err(_) then return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "malformed HCMD stream")
+      end
+      while rec_count < MAX_HCMD_RECORDS_PER_SUBMIT
+        match stream_reader.next_record!
+          when Ok(opt)
+            match opt
+              when Some(_) then rec_count += 1_u64
+              when None    then break
+            end
+          when Err(_)
+            return DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "corrupted HCMD record")
+        end
       end
     end
     @contexts[ctx_idx].submitted_batches += 1_u64
@@ -1058,6 +2599,20 @@ impl VmSession
     mut w = codec.BinWriter.create
     w.write_u64!(rec_count)
     w.write_i64!(decision.throttle_ns)
+    DispatchOutcome.ok_reply(w.to_array)
+  end
+
+  def dispatch_vk_queue_wait_idle! -> DispatchOutcome
+    rc = if @vk_dev.alive? then @vk_dev.queue_wait_idle! else gpu.VK_SUCCESS end
+    mut w = codec.BinWriter.create
+    w.write_i32!(rc)
+    DispatchOutcome.ok_reply(w.to_array)
+  end
+
+  def dispatch_vk_device_wait_idle! -> DispatchOutcome
+    rc = if @vk_dev.alive? then @vk_dev.device_wait_idle! else gpu.VK_SUCCESS end
+    mut w = codec.BinWriter.create
+    w.write_i32!(rc)
     DispatchOutcome.ok_reply(w.to_array)
   end
 
@@ -1073,12 +2628,23 @@ impl VmSession
     end
     surface_id = @wsi_pool.alloc_surface_id!
     req_mode_u32 = present.present_mode_to_u8(req.helios_present_mode).to_u32
-    eff_code = pipc.effective_present_mode_code(req_mode_u32, false, @has_shm_heap)
+    direct_ipc_ok = @present_ipc.connected?
+    eff_code = pipc.effective_present_mode_code(req_mode_u32, direct_ipc_ok, @has_shm_heap)
     eff_mode = match present.present_mode_from_u8(eff_code.to_u8)
       when Ok(m)  then m
       when Err(_) then present.PresentMode::ReadbackStream
     end
     img_cnt = req.image_handles.size.to_u32
+    # Bind first valid real VkImage handle (if present in context images slab) for GPU readback
+    if req.image_handles.size > 0_u64
+      match @contexts[ctx_idx].images.get_clone(req.image_handles[0])
+        when Ok(im)
+          if im.vk_handle != 0_u64
+            @contexts[ctx_idx].wsi_vk_image = im.vk_handle
+          end
+        when Err(_) then ()
+      end
+    end
     entry = pipc.HostSwapchainEntry.create(
       surface_id,
       req.width,
@@ -1115,7 +2681,11 @@ impl VmSession
     end
     match @contexts[ctx_idx].swapchains.remove!(req.swapchain_handle)
       when Ok(entry)
+        if @present_ipc.connected?
+          _ = @present_ipc.send_unregister_surface!(present.unregister_surface_new(0_u16, @contexts[ctx_idx].context_id, entry.surface_id))
+        end
         _ = @wsi_pool.free_pair!(pipc.WsiSyncPair.new(acquire_slot: entry.acquire_sync_slot, present_slot: entry.present_sync_slot))
+        @contexts[ctx_idx].wsi_vk_image = 0_u64
         DispatchOutcome.ok_reply(Array[UInt8].new)
       when Err(e)
         DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid swapchain handle")
@@ -1134,21 +2704,38 @@ impl VmSession
     end
     pid = if req.present_id > 0_u64 then req.present_id else entry.alloc_present_id! end
     entry.last_completed_present_id = pid
+    surface_id = entry.surface_id
     w_px = entry.width
     h_px = entry.height
-    bpp = pipc.vk_format_bpp(entry.vk_format)
+    vk_fmt = entry.vk_format
+    bpp = pipc.vk_format_bpp(vk_fmt)
     stride = w_px * bpp
     _ = @contexts[ctx_idx].swapchains.replace!(req.swapchain_handle, take entry)
+
+    # Forward direct-present slot notification when PresentIPC daemon is attached
+    if @present_ipc.connected?
+      slot_msg = present.present_slot_new(0_u16, @contexts[ctx_idx].context_id, surface_id, req.image_index, 0_u64, pid, pid, 0_u64)
+      _ = @present_ipc.send_present_slot!(slot_msg)
+    end
+
+    # Read back real GPU-rendered RGBA/BGRA pixels when real VkDevice & bound VkImage are active
+    mut pixels = Array[UInt8].new
+    if @vk_dev.alive? && @contexts[ctx_idx].wsi_vk_image != 0_u64
+      match @vk_dev.readback_image_rgba!(@contexts[ctx_idx].wsi_vk_image, w_px, h_px, bpp, vk_exec.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+        when Ok(px) then pixels = take px
+        when Err(_) then ()
+      end
+    end
 
     resp = present.WsiPresentResp.new(
       vk_result: 0_i32,
       width: w_px,
       height: h_px,
       stride: stride,
-      stream_pixels: Array[UInt8].new,
+      stream_pixels: take pixels,
       pixel_encoding: present.PIXEL_ENCODING_RAW,
       dirty_y_start: 0_u32,
-      dirty_y_end: 0_u32,
+      dirty_y_end: if h_px > 0_u32 then h_px else 0_u32 end,
       shm_payload_len: 0_u32
     )
     mut w = codec.BinWriter.create
@@ -1164,89 +2751,14 @@ impl VmSession
     sb: Option[shm_layout.StatusBlockView]
   ) -> DispatchOutcome
     if !@cuda_available
-      mut w = codec.BinWriter.create
-      w.write_u32!(gpu.CUDA_ERROR_NO_DEVICE)
-      return DispatchOutcome.ok_reply(w.to_array)
+      return DispatchOutcome.ok_reply(cuda_exec.encode_cuda_resp_status(gpu.CUDA_ERROR_NO_DEVICE))
     end
-
-    if opcode == op.OP_CUDA_INIT
-      mut w = codec.BinWriter.create
-      w.write_u32!(gpu.CUDA_SUCCESS)
-      return DispatchOutcome.ok_reply(w.to_array)
-    elsif opcode == op.OP_CUDA_DEVICE_GET_COUNT
-      mut w = codec.BinWriter.create
-      w.write_u32!(gpu.CUDA_SUCCESS)
-      w.write_i32!(1_i32)
-      return DispatchOutcome.ok_reply(w.to_array)
-    elsif opcode == op.OP_CUDA_MEM_ALLOC
-      mut r = codec.BinReader.from_bytes(payload)
-      bytes = match r.read_u64!
-        when Ok(v)  then v
-        when Err(_)
-          mut w = codec.BinWriter.create
-          w.write_u32!(gpu.CUDA_ERROR_INVALID_VALUE)
-          return DispatchOutcome.ok_reply(w.to_array)
-      end
-      match vram.try_reserve!(@vm_id, bytes)
-        when Err(_)
-          mut w = codec.BinWriter.create
-          w.write_u32!(gpu.CUDA_ERROR_OUT_OF_MEMORY)
-          return DispatchOutcome.ok_reply(w.to_array)
-        when Ok(outcome)
-          dptr = @next_cuda_ptr
-          @next_cuda_ptr += if bytes == 0_u64 then 4096_u64 else ((bytes + 4095_u64) / 4096_u64) * 4096_u64 end
-          @cuda_allocs.push!(CudaAllocResource.new(device_ptr: dptr, size: bytes, owner_group_id: owner_group_id))
-          match sb
-            when Some(status_view) then _ = vram.mirror_to_status_block(@vm_id, status_view)
-            when None              then ()
-          end
-          mut w = codec.BinWriter.create
-          w.write_u32!(gpu.CUDA_SUCCESS)
-          w.write_u64!(dptr)
-          match outcome.pressure_event
-            when Some(evt)
-              return DispatchOutcome.ok_reply_with_event(w.to_array, op.OP_EVT_VRAM_PRESSURE, pressure_event_to_array(evt))
-            when None
-              return DispatchOutcome.ok_reply(w.to_array)
-          end
-      end
-    elsif opcode == op.OP_CUDA_MEM_FREE
-      mut r = codec.BinReader.from_bytes(payload)
-      dptr = match r.read_u64!
-        when Ok(v)  then v
-        when Err(_)
-          mut w = codec.BinWriter.create
-          w.write_u32!(gpu.CUDA_ERROR_INVALID_VALUE)
-          return DispatchOutcome.ok_reply(w.to_array)
-      end
-      mut i: UInt64 = 0_u64
-      n = @cuda_allocs.size.to_u64
-      while i < n
-        if @cuda_allocs[i].device_ptr == dptr && @cuda_allocs[i].owner_group_id == owner_group_id
-          freed = @cuda_allocs[i].size
-          last = n - 1_u64
-          if i != last
-            @cuda_allocs[i] = @cuda_allocs[last].clone
-          end
-          _ = @cuda_allocs.pop!
-          _ = vram.release!(@vm_id, freed)
-          match sb
-            when Some(status_view) then _ = vram.mirror_to_status_block(@vm_id, status_view)
-            when None              then ()
-          end
-          mut w = codec.BinWriter.create
-          w.write_u32!(gpu.CUDA_SUCCESS)
-          return DispatchOutcome.ok_reply(w.to_array)
-        end
-        i += 1_u64
-      end
-      mut w = codec.BinWriter.create
-      w.write_u32!(gpu.CUDA_ERROR_INVALID_HANDLE)
-      return DispatchOutcome.ok_reply(w.to_array)
-    else
-      mut w = codec.BinWriter.create
-      w.write_u32!(gpu.CUDA_ERROR_NOT_SUPPORTED)
-      return DispatchOutcome.ok_reply(w.to_array)
+    res = @cuda_engine.dispatch_op!(opcode, @vm_id, owner_group_id, payload, mut vram, sb)
+    match res.pressure_event
+      when Some(evt)
+        DispatchOutcome.ok_reply_with_event(res.payload, op.OP_EVT_VRAM_PRESSURE, pressure_event_to_array(evt))
+      when None
+        DispatchOutcome.ok_reply(res.payload)
     end
   end
 end

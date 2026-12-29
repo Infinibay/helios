@@ -128,6 +128,58 @@ pub verified total def drr_update_ewma(prev_ns: UInt64, sample_ns: UInt64) -> re
   (prev_ns * 3_u64 + clamped) / 4_u64
 end
 
+# Formally verified multi-round DRR fairness loop: proves deficit remains strictly inside
+# `[-16ms, +16ms]` across ANY number of refill+charge rounds (`0..=1000`).
+pub verified total def drr_simulate_rounds(
+  init_deficit: Int64,
+  raw_weight: UInt32,
+  cost_ns: Int64,
+  rounds: UInt64
+) -> res: Int64
+  requires init_deficit >= -16000000 && init_deficit <= 16000000
+  requires cost_ns >= 0 && cost_ns <= 50000000
+  requires rounds <= 1000_u64
+  ensures  res >= -16000000 && res <= 16000000
+
+  w = drr_clamp_weight(raw_weight)
+  mut def_ns = init_deficit
+  mut i: UInt64 = 0_u64
+  while i < rounds
+    invariant i <= rounds
+    invariant def_ns >= -16000000 && def_ns <= 16000000
+    decreases rounds - i
+
+    refilled = drr_refill_deficit(def_ns, w)
+    def_ns = drr_charge_deficit(refilled, cost_ns)
+    i += 1_u64
+  end
+  def_ns
+end
+
+# Formally verified multi-step EWMA stability loop: proves EWMA stays inside `[50us, 50ms]`
+# across arbitrary update counts (`0..=1000`).
+pub verified total def drr_ewma_steps(
+  init_ns: UInt64,
+  sample_ns: UInt64,
+  steps: UInt64
+) -> res: UInt64
+  requires init_ns >= 50000_u64 && init_ns <= 50000000_u64
+  requires steps <= 1000_u64
+  ensures  res >= 50000_u64 && res <= 50000000_u64
+
+  mut cur = init_ns
+  mut i: UInt64 = 0_u64
+  while i < steps
+    invariant i <= steps
+    invariant cur >= 50000_u64 && cur <= 50000000_u64
+    decreases steps - i
+
+    cur = drr_update_ewma(cur, sample_ns)
+    i += 1_u64
+  end
+  cur
+end
+
 # ============================================================================
 # 3. Scheduler State & Snapshots
 # ============================================================================
@@ -198,13 +250,10 @@ impl DrrScheduler
   end
 
   def find_vm_idx(vm_id: StrView) -> Option[UInt64]
-    mut i: UInt64 = 0_u64
-    n = @vms.size.to_u64
-    while i < n
+    for i in 0_u64...@vms.size.to_u64
       if @vms[i].vm_id == vm_id
         return Some(i)
       end
-      i += 1_u64
     end
     None
   end
@@ -282,16 +331,13 @@ impl DrrScheduler
   # Counts other VMs that submitted within `DRR_ACTIVE_WINDOW_NS` of `now_ns`.
   def count_active_contenders(self_idx: UInt64, now_ns: UInt64) -> UInt64
     mut count: UInt64 = 0_u64
-    mut i: UInt64 = 0_u64
-    n = @vms.size.to_u64
-    while i < n
+    for i in 0_u64...@vms.size.to_u64
       if i != self_idx
         last = @vms[i].last_submit_ns
         if last > 0_u64 && now_ns >= last && (now_ns - last) <= DRR_ACTIVE_WINDOW_NS
           count += 1_u64
         end
       end
-      i += 1_u64
     end
     count
   end
@@ -330,9 +376,8 @@ impl DrrScheduler
     # Check if all active contenders also have negative deficit -> advance round & refill all active VMs
     if @vms[idx].deficit_ns < 0
       mut any_other_positive = false
-      mut i: UInt64 = 0_u64
       n = @vms.size.to_u64
-      while i < n
+      for i in 0_u64...n
         if i != idx
           last = @vms[i].last_submit_ns
           if last > 0_u64 && now_ns >= last && (now_ns - last) <= DRR_ACTIVE_WINDOW_NS && @vms[i].deficit_ns >= 0
@@ -340,14 +385,11 @@ impl DrrScheduler
             break
           end
         end
-        i += 1_u64
       end
       if !any_other_positive
         @round_counter += 1_u64
-        mut k: UInt64 = 0_u64
-        while k < n
+        for k in 0_u64...n
           @vms[k].deficit_ns = drr_refill_deficit(@vms[k].deficit_ns, @vms[k].weight)
-          k += 1_u64
         end
       end
     end
@@ -390,9 +432,7 @@ impl DrrScheduler
 
   pub def stats -> Array[DrrVmStats]
     mut out = Array[DrrVmStats].with_capacity(@vms.size)
-    mut i: UInt64 = 0_u64
-    n = @vms.size.to_u64
-    while i < n
+    for i in 0_u64...@vms.size.to_u64
       v = @vms[i]
       out.push!(DrrVmStats.new(
         vm_id: v.vm_id.clone,
@@ -404,7 +444,6 @@ impl DrrScheduler
         total_gpu_ns: v.total_gpu_ns,
         active_sessions: v.active_sessions
       ))
-      i += 1_u64
     end
     out
   end

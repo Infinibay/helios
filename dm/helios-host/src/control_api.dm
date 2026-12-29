@@ -166,10 +166,8 @@ end
 impl Clone for ShmDiagRecord
   pub def clone -> ShmDiagRecord
     mut q_copy = Array[QueueDiagRecord].with_capacity(@queues.size)
-    mut i: UInt64 = 0_u64
-    while i < @queues.size.to_u64
+    for i in 0_u64...@queues.size.to_u64
       q_copy.push!(@queues[i].clone)
-      i += 1_u64
     end
     ShmDiagRecord.new(
       vm_id: @vm_id.clone,
@@ -206,10 +204,9 @@ pub def read_shm_diag_from_views(
   q_stride = sb_view.queue_ctrl_stride.to_u64
   base = sb_view.addr
   mut q_list = Array[QueueDiagRecord].new
-  mut q: UInt32 = 0_u32
   max_q = if q_cnt > 32_u32 then 32_u32 else q_cnt end
   if q_stride >= 512_u64
-    while q < max_q
+    for q in 0_u32...max_q
       ctrl = base + q_off + q.to_u64 * q_stride
       cmd_h = Atomic.load_u64_acquire(ctrl + shm_c.QPC_OFF_CMD_HEAD)
       cmd_t = Atomic.load_u64_acquire(ctrl + shm_c.QPC_OFF_CMD_TAIL)
@@ -234,7 +231,6 @@ pub def read_shm_diag_from_views(
         produced_comp_seq: p_comp,
         consumed_comp_seq: c_comp
       ))
-      q += 1_u32
     end
   end
   ShmDiagRecord.new(
@@ -290,22 +286,18 @@ impl VmRegistry
   pub def create(take host_cfg: cfg.HostConfig, take gpus: Array[gpu.HostGpuInfo]) -> VmRegistry
     mut total_vram: UInt64 = 0_u64
     mut any_cuda = false
-    mut g_i: UInt64 = 0_u64
-    while g_i < gpus.size.to_u64
+    for g_i in 0_u64...gpus.size.to_u64
       if gpus[g_i].cuda_available
         any_cuda = true
       end
-      g_i += 1_u64
     end
     match gpu.select_best_gpu_index(gpus, host_cfg.gpu_index)
       when Some(sel)
-        mut i: UInt64 = 0_u64
-        while i < gpus.size.to_u64
+        for i in 0_u64...gpus.size.to_u64
           if gpus[i].index == sel
             total_vram = gpus[i].vram_total_bytes
             break
           end
-          i += 1_u64
         end
       when None then ()
     end
@@ -344,13 +336,10 @@ impl VmRegistry
   end
 
   def find_vm_idx(vm_id: StrView) -> Option[UInt64]
-    mut i: UInt64 = 0_u64
-    n = @vms.size.to_u64
-    while i < n
+    for i in 0_u64...@vms.size.to_u64
       if @vms[i].vm_id == vm_id
         return Some(i)
       end
-      i += 1_u64
     end
     None
   end
@@ -363,26 +352,20 @@ impl VmRegistry
   end
 
   pub def set_shm_diag!(diag: ShmDiagRecord)
-    mut i: UInt64 = 0_u64
-    n = @diags.size.to_u64
-    while i < n
+    for i in 0_u64...@diags.size.to_u64
       if @diags[i].vm_id == diag.vm_id
         @diags[i] = diag.clone
         return
       end
-      i += 1_u64
     end
     @diags.push!(diag.clone)
   end
 
   pub def get_shm_diag(vm_id: StrView) -> Option[ShmDiagRecord]
-    mut i: UInt64 = 0_u64
-    n = @diags.size.to_u64
-    while i < n
+    for i in 0_u64...@diags.size.to_u64
       if @diags[i].vm_id == vm_id
         return Some(@diags[i].clone)
       end
-      i += 1_u64
     end
     None
   end
@@ -489,8 +472,7 @@ impl VmRegistry
         _ = @services.vram_ledger.unregister_vm!(vm_id)
         _ = @services.drr.unregister_vm!(vm_id)
         # Remove diag entry if present
-        mut di: UInt64 = 0_u64
-        while di < @diags.size.to_u64
+        for di in 0_u64...@diags.size.to_u64
           if @diags[di].vm_id == vm_id
             dl = @diags.size.to_u64 - 1_u64
             if di != dl
@@ -499,7 +481,6 @@ impl VmRegistry
             _ = @diags.pop!
             break
           end
-          di += 1_u64
         end
         true
     end
@@ -546,11 +527,8 @@ end
 
 def ascii_eq_ignore_case?(a: StrView, b: StrView) -> Bool
   return false if a.size != b.size
-  mut i: Int64 = 0
-  n = a.size
-  while i < n
+  for i in 0...a.size
     return false if ascii_lower_byte(a.byte_at(i)) != ascii_lower_byte(b.byte_at(i))
-    i += 1
   end
   true
 end
@@ -589,21 +567,18 @@ pub def parse_http_request(raw: StrView) -> Result[HttpRequest, String]
 
   # Split request line
   mut first_nl: Int64 = head.size
-  mut i: Int64 = 0
-  while i < head.size
+  for i in 0...head.size
     if head.byte_at(i) == 10_u8
       first_nl = i
       break
     end
-    i += 1
   end
   req_line = trim_ascii(head.slice(0, first_nl))
 
   # Parse METHOD SP PATH SP HTTP/...
   mut sp1: Int64 = -1
   mut sp2: Int64 = -1
-  mut k: Int64 = 0
-  while k < req_line.size
+  for k in 0...req_line.size
     if req_line.byte_at(k) == 32_u8
       if sp1 < 0
         sp1 = k
@@ -612,7 +587,6 @@ pub def parse_http_request(raw: StrView) -> Result[HttpRequest, String]
         break
       end
     end
-    k += 1
   end
   if sp1 <= 0
     return Err("malformed HTTP request line")
@@ -621,13 +595,11 @@ pub def parse_http_request(raw: StrView) -> Result[HttpRequest, String]
   raw_path = if sp2 > sp1 then req_line.slice(sp1 + 1, sp2) else req_line.slice(sp1 + 1, req_line.size) end
   # Strip query string if any
   mut q_pos: Int64 = raw_path.size
-  mut qi: Int64 = 0
-  while qi < raw_path.size
+  for qi in 0...raw_path.size
     if raw_path.byte_at(qi) == 63_u8
       q_pos = qi
       break
     end
-    qi += 1
   end
   path_str = raw_path.slice(0, q_pos).to_string
 
@@ -646,13 +618,11 @@ pub def parse_http_request(raw: StrView) -> Result[HttpRequest, String]
     end
     line = trim_ascii(head.slice(pos, nl))
     mut colon: Int64 = -1
-    mut c: Int64 = 0
-    while c < line.size
+    for c in 0...line.size
       if line.byte_at(c) == 58_u8
         colon = c
         break
       end
-      c += 1
     end
     if colon > 0
       h_name = trim_ascii(line.slice(0, colon))
@@ -682,13 +652,11 @@ end
 
 def render_health_json(reg: VmRegistry) -> String
   mut any_cuda = false
-  mut i: UInt64 = 0_u64
-  while i < reg.gpus.size.to_u64
+  for i in 0_u64...reg.gpus.size.to_u64
     if reg.gpus[i].cuda_available
       any_cuda = true
       break
     end
-    i += 1_u64
   end
   mut jb = json.JsonBuilder.object
   jb.kv_str!("status", "ok")
@@ -702,8 +670,7 @@ end
 def render_gpus_json(reg: VmRegistry) -> String
   bda_ok = reg.host_cfg.bda_allowed?
   mut arr = json.JsonArrayBuilder.new
-  mut i: UInt64 = 0_u64
-  while i < reg.gpus.size.to_u64
+  for i in 0_u64...reg.gpus.size.to_u64
     g = reg.gpus[i]
     mut gb = json.JsonBuilder.object
     gb.kv_i64!("gpu_index", g.index.to_i64)
@@ -719,7 +686,6 @@ def render_gpus_json(reg: VmRegistry) -> String
     gb.kv_bool!("supports_device_fault", g.supports_device_fault)
     gb.kv_bool!("bda_allowed", bda_ok)
     arr.push_raw!(gb.finish_object!)
-    i += 1_u64
   end
   arr.finish!
 end
@@ -756,10 +722,8 @@ end
 
 def render_vms_json(reg: VmRegistry) -> String
   mut arr = json.JsonArrayBuilder.new
-  mut i: UInt64 = 0_u64
-  while i < reg.vms.size.to_u64
+  for i in 0_u64...reg.vms.size.to_u64
     arr.push_raw!(render_vm_json(reg.vms[i], reg))
-    i += 1_u64
   end
   arr.finish!
 end
@@ -780,8 +744,7 @@ def render_shm_diag_json(d: ShmDiagRecord) -> String
   sb.kv_i64!("last_encode_us", d.last_encode_us.to_i64)
 
   mut q_arr = json.JsonArrayBuilder.new
-  mut qi: UInt64 = 0_u64
-  while qi < d.queues.size.to_u64
+  for qi in 0_u64...d.queues.size.to_u64
     q = d.queues[qi]
     mut qb = json.JsonBuilder.object
     qb.kv_i64!("queue_id", q.queue_id.to_i64)
@@ -796,7 +759,6 @@ def render_shm_diag_json(d: ShmDiagRecord) -> String
     qb.kv_i64!("produced_comp_seq", q.produced_comp_seq.to_i64)
     qb.kv_i64!("consumed_comp_seq", q.consumed_comp_seq.to_i64)
     q_arr.push_raw!(qb.finish_object!)
-    qi += 1_u64
   end
 
   mut root = json.JsonBuilder.object
@@ -837,13 +799,11 @@ pub def handle_http_request!(mut reg: VmRegistry, req: HttpRequest) -> HttpRespo
   if req.path.starts_with?(prefix)
     rest = req.path.slice(prefix.size, req.path.size)
     mut slash: Int64 = -1
-    mut i: Int64 = 0
-    while i < rest.size
+    for i in 0...rest.size
       if rest.byte_at(i) == 47_u8
         slash = i
         break
       end
-      i += 1
     end
 
     vm_id = if slash >= 0 then rest.slice(0, slash) else rest end
@@ -985,19 +945,15 @@ def read_http_request_bounded!(mut stream: net.TcpStream) -> HttpReadOutcome
       when Err(_) then break
     end
     break if n <= 0
-    mut i: Int64 = 0
-    while i < n
+    for i in 0...n
       raw_buf.push!(chunk[i])
-      i += 1
     end
     if raw_buf.size.to_u64 > MAX_HTTP_REQUEST_BYTES
       return HttpReadOutcome::PayloadTooLarge
     end
     mut cur_str = String.with_capacity(raw_buf.size.to_i64)
-    mut s: UInt64 = 0_u64
-    while s < raw_buf.size.to_u64
+    for s in 0_u64...raw_buf.size.to_u64
       cur_str.push_byte!(raw_buf[s])
-      s += 1_u64
     end
     split = find_header_body_split(cur_str)
     if split >= 0
@@ -1040,10 +996,8 @@ def read_http_request_bounded!(mut stream: net.TcpStream) -> HttpReadOutcome
     return HttpReadOutcome::PayloadTooLarge
   end
   mut full = String.with_capacity(raw_buf.size.to_i64)
-  mut k: UInt64 = 0_u64
-  while k < raw_buf.size.to_u64
+  for k in 0_u64...raw_buf.size.to_u64
     full.push_byte!(raw_buf[k])
-    k += 1_u64
   end
   HttpReadOutcome::Raw(take full)
 end
