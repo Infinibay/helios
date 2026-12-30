@@ -1,6 +1,6 @@
 # Helios OpenGL 4.6 WGL ICD — Freestanding WGL Extension Thunks (`no_alloc`)
 # Owns:    #[extern_c(no_unwind, system)] thunks for WGL_ARB/EXT/Pbuffer/MakeCurrentRead/WGL_NV_DX_interop2.
-# Safety:  Freestanding zero-CRT; all structs <= 64B -> zero __chkstk stack probes on x64 & x86.
+# Safety:  Freestanding zero-CRT; all global writes go through Mem.volatile_write_* on Mem.addr_of(...).
 
 module HeliosOglDllWglExt
 no_alloc
@@ -46,6 +46,14 @@ pub def get_wgl_ext_cstr_ptr -> RawPtr
   end
 end
 
+# Converts an Int32 pixel format attribute value to IEEE 754 binary32 bits without broken Float32.to_bits.
+pub def int32_to_f32_bits(val: Int32) -> UInt32
+  fv: Float32 = val.to_f32
+  trusted(reason: "read exact IEEE 754 binary32 representation from stack Float32") do
+    Mem.volatile_read_u32(Mem.addr_of(fv))
+  end
+end
+
 #[extern_c(no_unwind, system)]
 pub def wgl_get_extensions_string_arb(hdc: RawPtr) -> RawPtr
   _ = hdc
@@ -75,6 +83,32 @@ pub def wgl_get_pixel_format_attrib_iv_arb(
       attr = Mem.volatile_read_u32(Ffi.ptr_add(pi_attributes, off)).to_i32
       val = wgl.query_pixel_format_attrib(i_pixel_format, attr)
       Mem.volatile_write_u32(Ffi.ptr_add(pi_values, off), val.to_u32)
+    end
+    i += 1_u32
+  end
+  1_i32
+end
+
+# Dedicated float-output thunk for wglGetPixelFormatAttribfvARB (writes IEEE 754 f32 values to pfValues).
+#[extern_c(no_unwind, system)]
+pub def wgl_get_pixel_format_attrib_fv_arb(
+  hdc: RawPtr,
+  i_pixel_format: Int32,
+  i_layer_plane: Int32,
+  n_attributes: UInt32,
+  pi_attributes: RawPtr,
+  pf_values: RawPtr
+) -> Int32
+  _ = (hdc, i_layer_plane)
+  return 0_i32 if Ffi.null?(pi_attributes) || Ffi.null?(pf_values)
+  i: UInt32 = 0_u32
+  while i < n_attributes
+    off = i.to_i64 * 4
+    trusted(reason: "read WGL pixel format attribute and store IEEE 754 Float32 value") do
+      attr = Mem.volatile_read_u32(Ffi.ptr_add(pi_attributes, off)).to_i32
+      val = wgl.query_pixel_format_attrib(i_pixel_format, attr)
+      fbits = int32_to_f32_bits(val)
+      Mem.volatile_write_u32(Ffi.ptr_add(pf_values, off), fbits)
     end
     i += 1_u32
   end

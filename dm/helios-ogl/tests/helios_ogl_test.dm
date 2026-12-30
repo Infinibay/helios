@@ -210,7 +210,9 @@ describe "OGL-05: Compatibility Profile Immediate Mode, Matrix Stacks, Display L
     expect(spv.words[1]).to_eq(ffp.SPIRV_VERSION_1_5)
     expect(spv.words[8]).to_eq(ffp.SPIRV_ADDR_LOGICAL)
     expect(spv.words[9]).to_eq(ffp.SPIRV_MEM_GLSL450)
-    expect(spv.word_count).to_eq(18_u32) # 12 + 3 + 2 + 1
+    expect(spv.word_count).to_eq(41_u32)
+    expect(spv.words[39]).to_eq((1_u32 << 16_u32) | ffp.SPIRV_OP_RETURN)
+    expect(spv.words[40]).to_eq((1_u32 << 16_u32) | ffp.SPIRV_OP_FUNCTION_END)
   end
 
   it "passes deterministic PRNG fuzzing across barriers, pixel strides, rings, and malformed inputs" do

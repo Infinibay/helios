@@ -2,6 +2,7 @@
 # Owns:    Loader-lock-safe DllMain + Win32 TLS slot + all 20 mandatory Drv* WGL ICD callbacks +
 #          exact 336-entry GLCLTPROCTABLE dispatch table.
 # Safety:  Freestanding zero-CRT; imports strictly kernel32.dll, ntdll.dll, gdi32.dll, user32.dll ONLY!
+#          All static mut aggregate accesses go through Mem.volatile_read/write_* on Mem.addr_of(...)!
 
 module HeliosOglDll
 freestanding
@@ -60,7 +61,7 @@ static mut G_CALLBACK_PROCS: Int32 = 0_i32
 static mut G_GL_LAST_ERROR: UInt32 = 0_u32
 static mut G_PRESENT_SEQ: UInt64 = 0_u64
 
-# Context flags: bit0=alive, bit1=current, bit2=delete_pending
+# Context flags: bit0=alive, bit1=current, bit2=delete_pending (accessed strictly via Mem.volatile_*)
 static mut G_CTX_FLAGS: FixedArray[UInt32, 64] = FixedArray.filled(0_u32)
 static mut G_CTX_SHARE_GROUP: FixedArray[UInt32, 64] = FixedArray.filled(0_u32)
 static mut G_CTX_VIEWPORT_W: FixedArray[Int32, 64] = FixedArray.filled(1280_i32)
@@ -71,6 +72,68 @@ static mut G_GL_RENDERER_CSTR: FixedArray[UInt8, 96] = FixedArray.filled(0_u8)
 static mut G_GL_VERSION_CSTR: FixedArray[UInt8, 96] = FixedArray.filled(0_u8)
 static mut G_GL_SL_CSTR: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
 static mut G_STRINGS_READY: UInt32 = 0_u32
+
+# Width-safe raw pointer store into memory (4B on i686, 8B on x86_64)
+def write_raw_ptr_at(dst: RawPtr, val: RawPtr)
+  v = val
+  if Mem.size_of[RawPtr]() == 4_u64
+    trusted(reason: "store 32-bit RawPtr into x86 dispatch slot") do
+      Mem.volatile_write_u32(dst, Mem.volatile_read_u32(Mem.addr_of(v)))
+    end
+  else
+    trusted(reason: "store 64-bit RawPtr into x64 dispatch slot") do
+      Mem.volatile_write_u64(dst, Mem.volatile_read_u64(Mem.addr_of(v)))
+    end
+  end
+end
+
+def ctx_flags_read(idx: Int64) -> UInt32
+  trusted(reason: "volatile read from G_CTX_FLAGS slot") do
+    Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_FLAGS), idx * 4))
+  end
+end
+
+def ctx_flags_write(idx: Int64, val: UInt32)
+  trusted(reason: "volatile write to G_CTX_FLAGS slot") do
+    Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_FLAGS), idx * 4), val)
+  end
+end
+
+def ctx_share_read(idx: Int64) -> UInt32
+  trusted(reason: "volatile read from G_CTX_SHARE_GROUP slot") do
+    Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_SHARE_GROUP), idx * 4))
+  end
+end
+
+def ctx_share_write(idx: Int64, val: UInt32)
+  trusted(reason: "volatile write to G_CTX_SHARE_GROUP slot") do
+    Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_SHARE_GROUP), idx * 4), val)
+  end
+end
+
+def ctx_vp_w_read(idx: Int64) -> Int32
+  trusted(reason: "volatile read from G_CTX_VIEWPORT_W slot") do
+    Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_VIEWPORT_W), idx * 4)).to_i32
+  end
+end
+
+def ctx_vp_w_write(idx: Int64, val: Int32)
+  trusted(reason: "volatile write to G_CTX_VIEWPORT_W slot") do
+    Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_VIEWPORT_W), idx * 4), val.to_u32)
+  end
+end
+
+def ctx_vp_h_read(idx: Int64) -> Int32
+  trusted(reason: "volatile read from G_CTX_VIEWPORT_H slot") do
+    Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_VIEWPORT_H), idx * 4)).to_i32
+  end
+end
+
+def ctx_vp_h_write(idx: Int64, val: Int32)
+  trusted(reason: "volatile write to G_CTX_VIEWPORT_H slot") do
+    Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_VIEWPORT_H), idx * 4), val.to_u32)
+  end
+end
 
 def ensure_gl_cstrings!
   trusted(reason: "initialize static ASCII GL string tables once") do
@@ -165,8 +228,8 @@ def gl_viewport_thunk(x: Int32, y: Int32, w: Int32, h: Int32)
     if slot != TLS_OUT_OF_INDEXES
       cid = rawptr_to_u32_id(kernel32.tls_get_value(slot))
       if cid >= 1_u32 && cid <= 64_u32
-        G_CTX_VIEWPORT_W[(cid - 1_u32).to_i64] = w
-        G_CTX_VIEWPORT_H[(cid - 1_u32).to_i64] = h
+        ctx_vp_w_write((cid - 1_u32).to_i64, w)
+        ctx_vp_h_write((cid - 1_u32).to_i64, h)
       end
     end
   end
@@ -225,24 +288,31 @@ def wgl_make_context_current_arb(draw_hdc: RawPtr, read_hdc: RawPtr, hglrc: RawP
   end
 end
 
+def set_proc_table_slot(tbl_base: RawPtr, slot: Int64, fp: RawPtr)
+  disp_off = Mem.offset_of[abi.GlCltProcTable, :gl_dispatch_table]().to_i64
+  ptr_sz = Mem.size_of[RawPtr]().to_i64
+  write_raw_ptr_at(Ffi.ptr_add(tbl_base, disp_off + slot * ptr_sz), fp)
+end
+
 def ensure_proc_table!
-  trusted(reason: "populate all 336 entries of GLCLTPROCTABLE") do
+  trusted(reason: "populate all 336 entries of GLCLTPROCTABLE in static memory") do
     return if Mem.volatile_read_u32(Mem.addr_of(G_PROC_TABLE_READY)) != 0_u32
+    tbl_base = Mem.addr_of(G_PROC_TABLE)
+    Mem.volatile_write_u32(tbl_base, abi.OPENGL_VERSION_110_ENTRIES)
     noop_fp = Ffi.fn_addr(gl_noop_0)
-    G_PROC_TABLE.c_entries = abi.OPENGL_VERSION_110_ENTRIES
     i: Int64 = 0
     while i < 336
-      G_PROC_TABLE.gl_dispatch_table.entries[i] = noop_fp
+      set_proc_table_slot(tbl_base, i, noop_fp)
       i += 1
     end
-    G_PROC_TABLE.gl_dispatch_table.entries[203] = Ffi.fn_addr(gl_clear_thunk)
-    G_PROC_TABLE.gl_dispatch_table.entries[216] = Ffi.fn_addr(gl_flush_finish_thunk)
-    G_PROC_TABLE.gl_dispatch_table.entries[217] = Ffi.fn_addr(gl_flush_finish_thunk)
-    G_PROC_TABLE.gl_dispatch_table.entries[261] = Ffi.fn_addr(gl_get_error_thunk)
-    G_PROC_TABLE.gl_dispatch_table.entries[275] = Ffi.fn_addr(gl_get_string_thunk)
-    G_PROC_TABLE.gl_dispatch_table.entries[305] = Ffi.fn_addr(gl_viewport_thunk)
-    G_PROC_TABLE.gl_dispatch_table.entries[310] = Ffi.fn_addr(gl_draw_arrays_thunk)
-    G_PROC_TABLE.gl_dispatch_table.entries[311] = Ffi.fn_addr(gl_draw_elements_thunk)
+    set_proc_table_slot(tbl_base, 203, Ffi.fn_addr(gl_clear_thunk))
+    set_proc_table_slot(tbl_base, 216, Ffi.fn_addr(gl_flush_finish_thunk))
+    set_proc_table_slot(tbl_base, 217, Ffi.fn_addr(gl_flush_finish_thunk))
+    set_proc_table_slot(tbl_base, 261, Ffi.fn_addr(gl_get_error_thunk))
+    set_proc_table_slot(tbl_base, 275, Ffi.fn_addr(gl_get_string_thunk))
+    set_proc_table_slot(tbl_base, 305, Ffi.fn_addr(gl_viewport_thunk))
+    set_proc_table_slot(tbl_base, 310, Ffi.fn_addr(gl_draw_arrays_thunk))
+    set_proc_table_slot(tbl_base, 311, Ffi.fn_addr(gl_draw_elements_thunk))
     Mem.volatile_write_u32(Mem.addr_of(G_PROC_TABLE_READY), 1_u32)
   end
 end
@@ -319,14 +389,14 @@ pub def drv_create_context(hdc: RawPtr) -> RawPtr = drv_create_layer_context(hdc
 #[export("DrvCreateLayerContext", cc: "system")]
 pub def drv_create_layer_context(hdc: RawPtr, i_layer_plane: Int32) -> RawPtr
   return Ffi.null if Ffi.null?(hdc) || i_layer_plane != 0_i32
-  trusted(reason: "allocate OpenGL ICD context slot") do
+  trusted(reason: "allocate OpenGL ICD context slot in static table") do
     i: Int64 = 0
     while i < 64
-      if (G_CTX_FLAGS[i] & 1_u32) == 0_u32
-        G_CTX_FLAGS[i] = 1_u32
-        G_CTX_SHARE_GROUP[i] = (i + 1).to_u32
-        G_CTX_VIEWPORT_W[i] = 1280_i32
-        G_CTX_VIEWPORT_H[i] = 720_i32
+      if (ctx_flags_read(i) & 1_u32) == 0_u32
+        ctx_flags_write(i, 1_u32)
+        ctx_share_write(i, (i + 1).to_u32)
+        ctx_vp_w_write(i, 1280_i32)
+        ctx_vp_h_write(i, 720_i32)
         cnt = Mem.volatile_read_u32(Mem.addr_of(G_ACTIVE_CTX_COUNT))
         Mem.volatile_write_u32(Mem.addr_of(G_ACTIVE_CTX_COUNT), cnt + 1_u32)
         return id_to_handle((i + 1).to_u32)
@@ -342,11 +412,9 @@ pub def drv_delete_context(dhglrc: RawPtr) -> Int32
   cid = rawptr_to_u32_id(dhglrc)
   return 0_i32 if cid == 0_u32 || cid > 64_u32
   idx = (cid - 1_u32).to_i64
-  trusted(reason: "delete or defer-delete OpenGL context slot") do
-    flags = G_CTX_FLAGS[idx]
-    return 0_i32 if (flags & 1_u32) == 0_u32
-    G_CTX_FLAGS[idx] = if (flags & 2_u32) != 0_u32 then flags | 4_u32 else 0_u32 end
-  end
+  flags = ctx_flags_read(idx)
+  return 0_i32 if (flags & 1_u32) == 0_u32
+  ctx_flags_write(idx, if (flags & 2_u32) != 0_u32 then flags | 4_u32 else 0_u32 end)
   1_i32
 end
 
@@ -356,9 +424,10 @@ pub def drv_set_context(hdc: RawPtr, dhglrc: RawPtr, pfn_set_proc_table: RawPtr)
   cid = rawptr_to_u32_id(dhglrc)
   return Ffi.null if cid == 0_u32 || cid > 64_u32
   idx = (cid - 1_u32).to_i64
+  flags = ctx_flags_read(idx)
+  return Ffi.null if (flags & 1_u32) == 0_u32
+  ctx_flags_write(idx, flags | 2_u32)
   trusted(reason: "bind current context to Win32 TLS slot and query client rect") do
-    return Ffi.null if (G_CTX_FLAGS[idx] & 1_u32) == 0_u32
-    G_CTX_FLAGS[idx] = G_CTX_FLAGS[idx] | 2_u32
     slot = Mem.volatile_read_u32(Mem.addr_of(G_TLS_CTX_SLOT))
     if slot != TLS_OUT_OF_INDEXES
       _ = kernel32.tls_set_value(slot, dhglrc)
@@ -367,12 +436,17 @@ pub def drv_set_context(hdc: RawPtr, dhglrc: RawPtr, pfn_set_proc_table: RawPtr)
       hwnd = user32.window_from_dc(hdc)
       if !Ffi.null?(hwnd)
         mut rc = abi.WinRect.new(left: 0_i32, top: 0_i32, right: 0_i32, bottom: 0_i32)
-        if user32.get_client_rect(hwnd, Mem.addr_of(rc)) != 0_i32
-          w = rc.right - rc.left
-          h = rc.bottom - rc.top
+        rc_ptr = Mem.addr_of(rc)
+        if user32.get_client_rect(hwnd, rc_ptr) != 0_i32
+          left = Mem.volatile_read_u32(rc_ptr).to_i32
+          top = Mem.volatile_read_u32(Ffi.ptr_add(rc_ptr, 4)).to_i32
+          right = Mem.volatile_read_u32(Ffi.ptr_add(rc_ptr, 8)).to_i32
+          bottom = Mem.volatile_read_u32(Ffi.ptr_add(rc_ptr, 12)).to_i32
+          w = right - left
+          h = bottom - top
           if w > 0_i32 && h > 0_i32
-            G_CTX_VIEWPORT_W[idx] = w
-            G_CTX_VIEWPORT_H[idx] = h
+            ctx_vp_w_write(idx, w)
+            ctx_vp_h_write(idx, h)
           end
         end
       end
@@ -393,11 +467,11 @@ pub def drv_release_context(dhglrc: RawPtr) -> Int32
     if slot != TLS_OUT_OF_INDEXES
       _ = kernel32.tls_set_value(slot, Ffi.null)
     end
-    if cid >= 1_u32 && cid <= 64_u32
-      idx = (cid - 1_u32).to_i64
-      flags = G_CTX_FLAGS[idx]
-      G_CTX_FLAGS[idx] = if (flags & 4_u32) != 0_u32 then 0_u32 else flags & (2_u32 ^ 0xFFFFFFFF_u32) end
-    end
+  end
+  if cid >= 1_u32 && cid <= 64_u32
+    idx = (cid - 1_u32).to_i64
+    flags = ctx_flags_read(idx)
+    ctx_flags_write(idx, if (flags & 4_u32) != 0_u32 then 0_u32 else flags & (2_u32 ^ 0xFFFFFFFF_u32) end)
   end
   1_i32
 end
@@ -408,13 +482,11 @@ pub def drv_copy_context(src: RawPtr, dst: RawPtr, mask: UInt32) -> Int32
   s = rawptr_to_u32_id(src)
   d = rawptr_to_u32_id(dst)
   return 0_i32 if s == 0_u32 || s > 64_u32 || d == 0_u32 || d > 64_u32
-  trusted(reason: "copy context viewport state") do
-    si = (s - 1_u32).to_i64
-    di = (d - 1_u32).to_i64
-    return 0_i32 if (G_CTX_FLAGS[si] & 1_u32) == 0_u32 || (G_CTX_FLAGS[di] & 1_u32) == 0_u32
-    G_CTX_VIEWPORT_W[di] = G_CTX_VIEWPORT_W[si]
-    G_CTX_VIEWPORT_H[di] = G_CTX_VIEWPORT_H[si]
-  end
+  si = (s - 1_u32).to_i64
+  di = (d - 1_u32).to_i64
+  return 0_i32 if (ctx_flags_read(si) & 1_u32) == 0_u32 || (ctx_flags_read(di) & 1_u32) == 0_u32
+  ctx_vp_w_write(di, ctx_vp_w_read(si))
+  ctx_vp_h_write(di, ctx_vp_h_read(si))
   1_i32
 end
 
@@ -423,12 +495,10 @@ pub def drv_share_lists(dhglrc1: RawPtr, dhglrc2: RawPtr) -> Int32
   c1 = rawptr_to_u32_id(dhglrc1)
   c2 = rawptr_to_u32_id(dhglrc2)
   return 0_i32 if c1 == 0_u32 || c1 > 64_u32 || c2 == 0_u32 || c2 > 64_u32
-  trusted(reason: "merge context share groups") do
-    i1 = (c1 - 1_u32).to_i64
-    i2 = (c2 - 1_u32).to_i64
-    return 0_i32 if (G_CTX_FLAGS[i1] & 1_u32) == 0_u32 || (G_CTX_FLAGS[i2] & 1_u32) == 0_u32
-    G_CTX_SHARE_GROUP[i2] = G_CTX_SHARE_GROUP[i1]
-  end
+  i1 = (c1 - 1_u32).to_i64
+  i2 = (c2 - 1_u32).to_i64
+  return 0_i32 if (ctx_flags_read(i1) & 1_u32) == 0_u32 || (ctx_flags_read(i2) & 1_u32) == 0_u32
+  ctx_share_write(i2, ctx_share_read(i1))
   1_i32
 end
 
@@ -439,7 +509,7 @@ pub def drv_get_proc_address(lpsz_proc: RawPtr) -> RawPtr
   elsif cstr_eq_sv?(lpsz_proc, "wglGetExtensionsStringEXT") then Ffi.fn_addr(ext.wgl_get_extensions_string_ext)
   elsif cstr_eq_sv?(lpsz_proc, "wglChoosePixelFormatARB") then Ffi.fn_addr(ext.wgl_choose_pixel_format_arb)
   elsif cstr_eq_sv?(lpsz_proc, "wglGetPixelFormatAttribivARB") then Ffi.fn_addr(ext.wgl_get_pixel_format_attrib_iv_arb)
-  elsif cstr_eq_sv?(lpsz_proc, "wglGetPixelFormatAttribfvARB") then Ffi.fn_addr(ext.wgl_get_pixel_format_attrib_iv_arb)
+  elsif cstr_eq_sv?(lpsz_proc, "wglGetPixelFormatAttribfvARB") then Ffi.fn_addr(ext.wgl_get_pixel_format_attrib_fv_arb)
   elsif cstr_eq_sv?(lpsz_proc, "wglCreateContextAttribsARB") then Ffi.fn_addr(wgl_create_context_attribs_arb)
   elsif cstr_eq_sv?(lpsz_proc, "wglSwapIntervalEXT") then Ffi.fn_addr(ext.wgl_swap_interval_ext)
   elsif cstr_eq_sv?(lpsz_proc, "wglGetSwapIntervalEXT") then Ffi.fn_addr(ext.wgl_get_swap_interval_ext)

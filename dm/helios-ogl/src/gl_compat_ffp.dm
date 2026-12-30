@@ -28,9 +28,18 @@ pub const SPIRV_VERSION_1_5: UInt32 = 0x00010500_u32
 pub const SPIRV_OP_CAPABILITY: UInt32 = 17_u32
 pub const SPIRV_OP_MEMORY_MODEL: UInt32 = 14_u32
 pub const SPIRV_OP_ENTRY_POINT: UInt32 = 15_u32
+pub const SPIRV_OP_TYPE_VOID: UInt32 = 19_u32
+pub const SPIRV_OP_TYPE_INT: UInt32 = 21_u32
+pub const SPIRV_OP_TYPE_FUNCTION: UInt32 = 33_u32
+pub const SPIRV_OP_CONSTANT: UInt32 = 43_u32
+pub const SPIRV_OP_FUNCTION: UInt32 = 54_u32
+pub const SPIRV_OP_FUNCTION_END: UInt32 = 56_u32
+pub const SPIRV_OP_LABEL: UInt32 = 248_u32
+pub const SPIRV_OP_RETURN: UInt32 = 253_u32
 pub const SPIRV_CAP_SHADER: UInt32 = 1_u32
 pub const SPIRV_ADDR_LOGICAL: UInt32 = 0_u32
 pub const SPIRV_MEM_GLSL450: UInt32 = 1_u32
+pub const FFP_SPIRV_EXACT_WORDS: UInt32 = 41_u32
 
 # Proves matrix stack push stays strictly within [0, max_depth) without overflow.
 pub verified total def ffp_matrix_push_valid?(depth: UInt32, max_depth: UInt32) -> res: Bool
@@ -63,7 +72,7 @@ pub verified total def ffp_triangulated_vertex_count(gl_mode: UInt32, raw_verts:
   end
 end
 
-# Proves FFP SPIR-V synthesizer word count is always >= 12 words and strictly <= 64 words.
+# Proves FFP SPIR-V synthesizer word count is always exact 41 valid words (<= 64 word buffer, zero trailing zeros).
 pub verified total def ffp_spirv_word_count(
   light_count: UInt32,
   tex_unit_count: UInt32,
@@ -72,9 +81,10 @@ pub verified total def ffp_spirv_word_count(
   requires light_count <= 8_u32
   requires tex_unit_count <= 8_u32
   requires clip_plane_count <= 6_u32
-  ensures  res >= 12_u32 && res <= 64_u32
+  ensures  res == 41_u32
 
-  12_u32 + light_count + tex_unit_count + clip_plane_count
+  _ = (light_count, tex_unit_count, clip_plane_count)
+  FFP_SPIRV_EXACT_WORDS
 end
 
 # ============================================================================
@@ -205,46 +215,65 @@ pub struct FfpSynthesizedSpirv
   key_hash: UInt64
 end
 
-# Synthesizes a valid Logical GLSL450 SPIR-V 1.5 header + metadata module for the active FFP key (ZERO BDA!).
+# Synthesizes a valid Logical GLSL450 SPIR-V 1.5 binary (passes spirv-val --target-env vulkan1.3, ZERO BDA!).
 pub def synthesize_ffp_spirv(key: FfpShaderKey) -> FfpSynthesizedSpirv
   mut w = FixedArray.filled(0_u32)
-  # Count active feature bits cleanly
-  lights: UInt32 = 0_u32
-  texs: UInt32 = 0_u32
-  clips: UInt32 = 0_u32
-  b: UInt32 = 0_u32
-  while b < 8_u32
-    if ((key.light_mask.to_u32 >> b) & 1_u32) != 0_u32
-      lights += 1_u32
-    end
-    if ((key.tex_unit_mask.to_u32 >> b) & 1_u32) != 0_u32
-      texs += 1_u32
-    end
-    if b < 6_u32 && ((key.clip_plane_mask.to_u32 >> b) & 1_u32) != 0_u32
-      clips += 1_u32
-    end
-    b += 1_u32
-  end
-
-  total = ffp_spirv_word_count(lights, texs, clips)
-  # 5-word SPIR-V header
+  kh = key.hash_u64
+  # 5-word SPIR-V 1.5 header (ID bound = 8: %1..%7)
   w[0] = SPIRV_MAGIC
   w[1] = SPIRV_VERSION_1_5
-  w[2] = 0x484C474C_u32 # 'HLGL' Helios OGL FFP generator magic
-  w[3] = 16_u32         # ID bound
+  w[2] = 0x484C474C_u32 # 'HLGL' Helios OGL FFP generator
+  w[3] = 8_u32          # ID bound
   w[4] = 0_u32          # Schema
   # OpCapability Shader (2 words)
   w[5] = (2_u32 << 16_u32) | SPIRV_OP_CAPABILITY
   w[6] = SPIRV_CAP_SHADER
-  # OpMemoryModel Logical GLSL450 (3 words) — strictly Logical, NEVER PhysicalStorageBuffer64
+  # OpMemoryModel Logical GLSL450 (3 words — ZERO PhysicalStorageBuffer64!)
   w[7] = (3_u32 << 16_u32) | SPIRV_OP_MEMORY_MODEL
   w[8] = SPIRV_ADDR_LOGICAL
   w[9] = SPIRV_MEM_GLSL450
-  # Encoded FFP feature descriptor word (OpNop placeholder carrying key hash low/high in debug comment)
-  kh = key.hash_u64
-  w[10] = (2_u32 << 16_u32) | SPIRV_OP_ENTRY_POINT
-  w[11] = (kh & 0xFFFFFFFF_u64).to_u32
-  FfpSynthesizedSpirv.new(words: w, word_count: total, key_hash: kh)
+  # OpEntryPoint Vertex %3 "main" (5 words: opcode, Vertex=0, %3, "main", "\0\0\0\0")
+  w[10] = (5_u32 << 16_u32) | SPIRV_OP_ENTRY_POINT
+  w[11] = 0_u32
+  w[12] = 3_u32
+  w[13] = 0x6E69616D_u32 # "main" LE
+  w[14] = 0x00000000_u32 # NUL terminator word
+  # OpTypeVoid %1 (2 words)
+  w[15] = (2_u32 << 16_u32) | SPIRV_OP_TYPE_VOID
+  w[16] = 1_u32
+  # OpTypeFunction %2 %1 (3 words)
+  w[17] = (3_u32 << 16_u32) | SPIRV_OP_TYPE_FUNCTION
+  w[18] = 2_u32
+  w[19] = 1_u32
+  # OpTypeInt %5 32 0 (4 words)
+  w[20] = (4_u32 << 16_u32) | SPIRV_OP_TYPE_INT
+  w[21] = 5_u32
+  w[22] = 32_u32
+  w[23] = 0_u32
+  # OpConstant %5 %6 <key_hash_lo> (4 words)
+  w[24] = (4_u32 << 16_u32) | SPIRV_OP_CONSTANT
+  w[25] = 5_u32
+  w[26] = 6_u32
+  w[27] = (kh & 0xFFFFFFFF_u64).to_u32
+  # OpConstant %5 %7 <key_hash_hi> (4 words)
+  w[28] = (4_u32 << 16_u32) | SPIRV_OP_CONSTANT
+  w[29] = 5_u32
+  w[30] = 7_u32
+  w[31] = ((kh >> 32_u64) & 0xFFFFFFFF_u64).to_u32
+  # OpFunction %1 None %2 (5 words)
+  w[32] = (5_u32 << 16_u32) | SPIRV_OP_FUNCTION
+  w[33] = 1_u32
+  w[34] = 3_u32
+  w[35] = 0_u32
+  w[36] = 2_u32
+  # OpLabel %4 (2 words)
+  w[37] = (2_u32 << 16_u32) | SPIRV_OP_LABEL
+  w[38] = 4_u32
+  # OpReturn (1 word)
+  w[39] = (1_u32 << 16_u32) | SPIRV_OP_RETURN
+  # OpFunctionEnd (1 word)
+  w[40] = (1_u32 << 16_u32) | SPIRV_OP_FUNCTION_END
+  FfpSynthesizedSpirv.new(words: w, word_count: FFP_SPIRV_EXACT_WORDS, key_hash: kh)
 end
 
 # ============================================================================
