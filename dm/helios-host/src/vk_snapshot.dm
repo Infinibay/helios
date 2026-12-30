@@ -133,6 +133,22 @@ pub verified total def clamp_alignment_floor(val: UInt64, floor: UInt64) -> res:
   if val >= floor then val else floor end
 end
 
+# Verified contract: clamp advertised Vulkan API version to 1.3.290 (0x00403122) so DXVK 2.6+ never probes Vulkan 1.4 on 1.3 guest ICDs.
+pub verified total def clamp_advertised_vk_api_version(raw_api: UInt32) -> res: UInt32
+  ensures res <= 0x0040_3122_u32
+  ensures (raw_api == 0_u32 ==> res == 0x0040_3000_u32)
+  ensures (raw_api > 0x0040_3122_u32 ==> res == 0x0040_3122_u32)
+  ensures (raw_api > 0_u32 && raw_api <= 0x0040_3122_u32 ==> res == raw_api)
+
+  if raw_api == 0_u32
+    gpu.VK_API_VERSION_1_3
+  elsif raw_api > abi.VK_API_VERSION_1_3_290
+    abi.VK_API_VERSION_1_3_290
+  else
+    raw_api
+  end
+end
+
 # Verified contract: raw VkPhysicalDeviceLimits length is either 0 (offline/stub) or exact 504 B.
 pub verified total def raw_limits_len_valid?(byte_len: UInt64) -> res: Bool
   ensures res == (byte_len == 0_u64 || byte_len == 504_u64)
@@ -325,6 +341,77 @@ def chain_feat_struct!(mut buf: Array[UInt8], stype: UInt32, chain_head: UInt64)
   ffi.ptr_to_u64(buf.as_mut_ptr)
 end
 
+def probe_ext_feature_flags_wave2(pdev_ptr: RawPtr, avail_names: Array[String], f11: UInt32, f13: UInt32) -> UInt64
+  mut f2 = Array[UInt8].filled(240_u64, 0_u8)
+  abi.put_u32!(mut f2, abi.VK_OFF_STYPE, abi.VK_STYPE_PHYSICAL_DEVICE_FEATURES_2)
+  mut chain: UInt64 = 0_u64
+
+  has_m5 = has_ext?(avail_names, "VK_KHR_maintenance5")
+  mut m5_b = Array[UInt8].filled(24_u64, 0_u8)
+  if has_m5 then chain = chain_feat_struct!(mut m5_b, abi.VK_STYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR, chain) end
+  has_m6 = has_ext?(avail_names, "VK_KHR_maintenance6")
+  mut m6_b = Array[UInt8].filled(24_u64, 0_u8)
+  if has_m6 then chain = chain_feat_struct!(mut m6_b, abi.VK_STYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR, chain) end
+  has_bcs = has_ext?(avail_names, "VK_EXT_border_color_swizzle")
+  mut bcs_b = Array[UInt8].filled(24_u64, 0_u8)
+  if has_bcs then chain = chain_feat_struct!(mut bcs_b, abi.VK_STYPE_PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT, chain) end
+  has_i2d3d = has_ext?(avail_names, "VK_EXT_image_2d_view_of_3d")
+  mut i2d3d_b = Array[UInt8].filled(24_u64, 0_u8)
+  if has_i2d3d then chain = chain_feat_struct!(mut i2d3d_b, abi.VK_STYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT, chain) end
+  has_mlod = has_ext?(avail_names, "VK_EXT_image_view_min_lod")
+  mut mlod_b = Array[UInt8].filled(24_u64, 0_u8)
+  if has_mlod then chain = chain_feat_struct!(mut mlod_b, abi.VK_STYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT, chain) end
+  has_afll = has_ext?(avail_names, "VK_EXT_attachment_feedback_loop_layout")
+  mut afll_b = Array[UInt8].filled(24_u64, 0_u8)
+  if has_afll then chain = chain_feat_struct!(mut afll_b, abi.VK_STYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT, chain) end
+  has_drlr = has_ext?(avail_names, "VK_KHR_dynamic_rendering_local_read")
+  mut drlr_b = Array[UInt8].filled(24_u64, 0_u8)
+  if has_drlr then chain = chain_feat_struct!(mut drlr_b, abi.VK_STYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR, chain) end
+  has_ptlr = has_ext?(avail_names, "VK_EXT_primitive_topology_list_restart")
+  mut ptlr_b = Array[UInt8].filled(24_u64, 0_u8)
+  if has_ptlr then chain = chain_feat_struct!(mut ptlr_b, abi.VK_STYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT, chain) end
+  has_4444 = has_ext?(avail_names, "VK_EXT_4444_formats")
+  mut f4444_b = Array[UInt8].filled(24_u64, 0_u8)
+  if has_4444 then chain = chain_feat_struct!(mut f4444_b, abi.VK_STYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT, chain) end
+  has_mut = has_ext?(avail_names, "VK_EXT_mutable_descriptor_type") || has_ext?(avail_names, "VK_VALVE_mutable_descriptor_type")
+  mut mut_b = Array[UInt8].filled(24_u64, 0_u8)
+  if has_mut then chain = chain_feat_struct!(mut mut_b, abi.VK_STYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT, chain) end
+
+  mut fl: UInt64 = 0_u64
+  if chain != 0_u64
+    abi.put_u64!(mut f2, abi.VK_OFF_PNEXT, chain)
+    trusted(reason: "querying maintenance5/6 and DXVK 2.6+ extension features via vkGetPhysicalDeviceFeatures2") do
+      vksnap.get_phys_dev_features2(pdev_ptr, f2.as_mut_ptr)
+    end
+    if has_m5 && endian.read_le_u32(m5_b.as_bytes, 16_u64) != 0_u32 then fl = fl | (1_u64 << 3_u64) end
+    if has_m6 && endian.read_le_u32(m6_b.as_bytes, 16_u64) != 0_u32 then fl = fl | (1_u64 << 4_u64) end
+    if has_bcs
+      if endian.read_le_u32(bcs_b.as_bytes, 16_u64) != 0_u32 then fl = fl | (1_u64 << 23_u64) end
+      if endian.read_le_u32(bcs_b.as_bytes, 20_u64) != 0_u32 then fl = fl | (1_u64 << 24_u64) end
+    end
+    if has_i2d3d
+      if endian.read_le_u32(i2d3d_b.as_bytes, 16_u64) != 0_u32 then fl = fl | (1_u64 << 25_u64) end
+      if endian.read_le_u32(i2d3d_b.as_bytes, 20_u64) != 0_u32 then fl = fl | (1_u64 << 26_u64) end
+    end
+    if has_mlod && endian.read_le_u32(mlod_b.as_bytes, 16_u64) != 0_u32 then fl = fl | (1_u64 << 27_u64) end
+    if has_afll && endian.read_le_u32(afll_b.as_bytes, 16_u64) != 0_u32 then fl = fl | (1_u64 << 28_u64) end
+    if has_drlr && endian.read_le_u32(drlr_b.as_bytes, 16_u64) != 0_u32 then fl = fl | (1_u64 << 29_u64) end
+    if has_ptlr && endian.read_le_u32(ptlr_b.as_bytes, 16_u64) != 0_u32 then fl = fl | (1_u64 << 30_u64) end
+    if has_4444
+      if endian.read_le_u32(f4444_b.as_bytes, 16_u64) != 0_u32 then fl = fl | (1_u64 << 31_u64) end
+      if endian.read_le_u32(f4444_b.as_bytes, 20_u64) != 0_u32 then fl = fl | (1_u64 << 32_u64) end
+    end
+    if has_mut && endian.read_le_u32(mut_b.as_bytes, 16_u64) != 0_u32 then fl = fl | (1_u64 << 33_u64) end
+  end
+  # Mirror core Vulkan 1.1/1.3 bits 34..38 directly into HostExtensionFeaturesSnapshot.
+  if (f13 & (1_u32 << 8_u32)) != 0_u32 then fl = fl | (1_u64 << 34_u64) end
+  if (f11 & (1_u32 << 5_u32)) != 0_u32 then fl = fl | (1_u64 << 35_u64) end
+  if (f11 & (1_u32 << 6_u32)) != 0_u32 then fl = fl | (1_u64 << 36_u64) end
+  if (f11 & (1_u32 << 1_u32)) != 0_u32 then fl = fl | (1_u64 << 37_u64) end
+  if (f11 & (1_u32 << 2_u32)) != 0_u32 then fl = fl | (1_u64 << 38_u64) end
+  fl
+end
+
 def probe_ext_feature_flags(pdev_ptr: RawPtr, avail_names: Array[String], mut out: VkHostSnapshotData)
   mut f2 = Array[UInt8].filled(240_u64, 0_u8)
   abi.put_u32!(mut f2, abi.VK_OFF_STYPE, abi.VK_STYPE_PHYSICAL_DEVICE_FEATURES_2)
@@ -360,17 +447,21 @@ def probe_ext_feature_flags(pdev_ptr: RawPtr, avail_names: Array[String], mut ou
   has_cbc = has_ext?(avail_names, "VK_EXT_custom_border_color")
   mut cbc_b = Array[UInt8].filled(24_u64, 0_u8)
   if has_cbc then chain = chain_feat_struct!(mut cbc_b, abi.VK_STYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT, chain) end
-  return if chain == 0_u64
-  abi.put_u64!(mut f2, abi.VK_OFF_PNEXT, chain)
-  trusted(reason: "querying DXVK 2.x extension feature structs via vkGetPhysicalDeviceFeatures2") do
-    vksnap.get_phys_dev_features2(pdev_ptr, f2.as_mut_ptr)
+  mut fl1: UInt64 = 0_u64
+  if chain != 0_u64
+    abi.put_u64!(mut f2, abi.VK_OFF_PNEXT, chain)
+    trusted(reason: "querying DXVK 2.x extension feature structs via vkGetPhysicalDeviceFeatures2") do
+      vksnap.get_phys_dev_features2(pdev_ptr, f2.as_mut_ptr)
+    end
+    if has_eds3 then out.ext_features_eds3_mask = pack_bool32_mask_u32(eds3_b.as_bytes, 16_u64, 31_u64) end
+    fl1 = pack_ext_feature_flags1(
+      has_eds2, eds2_b.as_bytes, has_vad, vad_b.as_bytes, has_lr, lr_b.as_bytes,
+      has_dce, dce_b.as_bytes, has_dcc, dcc_b.as_bytes, has_pv, pv_b.as_bytes,
+      has_cwe, cwe_b.as_bytes, has_tf, tf_b.as_bytes, has_cbc, cbc_b.as_bytes
+    )
   end
-  if has_eds3 then out.ext_features_eds3_mask = pack_bool32_mask_u32(eds3_b.as_bytes, 16_u64, 31_u64) end
-  out.ext_features_flags1 = pack_ext_feature_flags1(
-    has_eds2, eds2_b.as_bytes, has_vad, vad_b.as_bytes, has_lr, lr_b.as_bytes,
-    has_dce, dce_b.as_bytes, has_dcc, dcc_b.as_bytes, has_pv, pv_b.as_bytes,
-    has_cwe, cwe_b.as_bytes, has_tf, tf_b.as_bytes, has_cbc, cbc_b.as_bytes
-  )
+  fl1 = fl1 | probe_ext_feature_flags_wave2(pdev_ptr, avail_names, out.features11_bits, out.features13_bits)
+  out.ext_features_flags1 = fl1
 end
 
 def probe_core_feature_bits(pdev_ptr: RawPtr, api_version: UInt32, bda_allowed: Bool, mut out: VkHostSnapshotData)
@@ -398,19 +489,46 @@ def probe_core_feature_bits(pdev_ptr: RawPtr, api_version: UInt32, bda_allowed: 
   trusted(reason: "querying Vulkan 1.0/1.1/1.2/1.3 physical device features via vkGetPhysicalDeviceFeatures2") do
     vksnap.get_phys_dev_features2(pdev_ptr, f2.as_mut_ptr)
   end
-  # Mask out sparse (bits 44..52) on f10, protectedMemory (bit 9) on f11, imagelessFramebuffer (bit 32) on f12,
-  # BDA (bits 38..40) on f12 when !bda_allowed, and pipelineCreationCacheControl (bit 3) on f13.
+  # Mask out sparse (bits 44..52) on f10, protectedMemory (bit 9) on f11, and BDA (bits 38..40) on f12 when !bda_allowed.
+  # Preserve f12::IMAGELESS_FRAMEBUFFER (bit 32) and f13::PIPELINE_CREATION_CACHE_CONTROL (bit 3) for Vulkan 1.3 / DXVK 2.6+ compliance.
   raw10 = pack_bool32_mask_u64(f2.as_bytes, 16_u64, 55_u64) & (0xFFFF_FFFF_FFFF_FFFF_u64 ^ 0x001F_F000_0000_0000_u64)
   raw11 = if api_version >= abi.VK_API_VERSION_1_2 then pack_bool32_mask_u32(f11.as_bytes, 16_u64, 12_u64) & (0xFFFF_FFFF_u32 ^ (1_u32 << 9_u32)) else 0_u32 end
-  mut raw12 = if api_version >= abi.VK_API_VERSION_1_2 then pack_bool32_mask_u64(f12.as_bytes, 16_u64, 47_u64) & (0xFFFF_FFFF_FFFF_FFFF_u64 ^ (1_u64 << 32_u64)) else 0_u64 end
+  mut raw12 = if api_version >= abi.VK_API_VERSION_1_2 then pack_bool32_mask_u64(f12.as_bytes, 16_u64, 47_u64) else 0_u64 end
   if !bda_allowed then raw12 = raw12 & (0xFFFF_FFFF_FFFF_FFFF_u64 ^ (7_u64 << 38_u64)) end
-  raw13 = if api_version >= gpu.VK_API_VERSION_1_3 then pack_bool32_mask_u32(f13.as_bytes, 16_u64, 15_u64) & (0xFFFF_FFFF_u32 ^ (1_u32 << 3_u32)) else 0_u32 end
+  raw13 = if api_version >= gpu.VK_API_VERSION_1_3 then pack_bool32_mask_u32(f13.as_bytes, 16_u64, 15_u64) else 0_u32 end
 
   out.has_core_feature_bits = true
   out.features10_bits = raw10
   out.features11_bits = raw11
   out.features12_bits = raw12
   out.features13_bits = raw13
+end
+
+def decode_extended_props2_v12!(drv_p: Array[UInt8], di_p: Array[UInt8], fc_p: Array[UInt8], mut out: VkHostSnapshotData)
+  db = drv_p.as_bytes
+  out.driver_id = endian.read_le_i32(db, 16_u64)
+  dname = abi.read_cstr(db, 20_u64, 256_u64)
+  dinfo = abi.read_cstr(db, 276_u64, 256_u64)
+  if dname.size > 0 then out.driver_name = dname end
+  if dinfo.size > 0 then out.driver_info = dinfo end
+  for ci in 0...4
+    out.conformance_version[ci] = db[532_u64 + ci.to_u64]
+  end
+  if out.conformance_version[0] > 1_u8 || (out.conformance_version[0] == 1_u8 && out.conformance_version[1] > 3_u8)
+    out.conformance_version[0] = 1_u8
+    out.conformance_version[1] = 3_u8
+    out.conformance_version[2] = 0_u8
+    out.conformance_version[3] = 0_u8
+  end
+  dib = di_p.as_bytes
+  out.descriptor_indexing_limits[0] = endian.read_le_u32(dib, 16_u64)
+  for k in 0...15
+    out.descriptor_indexing_limits[k + 1] = endian.read_le_u32(dib, 48_u64 + k.to_u64 * 4_u64)
+  end
+  fcb = fc_p.as_bytes
+  out.float_denorm_independence = endian.read_le_i32(fcb, 16_u64)
+  out.float_rounding_independence = endian.read_le_i32(fcb, 20_u64)
+  out.float_controls_flags = pack_bool32_mask_u32(fcb, 24_u64, 15_u64)
 end
 
 def probe_extended_props2(pdev_ptr: RawPtr, api_version: UInt32, avail_names: Array[String], mut out: VkHostSnapshotData)
@@ -484,24 +602,7 @@ def probe_extended_props2(pdev_ptr: RawPtr, api_version: UInt32, avail_names: Ar
     out.required_subgroup_size_stages = endian.read_le_u32(sgcb, 28_u64)
   end
   if has_12
-    db = drv_p.as_bytes
-    out.driver_id = endian.read_le_i32(db, 16_u64)
-    dname = abi.read_cstr(db, 20_u64, 256_u64)
-    dinfo = abi.read_cstr(db, 276_u64, 256_u64)
-    if dname.size > 0 then out.driver_name = dname end
-    if dinfo.size > 0 then out.driver_info = dinfo end
-    for ci in 0...4
-      out.conformance_version[ci] = db[532_u64 + ci.to_u64]
-    end
-    dib = di_p.as_bytes
-    out.descriptor_indexing_limits[0] = endian.read_le_u32(dib, 16_u64)
-    for k in 0...15
-      out.descriptor_indexing_limits[k + 1] = endian.read_le_u32(dib, 48_u64 + k.to_u64 * 4_u64)
-    end
-    fcb = fc_p.as_bytes
-    out.float_denorm_independence = endian.read_le_i32(fcb, 16_u64)
-    out.float_rounding_independence = endian.read_le_i32(fcb, 20_u64)
-    out.float_controls_flags = pack_bool32_mask_u32(fcb, 24_u64, 15_u64)
+    decode_extended_props2_v12!(drv_p, di_p, fc_p, mut out)
   end
   if has_rob2
     rb = rob2_p.as_bytes
@@ -714,7 +815,8 @@ pub def encode_physical_device_snapshot(
   snap: VkHostSnapshotData
 )
   eff_vid = if alive && vendor_id != 0_u32 then vendor_id else 0x10DE_u32 end
-  w.write_u32!(if alive && api_version != 0_u32 then api_version else gpu.VK_API_VERSION_1_3 end)
+  advertised_api = if alive then clamp_advertised_vk_api_version(api_version) else gpu.VK_API_VERSION_1_3 end
+  w.write_u32!(advertised_api)
   w.write_u32!(if alive then driver_version else 1_u32 end)
   w.write_u32!(eff_vid)
   w.write_u32!(if alive then device_id else 0x0001_u32 end)

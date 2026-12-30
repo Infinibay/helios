@@ -363,6 +363,15 @@ def enumerate_host_device_extensions(pdev_ptr: RawPtr, bda_allowed: Bool) -> VkE
   req_exts.push!("VK_KHR_index_type_uint8")
   req_exts.push!("VK_KHR_maintenance5")
   req_exts.push!("VK_KHR_maintenance6")
+  req_exts.push!("VK_KHR_dynamic_rendering_local_read")
+  req_exts.push!("VK_EXT_border_color_swizzle")
+  req_exts.push!("VK_EXT_image_2d_view_of_3d")
+  req_exts.push!("VK_EXT_image_view_min_lod")
+  req_exts.push!("VK_EXT_attachment_feedback_loop_layout")
+  req_exts.push!("VK_EXT_primitive_topology_list_restart")
+  req_exts.push!("VK_EXT_non_seamless_cube_map")
+  req_exts.push!("VK_EXT_depth_clamp_zero_one")
+  req_exts.push!("VK_EXT_dynamic_rendering_unused_attachments")
   req_exts.push!("VK_EXT_4444_formats")
   req_exts.push!("VK_EXT_mutable_descriptor_type")
   enabled = gpu.filter_host_device_extensions(available_exts, req_exts, bda_allowed)
@@ -488,13 +497,13 @@ def copy_supported_core_features!(
   end
   for i12 in 0_u64...47_u64
     is_bda_bit = i12 == 38_u64 || i12 == 39_u64 || i12 == 40_u64
-    if i12 != 32_u64 && (!is_bda_bit || bda_allowed) && endian.read_le_u32(q12, 16_u64 + i12 * 4_u64) != 0_u32
+    if (!is_bda_bit || bda_allowed) && endian.read_le_u32(q12, 16_u64 + i12 * 4_u64) != 0_u32
       abi.put_u32!(mut vk12_en, 16 + i12.to_int * 4, 1_u32)
     end
   end
   if has_13
     for i13 in 0_u64...15_u64
-      if i13 != 3_u64 && endian.read_le_u32(q13, 16_u64 + i13 * 4_u64) != 0_u32
+      if endian.read_le_u32(q13, 16_u64 + i13 * 4_u64) != 0_u32
         abi.put_u32!(mut vk13_en, 16 + i13.to_int * 4, 1_u32)
       end
     end

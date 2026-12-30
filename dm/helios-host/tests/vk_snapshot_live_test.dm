@@ -47,6 +47,9 @@ def test_snapshot_contracts_and_allowlist
   assert(vk_snap.raw_limits_len_valid?(0_u64))
   assert(vk_snap.raw_limits_len_valid?(504_u64))
   assert(!vk_snap.raw_limits_len_valid?(500_u64))
+  t.eq!(vk_snap.clamp_advertised_vk_api_version(0_u32), 0x0040_3000_u32)
+  t.eq!(vk_snap.clamp_advertised_vk_api_version(0x0040_3000_u32), 0x0040_3000_u32)
+  t.eq!(vk_snap.clamp_advertised_vk_api_version(0x0040_4165_u32), 0x0040_3122_u32)
 
   assert(vk_snap.is_guest_allowed_device_extension?("VK_KHR_swapchain", false))
   assert(vk_snap.is_guest_allowed_device_extension?("VK_EXT_extended_dynamic_state", false))
@@ -77,8 +80,9 @@ def test_live_gpu_physical_device_snapshot_dxvk_wire_parity
   assert(wire.size.to_u64 > 3000_u64)
 
   mut r = codec.BinReader.from_bytes(wire.as_bytes)
-  # Prefix: api_ver..robustness2_enabled
-  _ = read_u32_ok!(mut r)
+  # Prefix: api_ver (MUST be clamped <= Vulkan 1.3.290 = 0x00403122 so DXVK 2.6+ stays on Vulkan 1.3)
+  adv_api = read_u32_ok!(mut r)
+  assert(adv_api >= 0x0040_3000_u32 && adv_api <= 0x0040_3122_u32)
   _ = read_u32_ok!(mut r)
   vid = read_u32_ok!(mut r)
   assert(vid != 0_u32)
@@ -90,7 +94,10 @@ def test_live_gpu_physical_device_snapshot_dxvk_wire_parity
   _ = read_i32_ok!(mut r) # driver_id
   _ = read_str_ok!(mut r) # driver_name
   _ = read_str_ok!(mut r) # driver_info
-  skip_fixed_bytes!(mut r, 4_u64) # conformance_version
+  c_maj = match r.read_u8! when Ok(v) then v when Err(_) then assert(false); 0_u8 end
+  c_min = match r.read_u8! when Ok(v) then v when Err(_) then assert(false); 0_u8 end
+  skip_fixed_bytes!(mut r, 2_u64) # conformance subminor + patch
+  assert(c_maj == 1_u8 && c_min <= 3_u8)
   sg = read_u32_ok!(mut r)
   assert(sg >= 4_u32)
   _ = read_u32_ok!(mut r) # timestamp_period
@@ -163,22 +170,26 @@ def test_live_gpu_physical_device_snapshot_dxvk_wire_parity
   assert(di0 > 0_u32)
   skip_fixed_bytes!(mut r, 60_u64)
 
-  # 5. ext_features (20 B) + driver_uuid (16 B)
+  # 5. ext_features (20 B) + driver_uuid (16 B) — verify maintenance5/6 (bits 3..4) and wave2 bits (23..38) populated
   ext_fl1 = read_u64_ok!(mut r)
   assert(ext_fl1 != 0_u64)
+  assert((ext_fl1 & (1_u64 << 3_u64)) != 0_u64)  # maintenance5
+  assert((ext_fl1 & (1_u64 << 34_u64)) != 0_u64) # compute_full_subgroups
+  assert((ext_fl1 & (1_u64 << 37_u64)) != 0_u64) # uniform_and_storage_buffer_16bit_access
+  assert((ext_fl1 & (0x07FF_u64 << 23_u64)) != 0_u64) # wave2 DXVK 2.6+ ext features (bits 23..33)
   _eds3_m = read_u32_ok!(mut r)
   _ext_fl2 = read_u64_ok!(mut r)
   skip_fixed_bytes!(mut r, 16_u64)
 
-  # 6. core feature bits (has_core_feature_bits + f10/f11/f12/f13)
+  # 6. core feature bits (has_core_feature_bits + f10/f11/f12/f13, incl. IMAGELESS_FRAMEBUFFER & PIPELINE_CREATION_CACHE_CONTROL)
   assert(read_bool_ok!(mut r))
   f10 = read_u64_ok!(mut r)
   _f11 = read_u32_ok!(mut r)
   f12 = read_u64_ok!(mut r)
   f13 = read_u32_ok!(mut r)
   assert(f10 != 0_u64)
-  assert(f12 != 0_u64)
-  assert(f13 != 0_u32)
+  assert((f12 & (1_u64 << 32_u64)) != 0_u64) # f12::IMAGELESS_FRAMEBUFFER
+  assert((f13 & (1_u32 << 3_u32)) != 0_u32)  # f13::PIPELINE_CREATION_CACHE_CONTROL
 
   # 7. sparse(1) + subgroup(29) + float_controls(12) + cons_rast(16) + fsr(48) + mesh(129) + rt(84)
   skip_fixed_bytes!(mut r, 1_u64 + 29_u64 + 12_u64 + 16_u64 + 48_u64 + 129_u64 + 84_u64)
