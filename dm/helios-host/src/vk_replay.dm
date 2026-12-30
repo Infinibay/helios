@@ -55,33 +55,22 @@ extern_spec("vkcmd", link: "vulkan")
 end
 
 def u32_bits_to_f32(bits: UInt32) -> Float32
-  mut arr = Array[Float32].filled(1_u64, 0.0_f32)
-  le = endian.write_le_u32(bits)
-  trusted(reason: "bitcasting IEEE-754 UInt32 bits into Float32") do
-    ffi.memmove!(arr.as_mut_ptr, le.as_ptr, 4_u64)
-  end
+  mut arr = Array[Float32].filled(1_u64, 0.0_f32); le = endian.write_le_u32(bits)
+  trusted(reason: "bitcasting IEEE-754 UInt32 bits into Float32") do ffi.memmove!(arr.as_mut_ptr, le.as_ptr, 4_u64) end
   arr[0]
 end
 
-# ============================================================================
-# 1. O(1) Open-Addressed Guest HeliosHandle -> Host VkHandle Map
-# ============================================================================
-
-struct VkHandleMap
+pub struct VkHandleMap
   cap: UInt64
   count: UInt64
   keys: Array[UInt64]
   vals: Array[UInt64]
 end
 
-def vk_handle_hash(k: UInt64, mask: UInt64) -> UInt64
-  ((k ^ (k >> 16_u64) ^ (k >> 32_u64)) * 11400714819323198485_u64) & mask
-end
+def vk_handle_hash(k: UInt64, mask: UInt64) -> UInt64 = ((k ^ (k >> 16_u64) ^ (k >> 32_u64)) * 11400714819323198485_u64) & mask
 
 impl VkHandleMap
-  def create -> VkHandleMap
-    VkHandleMap.new(cap: 0_u64, count: 0_u64, keys: Array[UInt64].new, vals: Array[UInt64].new)
-  end
+  pub def create -> VkHandleMap = VkHandleMap.new(cap: 0_u64, count: 0_u64, keys: Array[UInt64].new, vals: Array[UInt64].new)
 
   def grow!(new_cap: UInt64)
     mut nk = Array[UInt64].filled(new_cap, 0_u64)
@@ -100,7 +89,7 @@ impl VkHandleMap
     @cap = new_cap; @keys = take nk; @vals = take nv
   end
 
-  def put!(guest_h: UInt64, host_h: UInt64)
+  pub def put!(guest_h: UInt64, host_h: UInt64)
     return if guest_h == 0_u64
     if @cap == 0_u64 then grow!(32_u64)
     elsif (@count + 1_u64) * 2_u64 >= @cap then grow!(@cap * 2_u64) end
@@ -117,7 +106,7 @@ impl VkHandleMap
     end
   end
 
-  def get(guest_h: UInt64) -> UInt64
+  pub def get(guest_h: UInt64) -> UInt64
     return 0_u64 if guest_h == 0_u64 || @cap == 0_u64
     mask = @cap - 1_u64
     mut idx = vk_handle_hash(guest_h, mask)
@@ -130,6 +119,32 @@ impl VkHandleMap
     end
     0_u64
   end
+
+  pub def remove_val!(guest_h: UInt64) -> UInt64
+    return 0_u64 if guest_h == 0_u64 || @cap == 0_u64
+    mask = @cap - 1_u64
+    mut idx = vk_handle_hash(guest_h, mask)
+    mut probes: UInt64 = 0_u64
+    while probes < @cap
+      cur = @keys[idx]
+      return 0_u64 if cur == 0_u64
+      if cur == guest_h
+        old = @vals[idx]
+        @vals[idx] = 0_u64
+        return old
+      end
+      idx = (idx + 1_u64) & mask; probes += 1_u64
+    end
+    0_u64
+  end
+
+  pub def collect_non_zero_vals -> Array[UInt64]
+    mut out = Array[UInt64].new
+    for i in 0_u64...@cap
+      if @keys[i] != 0_u64 && @vals[i] != 0_u64 then out.push!(@vals[i]) end
+    end
+    out
+  end
 end
 
 pub struct VkReplayTable
@@ -138,9 +153,13 @@ pub struct VkReplayTable
   desc_sets: VkHandleMap
   buffers: VkHandleMap
   images: VkHandleMap
+  image_views: VkHandleMap
+  samplers: VkHandleMap
+  buffer_views: VkHandleMap
   render_passes: VkHandleMap
   framebuffers: VkHandleMap
   query_pools: VkHandleMap
+  query_counts: VkHandleMap
   events: VkHandleMap
   dsl_dyn_counts: VkHandleMap
   desc_set_dyn_counts: VkHandleMap
@@ -150,9 +169,10 @@ impl VkReplayTable
   pub def create -> VkReplayTable
     VkReplayTable.new(
       pipelines: VkHandleMap.create, pipeline_layouts: VkHandleMap.create, desc_sets: VkHandleMap.create,
-      buffers: VkHandleMap.create, images: VkHandleMap.create, render_passes: VkHandleMap.create,
-      framebuffers: VkHandleMap.create, query_pools: VkHandleMap.create, events: VkHandleMap.create,
-      dsl_dyn_counts: VkHandleMap.create, desc_set_dyn_counts: VkHandleMap.create
+      buffers: VkHandleMap.create, images: VkHandleMap.create, image_views: VkHandleMap.create,
+      samplers: VkHandleMap.create, buffer_views: VkHandleMap.create, render_passes: VkHandleMap.create,
+      framebuffers: VkHandleMap.create, query_pools: VkHandleMap.create, query_counts: VkHandleMap.create,
+      events: VkHandleMap.create, dsl_dyn_counts: VkHandleMap.create, desc_set_dyn_counts: VkHandleMap.create
     )
   end
 
@@ -164,9 +184,13 @@ impl VkReplayTable
   pub def add_desc_set_dyn_count!(guest_h: UInt64, dyn_cnt: UInt64) = @desc_set_dyn_counts.put!(guest_h, dyn_cnt)
   pub def add_buffer!(guest_h: UInt64, host_h: UInt64) = @buffers.put!(guest_h, host_h)
   pub def add_image!(guest_h: UInt64, host_h: UInt64) = @images.put!(guest_h, host_h)
+  pub def add_image_view!(guest_h: UInt64, host_h: UInt64) = @image_views.put!(guest_h, host_h)
+  pub def add_sampler!(guest_h: UInt64, host_h: UInt64) = @samplers.put!(guest_h, host_h)
+  pub def add_buffer_view!(guest_h: UInt64, host_h: UInt64) = @buffer_views.put!(guest_h, host_h)
   pub def add_render_pass!(guest_h: UInt64, host_h: UInt64) = @render_passes.put!(guest_h, host_h)
   pub def add_framebuffer!(guest_h: UInt64, host_h: UInt64) = @framebuffers.put!(guest_h, host_h)
   pub def add_query_pool!(guest_h: UInt64, host_h: UInt64) = @query_pools.put!(guest_h, host_h)
+  pub def add_query_count!(guest_h: UInt64, cnt: UInt64) = @query_counts.put!(guest_h, cnt)
   pub def add_event!(guest_h: UInt64, host_h: UInt64) = @events.put!(guest_h, host_h)
 end
 

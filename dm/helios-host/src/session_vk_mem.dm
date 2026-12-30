@@ -113,7 +113,7 @@ def dispatch_vk_create_buffer_icd!(
     end
   end
   contexts[ctx_idx].icd_buffers.push!(res.IcdBufferEntry.new(
-    guest_handle: buf_h, alive: true, size: size, sanitized_usage: sanitized, bound_memory: 0_u64, vk_handle: vk_h
+    guest_handle: buf_h, alive: true, size: size, sanitized_usage: sanitized, flags: flags, bound_memory: 0_u64, vk_handle: vk_h
   ))
   if vk_h != 0_u64 then contexts[ctx_idx].replay_table.add_buffer!(buf_h, vk_h) end
   vk_result_ok_reply(gpu.VK_SUCCESS)
@@ -256,7 +256,7 @@ end
 def dispatch_vk_bind_buffer_memory_icd!(mut contexts: Array[res.VmContextEntry], ctx_idx: UInt64, mut vk_dev: vk_exec.VkExecDevice, payload: Bytes) -> sa.DispatchOutcome
   mut r = codec.BinReader.from_bytes(payload)
   binds_len = match r.read_u32! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
-  return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) if binds_len > 256_u32
+  return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) if binds_len > 4096_u32
   for _bi in 0_u32...binds_len
     buf_h = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
     mem_h = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
@@ -274,16 +274,34 @@ def dispatch_vk_bind_buffer_memory_icd!(mut contexts: Array[res.VmContextEntry],
     end
     mut found_mem = false
     mut mem_vk: UInt64 = 0_u64
+    mut is_shm = false
+    mut eff_off: UInt64 = off
     for k in 0_u64...contexts[ctx_idx].icd_memories.size.to_u64
       if contexts[ctx_idx].icd_memories[k].alive && contexts[ctx_idx].icd_memories[k].guest_handle == mem_h
         found_mem = true
         mem_vk = contexts[ctx_idx].icd_memories[k].vk_handle
+        is_shm = contexts[ctx_idx].icd_memories[k].is_shm_suballoc
+        if is_shm then eff_off = contexts[ctx_idx].icd_memories[k].shm_slab_offset + off end
         break
       end
     end
     return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) if !found_buf || !found_mem
+    if vk_dev.alive? && is_shm && mem_vk != 0_u64
+      # Recreate host VkBuffer with VkExternalMemoryBufferCreateInfo(HOST_ALLOCATION_BIT_EXT) for COHERENT_SHM!
+      bsz = contexts[ctx_idx].icd_buffers[buf_idx].size
+      busg = contexts[ctx_idx].icd_buffers[buf_idx].sanitized_usage
+      bfl = contexts[ctx_idx].icd_buffers[buf_idx].flags
+      match vk_dev.create_buffer_ext_shm!(bsz, busg, bfl)
+        when Ok(new_b)
+          if buf_vk != 0_u64 then vk_dev.destroy_buffer!(buf_vk) end
+          buf_vk = new_b
+          contexts[ctx_idx].icd_buffers[buf_idx].vk_handle = new_b
+          contexts[ctx_idx].replay_table.add_buffer!(buf_h, new_b)
+        when Err(_) then ()
+      end
+    end
     if vk_dev.alive? && buf_vk != 0_u64 && mem_vk != 0_u64
-      rc = vk_dev.bind_buffer_memory2!(buf_vk, mem_vk, off)
+      rc = vk_dev.bind_buffer_memory2!(buf_vk, mem_vk, eff_off)
       if rc != gpu.VK_SUCCESS
         log_vk_failure(contexts[ctx_idx].context_id, "vkBindBufferMemory2(ICD)", rc, "buffer bind failed")
         return vk_result_ok_reply(rc)
@@ -337,8 +355,10 @@ def dispatch_vk_allocate_memory_icd!(
   alloc_sz = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
   mt_idx = match r.read_u32! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
   alloc_flags = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
-  _ded_img = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
-  _ded_buf = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+  ded_img_g = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+  ded_buf_g = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+  ded_img = if ded_img_g != 0_u64 then contexts[ctx_idx].dxvk.images.get(ded_img_g) else 0_u64 end
+  ded_buf = if ded_buf_g != 0_u64 then contexts[ctx_idx].replay_table.buffers.get(ded_buf_g) else 0_u64 end
   prop_flags = vk_dev.memory_type_flags(mt_idx)
   is_dev_local = (prop_flags & gpu.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0_u32
   is_host_vis = (prop_flags & gpu.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0_u32
@@ -353,7 +373,7 @@ def dispatch_vk_allocate_memory_icd!(
   end
   mut vk_mem: UInt64 = 0_u64
   if vk_dev.alive?
-    vk_mem = match vk_dev.allocate_memory_by_type_with_flags!(alloc_sz, mt_idx, alloc_flags)
+    vk_mem = match vk_dev.allocate_memory_dedicated_by_type!(alloc_sz, mt_idx, alloc_flags, ded_img, ded_buf)
       when Ok(m) then m
       when Err(rc)
         if charge_vram then _ = vram.release!(vm_id, alloc_sz) end
@@ -363,7 +383,8 @@ def dispatch_vk_allocate_memory_icd!(
   end
   contexts[ctx_idx].icd_memories.push!(res.IcdMemoryEntry.new(
     guest_handle: mem_h, alive: true, size: alloc_sz, is_device_local: charge_vram,
-    is_host_visible: is_host_vis, zero_initialized: zero_init, vk_handle: vk_mem
+    is_host_visible: is_host_vis, zero_initialized: zero_init, is_shm_suballoc: false,
+    shm_slab_offset: 0_u64, vk_handle: vk_mem
   ))
   match sb
     when Some(status_view) then _ = vram.mirror_to_status_block(vm_id, status_view)
@@ -451,10 +472,11 @@ def dispatch_vk_free_memory!(
       if contexts[ctx_idx].icd_memories[mi].alive && contexts[ctx_idx].icd_memories[mi].guest_handle == raw_h
         vh = contexts[ctx_idx].icd_memories[mi].vk_handle
         is_dl = contexts[ctx_idx].icd_memories[mi].is_device_local
+        is_shm = contexts[ctx_idx].icd_memories[mi].is_shm_suballoc
         msz = contexts[ctx_idx].icd_memories[mi].size
         contexts[ctx_idx].icd_memories[mi].alive = false
         _ = contexts[ctx_idx].memories.remove!(handle.HeliosHandle.from_raw(raw_h))
-        if vk_dev.alive? && vh != 0_u64 then vk_dev.free_memory!(vh) end
+        if !is_shm && vk_dev.alive? && vh != 0_u64 then vk_dev.free_memory!(vh) end
         if is_dl
           _ = vram.release!(vm_id, msz)
           match sb
@@ -535,7 +557,8 @@ def dispatch_vk_register_shm_memory!(
       if is_icd
         contexts[ctx_idx].icd_memories.push!(res.IcdMemoryEntry.new(
           guest_handle: h.raw, alive: true, size: size, is_device_local: false,
-          is_host_visible: true, zero_initialized: zero_init, vk_handle: vk_mem
+          is_host_visible: true, zero_initialized: zero_init, is_shm_suballoc: false,
+          shm_slab_offset: 0_u64, vk_handle: vk_mem
         ))
       end
       mut w = codec.BinWriter.create

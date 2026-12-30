@@ -510,6 +510,55 @@ def copy_supported_core_features!(
   end
 end
 
+def append_ext_feat_struct!(
+  exts: Array[String],
+  name_a: StrView,
+  name_b: StrView,
+  stype: UInt32,
+  byte_sz: UInt64,
+  mut chain: UInt64,
+  mut keep: Array[Array[UInt8]]
+)
+  has = enabled_exts_has?(exts, name_a) || (name_b.size > 0 && enabled_exts_has?(exts, name_b))
+  return if !has
+  mut b = Array[UInt8].filled(byte_sz, 0_u8)
+  abi.put_u32!(mut b, abi.VK_OFF_STYPE, stype)
+  abi.put_u64!(mut b, abi.VK_OFF_PNEXT, chain)
+  chain = ffi.ptr_to_u64(b.as_mut_ptr)
+  keep.push!(take b)
+end
+
+def build_dxvk_ext_feature_chain!(exts: Array[String], mut keep: Array[Array[UInt8]]) -> UInt64
+  mut c: UInt64 = 0_u64
+  append_ext_feat_struct!(exts, "VK_EXT_robustness2", "", abi.VK_STYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT, 32_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_device_fault", "", 1000341000_u32, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_color_write_enable", "", abi.VK_STYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_custom_border_color", "", abi.VK_STYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_KHR_index_type_uint8", "VK_EXT_index_type_uint8", 1000265000_u32, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_depth_clip_control", "", abi.VK_STYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_depth_clip_enable", "", abi.VK_STYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_provoking_vertex", "", abi.VK_STYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_depth_clamp_zero_one", "VK_KHR_depth_clamp_zero_one", 1000421000_u32, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_non_seamless_cube_map", "", 1000422000_u32, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_dynamic_rendering_unused_attachments", "", 1000499000_u32, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_attachment_feedback_loop_layout", "", abi.VK_STYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_image_2d_view_of_3d", "", abi.VK_STYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_image_view_min_lod", "", abi.VK_STYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_border_color_swizzle", "", abi.VK_STYPE_PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_KHR_maintenance5", "", abi.VK_STYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_KHR_maintenance6", "", abi.VK_STYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_KHR_dynamic_rendering_local_read", "", abi.VK_STYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_primitive_topology_list_restart", "", abi.VK_STYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_4444_formats", "", abi.VK_STYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_transform_feedback", "", abi.VK_STYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_mutable_descriptor_type", "VK_VALVE_mutable_descriptor_type", abi.VK_STYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_extended_dynamic_state2", "", abi.VK_STYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT, 32_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_extended_dynamic_state3", "", abi.VK_STYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT, 144_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_KHR_vertex_attribute_divisor", "VK_EXT_vertex_attribute_divisor", abi.VK_STYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_KHR, 24_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_KHR_line_rasterization", "VK_EXT_line_rasterization", abi.VK_STYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR, 40_u64, mut c, mut keep)
+  c
+end
+
 def create_vk_logical_device(
   pdev_ptr: RawPtr,
   api_version: UInt32,
@@ -548,11 +597,14 @@ def create_vk_logical_device(
   mut vk13_en = Array[UInt8].filled(80_u64, 0_u8)
   abi.put_u32!(mut vk13_en, abi.VK_OFF_STYPE, abi.VK_STYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)
 
+  mut ext_feat_keep = Array[Array[UInt8]].new
   mut pnext_u64: UInt64 = 0_u64
   if api_version >= abi.VK_API_VERSION_1_2
     has_13 = api_version >= gpu.VK_API_VERSION_1_3
+    ext_chain = build_dxvk_ext_feature_chain!(enabled_exts, mut ext_feat_keep)
     mut f2 = Array[UInt8].filled(240_u64, 0_u8)
     abi.put_u32!(mut f2, abi.VK_OFF_STYPE, abi.VK_STYPE_PHYSICAL_DEVICE_FEATURES_2)
+    abi.put_u64!(mut vk11_q, abi.VK_OFF_PNEXT, ext_chain)
     abi.put_u64!(mut vk12_q, abi.VK_OFF_PNEXT, ffi.ptr_to_u64(vk11_q.as_mut_ptr))
     if has_13
       abi.put_u64!(mut vk13_q, abi.VK_OFF_PNEXT, ffi.ptr_to_u64(vk12_q.as_mut_ptr))
@@ -560,10 +612,11 @@ def create_vk_logical_device(
     else
       abi.put_u64!(mut f2, abi.VK_OFF_PNEXT, ffi.ptr_to_u64(vk12_q.as_mut_ptr))
     end
-    trusted(reason: "querying Vulkan 1.0/1.1/1.2/1.3 physical device features via vkGetPhysicalDeviceFeatures2") do
+    trusted(reason: "querying Vulkan 1.0/1.1/1.2/1.3 and DXVK extension physical device features via vkGetPhysicalDeviceFeatures2") do
       vkinit.get_phys_dev_features2(pdev_ptr, f2.as_mut_ptr)
     end
     copy_supported_core_features!(f2.as_bytes, vk11_q.as_bytes, vk12_q.as_bytes, vk13_q.as_bytes, has_13, bda_allowed, mut f2_en, mut vk11_en, mut vk12_en, mut vk13_en)
+    abi.put_u64!(mut vk11_en, abi.VK_OFF_PNEXT, ext_chain)
     abi.put_u64!(mut vk12_en, abi.VK_OFF_PNEXT, ffi.ptr_to_u64(vk11_en.as_ptr))
     if has_13
       abi.put_u64!(mut vk13_en, abi.VK_OFF_PNEXT, ffi.ptr_to_u64(vk12_en.as_ptr))
@@ -583,9 +636,10 @@ def create_vk_logical_device(
   if enabled_exts.size > 0 then abi.put_u64!(mut dci, 56, ffi.ptr_to_u64(ext_ptrs.as_ptr)) end
 
   mut dev_out = Array[UInt8].filled(8_u64, 0_u8)
-  rc_dev = trusted(reason: "creating headless VkDevice with filtered non-swapchain extensions and Vulkan 1.0–1.3 features") do
+  rc_dev = trusted(reason: "creating headless VkDevice with filtered non-swapchain extensions and Vulkan 1.0–1.3 + DXVK extension features") do
     vkinit.create_device(pdev_ptr, dci.as_ptr, Ffi.null, dev_out.as_mut_ptr)
   end
+  _ = ext_feat_keep.size
   if rc_dev != abi.VK_SUCCESS
     dt.log_error_line(dt.format_vk_error("helios-host/vk-init", 0_u64, "vkCreateDevice", rc_dev, "headless device init failed"))
     return Err(rc_dev)

@@ -29,6 +29,10 @@ import session_vk_mem as vk_mem
 import session_vk_objs as vk_objs
 import session_vk_sync as vk_sync
 import session_wsi as wsi
+import vk_dxvk_res as dxres
+import vk_dxvk_desc as dxdesc
+import vk_dxvk_pipe as dxpipe
+import vk_dxvk_sync_wsi as dxsync
 import cuda_abi as cabi
 
 # ============================================================================
@@ -336,6 +340,7 @@ impl VmSession
     dev_slot = ((cid - 1_u64) % 256_u64).to_u8
     mut entry = res.VmContextEntry.create(cid, dev_slot, owner_group_id, req.app_name, req.api_version)
     entry.icd_wire_mode = (opcode == op.OP_VK_CREATE_INSTANCE)
+    entry.created_via_ctrl_context = (opcode == op.OP_CTRL_CREATE_CONTEXT)
     @contexts.push!(take entry)
     mut w = codec.BinWriter.create
     w.write_u64!(cid)
@@ -361,14 +366,24 @@ impl VmSession
     request_bda = match r.read_bool! when Ok(v) then v when Err(_) then false end
     dev_slot = handle.HeliosHandle.from_raw(dev_handle_raw).device_slot
     return sa.DispatchOutcome.err_reply(-3_i32, op.HeliosErrorCode::InvalidHandle, "CreateDevice device_slot must be in 1..=255") if dev_slot == 0_u8
+    mut parent_is_dxvk = false
+    parent_cid = context_id / 256_u64
+    if parent_cid > 0_u64
+      match find_context_idx(parent_cid)
+        when Some(pidx) then parent_is_dxvk = @contexts[pidx].created_via_ctrl_context
+        when None       then ()
+      end
+    end
     match find_context_idx(context_id)
       when Some(existing_idx)
         return sa.DispatchOutcome.err_reply(-3_i32, op.HeliosErrorCode::AuthRejected, "CreateDevice target key belongs to another queue") if @contexts[existing_idx].owner_group_id != owner_group_id
         @contexts[existing_idx].icd_wire_mode = true
+        if @contexts[existing_idx].created_via_ctrl_context || parent_is_dxvk then @contexts[existing_idx].dxvk_proto_mode = true end
       when None
         return sa.DispatchOutcome.err_reply(slab.VK_ERROR_OUT_OF_HOST_MEMORY, op.HeliosErrorCode::HandleCapExceeded, "max VM contexts exceeded") if !sa.context_slot_available?(context_count)
         mut dev_entry = res.VmContextEntry.create(context_id, dev_slot, owner_group_id, "vk-device", gpu.VK_API_VERSION_1_3)
         dev_entry.icd_wire_mode = true
+        dev_entry.dxvk_proto_mode = parent_is_dxvk
         @contexts.push!(take dev_entry)
     end
     coh_active = @has_shm_heap && @vk_dev.supports_external_memory_host?
@@ -476,57 +491,6 @@ impl VmSession
     None
   end
 
-  # Zero-alloc H2G `BulkArena` fast path for large `OP_CUDA_MEMCPY_DTOH*` and `OP_VK_READ_MEMORY_RANGE` replies.
-  pub def try_fast_h2g_bulk_reply!(
-    opcode: UInt16,
-    context_id: UInt64,
-    owner_group_id: UInt64,
-    payload: Bytes,
-    comp_max_inline: UInt64,
-    max_bulk_slice: UInt64
-  ) -> Option[FastH2gBulkReply]
-    return None if !@authenticated || comp_max_inline < 32_u64
-    if opcode == op.OP_CUDA_MEMCPY_DTOH || opcode == op.OP_CUDA_MEMCPY_DTOH_ASYNC
-      return None if !@cuda_available || !@cuda_engine.available?
-      mut r = codec.BinReader.from_bytes(payload)
-      cid = match r.read_u64! when Ok(v) then v when Err(_) then return None end
-      src = match r.read_u64! when Ok(v) then v when Err(_) then return None end
-      sid = if opcode == op.OP_CUDA_MEMCPY_DTOH_ASYNC
-        match r.read_u64! when Ok(v) then v when Err(_) then return None end
-      else
-        0_u64
-      end
-      sz = match r.read_u64! when Ok(v) then v when Err(_) then return None end
-      return None if sz == 0_u64 || 9_u64 + sz <= comp_max_inline - 32_u64 || 9_u64 + sz > max_bulk_slice
-      p_res = if opcode == op.OP_CUDA_MEMCPY_DTOH_ASYNC
-        @cuda_engine.memcpy_dtoh_async_pinned_raw!(cid, src, sid, sz)
-      else
-        @cuda_engine.memcpy_dtoh_pinned_raw!(cid, src, sz)
-      end
-      p_addr = match p_res
-        when Ok(a)  then a
-        when Err(_) then return None
-      end
-      mut hw = codec.BinWriter.create
-      hw.write_u8!(cabi.CUDA_RESP_TAG_DATA)
-      hw.write_u32!(gpu.CUDA_SUCCESS)
-      hw.write_u32!(sz.to_u32)
-      @total_packets += 1_u64
-      raw_p = trusted(reason: "passing validated pinned DtoH staging address to H2G BulkArena writer") do ffi.u64_to_ptr(p_addr) end
-      return Some(FastH2gBulkReply.new(header_bytes: hw.to_array, payload_ptr: raw_p, payload_len: sz))
-    elsif opcode == op.OP_VK_READ_MEMORY_RANGE
-      ctx_idx = match find_context_idx(context_id) when Some(idx) then idx when None then return None end
-      return None if @contexts[ctx_idx].owner_group_id != owner_group_id
-      match vk_mem.try_fast_h2g_vk_read_memory!(mut @contexts, ctx_idx, mut @vk_dev, payload, comp_max_inline, max_bulk_slice)
-        when Some((hdr, raw_p, sz))
-          @total_packets += 1_u64
-          return Some(FastH2gBulkReply.new(header_bytes: take hdr, payload_ptr: raw_p, payload_len: sz))
-        when None then return None
-      end
-    end
-    None
-  end
-
   def dispatch_control_local_op!(
     opcode: UInt16,
     context_id: UInt64,
@@ -564,6 +528,28 @@ impl VmSession
   end
 
   def dispatch_context_vk_local_op!(ctx_idx: UInt64, opcode: UInt16, payload: Bytes) -> sa.DispatchOutcome
+    if @contexts[ctx_idx].dxvk_proto_mode
+      match dxres.dispatch_dxvk_res_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, @bda_allowed, @shm_base_addr, @shm_coherent_heap_off, @shm_region_len, payload)
+        when Some(out) then return out
+        when None      then ()
+      end
+      match dxdesc.dispatch_dxvk_desc_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, payload)
+        when Some(out) then return out
+        when None      then ()
+      end
+      match dxpipe.dispatch_dxvk_pipe_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, payload)
+        when Some(out) then return out
+        when None      then ()
+      end
+      match dxsync.dispatch_dxvk_sync_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, payload)
+        when Some(out) then return out
+        when None      then ()
+      end
+      match dxsync.dispatch_dxvk_wsi_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, mut @present_ipc, payload)
+        when Some(out) then return out
+        when None      then ()
+      end
+    end
     match vk_mem.dispatch_vk_mem_local_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, @conditional_rendering_enabled, @bda_allowed, @shm_base_addr, @shm_coherent_heap_off, @shm_region_len, payload)
       when Some(out) then return out
       when None      then ()
@@ -599,7 +585,8 @@ impl VmSession
     if opcode == op.OP_CTRL_DESTROY_CONTEXT || opcode == op.OP_VK_DESTROY_INSTANCE ||
        opcode == op.OP_VK_DESTROY_DEVICE || opcode == op.OP_VK_ALLOCATE_MEMORY ||
        opcode == op.OP_VK_FREE_MEMORY || opcode == op.OP_VK_CREATE_SHADER_MODULE ||
-       opcode == op.OP_VK_QUEUE_SUBMIT2
+       opcode == op.OP_VK_QUEUE_SUBMIT2 || opcode == op.OP_WSI_CREATE_SWAPCHAIN ||
+       opcode == op.OP_WSI_DESTROY_SWAPCHAIN
       return None
     end
     match dispatch_control_local_op!(opcode, context_id, owner_group_id, is_shm_queue, payload)
@@ -704,8 +691,18 @@ impl VmSession
       when Some(out) then return out
       when None      then ()
     end
+    if @contexts[ctx_idx].dxvk_proto_mode
+      match dxsync.dispatch_dxvk_wsi_service_op!(opcode, @vm_id, mut @contexts, ctx_idx, mut @vk_dev, mut @present_ipc, mut @wsi_pool, mut svc.vram_ledger, sb, @has_shm_heap, payload)
+        when Some(out) then return out
+        when None      then ()
+      end
+    end
     if opcode == op.OP_VK_CREATE_SHADER_MODULE
-      vk_objs.dispatch_vk_create_shader!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut svc.spirv_cas)
+      if @contexts[ctx_idx].dxvk_proto_mode
+        dxdesc.dispatch_dxvk_create_shader!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut svc.spirv_cas)
+      else
+        vk_objs.dispatch_vk_create_shader!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut svc.spirv_cas)
+      end
     elsif opcode == op.OP_VK_QUEUE_SUBMIT2
       decision = svc.drr.admit_submission!(@vm_id, now_mono_ns)
       vk_sync.dispatch_vk_queue_submit_inner!(mut @contexts, ctx_idx, mut @vk_dev, payload, decision.throttle_ns)
@@ -747,8 +744,18 @@ impl VmSession
       when Some(out) then return out
       when None      then ()
     end
+    if @contexts[ctx_idx].dxvk_proto_mode
+      match dxsync.dispatch_dxvk_wsi_service_op!(opcode, @vm_id, mut @contexts, ctx_idx, mut @vk_dev, mut @present_ipc, mut @wsi_pool, mut vram, sb, @has_shm_heap, payload)
+        when Some(out) then return out
+        when None      then ()
+      end
+    end
     if opcode == op.OP_VK_CREATE_SHADER_MODULE
-      vk_objs.dispatch_vk_create_shader!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut spirv_cas)
+      if @contexts[ctx_idx].dxvk_proto_mode
+        dxdesc.dispatch_dxvk_create_shader!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut spirv_cas)
+      else
+        vk_objs.dispatch_vk_create_shader!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut spirv_cas)
+      end
     elsif opcode == op.OP_VK_QUEUE_SUBMIT2
       decision = drr.admit_submission!(@vm_id, now_mono_ns)
       vk_sync.dispatch_vk_queue_submit_inner!(mut @contexts, ctx_idx, mut @vk_dev, payload, decision.throttle_ns)

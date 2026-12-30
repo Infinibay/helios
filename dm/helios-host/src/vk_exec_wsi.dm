@@ -55,6 +55,44 @@ pub def record_image_to_buffer_copy_cb!(
   trusted(reason: "ending image-to-buffer copy CB") do vkwsi.end_cmd_buffer(cb_ptr) end
 end
 
+pub def record_image_to_buffer_copy_preserve_layout_cb!(
+  cb_ptr: RawPtr,
+  img: UInt64,
+  dst_buf: UInt64,
+  width: UInt32,
+  height: UInt32,
+  current_layout: UInt32
+) -> Int32
+  bi = abi.build_cmd_buf_begin_one_time
+  rc_b = trusted(reason: "beginning image-to-buffer copy CB (preserve layout)") do vkwsi.begin_cmd_buffer(cb_ptr, bi.as_ptr) end
+  return rc_b if rc_b != abi.VK_SUCCESS
+  if current_layout != abi.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+    ib = abi.build_image_memory_barrier(img, abi.VK_ACCESS_MEMORY_WRITE_BIT, abi.VK_ACCESS_TRANSFER_READ_BIT, current_layout, abi.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+    trusted(reason: "transitioning VkImage to TRANSFER_SRC_OPTIMAL") do
+      vkwsi.cmd_pipeline_barrier(cb_ptr, abi.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, abi.VK_PIPELINE_STAGE_TRANSFER_BIT, 0_u32, 0_u32, Ffi.null, 0_u32, Ffi.null, 1_u32, ib.as_ptr)
+    end
+  end
+  bic = abi.build_buffer_image_copy(width, height, abi.VK_IMAGE_ASPECT_COLOR_BIT)
+  trusted(reason: "recording vkCmdCopyImageToBuffer") do
+    vkwsi.cmd_copy_img_to_buf(cb_ptr, img, abi.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_buf, 1_u32, bic.as_ptr)
+  end
+  mut mb = Array[UInt8].filled(24_u64, 0_u8)
+  abi.put_u32!(mut mb, abi.VK_OFF_STYPE, abi.VK_STYPE_MEMORY_BARRIER)
+  abi.put_u32!(mut mb, 16, abi.VK_ACCESS_TRANSFER_WRITE_BIT)
+  abi.put_u32!(mut mb, 20, abi.VK_ACCESS_HOST_READ_BIT)
+  if current_layout != abi.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && current_layout != 0_u32
+    ib2 = abi.build_image_memory_barrier(img, abi.VK_ACCESS_TRANSFER_READ_BIT, abi.VK_ACCESS_MEMORY_READ_BIT | abi.VK_ACCESS_MEMORY_WRITE_BIT, abi.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, current_layout)
+    trusted(reason: "restoring VkImage layout and flushing transfer writes to host visibility") do
+      vkwsi.cmd_pipeline_barrier(cb_ptr, abi.VK_PIPELINE_STAGE_TRANSFER_BIT, abi.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | abi.VK_PIPELINE_STAGE_HOST_BIT, 0_u32, 1_u32, mb.as_ptr, 0_u32, Ffi.null, 1_u32, ib2.as_ptr)
+    end
+  else
+    trusted(reason: "flushing transfer writes to host visibility") do
+      vkwsi.cmd_pipeline_barrier(cb_ptr, abi.VK_PIPELINE_STAGE_TRANSFER_BIT, abi.VK_PIPELINE_STAGE_HOST_BIT, 0_u32, 1_u32, mb.as_ptr, 0_u32, Ffi.null, 0_u32, Ffi.null)
+    end
+  end
+  trusted(reason: "ending image-to-buffer copy CB (preserve layout)") do vkwsi.end_cmd_buffer(cb_ptr) end
+end
+
 pub def create_exported_linear_surface_raw!(
   dev_ptr: RawPtr,
   pfn_get_mem_fd_khr: UInt64,

@@ -20,6 +20,7 @@ import vk_exec_objs as vobjs
 import vk_exec_sync as vsync
 import vk_exec_wsi as vwsi
 import vk_replay as replay
+import vk_dxvk_replay as dxreplay
 
 # ============================================================================
 # 1. Public Re-Exports (`vk_abi`, `vk_structs`, `vk_replay`)
@@ -341,6 +342,7 @@ impl VkExecDevice
     )
   end
 
+  pub def device_ptr -> RawPtr = dev_ptr
   def dev_ptr -> RawPtr = abi.u64_to_raw(@device_raw)
   def queue_ptr -> RawPtr = abi.u64_to_raw(@queue_raw)
 
@@ -485,6 +487,11 @@ impl VkExecDevice
     vmem.create_buffer_raw!(dev_ptr, size, gpu.sanitize_buffer_usage(raw_usage, @conditional_rendering_enabled, @bda_allowed), flags)
   end
 
+  pub def create_buffer_ext_shm!(size: UInt64, raw_usage: UInt32, flags: UInt32) -> Result[UInt64, Int32]
+    return Err(abi.VK_ERROR_DEVICE_LOST) if !@alive
+    vmem.create_buffer_ext_shm_raw!(dev_ptr, size, gpu.sanitize_buffer_usage(raw_usage, @conditional_rendering_enabled, @bda_allowed), flags)
+  end
+
   pub def destroy_buffer!(buf: UInt64) = if @alive then vmem.destroy_buffer_raw!(dev_ptr, buf) end
   pub def get_buffer_mem_reqs(buf: UInt64) -> abi.VkMemRequirements = if @alive then vmem.get_buffer_mem_reqs_raw(dev_ptr, buf) else abi.VkMemRequirements.new(size: 0_u64, alignment: 1_u64, memory_type_bits: 0_u32) end
 
@@ -509,7 +516,7 @@ impl VkExecDevice
     mem_h
   end
 
-  pub def allocate_memory!(size: UInt64, type_bits: UInt32, required_props: UInt32, host_import_ptr: UInt64) -> Result[UInt64, Int32]
+  pub def allocate_memory_with_flags!(size: UInt64, type_bits: UInt32, required_props: UInt32, host_import_ptr: UInt64, alloc_flags: UInt32) -> Result[UInt64, Int32]
     return Err(abi.VK_ERROR_DEVICE_LOST) if !@alive
     alloc_sz = if size == 0_u64 then 4096_u64 else size end
     mt_idx = match find_memory_type_index(type_bits, required_props)
@@ -522,18 +529,27 @@ impl VkExecDevice
       return Err(abi.VK_ERROR_EXTENSION_NOT_PRESENT) if !@ext_memory_host_enabled
       return Err(abi.VK_ERROR_UNKNOWN) if !abi.vk_host_ptr_aligned?(host_import_ptr, eff_align)
     end
-    mem_h = match vmem.allocate_memory_raw!(dev_ptr, alloc_sz, mt_idx, host_import_ptr, 0_u32) when Ok(m) then m when Err(rc) then return Err(rc) end
+    eff_flags = if @bda_allowed then alloc_flags else (alloc_flags & (0xFFFF_FFFF_u32 ^ abi.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)) end
+    mem_h = match vmem.allocate_memory_raw!(dev_ptr, alloc_sz, mt_idx, host_import_ptr, eff_flags) when Ok(m) then m when Err(rc) then return Err(rc) end
     Ok(finish_allocated_memory!(mem_h, mt_idx, alloc_sz, host_import_ptr != 0_u64))
   end
 
-  pub def allocate_memory_by_type_with_flags!(size: UInt64, mem_type_idx: UInt32, alloc_flags: UInt32) -> Result[UInt64, Int32]
+  pub def allocate_memory!(size: UInt64, type_bits: UInt32, required_props: UInt32, host_import_ptr: UInt64) -> Result[UInt64, Int32]
+    allocate_memory_with_flags!(size, type_bits, required_props, host_import_ptr, 0_u32)
+  end
+
+  pub def allocate_memory_dedicated_by_type!(size: UInt64, mem_type_idx: UInt32, alloc_flags: UInt32, ded_img: UInt64, ded_buf: UInt64) -> Result[UInt64, Int32]
     return Err(abi.VK_ERROR_DEVICE_LOST) if !@alive
     alloc_sz = if size == 0_u64 then 4096_u64 else size end
     mt_idx = if mem_type_idx < @mem_type_count && mem_type_idx < 32_u32 then mem_type_idx
     else match find_memory_type_index(0xFFFF_FFFF_u32, abi.VK_MEM_PROP_HOST_VISIBLE | abi.VK_MEM_PROP_HOST_COHERENT) when Some(i) then i when None then return Err(abi.VK_ERROR_OUT_OF_DEVICE_MEMORY) end end
     eff_flags = if @bda_allowed then alloc_flags else (alloc_flags & (0xFFFF_FFFF_u32 ^ abi.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)) end
-    mem_h = match vmem.allocate_memory_raw!(dev_ptr, alloc_sz, mt_idx, 0_u64, eff_flags) when Ok(m) then m when Err(rc) then return Err(rc) end
+    mem_h = match vmem.allocate_memory_dedicated_raw!(dev_ptr, alloc_sz, mt_idx, 0_u64, eff_flags, ded_img, ded_buf) when Ok(m) then m when Err(rc) then return Err(rc) end
     Ok(finish_allocated_memory!(mem_h, mt_idx, alloc_sz, false))
+  end
+
+  pub def allocate_memory_by_type_with_flags!(size: UInt64, mem_type_idx: UInt32, alloc_flags: UInt32) -> Result[UInt64, Int32]
+    allocate_memory_dedicated_by_type!(size, mem_type_idx, alloc_flags, 0_u64, 0_u64)
   end
 
   pub def allocate_memory_by_type!(size: UInt64, mem_type_idx: UInt32) -> Result[UInt64, Int32] = allocate_memory_by_type_with_flags!(size, mem_type_idx, 0_u32)
@@ -893,19 +909,18 @@ impl VkExecDevice
     abi.HcmdReplayStats.new(vk_result: rc_sub, records_replayed: st.records_replayed, dispatches_executed: st.dispatches_executed, draws_executed: st.draws_executed, copies_executed: st.copies_executed, clears_executed: st.clears_executed)
   end
 
-  pub def replay_hcmd_batch_async_on_queue!(
+  def replay_hcmd_batch_async_mode!(
     q_idx: UInt32,
     streams: Array[Bytes],
     table: replay.VkReplayTable,
     waits: Array[abi.VkSemSubmitEntry],
     signals: Array[abi.VkSemSubmitEntry],
-    guest_fence_vk: UInt64
+    guest_fence_vk: UInt64,
+    dxvk_mode: Bool
   ) -> abi.HcmdReplayStats
     return abi.HcmdReplayStats.new(vk_result: abi.VK_ERROR_DEVICE_LOST, records_replayed: 0_u64, dispatches_executed: 0_u64, draws_executed: 0_u64, copies_executed: 0_u64, clears_executed: 0_u64) if !@alive
     _ = flush_ready_deferred_submits!
     _ = retire_completed_submits!
-    # ALWAYS defer any submit with an unmet timeline wait regardless of @queue_count
-    # so out-of-order timeline DAGs of any depth (C->B->A) never FIFO-deadlock any hardware VkQueue!
     unmet_tl = has_unmet_timeline_wait?(waits)
     q_ptr = queue_ptr_for(q_idx)
     total_streams = streams.size.to_u64
@@ -933,7 +948,11 @@ impl VkExecDevice
       for bi in 0_u64...chunk_n
         slot = match acquire_submit_slot! when Ok(s) then s when Err(e) then return abi.HcmdReplayStats.new(vk_result: e, records_replayed: recs, dispatches_executed: dispatches, draws_executed: draws, copies_executed: copies, clears_executed: clears) end
         cb_u64 = @submit_cbs[slot.to_int]
-        st = replay.record_hcmd_into_cb!(abi.u64_to_raw(cb_u64), streams[offset + bi], table, supports_timestamps?)
+        st = if dxvk_mode
+          dxreplay.record_dxvk_hcmd_into_cb!(dev_ptr, abi.u64_to_raw(cb_u64), streams[offset + bi], table, supports_timestamps?)
+        else
+          replay.record_hcmd_into_cb!(abi.u64_to_raw(cb_u64), streams[offset + bi], table, supports_timestamps?)
+        end
         return abi.HcmdReplayStats.new(vk_result: st.vk_result, records_replayed: recs, dispatches_executed: dispatches, draws_executed: draws, copies_executed: copies, clears_executed: clears) if st.vk_result != abi.VK_SUCCESS
         recs += st.records_replayed; dispatches += st.dispatches_executed; draws += st.draws_executed; copies += st.copies_executed; clears += st.clears_executed
         batch_cbs.push!(cb_u64); batch_slots.push!(slot)
@@ -966,6 +985,28 @@ impl VkExecDevice
     end
     _ = flush_ready_deferred_submits!
     abi.HcmdReplayStats.new(vk_result: abi.VK_SUCCESS, records_replayed: recs, dispatches_executed: dispatches, draws_executed: draws, copies_executed: copies, clears_executed: clears)
+  end
+
+  pub def replay_hcmd_batch_async_on_queue!(
+    q_idx: UInt32,
+    streams: Array[Bytes],
+    table: replay.VkReplayTable,
+    waits: Array[abi.VkSemSubmitEntry],
+    signals: Array[abi.VkSemSubmitEntry],
+    guest_fence_vk: UInt64
+  ) -> abi.HcmdReplayStats
+    replay_hcmd_batch_async_mode!(q_idx, streams, table, waits, signals, guest_fence_vk, false)
+  end
+
+  pub def replay_dxvk_hcmd_batch_async_on_queue!(
+    q_idx: UInt32,
+    streams: Array[Bytes],
+    table: replay.VkReplayTable,
+    waits: Array[abi.VkSemSubmitEntry],
+    signals: Array[abi.VkSemSubmitEntry],
+    guest_fence_vk: UInt64
+  ) -> abi.HcmdReplayStats
+    replay_hcmd_batch_async_mode!(q_idx, streams, table, waits, signals, guest_fence_vk, true)
   end
 
   pub def replay_hcmd_batch_async_with_semaphores!(streams: Array[Bytes], table: replay.VkReplayTable, waits: Array[abi.VkSemSubmitEntry], signals: Array[abi.VkSemSubmitEntry], guest_fence_vk: UInt64) -> abi.HcmdReplayStats
@@ -1080,6 +1121,45 @@ impl VkExecDevice
       return Err(rc_w) if rc_w != abi.VK_SUCCESS
     end
     read_memory_range!(@readback_stg_mem[s], 0_u64, byte_len)
+  end
+
+  pub def copy_image_to_buffer_with_waits!(
+    img: UInt64,
+    dst_buf: UInt64,
+    width: UInt32,
+    height: UInt32,
+    current_layout: UInt32,
+    waits: Array[abi.VkSemSubmitEntry]
+  ) -> Int32
+    return abi.VK_ERROR_DEVICE_LOST if !@alive
+    return abi.VK_ERROR_UNKNOWN if !abi.vk_image_extent_valid?(width, height, 1_u32) || img == 0_u64 || dst_buf == 0_u64
+    _ = retire_completed_submits!
+    slot = match acquire_submit_slot! when Ok(s) then s when Err(e) then return e end
+    cb_u64 = @submit_cbs[slot.to_int]
+    rc_rec = vwsi.record_image_to_buffer_copy_preserve_layout_cb!(abi.u64_to_raw(cb_u64), img, dst_buf, width, height, current_layout)
+    return rc_rec if rc_rec != abi.VK_SUCCESS
+    fence = @submit_fences[slot.to_int]
+    mut cbs = Array[UInt64].with_capacity(1_u64); cbs.push!(cb_u64)
+    rc_sub = vsync.submit_cbs_with_semaphores_on_queue_raw!(@api_version, queue_ptr, cbs, waits, Array[abi.VkSemSubmitEntry].new, fence)
+    return rc_sub if rc_sub != abi.VK_SUCCESS
+    wait_for_fence!(fence, abi.VK_FENCE_WAIT_TIMEOUT_NS)
+  end
+
+  pub def readback_image_rgba_with_waits!(
+    img: UInt64,
+    width: UInt32,
+    height: UInt32,
+    bpp: UInt32,
+    current_layout: UInt32,
+    waits: Array[abi.VkSemSubmitEntry]
+  ) -> Result[Array[UInt8], Int32]
+    return Err(abi.VK_ERROR_DEVICE_LOST) if !@alive
+    return Err(abi.VK_ERROR_UNKNOWN) if !abi.vk_image_extent_valid?(width, height, 1_u32) || bpp < 1_u32 || bpp > 16_u32
+    byte_len = abi.vk_readback_buffer_bytes(width, height, bpp)
+    match ensure_readback_staging_slot!(0, byte_len) when Ok(_) then () when Err(e) then return Err(e) end
+    rc_cp = copy_image_to_buffer_with_waits!(img, @readback_stg_buf[0], width, height, current_layout, waits)
+    return Err(rc_cp) if rc_cp != abi.VK_SUCCESS
+    read_memory_range!(@readback_stg_mem[0], 0_u64, byte_len)
   end
 
   pub def readback_image_rgba!(img: UInt64, width: UInt32, height: UInt32, bpp: UInt32, current_layout: UInt32) -> Result[Array[UInt8], Int32]

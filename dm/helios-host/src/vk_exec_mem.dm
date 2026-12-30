@@ -64,6 +64,16 @@ pub def query_host_ptr_mem_type_bits_raw(dev_ptr: RawPtr, pfn_hp: UInt64, min_al
   if rc == abi.VK_SUCCESS then Ok(endian.read_le_u32(props.as_bytes, 16_u64)) else Err(rc) end
 end
 
+pub def create_buffer_ext_shm_raw!(dev_ptr: RawPtr, size: UInt64, safe_usage: UInt32, flags: UInt32) -> Result[UInt64, Int32]
+  mut ext = Array[UInt8].filled(24_u64, 0_u8)
+  abi.put_u32!(mut ext, abi.VK_OFF_STYPE, 1000072000_u32)
+  abi.put_u32!(mut ext, 16, abi.VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT)
+  ci = abi.build_buffer_create_info(size, safe_usage, flags, ffi.ptr_to_u64(ext.as_ptr))
+  mut out = Array[UInt8].filled(8_u64, 0_u8)
+  rc = trusted(reason: "vkCreateBuffer(COHERENT_SHM)") do vkmem.create_buffer(dev_ptr, ci.as_ptr, Ffi.null, out.as_mut_ptr) end
+  if rc == abi.VK_SUCCESS then Ok(endian.read_le_u64(out.as_bytes, 0_u64)) else Err(rc) end
+end
+
 pub def create_buffer_raw!(dev_ptr: RawPtr, size: UInt64, safe_usage: UInt32, flags: UInt32) -> Result[UInt64, Int32]
   ci = abi.build_buffer_create_info(size, safe_usage, flags, 0_u64)
   mut out = Array[UInt8].filled(8_u64, 0_u8)
@@ -92,18 +102,33 @@ pub def get_buffer_device_address_raw(dev_ptr: RawPtr, buf: UInt64) -> UInt64
 end
 
 pub def allocate_memory_raw!(dev_ptr: RawPtr, alloc_sz: UInt64, mt_idx: UInt32, host_import_ptr: UInt64, alloc_flags: UInt32) -> Result[UInt64, Int32]
+  allocate_memory_dedicated_raw!(dev_ptr, alloc_sz, mt_idx, host_import_ptr, alloc_flags, 0_u64, 0_u64)
+end
+
+pub def allocate_memory_dedicated_raw!(dev_ptr: RawPtr, alloc_sz: UInt64, mt_idx: UInt32, host_import_ptr: UInt64, alloc_flags: UInt32, ded_img: UInt64, ded_buf: UInt64) -> Result[UInt64, Int32]
   mut imp = Array[UInt8].filled(32_u64, 0_u8)
   mut fl = Array[UInt8].filled(24_u64, 0_u8)
-  p_next = if host_import_ptr != 0_u64
+  mut ded = Array[UInt8].filled(32_u64, 0_u8)
+  mut p_next: UInt64 = 0_u64
+  if ded_img != 0_u64 || ded_buf != 0_u64
+    abi.put_u32!(mut ded, abi.VK_OFF_STYPE, 1000127001_u32)
+    abi.put_u64!(mut ded, 16, ded_img)
+    abi.put_u64!(mut ded, 24, ded_buf)
+    p_next = ffi.ptr_to_u64(ded.as_ptr)
+  end
+  if alloc_flags != 0_u32
+    abi.put_u32!(mut fl, abi.VK_OFF_STYPE, abi.VK_STYPE_MEMORY_ALLOCATE_FLAGS_INFO)
+    abi.put_u64!(mut fl, abi.VK_OFF_PNEXT, p_next)
+    abi.put_u32!(mut fl, 16, alloc_flags)
+    p_next = ffi.ptr_to_u64(fl.as_ptr)
+  end
+  if host_import_ptr != 0_u64
     abi.put_u32!(mut imp, abi.VK_OFF_STYPE, abi.VK_STYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT)
+    abi.put_u64!(mut imp, abi.VK_OFF_PNEXT, p_next)
     abi.put_u32!(mut imp, 16, abi.VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT)
     abi.put_u64!(mut imp, 24, host_import_ptr)
-    ffi.ptr_to_u64(imp.as_ptr)
-  elsif alloc_flags != 0_u32
-    abi.put_u32!(mut fl, abi.VK_OFF_STYPE, abi.VK_STYPE_MEMORY_ALLOCATE_FLAGS_INFO)
-    abi.put_u32!(mut fl, 16, alloc_flags)
-    ffi.ptr_to_u64(fl.as_ptr)
-  else 0_u64 end
+    p_next = ffi.ptr_to_u64(imp.as_ptr)
+  end
   ai = abi.build_memory_allocate_info(alloc_sz, mt_idx, p_next)
   mut mem_out = Array[UInt8].filled(8_u64, 0_u8)
   rc = trusted(reason: "vkAllocateMemory") do vkmem.allocate_memory(dev_ptr, ai.as_ptr, Ffi.null, mem_out.as_mut_ptr) end

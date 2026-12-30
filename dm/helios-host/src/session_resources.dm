@@ -13,6 +13,7 @@ import slab as slab
 import vram_ledger as ledger
 import present_ipc as pipc
 import vk_exec as vk_exec
+import vk_dxvk_state as dxstate
 
 pub struct BufferResource
   size: UInt64
@@ -118,6 +119,7 @@ pub struct IcdBufferEntry
   alive: Bool
   size: UInt64
   sanitized_usage: UInt32
+  flags: UInt32
   bound_memory: UInt64
   vk_handle: UInt64
 end
@@ -129,6 +131,8 @@ pub struct IcdMemoryEntry
   is_device_local: Bool
   is_host_visible: Bool
   zero_initialized: Bool
+  is_shm_suballoc: Bool
+  shm_slab_offset: UInt64
   vk_handle: UInt64
 end
 
@@ -142,6 +146,8 @@ end
 pub struct VmContextEntry
   alive: Bool
   icd_wire_mode: Bool
+  created_via_ctrl_context: Bool
+  dxvk_proto_mode: Bool
   context_id: UInt64
   device_slot: UInt8
   owner_group_id: UInt64
@@ -168,6 +174,7 @@ pub struct VmContextEntry
   icd_buffers: Array[IcdBufferEntry]
   icd_memories: Array[IcdMemoryEntry]
   icd_fences: Array[IcdFenceEntry]
+  dxvk: dxstate.DxvkHandleTables
   replay_table: vk_exec.VkReplayTable
   wsi_vk_image: UInt64
   wsi_export_buf: UInt64
@@ -182,6 +189,8 @@ impl VmContextEntry
     VmContextEntry.new(
       alive: true,
       icd_wire_mode: false,
+      created_via_ctrl_context: false,
+      dxvk_proto_mode: false,
       context_id: context_id,
       device_slot: device_slot,
       owner_group_id: owner_group_id,
@@ -208,6 +217,7 @@ impl VmContextEntry
       icd_buffers: Array[IcdBufferEntry].new,
       icd_memories: Array[IcdMemoryEntry].new,
       icd_fences: Array[IcdFenceEntry].new,
+      dxvk: dxstate.DxvkHandleTables.create,
       replay_table: vk_exec.VkReplayTable.create,
       wsi_vk_image: 0_u64,
       wsi_export_buf: 0_u64,
@@ -314,9 +324,10 @@ def release_context_memories_and_icd!(
     if contexts[idx].icd_memories[imi].alive
       vh = contexts[idx].icd_memories[imi].vk_handle
       is_dl = contexts[idx].icd_memories[imi].is_device_local
+      is_shm = contexts[idx].icd_memories[imi].is_shm_suballoc
       msz = contexts[idx].icd_memories[imi].size
       contexts[idx].icd_memories[imi].alive = false
-      if vk_dev.alive? && vh != 0_u64 then vk_dev.free_memory!(vh) end
+      if !is_shm && vk_dev.alive? && vh != 0_u64 then vk_dev.free_memory!(vh) end
       if is_dl then _ = vram.release!(vm_id, msz) end
     end
   end
@@ -336,6 +347,7 @@ pub def release_vm_context!(
   contexts[idx].alive = false
   if vk_dev.alive? then _ = vk_dev.device_wait_idle! end
 
+  dxstate.destroy_all_dxvk_tables!(vm_id, mut contexts[idx].dxvk, mut vk_dev, mut wsi_pool, mut vram, sb)
   destroy_context_non_mem_objects!(mut contexts, idx, mut vk_dev)
   release_context_memories_and_icd!(vm_id, mut contexts, idx, mut vk_dev, mut vram)
 

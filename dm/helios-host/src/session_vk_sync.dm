@@ -453,12 +453,19 @@ def read_sem_submit_entries!(mut r: codec.BinReader, cnt: UInt32, contexts: Arra
     sh = match r.read_u64! when Ok(v) then v when Err(_) then return Err(slab.VK_ERROR_UNKNOWN) end
     sv = match r.read_u64! when Ok(v) then v when Err(_) then return Err(slab.VK_ERROR_UNKNOWN) end
     sm = match r.read_u64! when Ok(v) then v when Err(_) then return Err(slab.VK_ERROR_UNKNOWN) end
-    match contexts[ctx_idx].semaphores.get_clone(handle.HeliosHandle.from_raw(sh))
-      when Ok(s)
-        if s.vk_handle != 0_u64
-          out.push!(vk_exec.VkSemSubmitEntry.new(semaphore: s.vk_handle, value: sv, stage_mask: sm))
-        end
-      when Err(_) then ()
+    if contexts[ctx_idx].dxvk_proto_mode
+      vk_s = contexts[ctx_idx].dxvk.semaphores.get(sh)
+      if vk_s != 0_u64
+        out.push!(vk_exec.VkSemSubmitEntry.new(semaphore: vk_s, value: sv, stage_mask: sm))
+      end
+    else
+      match contexts[ctx_idx].semaphores.get_clone(handle.HeliosHandle.from_raw(sh))
+        when Ok(s)
+          if s.vk_handle != 0_u64
+            out.push!(vk_exec.VkSemSubmitEntry.new(semaphore: s.vk_handle, value: sv, stage_mask: sm))
+          end
+        when Err(_) then ()
+      end
     end
   end
   Ok(take out)
@@ -499,7 +506,11 @@ def dispatch_vk_queue_submit_icd!(mut contexts: Array[res.VmContextEntry], ctx_i
 
   mut total_recs: UInt64 = 0_u64
   if vk_dev.alive?
-    stats = vk_dev.replay_hcmd_batch_async_on_queue!(q_idx, streams, contexts[ctx_idx].replay_table, waits, signals, fence_vk)
+    stats = if contexts[ctx_idx].dxvk_proto_mode
+      vk_dev.replay_dxvk_hcmd_batch_async_on_queue!(q_idx, streams, contexts[ctx_idx].replay_table, waits, signals, fence_vk)
+    else
+      vk_dev.replay_hcmd_batch_async_on_queue!(q_idx, streams, contexts[ctx_idx].replay_table, waits, signals, fence_vk)
+    end
     if stats.vk_result != gpu.VK_SUCCESS
       log_vk_failure(contexts[ctx_idx].context_id, "vkQueueSubmit2(ICD)", stats.vk_result, "async HCMD replay failed")
       return vk_result_ok_reply(stats.vk_result)
