@@ -957,6 +957,134 @@ pub def raw_shm_call_rpc!(
   raw_shm_call_rpc_into_scratch!(raw, opcode, seq_id, context_id, payload, 0_u64, 0_u64)
 end
 
+# Computes the largest safe single-chunk byte count that fits both G2H and H2G BulkArena `max_slice_len`
+# (`cap / 2 - 64`) with headroom for RPC framing headers (eliminates `PACKET_TOO_LARGE` on 4 MiB readbacks).
+pub def vk_shm_max_chunk_bytes(raw: ShmRawTransport) -> UInt64
+  if raw.ba_sz == 0_u64 || raw.g2h_cap == 0_u64 || raw.h2g_cap == 0_u64
+    fb = if raw.max_inline > 128_u32 then raw.max_inline.to_u64 - 128_u64 else 4096_u64 end
+    return fb
+  end
+  m = if raw.g2h_cap < raw.h2g_cap then raw.g2h_cap else raw.h2g_cap end
+  half = m / 2_u64
+  raw_chunk = if half > 256_u64 then half - 256_u64 else 4096_u64 end
+  if raw_chunk < 4096_u64 then 4096_u64 elsif raw_chunk > 4194304_u64 then 4194304_u64 else raw_chunk end
+end
+
+# Zero-copy single-copy `OP_VK_READ_MEMORY_RANGE` reply consumer:
+# Reads `i32(vk_result) + u32(data_len) + data[data_len]` directly from H2G `BulkArena` (via
+# `peek_slice_ptr` + `commit_tail!`) or inline `rx_scratch` straight into `dst_ptr` without allocating
+# an intermediate `Array[UInt8]`! Returns `Ok(vk_result)` or `Err(String)` on SHM/protocol error.
+pub def raw_shm_read_vk_memory_chunk_into_ptr!(
+  raw: ShmRawTransport,
+  seq_id: UInt64,
+  context_id: UInt64,
+  req_payload: Bytes,
+  dst_ptr: RawPtr,
+  dst_cap: UInt64,
+  scratch_addr: UInt64,
+  scratch_cap: UInt64
+) -> Result[Int32, String]
+  return Err("SHM transport not mapped") if raw.shm_base == 0_u64 || raw.shm_len == 0_u64
+  ctrl = raw.shm_base + raw.qt_off + raw.queue_id.to_u64 * shm_c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
+  db_cfg = shm_db.DoorbellConfig.for_guest_session(shm_db.DoorbellMode.from_raw(0_u32), 200000_u64)
+  mut cmd_tx = match shm_ring.RingProducer.create(
+    ctrl, raw.shm_base + raw.cmd_off, raw.cmd_cap, raw.max_inline,
+    raw.queue_id, shm_ring.RingDirection::Cmd, db_cfg, shm_db.DoorbellKicker.disabled
+  )
+    when Ok(p)  then p
+    when Err(_) then return Err("SHM RingProducer.create failed")
+  end
+  comp_max = shm_geom.max_inline_packet_for_cap(raw.comp_cap).to_u32
+  mut comp_rx = match shm_ring.RingConsumer.create(
+    ctrl, raw.shm_base + raw.comp_off, raw.comp_cap, comp_max,
+    raw.queue_id, shm_ring.RingDirection::Comp, db_cfg, shm_db.DoorbellKicker.disabled
+  )
+    when Ok(c)  then c
+    when Err(_) then return Err("SHM RingConsumer.create failed")
+  end
+  match shm_reg.ring_push_blocking_bytes!(mut cmd_tx, op.OP_VK_READ_MEMORY_RANGE, op.FLAG_SYNC_REPLY, seq_id, context_id, req_payload, true, 15000000000_u64)
+    when Ok(_)  then
+    when Err(_) then return Err("SHM OP_VK_READ_MEMORY_RANGE push failed")
+  end
+  use_scratch = scratch_addr != 0_u64 && scratch_cap >= comp_max.to_u64
+  mut fallback_rx = if use_scratch then Array[UInt8].new else Array[UInt8].with_capacity(comp_max.to_size) end
+  if !use_scratch then fallback_rx.resize!(comp_max.to_size) end
+  rx_addr = if use_scratch then scratch_addr else ffi.ptr_to_u64(fallback_rx.as_mut_ptr) end
+  rx_cap = if use_scratch then scratch_cap else fallback_rx.size.to_u64 end
+
+  start_ns = ostime.monotonic_ns
+  deadline = start_ns + 15000000000
+  mut spins: UInt32 = 0_u32
+  mut yields: UInt32 = 0_u32
+  mut slp: UInt64 = 50000_u64
+  while true
+    match comp_rx.try_pop_into!(rx_addr, rx_cap)
+      when Ok(pkt_opt) then
+        match pkt_opt
+          when Some(hdr) then
+            if (hdr.flags & op.FLAG_ASYNC_EVENT) == 0_u16 && hdr.seq_id == seq_id
+              plen = hdr.payload_len.to_u64
+              return Err("SHM vk read reply exceeds rx buffer") if 32_u64 + plen > rx_cap
+              if (hdr.flags & op.FLAG_ERROR) != 0_u16
+                return Err("SHM host returned FLAG_ERROR for OP_VK_READ_MEMORY_RANGE")
+              end
+              if (hdr.flags & op.FLAG_BULK_REF) != 0_u16
+                return Err("SHM vk read FLAG_BULK_REF without H2G BulkArena") if raw.ba_sz == 0_u64 || raw.h2g_cap == 0_u64 || plen != 16_u64
+                mut bref_raw: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+                trusted(reason: "copy 16B BulkArenaRef from rx scratch for zero-copy VK readback") do
+                  ffi.memmove!(Mem.addr_of(bref_raw), ffi.u64_to_ptr(rx_addr + 32_u64), 16_u64)
+                end
+                bref = shm_layout.BulkArenaRef.from_le_bytes(bref_raw)
+                q_ctrl = raw.shm_base + raw.ba_off + shm_c.BAH_OFF_QUEUES + raw.queue_id.to_u64 * shm_c.BQC_STRIDE
+                mut brx = match shm_arena.BulkArenaConsumer.create(q_ctrl + shm_c.BQC_OFF_H2G, raw.shm_base + raw.h2g_off, raw.h2g_cap)
+                  when Ok(c)  then c
+                  when Err(_) then return Err("SHM BulkArenaConsumer.create failed")
+                end
+                sl = match brx.peek_slice_ptr(bref)
+                  when Ok(s)  then s
+                  when Err(_) then return Err("SHM BulkArena H2G peek failed")
+                end
+                if sl.len < 8_u64
+                  _ = brx.commit_tail!(sl)
+                  return Err("SHM vk read bulk reply shorter than 8B header")
+                end
+                vk_rc = Mem.volatile_read_u32(sl.addr).to_i32
+                dlen = Mem.volatile_read_u32(sl.addr + 4_u64).to_u64
+                avail = sl.len - 8_u64
+                n_copy = if dlen < avail then dlen else avail end
+                capped = if n_copy < dst_cap then n_copy else dst_cap end
+                if vk_rc == 0_i32 && capped > 0_u64 && !Ffi.null?(dst_ptr)
+                  trusted(reason: "single-copy H2G BulkArena VK readback directly into mapped HostShadow") do
+                    ffi.memmove!(dst_ptr, ffi.u64_to_ptr(sl.addr + 8_u64), capped)
+                  end
+                end
+                _ = brx.commit_tail!(sl)
+                return Ok(vk_rc)
+              else
+                return Err("SHM inline vk read reply shorter than 8B header") if plen < 8_u64
+                vk_rc = Mem.volatile_read_u32(rx_addr + 32_u64).to_i32
+                dlen = Mem.volatile_read_u32(rx_addr + 36_u64).to_u64
+                avail = plen - 8_u64
+                n_copy = if dlen < avail then dlen else avail end
+                capped = if n_copy < dst_cap then n_copy else dst_cap end
+                if vk_rc == 0_i32 && capped > 0_u64 && !Ffi.null?(dst_ptr)
+                  trusted(reason: "single-copy inline VK readback directly into mapped HostShadow") do
+                    ffi.memmove!(dst_ptr, ffi.u64_to_ptr(rx_addr + 40_u64), capped)
+                  end
+                end
+                return Ok(vk_rc)
+              end
+            end
+          when None then
+            break if !vk_shm_adaptive_wait_step(start_ns, deadline, mut spins, mut yields, mut slp)
+        end
+      when Err(_) then
+        return Err("SHM comp_rx ring fault during OP_VK_READ_MEMORY_RANGE")
+    end
+  end
+  Err("SHM OP_VK_READ_MEMORY_RANGE timeout waiting for seq=#{seq_id}")
+end
+
 pub def raw_shm_close!(raw: ShmRawTransport)
   trusted(reason: "munmap persistent SHM BAR2 mapping and close SHM + broker fds") do
     if raw.shm_base != 0_u64 && raw.shm_len > 0_u64

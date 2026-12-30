@@ -677,6 +677,230 @@ pub def decode_u64_handle_resp(payload: Bytes) -> Result[UInt64, String]
   end
 end
 
+pub struct VkRawMemReqs
+  size: UInt64
+  alignment: UInt64
+  memory_type_bits: UInt32
+end
+
+pub struct VkSemCounterResp
+  vk_result: Int32
+  value: UInt64
+end
+
+pub struct VkQueryResultsResp
+  vk_result: Int32
+  data: Array[UInt8]
+end
+
+pub def decode_raw_mem_reqs_resp(payload: Bytes) -> Result[VkRawMemReqs, String]
+  mut br = pcodec.BinReader.new(payload)
+  sz = match br.read_u64! when Ok(v) then v when Err(_) then return Err("truncated raw mem reqs size") end
+  align = match br.read_u64! when Ok(v) then v when Err(_) then return Err("truncated raw mem reqs align") end
+  bits = match br.read_u32! when Ok(v) then v when Err(_) then return Err("truncated raw mem reqs bits") end
+  Ok(VkRawMemReqs.new(size: sz, alignment: align, memory_type_bits: bits))
+end
+
+pub def encode_create_image_req(
+  width: UInt32, height: UInt32, vk_format: UInt32, usage: UInt32,
+  tiling: UInt32, mip_levels: UInt32, array_layers: UInt32, samples: UInt32
+) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(32_u64)
+  bw.write_u32!(width)
+  bw.write_u32!(height)
+  bw.write_u32!(vk_format)
+  bw.write_u32!(usage)
+  bw.write_u32!(tiling)
+  bw.write_u32!(mip_levels)
+  bw.write_u32!(array_layers)
+  bw.write_u32!(samples)
+  bw.buf
+end
+
+pub def encode_bind_image_memory_req(img_h: UInt64, mem_h: UInt64, offset: UInt64) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(24_u64)
+  bw.write_u64!(img_h)
+  bw.write_u64!(mem_h)
+  bw.write_u64!(offset)
+  bw.buf
+end
+
+pub def encode_create_image_view_req(img_h: UInt64, vk_format: UInt32, aspect_mask: UInt32) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(16_u64)
+  bw.write_u64!(img_h)
+  bw.write_u32!(vk_format)
+  bw.write_u32!(aspect_mask)
+  bw.buf
+end
+
+pub def encode_create_sampler_req(mag: UInt32, min_f: UInt32, addr_u: UInt32) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(12_u64)
+  bw.write_u32!(mag)
+  bw.write_u32!(min_f)
+  bw.write_u32!(addr_u)
+  bw.buf
+end
+
+pub def encode_create_render_pass_req(vk_format: UInt32, final_layout: UInt32) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(8_u64)
+  bw.write_u32!(vk_format)
+  bw.write_u32!(final_layout)
+  bw.buf
+end
+
+pub def encode_create_framebuffer_req(rp_h: UInt64, iv_h: UInt64, width: UInt32, height: UInt32) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(24_u64)
+  bw.write_u64!(rp_h)
+  bw.write_u64!(iv_h)
+  bw.write_u32!(width)
+  bw.write_u32!(height)
+  bw.buf
+end
+
+pub def encode_create_graphics_pipeline_req(
+  vs_h: UInt64, fs_h: UInt64, pl_h: UInt64, rp_h: UInt64, entry_name: StrView
+) -> Result[Array[UInt8], String]
+  mut bw = pcodec.BinWriter.with_capacity(40_u64 + entry_name.size.to_u64)
+  bw.write_u64!(vs_h)
+  bw.write_u64!(fs_h)
+  bw.write_u64!(pl_h)
+  bw.write_u64!(rp_h)
+  match bw.write_str!(entry_name)
+    when Ok(_)  then Ok(bw.buf)
+    when Err(_) then Err("encode CreateGraphicsPipelineReq failed")
+  end
+end
+
+pub def encode_create_semaphore_req(sem_type: UInt32, initial_value: UInt64) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(12_u64)
+  bw.write_u32!(sem_type)
+  bw.write_u64!(initial_value)
+  bw.buf
+end
+
+pub def encode_signal_semaphore_req(sem_h: UInt64, value: UInt64) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(16_u64)
+  bw.write_u64!(sem_h)
+  bw.write_u64!(value)
+  bw.buf
+end
+
+pub def encode_wait_semaphores_req(
+  sems: Array[UInt64], vals: Array[UInt64], flags: UInt32, timeout_ns: UInt64
+) -> Array[UInt8]
+  cnt = if sems.size < vals.size then sems.size else vals.size end
+  mut bw = pcodec.BinWriter.with_capacity(16_u64 + cnt.to_u64 * 16_u64)
+  bw.write_u32!(cnt.to_u32)
+  for i in 0...cnt.to_i64
+    bw.write_u64!(sems[i])
+    bw.write_u64!(vals[i])
+  end
+  bw.write_u32!(flags)
+  bw.write_u64!(timeout_ns)
+  bw.buf
+end
+
+pub def decode_semaphore_counter_resp(payload: Bytes) -> Result[VkSemCounterResp, String]
+  mut br = pcodec.BinReader.new(payload)
+  rc = match br.read_i32! when Ok(v) then v when Err(_) then return Err("truncated sem counter rc") end
+  val = match br.read_u64! when Ok(v) then v when Err(_) then return Err("truncated sem counter val") end
+  Ok(VkSemCounterResp.new(vk_result: rc, value: val))
+end
+
+pub def encode_create_query_pool_req(query_count: UInt32, query_type: UInt32) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(8_u64)
+  bw.write_u32!(query_count)
+  bw.write_u32!(query_type)
+  bw.buf
+end
+
+pub def encode_reset_query_pool_req(qp_h: UInt64, first: UInt32, count: UInt32) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(16_u64)
+  bw.write_u64!(qp_h)
+  bw.write_u32!(first)
+  bw.write_u32!(count)
+  bw.buf
+end
+
+pub def encode_get_query_pool_results_req(
+  qp_h: UInt64, first: UInt32, count: UInt32, data_size: UInt64, stride: UInt64, flags: UInt32
+) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(36_u64)
+  bw.write_u64!(qp_h)
+  bw.write_u32!(first)
+  bw.write_u32!(count)
+  bw.write_u64!(data_size)
+  bw.write_u64!(stride)
+  bw.write_u32!(flags)
+  bw.buf
+end
+
+pub def decode_query_pool_results_resp(payload: Bytes) -> Result[VkQueryResultsResp, String]
+  mut br = pcodec.BinReader.new(payload)
+  rc = match br.read_i32! when Ok(v) then v when Err(_) then return Err("truncated query results rc") end
+  raw = match br.read_bytes! when Ok(b) then b when Err(_) then return Err("truncated query results data") end
+  mut out = Array[UInt8].with_capacity(raw.size)
+  if raw.size > 0_u64 then out.extend_bytes!(raw) end
+  Ok(VkQueryResultsResp.new(vk_result: rc, data: out))
+end
+
+pub def encode_wait_for_fences_multi_req(
+  fences: Array[UInt64], wait_all: Bool, timeout_ns: UInt64
+) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(16_u64 + fences.size.to_u64 * 8_u64)
+  bw.write_u32!(fences.size.to_u32)
+  for i in 0...fences.size.to_i64
+    bw.write_u64!(fences[i])
+  end
+  bw.write_bool!(wait_all)
+  bw.write_u64!(timeout_ns)
+  bw.buf
+end
+
+pub def encode_queue_submit2_full_req(
+  qf_idx: UInt32,
+  q_idx: UInt32,
+  fence_handle_raw: UInt64,
+  fence_signal_epoch: UInt64,
+  wait_sems: Array[UInt64],
+  wait_vals: Array[UInt64],
+  wait_stages: Array[UInt64],
+  sig_sems: Array[UInt64],
+  sig_vals: Array[UInt64],
+  sig_stages: Array[UInt64],
+  cmd_streams: Array[Array[UInt8]]
+) -> Result[Array[UInt8], String]
+  mut est: UInt64 = 48_u64 + wait_sems.size.to_u64 * 24_u64 + sig_sems.size.to_u64 * 24_u64
+  for ci in 0...cmd_streams.size.to_i64
+    est += 4_u64 + cmd_streams[ci].size.to_u64
+  end
+  mut bw = pcodec.BinWriter.with_capacity(est)
+  bw.write_u32!(qf_idx)
+  bw.write_u32!(q_idx)
+  bw.write_u64!(fence_handle_raw)
+  bw.write_u64!(fence_signal_epoch)
+  bw.write_u32!(wait_sems.size.to_u32)
+  for wi in 0...wait_sems.size.to_i64
+    bw.write_u64!(wait_sems[wi])
+    bw.write_u64!(if wi < wait_vals.size.to_i64 then wait_vals[wi] else 0_u64 end)
+    bw.write_u64!(if wi < wait_stages.size.to_i64 then wait_stages[wi] else 0x10000_u64 end)
+  end
+  bw.write_u32!(sig_sems.size.to_u32)
+  for si in 0...sig_sems.size.to_i64
+    bw.write_u64!(sig_sems[si])
+    bw.write_u64!(if si < sig_vals.size.to_i64 then sig_vals[si] else 0_u64 end)
+    bw.write_u64!(if si < sig_stages.size.to_i64 then sig_stages[si] else 0x10000_u64 end)
+  end
+  bw.write_u32!(cmd_streams.size.to_u32)
+  for ci in 0...cmd_streams.size.to_i64
+    match bw.write_bytes!(cmd_streams[ci].as_bytes)
+      when Ok(_)  then
+      when Err(_) then return Err("encode QueueSubmit2Req cmd_stream failed")
+    end
+  end
+  Ok(bw.buf)
+end
+
 # ============================================================================
 # 3. Unified `VkLiveSession` (Handles + 256B HostShadow + HCMD + Live Transport)
 # ============================================================================

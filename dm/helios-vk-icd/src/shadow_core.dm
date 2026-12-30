@@ -28,6 +28,7 @@ pub const VK_SUCCESS: Int32 = 0_i32
 pub const VK_INCOMPLETE: Int32 = 5_i32
 pub const VK_ERROR_OUT_OF_HOST_MEMORY: Int32 = -1_i32
 pub const VK_ERROR_INITIALIZATION_FAILED: Int32 = -3_i32
+pub const VK_ERROR_DEVICE_LOST: Int32 = -4_i32
 pub const VK_ERROR_LAYER_NOT_PRESENT: Int32 = -6_i32
 pub const VK_ERROR_INCOMPATIBLE_DRIVER: Int32 = -9_i32
 

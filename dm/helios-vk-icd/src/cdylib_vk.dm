@@ -15,6 +15,7 @@ import vk_session as vks
 import vk_struct_offsets as vko
 import cdylib_vk_state as st
 import cdylib_vk_memory as cmem
+import cdylib_vk_sync_objs as cso
 import cdylib_vk_commands as ccmd
 
 # ============================================================================
@@ -152,14 +153,31 @@ end
 #[extern_c(no_unwind)]
 def live_vk_get_physical_device_features(_phys: RawPtr, p_features: RawPtr)
   return if Ffi.null?(p_features)
-  Mem.volatile_zero(p_features, vko.VK_PHYS_FEATURES_SIZE)
-  Mem.volatile_write_u32(p_features, 1_u32) # robustBufferAccess
+  st.fill_snapshot_features(p_features)
 end
 
 #[extern_c(no_unwind)]
 def live_vk_get_physical_device_features2(phys: RawPtr, p_features2: RawPtr)
   return if Ffi.null?(p_features2)
-  live_vk_get_physical_device_features(phys, Ffi.ptr_add(p_features2, vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())))
+  ptr_sz = Mem.size_of[RawPtr]()
+  off = vko.vk_chain_payload_offset(ptr_sz)
+  live_vk_get_physical_device_features(phys, Ffi.ptr_add(p_features2, off))
+  pnext_off = vko.vk_pnext_offset(ptr_sz)
+  mut cur_u64 = if ptr_sz == 4_u64
+    Mem.volatile_read_u32(Ffi.ptr_add(p_features2, pnext_off)).to_u64
+  else
+    Mem.volatile_read_u64(Ffi.ptr_add(p_features2, pnext_off))
+  end
+  for _depth in 0...vko.VK_MAX_PNEXT_DEPTH
+    break if cur_u64 == 0_u64
+    node = trusted(reason: "follow Vulkan Features2 pNext pointer chain") do ffi.u64_to_ptr(cur_u64) end
+    st.fill_snapshot_features_pnext_node(node, Mem.volatile_read_u32(node), off)
+    cur_u64 = if ptr_sz == 4_u64
+      Mem.volatile_read_u32(Ffi.ptr_add(node, pnext_off)).to_u64
+    else
+      Mem.volatile_read_u64(Ffi.ptr_add(node, pnext_off))
+    end
+  end
 end
 
 #[extern_c(no_unwind)]
@@ -254,7 +272,7 @@ def live_vk_create_device(_phys: RawPtr, _p_ci: RawPtr, _p_alloc: RawPtr, p_dev:
     when Some(hh) then hh.raw
     when None     then 1_u64
   end
-  req = vks.encode_create_device_req(dev_h, 0_u32, 0_u32, 1_u32, false)
+  req = vks.encode_create_device_req(dev_h, 0_u32, 0_u32, 1_u32, true)
   match st.live_call_rpc!(op.OP_VK_CREATE_DEVICE, ctx_id, req.as_bytes)
     when Ok(rep) then
       match vks.decode_create_device_resp(rep.as_bytes)
@@ -333,6 +351,8 @@ def resolve_live_dev_proc(p_name: RawPtr) -> RawPtr
   end
   pm = cmem.resolve_mem_proc(p_name)
   return pm if !Ffi.null?(pm)
+  ps = cso.resolve_sync_obj_proc(p_name)
+  return ps if !Ffi.null?(ps)
   ccmd.resolve_cmd_proc(p_name)
 end
 

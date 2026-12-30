@@ -344,6 +344,220 @@ impl CmdRecorder
     true
   end
 
+  # Layout matches `helios-host/src/vk_replay.dm`: 16B global or 32B image barrier
+  pub def pipeline_barrier_global!(src_st: UInt32, dst_st: UInt32, src_ac: UInt32, dst_ac: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    mut p = Array[UInt8].with_capacity(16_u64)
+    push_u32_le!(mut p, src_st)
+    push_u32_le!(mut p, dst_st)
+    push_u32_le!(mut p, src_ac)
+    push_u32_le!(mut p, dst_ac)
+    @writer.push_raw_record!(cs.CMD_OP_PIPELINE_BARRIER2, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def pipeline_barrier_image!(
+    src_st: UInt32, dst_st: UInt32, src_ac: UInt32, dst_ac: UInt32,
+    img_h: UInt64, old_lay: UInt32, new_lay: UInt32
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING || img_h == 0_u64
+    mut p = Array[UInt8].with_capacity(32_u64)
+    push_u32_le!(mut p, src_st)
+    push_u32_le!(mut p, dst_st)
+    push_u32_le!(mut p, src_ac)
+    push_u32_le!(mut p, dst_ac)
+    push_u64_le!(mut p, img_h)
+    push_u32_le!(mut p, old_lay)
+    push_u32_le!(mut p, new_lay)
+    @writer.push_raw_record!(cs.CMD_OP_PIPELINE_BARRIER2, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def copy_buffer_to_image!(src_buf: UInt64, dst_img: UInt64, dst_lay: UInt32, w: UInt32, h: UInt32, aspect: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING || src_buf == 0_u64 || dst_img == 0_u64
+    mut p = Array[UInt8].with_capacity(32_u64)
+    push_u64_le!(mut p, src_buf)
+    push_u64_le!(mut p, dst_img)
+    push_u32_le!(mut p, dst_lay)
+    push_u32_le!(mut p, w)
+    push_u32_le!(mut p, h)
+    push_u32_le!(mut p, aspect)
+    @writer.push_raw_record!(cs.CMD_OP_COPY_BUFFER_TO_IMAGE2, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def copy_image_to_buffer!(src_img: UInt64, dst_buf: UInt64, dst_mem_raw: UInt64, src_lay: UInt32, w: UInt32, h: UInt32, aspect: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING || src_img == 0_u64 || dst_buf == 0_u64
+    mut p = Array[UInt8].with_capacity(32_u64)
+    push_u64_le!(mut p, src_img)
+    push_u64_le!(mut p, dst_buf)
+    push_u32_le!(mut p, src_lay)
+    push_u32_le!(mut p, w)
+    push_u32_le!(mut p, h)
+    push_u32_le!(mut p, aspect)
+    @writer.push_raw_record!(cs.CMD_OP_COPY_IMAGE_TO_BUFFER2, 0_u16, p.as_bytes)
+    record_gpu_write!(dst_mem_raw, 0_u64, w.to_u64 * h.to_u64 * 16_u64)
+    true
+  end
+
+  pub def copy_image!(src_img: UInt64, dst_img: UInt64, src_lay: UInt32, dst_lay: UInt32, w: UInt32, h: UInt32, aspect: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING || src_img == 0_u64 || dst_img == 0_u64
+    mut p = Array[UInt8].with_capacity(32_u64)
+    push_u64_le!(mut p, src_img)
+    push_u64_le!(mut p, dst_img)
+    push_u32_le!(mut p, src_lay)
+    push_u32_le!(mut p, dst_lay)
+    push_u32_le!(mut p, w)
+    push_u32_le!(mut p, h)
+    push_u32_le!(mut p, aspect)
+    push_u32_le!(mut p, 0_u32)
+    @writer.push_raw_record!(cs.CMD_OP_COPY_IMAGE2, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def blit_image!(src_img: UInt64, dst_img: UInt64, src_lay: UInt32, dst_lay: UInt32, sw: UInt32, sh: UInt32, dw: UInt32, dh: UInt32, aspect: UInt32, filter: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING || src_img == 0_u64 || dst_img == 0_u64
+    mut p = Array[UInt8].with_capacity(40_u64)
+    push_u64_le!(mut p, src_img)
+    push_u64_le!(mut p, dst_img)
+    push_u32_le!(mut p, src_lay)
+    push_u32_le!(mut p, dst_lay)
+    push_u32_le!(mut p, sw)
+    push_u32_le!(mut p, sh)
+    push_u32_le!(mut p, dw)
+    push_u32_le!(mut p, dh)
+    push_u32_le!(mut p, aspect)
+    push_u32_le!(mut p, filter)
+    @writer.push_raw_record!(cs.CMD_OP_BLIT_IMAGE2, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def clear_color_image!(img_h: UInt64, layout: UInt32, c0: UInt32, c1: UInt32, c2: UInt32, c3: UInt32, aspect: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING || img_h == 0_u64
+    mut p = Array[UInt8].with_capacity(32_u64)
+    push_u64_le!(mut p, img_h)
+    push_u32_le!(mut p, layout)
+    push_u32_le!(mut p, c0)
+    push_u32_le!(mut p, c1)
+    push_u32_le!(mut p, c2)
+    push_u32_le!(mut p, c3)
+    push_u32_le!(mut p, aspect)
+    @writer.push_raw_record!(cs.CMD_OP_CLEAR_COLOR_IMAGE, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def begin_render_pass!(rp_h: UInt64, fb_h: UInt64, w: UInt32, h: UInt32, c0: UInt32, c1: UInt32, c2: UInt32, c3: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING || rp_h == 0_u64 || fb_h == 0_u64
+    mut p = Array[UInt8].with_capacity(40_u64)
+    push_u64_le!(mut p, rp_h)
+    push_u64_le!(mut p, fb_h)
+    push_u32_le!(mut p, w)
+    push_u32_le!(mut p, h)
+    push_u32_le!(mut p, c0)
+    push_u32_le!(mut p, c1)
+    push_u32_le!(mut p, c2)
+    push_u32_le!(mut p, c3)
+    @writer.push_raw_record!(cs.CMD_OP_BEGIN_RENDER_PASS2, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def end_render_pass! -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    empty = Array[UInt8].new
+    @writer.push_raw_record!(cs.CMD_OP_END_RENDER_PASS2, 0_u16, empty.as_bytes)
+    true
+  end
+
+  pub def set_viewport_raw!(x: UInt32, y: UInt32, w: UInt32, h: UInt32, min_d: UInt32, max_d: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    mut p = Array[UInt8].with_capacity(32_u64)
+    push_u32_le!(mut p, 1_u32)
+    push_u32_le!(mut p, 0_u32)
+    push_u32_le!(mut p, x)
+    push_u32_le!(mut p, y)
+    push_u32_le!(mut p, w)
+    push_u32_le!(mut p, h)
+    push_u32_le!(mut p, min_d)
+    push_u32_le!(mut p, max_d)
+    @writer.push_raw_record!(cs.CMD_OP_SET_VIEWPORT_WITH_COUNT, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def set_scissor_raw!(x: UInt32, y: UInt32, w: UInt32, h: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    mut p = Array[UInt8].with_capacity(24_u64)
+    push_u32_le!(mut p, 1_u32)
+    push_u32_le!(mut p, 0_u32)
+    push_u32_le!(mut p, x)
+    push_u32_le!(mut p, y)
+    push_u32_le!(mut p, w)
+    push_u32_le!(mut p, h)
+    @writer.push_raw_record!(cs.CMD_OP_SET_SCISSOR_WITH_COUNT, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def bind_vertex_buffer!(first: UInt32, buf_h: UInt64, offset: UInt64) -> Bool
+    return false if @state != CMD_STATE_RECORDING || buf_h == 0_u64
+    mut p = Array[UInt8].with_capacity(24_u64)
+    push_u32_le!(mut p, first)
+    push_u32_le!(mut p, 1_u32)
+    push_u64_le!(mut p, buf_h)
+    push_u64_le!(mut p, offset)
+    @writer.push_raw_record!(cs.CMD_OP_BIND_VERTEX_BUFFERS, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def bind_index_buffer!(buf_h: UInt64, offset: UInt64, idx_type: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING || buf_h == 0_u64
+    mut p = Array[UInt8].with_capacity(24_u64)
+    push_u64_le!(mut p, buf_h)
+    push_u64_le!(mut p, offset)
+    push_u32_le!(mut p, idx_type)
+    push_u32_le!(mut p, 0_u32)
+    @writer.push_raw_record!(cs.CMD_OP_BIND_INDEX_BUFFER, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def reset_query_pool!(qp_h: UInt64, first: UInt32, count: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING || qp_h == 0_u64
+    mut p = Array[UInt8].with_capacity(16_u64)
+    push_u64_le!(mut p, qp_h)
+    push_u32_le!(mut p, first)
+    push_u32_le!(mut p, count)
+    @writer.push_raw_record!(cs.CMD_OP_RESET_QUERY_POOL, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def set_event!(ev_h: UInt64, stage: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING || ev_h == 0_u64
+    mut p = Array[UInt8].with_capacity(16_u64)
+    push_u64_le!(mut p, ev_h)
+    push_u32_le!(mut p, stage)
+    push_u32_le!(mut p, 0_u32)
+    @writer.push_raw_record!(cs.CMD_OP_SET_EVENT2, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def reset_event!(ev_h: UInt64, stage: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING || ev_h == 0_u64
+    mut p = Array[UInt8].with_capacity(16_u64)
+    push_u64_le!(mut p, ev_h)
+    push_u32_le!(mut p, stage)
+    push_u32_le!(mut p, 0_u32)
+    @writer.push_raw_record!(cs.CMD_OP_RESET_EVENT2, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def wait_event!(ev_h: UInt64, src_st: UInt32, dst_st: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING || ev_h == 0_u64
+    mut p = Array[UInt8].with_capacity(16_u64)
+    push_u64_le!(mut p, ev_h)
+    push_u32_le!(mut p, src_st)
+    push_u32_le!(mut p, dst_st)
+    @writer.push_raw_record!(cs.CMD_OP_WAIT_EVENTS2, 0_u16, p.as_bytes)
+    true
+  end
+
   pub def fill_buffer!(
     dst_buf: UInt64,
     dst_mem_raw: UInt64,

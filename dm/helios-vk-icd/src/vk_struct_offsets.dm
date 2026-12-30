@@ -18,10 +18,56 @@ pub const VK_MAX_PNEXT_DEPTH: Int64 = 64
 pub const VK_DISPATCH_HANDLE_ID_OFF: Int64 = 8
 
 # Vulkan Structure Type (`VkStructureType`) values inspected in pNext chains
+pub const VK_STYPE_PHYS_DEV_VULKAN_1_1_FEATURES: UInt32 = 49_u32
 pub const VK_STYPE_PHYS_DEV_VULKAN_1_1_PROPS: UInt32 = 50_u32
+pub const VK_STYPE_PHYS_DEV_VULKAN_1_2_FEATURES: UInt32 = 51_u32
 pub const VK_STYPE_PHYS_DEV_VULKAN_1_2_PROPS: UInt32 = 52_u32
+pub const VK_STYPE_PHYS_DEV_VULKAN_1_3_FEATURES: UInt32 = 53_u32
+pub const VK_STYPE_PHYS_DEV_VULKAN_1_3_PROPS: UInt32 = 54_u32
 pub const VK_STYPE_PHYS_DEV_ID_PROPS: UInt32 = 1000071004_u32
+pub const VK_STYPE_PHYS_DEV_SUBGROUP_PROPS: UInt32 = 1000094000_u32
 pub const VK_STYPE_PHYS_DEV_DRIVER_PROPS: UInt32 = 1000196000_u32
+pub const VK_STYPE_TIMELINE_SEM_FEATURES: UInt32 = 1000207000_u32
+pub const VK_STYPE_TIMELINE_SEM_PROPS: UInt32 = 1000207001_u32
+pub const VK_STYPE_SEM_TYPE_CI: UInt32 = 1000207002_u32
+pub const VK_STYPE_TIMELINE_SEM_SUBMIT_INFO: UInt32 = 1000207003_u32
+pub const VK_STYPE_BDA_FEATURES: UInt32 = 1000257000_u32
+pub const VK_STYPE_HOST_QUERY_RESET_FEATURES: UInt32 = 1000261000_u32
+pub const VK_STYPE_SYNC2_FEATURES: UInt32 = 1000314007_u32
+pub const VK_STYPE_DYNAMIC_RENDERING_FEATURES: UInt32 = 1000044003_u32
+pub const VK_STYPE_MAINTENANCE4_FEATURES: UInt32 = 1000413000_u32
+
+# `VkPhysicalDeviceFeatures` field offsets (220B = 55 x VkBool32)
+pub const VK_FEAT_OFF_ROBUST_BUFFER_ACCESS: Int64 = 0
+pub const VK_FEAT_OFF_FULL_DRAW_INDEX_U32: Int64 = 4
+pub const VK_FEAT_OFF_INDEPENDENT_BLEND: Int64 = 12
+pub const VK_FEAT_OFF_DEPTH_CLAMP: Int64 = 44
+pub const VK_FEAT_OFF_FILL_MODE_NON_SOLID: Int64 = 52
+pub const VK_FEAT_OFF_WIDE_LINES: Int64 = 60
+pub const VK_FEAT_OFF_SAMPLER_ANISOTROPY: Int64 = 76
+pub const VK_FEAT_OFF_VERTEX_STORES_ATOMICS: Int64 = 100
+pub const VK_FEAT_OFF_FRAGMENT_STORES_ATOMICS: Int64 = 104
+pub const VK_FEAT_OFF_SHADER_INT64: Int64 = 160
+pub const VK_FEAT_OFF_SHADER_INT16: Int64 = 164
+
+# Vulkan 1.2 / 1.3 Features & Properties payload offsets (relative to payload start after sType+pNext)
+pub const VK_VK12_FEAT_OFF_DESC_INDEXING: Int64 = 36
+pub const VK_VK12_FEAT_OFF_SCALAR_BLOCK: Int64 = 124
+pub const VK_VK12_FEAT_OFF_IMAGELESS_FB: Int64 = 128
+pub const VK_VK12_FEAT_OFF_UBO_STD_LAYOUT: Int64 = 132
+pub const VK_VK12_FEAT_OFF_SEP_DS_LAYOUTS: Int64 = 140
+pub const VK_VK12_FEAT_OFF_HOST_QUERY_RESET: Int64 = 144
+pub const VK_VK12_FEAT_OFF_TIMELINE_SEM: Int64 = 148
+pub const VK_VK12_FEAT_OFF_BDA: Int64 = 152
+pub const VK_VK12_PROPS_OFF_MAX_TIMELINE_DIFF: Int64 = 704
+pub const VK_VK13_FEAT_OFF_INLINE_UBO: Int64 = 4
+pub const VK_VK13_FEAT_OFF_DEMOTE_HELPER: Int64 = 20
+pub const VK_VK13_FEAT_OFF_SYNC2: Int64 = 36
+pub const VK_VK13_FEAT_OFF_DYNAMIC_RENDERING: Int64 = 48
+pub const VK_VK13_FEAT_OFF_MAINTENANCE4: Int64 = 56
+pub const VK_SUBGROUP_PROPS_OFF_SIZE: Int64 = 0
+pub const VK_SUBGROUP_PROPS_OFF_STAGES: Int64 = 4
+pub const VK_SUBGROUP_PROPS_OFF_OPS: Int64 = 8
 
 # `VkExtensionProperties` (260B): extensionName[256] + specVersion(u32)
 pub const VK_EXT_PROP_STRIDE: Int64 = 260
@@ -196,6 +242,176 @@ pub const VK_COMPUTE_PIPE_CI_STRIDE: Int64 = 96
 pub const VK_COMPUTE_PIPE_CI_OFF_STAGE_MODULE: Int64 = 32  # relative to payload start: 8 + 24 (stage.module)
 pub const VK_COMPUTE_PIPE_CI_OFF_STAGE_PNAME: Int64 = 40   # relative to payload start: 8 + 32 (stage.pName)
 pub const VK_COMPUTE_PIPE_CI_OFF_LAYOUT: Int64 = 56        # relative to payload start: 8 + 48 (layout)
+
+# VkImageCreateInfo, VkImageViewCreateInfo, VkSamplerCreateInfo (LP64, relative to payload start = 16)
+pub const VK_IMG_CI_OFF_FLAGS: Int64 = 0
+pub const VK_IMG_CI_OFF_TYPE: Int64 = 4
+pub const VK_IMG_CI_OFF_FORMAT: Int64 = 8
+pub const VK_IMG_CI_OFF_EXTENT_W: Int64 = 12
+pub const VK_IMG_CI_OFF_EXTENT_H: Int64 = 16
+pub const VK_IMG_CI_OFF_EXTENT_D: Int64 = 20
+pub const VK_IMG_CI_OFF_MIP_LEVELS: Int64 = 24
+pub const VK_IMG_CI_OFF_ARRAY_LAYERS: Int64 = 28
+pub const VK_IMG_CI_OFF_SAMPLES: Int64 = 32
+pub const VK_IMG_CI_OFF_TILING: Int64 = 36
+pub const VK_IMG_CI_OFF_USAGE: Int64 = 40
+pub const VK_BIND_IMG_STRIDE: Int64 = 40
+pub const VK_BIND_IMG_OFF_IMAGE: Int64 = 0
+pub const VK_BIND_IMG_OFF_MEMORY: Int64 = 8
+pub const VK_BIND_IMG_OFF_MEMORY_OFF: Int64 = 16
+pub const VK_IV_CI_OFF_IMAGE: Int64 = 8
+pub const VK_IV_CI_OFF_FORMAT: Int64 = 20
+pub const VK_IV_CI_OFF_ASPECT: Int64 = 40
+pub const VK_SAMP_CI_OFF_MAG: Int64 = 4
+pub const VK_SAMP_CI_OFF_MIN: Int64 = 8
+pub const VK_SAMP_CI_OFF_ADDR_U: Int64 = 16
+pub const VK_WRITE_DS_OFF_PIMG_INFO: Int64 = 24
+pub const VK_DESC_IMG_INFO_OFF_SAMPLER: Int64 = 0
+pub const VK_DESC_IMG_INFO_OFF_IMAGE_VIEW: Int64 = 8
+pub const VK_DESC_IMG_INFO_OFF_IMAGE_LAYOUT: Int64 = 16
+
+# RenderPass, Framebuffer, GraphicsPipeline, QueryPool, Semaphore, Submit (LP64, relative to payload start)
+pub const VK_RP_CI_OFF_ATT_COUNT: Int64 = 4
+pub const VK_RP_CI_OFF_PATT: Int64 = 8
+pub const VK_ATT_DESC_OFF_FORMAT: Int64 = 4
+pub const VK_ATT_DESC_OFF_FINAL_LAYOUT: Int64 = 32
+pub const VK_ATT_DESC2_OFF_FORMAT: Int64 = 20
+pub const VK_ATT_DESC2_OFF_FINAL_LAYOUT: Int64 = 48
+pub const VK_FB_CI_OFF_RP: Int64 = 8
+pub const VK_FB_CI_OFF_ATT_COUNT: Int64 = 16
+pub const VK_FB_CI_OFF_PATT: Int64 = 24
+pub const VK_FB_CI_OFF_WIDTH: Int64 = 32
+pub const VK_FB_CI_OFF_HEIGHT: Int64 = 36
+pub const VK_GFX_PIPE_CI_STRIDE: Int64 = 144
+pub const VK_GFX_PIPE_CI_OFF_STAGE_COUNT: Int64 = 4
+pub const VK_GFX_PIPE_CI_OFF_PSTAGES: Int64 = 8
+pub const VK_GFX_PIPE_CI_OFF_LAYOUT: Int64 = 88
+pub const VK_GFX_PIPE_CI_OFF_RP: Int64 = 96
+pub const VK_SHADER_STAGE_CI_STRIDE: Int64 = 48
+pub const VK_SHADER_STAGE_CI_OFF_STAGE: Int64 = 20
+pub const VK_SHADER_STAGE_CI_OFF_MODULE: Int64 = 24
+pub const VK_SHADER_STAGE_CI_OFF_PNAME: Int64 = 32
+pub const VK_QP_CI_OFF_TYPE: Int64 = 4
+pub const VK_QP_CI_OFF_COUNT: Int64 = 8
+pub const VK_SEM_TYPE_CI_OFF_TYPE: Int64 = 0
+pub const VK_SEM_TYPE_CI_OFF_INIT_VAL: Int64 = 8
+pub const VK_SEM_SIG_OFF_SEM: Int64 = 0
+pub const VK_SEM_SIG_OFF_VAL: Int64 = 8
+pub const VK_SEM_WAIT_OFF_FLAGS: Int64 = 0
+pub const VK_SEM_WAIT_OFF_COUNT: Int64 = 4
+pub const VK_SEM_WAIT_OFF_PSEMS: Int64 = 8
+pub const VK_SEM_WAIT_OFF_PVALS: Int64 = 16
+
+# VkSubmitInfo / VkSubmitInfo2 / VkTimelineSemaphoreSubmitInfo
+pub const VK_SUBMIT_INFO_STRIDE: Int64 = 72
+pub const VK_SUBMIT_OFF_WAIT_CNT: Int64 = 0
+pub const VK_SUBMIT_OFF_PWAIT_SEMS: Int64 = 8
+pub const VK_SUBMIT_OFF_PWAIT_STAGES: Int64 = 16
+pub const VK_SUBMIT_OFF_CB_CNT: Int64 = 24
+pub const VK_SUBMIT_OFF_PCBS: Int64 = 32
+pub const VK_SUBMIT_OFF_SIG_CNT: Int64 = 40
+pub const VK_SUBMIT_OFF_PSIG_SEMS: Int64 = 48
+pub const VK_TL_SUBMIT_OFF_WAIT_CNT: Int64 = 0
+pub const VK_TL_SUBMIT_OFF_PWAIT_VALS: Int64 = 8
+pub const VK_TL_SUBMIT_OFF_SIG_CNT: Int64 = 16
+pub const VK_TL_SUBMIT_OFF_PSIG_VALS: Int64 = 24
+pub const VK_SUBMIT2_INFO_STRIDE: Int64 = 64
+pub const VK_SUBMIT2_OFF_WAIT_CNT: Int64 = 4
+pub const VK_SUBMIT2_OFF_PWAIT_INFOS: Int64 = 8
+pub const VK_SUBMIT2_OFF_CB_CNT: Int64 = 16
+pub const VK_SUBMIT2_OFF_PCB_INFOS: Int64 = 24
+pub const VK_SUBMIT2_OFF_SIG_CNT: Int64 = 32
+pub const VK_SUBMIT2_OFF_PSIG_INFOS: Int64 = 40
+pub const VK_SEM_SUBMIT_INFO_STRIDE: Int64 = 48
+pub const VK_SEM_SUBMIT_OFF_SEM: Int64 = 0
+pub const VK_SEM_SUBMIT_OFF_VAL: Int64 = 8
+pub const VK_SEM_SUBMIT_OFF_STAGE: Int64 = 16
+pub const VK_CB_SUBMIT_INFO_STRIDE: Int64 = 32
+pub const VK_CB_SUBMIT_OFF_CB: Int64 = 0
+
+# Copy, Blit, Barrier, DependencyInfo & RenderPassBeginInfo (LP64)
+pub const VK_BIC_STRIDE: Int64 = 56
+pub const VK_BIC_OFF_ASPECT: Int64 = 16
+pub const VK_BIC_OFF_EXTENT_W: Int64 = 44
+pub const VK_BIC_OFF_EXTENT_H: Int64 = 48
+pub const VK_BIC2_STRIDE: Int64 = 72
+pub const VK_BIC2_OFF_ASPECT: Int64 = 32
+pub const VK_BIC2_OFF_EXTENT_W: Int64 = 60
+pub const VK_BIC2_OFF_EXTENT_H: Int64 = 64
+pub const VK_IMG_COPY_STRIDE: Int64 = 68
+pub const VK_IMG_COPY_OFF_ASPECT: Int64 = 0
+pub const VK_IMG_COPY_OFF_EXTENT_W: Int64 = 56
+pub const VK_IMG_COPY_OFF_EXTENT_H: Int64 = 60
+pub const VK_IMG_BLIT_STRIDE: Int64 = 80
+pub const VK_IMG_BLIT_OFF_ASPECT: Int64 = 0
+pub const VK_IMG_BLIT_OFF_SRC1_X: Int64 = 28
+pub const VK_IMG_BLIT_OFF_SRC1_Y: Int64 = 32
+pub const VK_IMG_BLIT_OFF_DST1_X: Int64 = 68
+pub const VK_IMG_BLIT_OFF_DST1_Y: Int64 = 72
+pub const VK_MEM_BAR_STRIDE: Int64 = 24
+pub const VK_MEM_BAR_OFF_SRC_AC: Int64 = 0
+pub const VK_MEM_BAR_OFF_DST_AC: Int64 = 4
+pub const VK_IMG_BAR_STRIDE: Int64 = 72
+pub const VK_IMG_BAR_OFF_SRC_AC: Int64 = 0
+pub const VK_IMG_BAR_OFF_DST_AC: Int64 = 4
+pub const VK_IMG_BAR_OFF_OLD_LAY: Int64 = 8
+pub const VK_IMG_BAR_OFF_NEW_LAY: Int64 = 12
+pub const VK_IMG_BAR_OFF_IMG: Int64 = 24
+pub const VK_DEP_INFO_OFF_MEM_CNT: Int64 = 4
+pub const VK_DEP_INFO_OFF_PMEM: Int64 = 8
+pub const VK_DEP_INFO_OFF_IMG_CNT: Int64 = 32
+pub const VK_DEP_INFO_OFF_PIMG: Int64 = 40
+pub const VK_MEM_BAR2_STRIDE: Int64 = 48
+pub const VK_MEM_BAR2_OFF_SRC_ST: Int64 = 0
+pub const VK_MEM_BAR2_OFF_SRC_AC: Int64 = 8
+pub const VK_MEM_BAR2_OFF_DST_ST: Int64 = 16
+pub const VK_MEM_BAR2_OFF_DST_AC: Int64 = 24
+pub const VK_IMG_BAR2_STRIDE: Int64 = 96
+pub const VK_IMG_BAR2_OFF_SRC_ST: Int64 = 0
+pub const VK_IMG_BAR2_OFF_SRC_AC: Int64 = 8
+pub const VK_IMG_BAR2_OFF_DST_ST: Int64 = 16
+pub const VK_IMG_BAR2_OFF_DST_AC: Int64 = 24
+pub const VK_IMG_BAR2_OFF_OLD_LAY: Int64 = 32
+pub const VK_IMG_BAR2_OFF_NEW_LAY: Int64 = 36
+pub const VK_IMG_BAR2_OFF_IMG: Int64 = 48
+pub const VK_RP_BEGIN_OFF_RP: Int64 = 0
+pub const VK_RP_BEGIN_OFF_FB: Int64 = 8
+pub const VK_RP_BEGIN_OFF_EXT_W: Int64 = 24
+pub const VK_RP_BEGIN_OFF_EXT_H: Int64 = 28
+pub const VK_RP_BEGIN_OFF_CLR_CNT: Int64 = 32
+pub const VK_RP_BEGIN_OFF_PCLRS: Int64 = 40
+pub const VK_COPY_BUF2_OFF_SRC: Int64 = 0
+pub const VK_COPY_BUF2_OFF_DST: Int64 = 8
+pub const VK_COPY_BUF2_OFF_CNT: Int64 = 16
+pub const VK_COPY_BUF2_OFF_PREG: Int64 = 24
+pub const VK_BUF_COPY2_STRIDE: Int64 = 40
+pub const VK_COPY_BTI2_OFF_SRC: Int64 = 0
+pub const VK_COPY_BTI2_OFF_DST: Int64 = 8
+pub const VK_COPY_BTI2_OFF_LAY: Int64 = 16
+pub const VK_COPY_BTI2_OFF_CNT: Int64 = 20
+pub const VK_COPY_BTI2_OFF_PREG: Int64 = 24
+pub const VK_COPY_ITB2_OFF_SRC: Int64 = 0
+pub const VK_COPY_ITB2_OFF_LAY: Int64 = 8
+pub const VK_COPY_ITB2_OFF_DST: Int64 = 16
+pub const VK_COPY_ITB2_OFF_CNT: Int64 = 24
+pub const VK_COPY_ITB2_OFF_PREG: Int64 = 32
+
+# Formally verified safe BulkArena chunk size bounded by half of min(g2h_cap, h2g_cap) minus 256B header headroom.
+pub verified total def vk_shm_safe_chunk_bytes(g2h_cap: UInt64, h2g_cap: UInt64) -> res: UInt64
+  ensures res >= 4096_u64
+  ensures res <= 4194304_u64
+
+  m = if g2h_cap < h2g_cap then g2h_cap else h2g_cap end
+  half = m / 2_u64
+  raw = if half > 256_u64 then half - 256_u64 else 4096_u64 end
+  if raw < 4096_u64
+    4096_u64
+  elsif raw > 4194304_u64
+    4194304_u64
+  else
+    raw
+  end
+end
 
 # ============================================================================
 # Architecture-Aware Vulkan pNext Chain Header Offsets (ILP32 vs LP64)

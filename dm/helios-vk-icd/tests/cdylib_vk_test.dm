@@ -25,6 +25,7 @@ import src.vk_session as vks
 import src.vk_struct_offsets as vko
 import src.cdylib_vk_state as vkst
 import src.cdylib_vk_memory as vkmem
+import src.cdylib_vk_sync_objs as vkso
 import src.cdylib_vk_commands as vkcmd
 import src.cdylib_vk as cvk
 
@@ -689,7 +690,8 @@ def test_bug_b_4mib_buffer_compute_pipelines_and_helpers!
   p_mm = vkmem.resolve_mem_proc(n_mm.as_ptr)
   p_fm = vkmem.resolve_mem_proc(n_fm.as_ptr)
   p_db = vkmem.resolve_mem_proc(n_db.as_ptr)
-  p_ccp = vkcmd.resolve_cmd_proc(n_ccp.as_ptr)
+  p_ccp = vkso.resolve_sync_obj_proc(n_ccp.as_ptr)
+  assert(!Ffi.null?(vkcmd.resolve_cmd_proc(cstr_buf("vkCmdDispatch").as_ptr)))
   assert(!Ffi.null?(vkcmd.resolve_compat_phys_proc(cstr_buf("vkGetPhysicalDeviceSurfaceSupportKHR").as_ptr)))
   assert(!Ffi.null?(vkcmd.resolve_compat_dev_proc(cstr_buf("vkGetSwapchainImagesKHR").as_ptr)))
 
@@ -737,6 +739,7 @@ def test_bug_b_4mib_buffer_compute_pipelines_and_helpers!
   _ = vkst.next_fence_slot!
   _ = vkst.next_swapchain_idx!
   _ = vkst.transport_kind
+  _ = vkst.live_connected?
   _ = vkst.hv_mem_type
   _ = vkst.coherent_shm_enabled?
   _ = vkst.coherent_shm_mt
@@ -744,14 +747,16 @@ def test_bug_b_4mib_buffer_compute_pipelines_and_helpers!
   _ = vkst.init_inst_handle
   _ = vkst.init_phys_handle
   _ = vkst.init_queue_handle
-  _ = vkst.alloc_cmd_handle
-  vkst.reset_cmd_ring!(true)
-  vkst.push_recorded_cmd!(vkst.REC_OP_DISPATCH, 1_u64, 1_u64, 1_u64, 0_u64, 0_u64)
-  test.eq!(vkst.cmd_ring_count, 1_u32)
-  _ = vkst.read_cmd_ring_entry(0)
+  cb_h = vkst.alloc_cmd_handle
+  cbs = vkst.cb_slot_from_ptr(cb_h)
+  vkst.reset_cb_ring!(cbs)
+  test.eq!(vkst.last_cb_slot, cbs)
+  vkst.push_recorded_cmd_for!(cbs, vkst.REC_OP_DISPATCH, 1_u64, 1_u64, 1_u64, 0_u64, 0_u64)
+  test.eq!(vkst.cmd_ring_count_for(cbs), 1_u32)
+  _ = vkst.read_cmd_ring_entry_for(cbs, 0)
   off_pc = vkst.stash_push_constants!(pc_data.as_ptr, 16_u32)
   test.eq!(vkst.read_push_constants_slice(off_pc, 16_u32).size, 16_u64)
-  vkst.reset_cmd_ring!(false)
+  vkst.reset_cb_ring!(cbs)
   _ = vkst.lease_or_bump_shm_slab!(4096_u64)
   vkst.advance_shm_slab_cursor!(0_u64)
   vkst.set_inst_ctx_id!(0_u64)
@@ -761,6 +766,7 @@ def test_bug_b_4mib_buffer_compute_pipelines_and_helpers!
   vkst.clear_dev_ctx!
   _ = vkst.live_call_rpc!(op.OP_CTRL_PING, 0_u64, pc_data.as_bytes)
   _ = vkst.live_send_async!(op.OP_CTRL_PING, 0_u64, pc_data.as_bytes)
+  _ = vkst.live_read_vk_memory_chunk_into_ptr!(0_u64, pc_data.as_bytes, Ffi.null, 0_u64)
   vkst.write_ptr_out(Ffi.null, Ffi.null)
   vkst.write_cstr_to_ptr(Ffi.null, 0, "")
   vkst.copy_fixed256_to_ptr(Ffi.null, Ffi.null)
@@ -769,13 +775,19 @@ def test_bug_b_4mib_buffer_compute_pipelines_and_helpers!
   mut props_b = Array[UInt8].filled(824, 0_u8)
   vkst.fill_snapshot_props(props_b.as_ptr)
   vkst.fill_snapshot_pnext_node(props_b.as_ptr, 0_u32, 16)
+  mut feats_b = Array[UInt8].filled(256, 0_u8)
+  vkst.fill_snapshot_features(feats_b.as_ptr)
+  vkst.fill_snapshot_features_pnext_node(feats_b.as_ptr, vko.VK_STYPE_PHYS_DEV_VULKAN_1_2_FEATURES, 16)
+  _ = vkst.mem_type_flags(0_u32)
   mut mp_b = Array[UInt8].filled(520, 0_u8)
   vkst.fill_snapshot_mem_props(mp_b.as_ptr)
   mut qf_b = Array[UInt8].filled(24, 0_u8)
   vkst.copy_snapshot_queue_families(qf_b.as_ptr, 1_u32, 24, 0)
-  vkst.record_mem_slot!(0x999_u64, 0_u64, 4096_u64, true)
+  vkst.record_mem_slot!(0x999_u64, 0_u64, 4096_u64, vkst.MEM_FLAG_SHM | vkst.MEM_FLAG_HOST_COHERENT)
   mslot = vkst.find_mem_slot(0x999_u64)
   assert(mslot >= 0)
+  vkst.set_mem_mapped!(mslot, true)
+  vkst.set_mem_ptr!(mslot, 0_u64)
   _ = vkst.mem_slot_info(mslot)
   vkst.free_mem_slot!(mslot)
   vkst.record_buf_slot!(0x888_u64, 8192_u64)
@@ -784,6 +796,13 @@ def test_bug_b_4mib_buffer_compute_pipelines_and_helpers!
   vkst.bind_buf_slot!(bslot, 0x777_u64, 0_u64)
   test.eq!(vkst.buf_slot_mem(bslot), 0x777_u64)
   vkst.clear_buf_slot!(bslot)
+  vkst.record_img_slot!(0x555_u64, 3686400_u64, 4096_u64, 0xFF_u32, 1280_u32, 720_u32, 37_u32)
+  islot = vkst.find_img_slot(0x555_u64)
+  assert(islot >= 0)
+  test.eq!(vkst.img_slot_info(islot).mem_size, 3686400_u64)
+  vkst.clear_img_slot!(islot)
+  vkmem.flush_all_coherent_shadows_locked!
+  vkmem.invalidate_all_coherent_shadows_locked!
   _ = vkst.init_dev_handle(1_u8, 0_u64)
   if sum_ok = vks.decode_create_context_resp_summary(build_mock_vk_create_ctx_resp(1_u64, "Mock").as_bytes)
     vkst.store_live_snapshot!(sum_ok)
@@ -800,10 +819,146 @@ def test_bug_b_4mib_buffer_compute_pipelines_and_helpers!
   end
 end
 
+def test_wave2_five_vk_fixes_and_coverage!
+  # 1. Verified chunk math (Bug #2: 4 MiB H2G BulkArena never overflows!)
+  test.eq!(vko.vk_shm_safe_chunk_bytes(2097152_u64, 2097152_u64), 1048320_u64)
+  test.eq!(vko.vk_shm_safe_chunk_bytes(8192_u64, 8192_u64), 4096_u64)
+  dummy_raw = tr.ShmRawTransport.new(
+    broker_fd: -1_i32, shm_fd: -1_i32, shm_base: 0_u64, shm_len: 0_u64,
+    queue_id: 0_u32, max_inline: 65536_u32, qt_off: 0_u64, cmd_off: 0_u64, cmd_cap: 65536_u64,
+    comp_off: 0_u64, comp_cap: 65536_u64, ba_off: 0_u64, ba_sz: 4194304_u64,
+    g2h_off: 0_u64, g2h_cap: 2097152_u64, h2g_off: 0_u64, h2g_cap: 2097152_u64, active_features: 0_u64
+  )
+  test.eq!(tr.vk_shm_max_chunk_bytes(dummy_raw), 1048320_u64)
+  empty_b = Array[UInt8].new
+  assert(tr.raw_shm_read_vk_memory_chunk_into_ptr!(dummy_raw, 1_u64, 1_u64, empty_b.as_bytes, Ffi.null, 0_u64, 0_u64, 0_u64).err?)
+
+  # 2. All new vk_session encoders & decoders
+  _ = vks.encode_create_image_req(1280_u32, 720_u32, 37_u32, 0x1F_u32, 0_u32, 1_u32, 1_u32, 1_u32)
+  _ = vks.encode_bind_image_memory_req(1_u64, 2_u64, 0_u64)
+  _ = vks.encode_create_image_view_req(1_u64, 37_u32, 1_u32)
+  _ = vks.encode_create_sampler_req(1_u32, 1_u32, 0_u32)
+  _ = vks.encode_create_render_pass_req(37_u32, 6_u32)
+  _ = vks.encode_create_framebuffer_req(1_u64, 2_u64, 1280_u32, 720_u32)
+  assert(vks.encode_create_graphics_pipeline_req(1_u64, 2_u64, 3_u64, 4_u64, "main").ok?)
+  _ = vks.encode_create_semaphore_req(1_u32, 7_u64)
+  _ = vks.encode_signal_semaphore_req(1_u64, 9_u64)
+  mut sems = Array[UInt64].new; sems.push!(1_u64)
+  mut vals = Array[UInt64].new; vals.push!(9_u64)
+  mut stgs = Array[UInt64].new; stgs.push!(0x10000_u64)
+  _ = vks.encode_wait_semaphores_req(sems, vals, 0_u32, 1000_u64)
+  _ = vks.encode_create_query_pool_req(4_u32, 2_u32)
+  _ = vks.encode_reset_query_pool_req(1_u64, 0_u32, 4_u32)
+  _ = vks.encode_get_query_pool_results_req(1_u64, 0_u32, 2_u32, 16_u64, 8_u64, 1_u32)
+  _ = vks.encode_wait_for_fences_multi_req(sems, true, 1000_u64)
+  mut streams = Array[Array[UInt8]].new
+  assert(vks.encode_queue_submit2_full_req(0_u32, 0_u32, 1_u64, 1_u64, sems, vals, stgs, sems, vals, stgs, streams).ok?)
+
+  mut bw = pcodec.BinWriter.with_capacity(32_u64)
+  bw.write_u64!(3686400_u64); bw.write_u64!(4096_u64); bw.write_u32!(0xFF_u32)
+  mr_dec = vks.decode_raw_mem_reqs_resp(bw.as_bytes) or do assert(false); return end
+  test.eq!(mr_dec.size, 3686400_u64)
+  mut bw2 = pcodec.BinWriter.with_capacity(16_u64)
+  bw2.write_i32!(0_i32); bw2.write_u64!(42_u64)
+  sc_dec = vks.decode_semaphore_counter_resp(bw2.as_bytes) or do assert(false); return end
+  test.eq!(sc_dec.value, 42_u64)
+  mut bw3 = pcodec.BinWriter.with_capacity(16_u64)
+  bw3.write_i32!(0_i32); _ = bw3.write_bytes!(empty_b.as_bytes)
+  assert(vks.decode_query_pool_results_resp(bw3.as_bytes).ok?)
+
+  # 3. All new CmdRecorder HCMD encoders
+  mut rec = cmd.CmdRecorder.create(false, sc.VK_QUEUE_GRAPHICS_BIT)
+  assert(rec.begin!(0_u16))
+  assert(rec.pipeline_barrier_global!(0x10000_u32, 0x10000_u32, 0x10000_u32, 0x18000_u32))
+  assert(rec.pipeline_barrier_image!(0x10000_u32, 0x10000_u32, 0_u32, 0x1000_u32, 10_u64, 0_u32, 7_u32))
+  assert(rec.copy_buffer_to_image!(1_u64, 10_u64, 7_u32, 1280_u32, 720_u32, 1_u32))
+  assert(rec.copy_image_to_buffer!(10_u64, 2_u64, 3_u64, 6_u32, 1280_u32, 720_u32, 1_u32))
+  assert(rec.copy_image!(10_u64, 11_u64, 6_u32, 7_u32, 64_u32, 64_u32, 1_u32))
+  assert(rec.blit_image!(10_u64, 11_u64, 6_u32, 7_u32, 64_u32, 64_u32, 32_u32, 32_u32, 1_u32, 0_u32))
+  assert(rec.clear_color_image!(10_u64, 7_u32, 0_u32, 0_u32, 0_u32, vko.VK_F32_ONE_BITS, 1_u32))
+  assert(rec.begin_render_pass!(20_u64, 21_u64, 1280_u32, 720_u32, 0_u32, 0_u32, 0_u32, vko.VK_F32_ONE_BITS))
+  assert(rec.set_viewport_raw!(0_u32, 0_u32, 1280_u32, 720_u32, 0_u32, vko.VK_F32_ONE_BITS))
+  assert(rec.set_scissor_raw!(0_u32, 0_u32, 1280_u32, 720_u32))
+  assert(rec.bind_vertex_buffer!(0_u32, 1_u64, 0_u64))
+  assert(rec.bind_index_buffer!(2_u64, 0_u64, 0_u32))
+  assert(rec.end_render_pass!)
+  assert(rec.reset_query_pool!(30_u64, 0_u32, 2_u32))
+  assert(rec.set_event!(40_u64, 0x10000_u32))
+  assert(rec.reset_event!(40_u64, 0x10000_u32))
+  assert(rec.wait_event!(40_u64, 0x10000_u32, 0x10000_u32))
+  assert(rec.end_recording!.ok?)
+
+  # 4. Bug #1 (VkImage 1280x720 MemReqs != 4096) & Bug #5 (Features2 pNext chain!) & sync procs
+  n_ci = cstr_buf("vkCreateInstance")
+  n_epd = cstr_buf("vkEnumeratePhysicalDevices")
+  n_cd = cstr_buf("vkCreateDevice")
+  n_f2 = cstr_buf("vkGetPhysicalDeviceFeatures2")
+  n_cimg = cstr_buf("vkCreateImage")
+  n_dimg = cstr_buf("vkDestroyImage")
+  n_imr = cstr_buf("vkGetImageMemoryRequirements")
+  n_gfs = cstr_buf("vkGetFenceStatus")
+  n_dd = cstr_buf("vkDestroyDevice")
+  n_di = cstr_buf("vkDestroyInstance")
+  assert(!Ffi.null?(vkso.resolve_sync_obj_proc(n_gfs.as_ptr)))
+
+  mut inst: RawPtr = Ffi.null
+  p_ci = cvk.cdylib_vk_icd_get_instance_proc_addr(Ffi.null, n_ci.as_ptr)
+  test.eq!(trusted(reason: "W2 vkCreateInstance") do Ffi.call[Int32](p_ci, Ffi.null, Ffi.null, Mem.addr_of(inst)) end, sc.VK_SUCCESS)
+  p_epd = cvk.cdylib_vk_icd_get_instance_proc_addr(inst, n_epd.as_ptr)
+  mut pcnt: UInt32 = 1_u32
+  mut phys: RawPtr = Ffi.null
+  test.eq!(trusted(reason: "W2 vkEnumeratePhysicalDevices") do Ffi.call[Int32](p_epd, inst, Mem.addr_of(pcnt), Mem.addr_of(phys)) end, sc.VK_SUCCESS)
+
+  # Bug #5: Features2 -> Vulkan12Features -> Vulkan13Features pNext chain!
+  mut f13 = Array[UInt8].filled(96, 0_u8)
+  Mem.volatile_write_u32(f13.as_ptr, vko.VK_STYPE_PHYS_DEV_VULKAN_1_3_FEATURES)
+  mut f12 = Array[UInt8].filled(224, 0_u8)
+  Mem.volatile_write_u32(f12.as_ptr, vko.VK_STYPE_PHYS_DEV_VULKAN_1_2_FEATURES)
+  Mem.volatile_write_u64(Ffi.ptr_add(f12.as_ptr, 8), ffi.ptr_to_u64(f13.as_ptr))
+  mut f2 = Array[UInt8].filled(256, 0_u8)
+  Mem.volatile_write_u64(Ffi.ptr_add(f2.as_ptr, 8), ffi.ptr_to_u64(f12.as_ptr))
+  p_f2 = cvk.cdylib_vk_icd_get_instance_proc_addr(inst, n_f2.as_ptr)
+  trusted(reason: "W2 vkGetPhysicalDeviceFeatures2") do Ffi.call[Int64](p_f2, phys, f2.as_ptr) end
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(f12.as_ptr, 16 + vko.VK_VK12_FEAT_OFF_TIMELINE_SEM)), 1_u32)
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(f12.as_ptr, 16 + vko.VK_VK12_FEAT_OFF_BDA)), 1_u32)
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(f13.as_ptr, 16 + vko.VK_VK13_FEAT_OFF_SYNC2)), 1_u32)
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(f13.as_ptr, 16 + vko.VK_VK13_FEAT_OFF_DYNAMIC_RENDERING)), 1_u32)
+
+  # Bug #1: 1280x720 RGBA8 VkImage -> vkGetImageMemoryRequirements MUST be >= 3,686,400 (NOT 4096!)
+  p_cd = cvk.cdylib_vk_icd_get_instance_proc_addr(inst, n_cd.as_ptr)
+  mut dev: RawPtr = Ffi.null
+  test.eq!(trusted(reason: "W2 vkCreateDevice") do Ffi.call[Int32](p_cd, phys, Ffi.null, Ffi.null, Mem.addr_of(dev)) end, sc.VK_SUCCESS)
+  p_cimg = cvk.cdylib_vk_get_device_proc_addr(dev, n_cimg.as_ptr)
+  p_dimg = cvk.cdylib_vk_get_device_proc_addr(dev, n_dimg.as_ptr)
+  p_imr = cvk.cdylib_vk_get_device_proc_addr(dev, n_imr.as_ptr)
+  mut img_ci = Array[UInt8].filled(88, 0_u8)
+  Mem.volatile_write_u32(Ffi.ptr_add(img_ci.as_ptr, 16 + vko.VK_IMG_CI_OFF_FORMAT), 37_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(img_ci.as_ptr, 16 + vko.VK_IMG_CI_OFF_EXTENT_W), 1280_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(img_ci.as_ptr, 16 + vko.VK_IMG_CI_OFF_EXTENT_H), 720_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(img_ci.as_ptr, 16 + vko.VK_IMG_CI_OFF_MIP_LEVELS), 1_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(img_ci.as_ptr, 16 + vko.VK_IMG_CI_OFF_ARRAY_LAYERS), 1_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(img_ci.as_ptr, 16 + vko.VK_IMG_CI_OFF_SAMPLES), 1_u32)
+  mut img_h: UInt64 = 0_u64
+  test.eq!(trusted(reason: "W2 vkCreateImage 1280x720") do Ffi.call[Int32](p_cimg, dev, img_ci.as_ptr, Ffi.null, Mem.addr_of(img_h)) end, sc.VK_SUCCESS)
+  assert(img_h != 0_u64)
+  mut imr = Array[UInt8].filled(24, 0_u8)
+  trusted(reason: "W2 vkGetImageMemoryRequirements") do Ffi.call[Int64](p_imr, dev, img_h, imr.as_ptr) end
+  assert(Mem.volatile_read_u64(imr.as_ptr) >= 3686400_u64)
+
+  p_dd = cvk.cdylib_vk_get_device_proc_addr(dev, n_dd.as_ptr)
+  p_di = cvk.cdylib_vk_icd_get_instance_proc_addr(inst, n_di.as_ptr)
+  trusted(reason: "W2 teardown") do
+    Ffi.call[Int64](p_dimg, dev, img_h, Ffi.null)
+    Ffi.call[Int64](p_dd, dev, Ffi.null)
+    Ffi.call[Int64](p_di, inst, Ffi.null)
+  end
+end
+
 def main -> Int32
   test_amd_intel_nvidia_driver_id_resolution!
   test_cdylib_vk_exports_and_lifecycle!
   test_cdylib_vk_live_shm_broker_and_bulk_arena!
   test_bug_b_4mib_buffer_compute_pipelines_and_helpers!
+  test_wave2_five_vk_fixes_and_coverage!
   0_i32
 end
