@@ -11,6 +11,7 @@ import std.os.ffi as ffi
 import gpu_backend as gpu
 import vram_ledger as ledger
 import cuda_abi as cabi
+import cuda_exec_ops as cops
 import helios_proto.opcodes as op
 import helios_proto.codec as codec
 import helios_proto.events as events
@@ -59,38 +60,9 @@ pub def encode_cuda_resp_param_info(cu_result: UInt32, offsets: Array[UInt32], s
 # Internal Handle / Buffer Helpers
 # ============================================================================
 
-def cu_ptr_from_u64(addr: UInt64) -> RawPtr
-  trusted(reason: "reconstructing opaque CUDA handle pointer from u64") do
-    ffi.u64_to_ptr(addr)
-  end
-end
-
-def read_cstr_bytes(buf: Bytes, max_len: UInt64) -> String
-  mut out = String.with_capacity(64)
-  mut i: UInt64 = 0_u64
-  while i < max_len && i < buf.size
-    b = buf[i]
-    break if b == 0_u8
-    out.push_byte!(b)
-    i += 1_u64
-  end
-  out
-end
-
-def write_u64_at!(mut buf: Array[UInt8], off: UInt64, v: UInt64)
-  le = endian.write_le_u64(v)
-  for i in 0_u64...8_u64
-    buf[off + i] = le[i.to_i64]
-  end
-end
-
-def stamp_dtoh_reply_hdr!(mut resp: Array[UInt8], rc: UInt32, sz: UInt64)
-  resp[0] = CUDA_RESP_TAG_DATA
-  r_le = endian.write_le_u32(rc)
-  resp[1] = r_le[0]; resp[2] = r_le[1]; resp[3] = r_le[2]; resp[4] = r_le[3]
-  l_le = endian.write_le_u32(sz.to_u32)
-  resp[5] = l_le[0]; resp[6] = l_le[1]; resp[7] = l_le[2]; resp[8] = l_le[3]
-end
+def cu_ptr_from_u64(addr: UInt64) -> RawPtr = cops.cu_ptr_from_u64(addr)
+def write_u64_at!(mut buf: Array[UInt8], off: UInt64, v: UInt64) = cops.write_u64_at!(mut buf, off, v)
+def stamp_dtoh_reply_hdr!(mut resp: Array[UInt8], rc: UInt32, sz: UInt64) = cops.stamp_dtoh_reply_hdr!(mut resp, rc, sz)
 
 # ============================================================================
 # Per-Session CUDA Resource Tables & `CudaSessionEngine`
@@ -490,36 +462,12 @@ impl CudaSessionEngine
   def resolve_device_handle(ordinal: Int32) -> Result[Int32, UInt32]
     rc_init = ensure_init!
     return Err(rc_init) if rc_init != gpu.CUDA_SUCCESS
-    return Err(gpu.CUDA_ERROR_INVALID_DEVICE) if ordinal < 0_i32
-    mut dev_buf = Array[UInt8].filled(4_u64, 0_u8)
-    rc = trusted(reason: "cuDeviceGet(&dev, ordinal) on loaded libcuda.so.1") do
-      Ffi.call[UInt32](@driver.fn_device_get, dev_buf.as_mut_ptr, ordinal)
-    end
-    return Err(rc) if rc != gpu.CUDA_SUCCESS
-    Ok(endian.read_le_u32(dev_buf.as_bytes, 0_u64).to_i32)
+    cops.resolve_device_handle(@driver, ordinal)
   end
 
   pub def device_compute_capability!(ordinal: Int32) -> Result[(Int32, Int32), UInt32]
     dev = try resolve_device_handle(ordinal)
-    mut maj_buf = Array[UInt8].filled(4_u64, 0_u8)
-    mut min_buf = Array[UInt8].filled(4_u64, 0_u8)
-    if !Ffi.null?(@driver.fn_device_compute_capability)
-      rc = trusted(reason: "invoking cuDeviceComputeCapability(&major, &minor, dev)") do
-        Ffi.call[UInt32](@driver.fn_device_compute_capability, maj_buf.as_mut_ptr, min_buf.as_mut_ptr, dev)
-      end
-      return Err(rc) if rc != gpu.CUDA_SUCCESS
-      return Ok((endian.read_le_u32(maj_buf.as_bytes, 0_u64).to_i32, endian.read_le_u32(min_buf.as_bytes, 0_u64).to_i32))
-    end
-    return Err(gpu.CUDA_ERROR_NOT_SUPPORTED) if Ffi.null?(@driver.fn_device_get_attr)
-    rc1 = trusted(reason: "querying CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR") do
-      Ffi.call[UInt32](@driver.fn_device_get_attr, maj_buf.as_mut_ptr, cabi.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev)
-    end
-    return Err(rc1) if rc1 != gpu.CUDA_SUCCESS
-    rc2 = trusted(reason: "querying CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR") do
-      Ffi.call[UInt32](@driver.fn_device_get_attr, min_buf.as_mut_ptr, cabi.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev)
-    end
-    return Err(rc2) if rc2 != gpu.CUDA_SUCCESS
-    Ok((endian.read_le_u32(maj_buf.as_bytes, 0_u64).to_i32, endian.read_le_u32(min_buf.as_bytes, 0_u64).to_i32))
+    cops.query_device_compute_capability(@driver, dev)
   end
 
   # ---- Zero-Copy Pinned BulkArena HtoD Fast Paths ----
@@ -612,38 +560,18 @@ impl CudaSessionEngine
       rc = trusted(reason: "invoking cuInit(flags)") do Ffi.call[UInt32](@driver.fn_init, flags) end
       if rc == gpu.CUDA_SUCCESS then @initialized = true end
       return encode_cuda_resp_status(rc)
-    elsif opcode == op.OP_CUDA_DEVICE_GET_COUNT
-      rc_i = ensure_init!
-      return encode_cuda_resp_i32(rc_i, 0_i32) if rc_i != gpu.CUDA_SUCCESS
-      mut cnt_buf = Array[UInt8].filled(4_u64, 0_u8)
-      rc = trusted(reason: "invoking cuDeviceGetCount") do Ffi.call[UInt32](@driver.fn_device_get_count, cnt_buf.as_mut_ptr) end
-      return encode_cuda_resp_i32(rc, endian.read_le_u32(cnt_buf.as_bytes, 0_u64).to_i32)
-    elsif opcode == op.OP_CUDA_DEVICE_GET_NAME
-      ord = match r.read_i32! when Ok(v) then v when Err(_) then return encode_cuda_resp_name(gpu.CUDA_ERROR_INVALID_VALUE, "") end
-      dev = match resolve_device_handle(ord) when Ok(d) then d when Err(e) then return encode_cuda_resp_name(e, "") end
-      mut name_buf = Array[UInt8].filled(256_u64, 0_u8)
-      rc = trusted(reason: "invoking cuDeviceGetName") do Ffi.call[UInt32](@driver.fn_device_get_name, name_buf.as_mut_ptr, 256_i32, dev) end
-      return encode_cuda_resp_name(rc, if rc == gpu.CUDA_SUCCESS then read_cstr_bytes(name_buf.as_bytes, 256_u64) else "" end)
-    elsif opcode == op.OP_CUDA_DEVICE_GET_ATTRIBUTE
-      ord = match r.read_i32! when Ok(v) then v when Err(_) then return encode_cuda_resp_i32(gpu.CUDA_ERROR_INVALID_VALUE, 0_i32) end
-      attr = match r.read_i32! when Ok(v) then v when Err(_) then return encode_cuda_resp_i32(gpu.CUDA_ERROR_INVALID_VALUE, 0_i32) end
-      dev = match resolve_device_handle(ord) when Ok(d) then d when Err(e) then return encode_cuda_resp_i32(e, 0_i32) end
-      mut out_buf = Array[UInt8].filled(4_u64, 0_u8)
-      rc = trusted(reason: "invoking cuDeviceGetAttribute") do Ffi.call[UInt32](@driver.fn_device_get_attr, out_buf.as_mut_ptr, attr, dev) end
-      return encode_cuda_resp_i32(rc, endian.read_le_u32(out_buf.as_bytes, 0_u64).to_i32)
-    elsif opcode == op.OP_CUDA_DEVICE_GET_UUID
-      ord = match r.read_i32! when Ok(v) then v when Err(_) then return encode_cuda_resp_data(gpu.CUDA_ERROR_INVALID_VALUE, "".as_bytes) end
-      dev = match resolve_device_handle(ord) when Ok(d) then d when Err(e) then return encode_cuda_resp_data(e, "".as_bytes) end
-      mut uuid_buf = Array[UInt8].filled(16_u64, 0_u8)
-      rc = trusted(reason: "invoking cuDeviceGetUuid") do Ffi.call[UInt32](@driver.fn_device_get_uuid, uuid_buf.as_mut_ptr, dev) end
-      return encode_cuda_resp_data(rc, uuid_buf.as_bytes)
-    else
-      ord = match r.read_i32! when Ok(v) then v when Err(_) then return encode_cuda_resp_name(gpu.CUDA_ERROR_INVALID_VALUE, "") end
-      dev = match resolve_device_handle(ord) when Ok(d) then d when Err(e) then return encode_cuda_resp_name(e, "") end
-      mut bus_buf = Array[UInt8].filled(64_u64, 0_u8)
-      rc = trusted(reason: "invoking cuDeviceGetPCIBusId") do Ffi.call[UInt32](@driver.fn_device_get_pci_bus_id, bus_buf.as_mut_ptr, 64_i32, dev) end
-      return encode_cuda_resp_name(rc, if rc == gpu.CUDA_SUCCESS then read_cstr_bytes(bus_buf.as_bytes, 64_u64) else "" end)
     end
+    rc_i = ensure_init!
+    if rc_i != gpu.CUDA_SUCCESS
+      if opcode == op.OP_CUDA_DEVICE_GET_NAME || opcode == op.OP_CUDA_DEVICE_GET_PCI_BUS_ID
+        return encode_cuda_resp_name(rc_i, "")
+      elsif opcode == op.OP_CUDA_DEVICE_GET_UUID
+        return encode_cuda_resp_data(rc_i, "".as_bytes)
+      else
+        return encode_cuda_resp_i32(rc_i, 0_i32)
+      end
+    end
+    cops.dispatch_device_query(@driver, opcode, mut r)
   end
 
   def dispatch_ctx_local_op!(opcode: UInt16, owner_group_id: UInt64, mut r: codec.BinReader) -> Array[UInt8]
@@ -821,17 +749,7 @@ impl CudaSessionEngine
     st_ptr = match resolve_stream_ptr(cid, sid) when Some(p) then p when None then return encode_cuda_resp_status(gpu.CUDA_ERROR_INVALID_HANDLE) end
 
     rc = if extra_slice.size > 0_u64
-      mut extra_sz_box = Array[UInt8].filled(8_u64, 0_u8)
-      write_u64_at!(mut extra_sz_box, 0_u64, extra_slice.size)
-      mut cfg_ptrs = Array[UInt8].filled(40_u64, 0_u8)
-      write_u64_at!(mut cfg_ptrs, 0_u64, cabi.CU_LAUNCH_PARAM_BUFFER_POINTER_TAG)
-      write_u64_at!(mut cfg_ptrs, 8_u64, ffi.ptr_to_u64(extra_slice.as_ptr))
-      write_u64_at!(mut cfg_ptrs, 16_u64, cabi.CU_LAUNCH_PARAM_BUFFER_SIZE_TAG)
-      write_u64_at!(mut cfg_ptrs, 24_u64, ffi.ptr_to_u64(extra_sz_box.as_ptr))
-      write_u64_at!(mut cfg_ptrs, 32_u64, cabi.CU_LAUNCH_PARAM_END_TAG)
-      trusted(reason: "invoking cuLaunchKernel with zero-copy CU_LAUNCH_PARAM_BUFFER_POINTER") do
-        Ffi.call[UInt32](@driver.fn_launch_kernel, fn_ptr, gx, gy, gz, bx, by, bz, smem, st_ptr, Ffi.null, cfg_ptrs.as_mut_ptr)
-      end
+      cops.exec_launch_kernel_extra(@driver, fn_ptr, gx, gy, gz, bx, by, bz, smem, st_ptr, extra_slice)
     else
       need_pt = if p_cnt > 0_u64 then p_cnt * 8_u64 else 8_u64 end
       if @launch_ptr_table.size.to_u64 < need_pt then @launch_ptr_table = Array[UInt8].filled(need_pt, 0_u8) end
@@ -858,18 +776,14 @@ impl CudaSessionEngine
       img = match r.read_bytes_capped!(CUDA_MAX_MODULE_BYTES) when Ok(b) then b when Err(_) then return encode_cuda_resp_u64(gpu.CUDA_ERROR_INVALID_VALUE, 0_u64) end
       return encode_cuda_resp_u64(gpu.CUDA_ERROR_INVALID_VALUE, 0_u64) if img.size == 0_u64
       rc_b = bind_ctx!(cid); return encode_cuda_resp_u64(rc_b, 0_u64) if rc_b != gpu.CUDA_SUCCESS
-      mut img_buf = Array[UInt8].filled(img.size + 1_u64, 0_u8)
-      trusted(reason: "bulk-copying CUDA module image into NUL-terminated buffer") do ffi.memmove!(img_buf.as_mut_ptr, img.as_ptr, img.size) end
-      mut mod_out = Array[UInt8].filled(8_u64, 0_u8)
-      rc = if !Ffi.null?(@driver.fn_module_load_data_ex)
-        trusted(reason: "invoking cuModuleLoadDataEx") do Ffi.call[UInt32](@driver.fn_module_load_data_ex, mod_out.as_mut_ptr, img_buf.as_ptr, 0_u32, Ffi.null, Ffi.null) end
-      elsif !Ffi.null?(@driver.fn_module_load_data)
-        trusted(reason: "invoking cuModuleLoadData") do Ffi.call[UInt32](@driver.fn_module_load_data, mod_out.as_mut_ptr, img_buf.as_ptr) end
-      else gpu.CUDA_ERROR_NOT_SUPPORTED end
-      log_cu_err(cid, "cuModuleLoadData", rc, "bytes=#{img.size}")
-      return encode_cuda_resp_u64(rc, 0_u64) if rc != gpu.CUDA_SUCCESS
+      raw_m = match cops.exec_module_load_data(@driver, img)
+        when Ok(m)   then m
+        when Err(rc)
+          log_cu_err(cid, "cuModuleLoadData", rc, "bytes=#{img.size}")
+          return encode_cuda_resp_u64(rc, 0_u64)
+      end
       mid = @next_mod_id; @next_mod_id += 1_u64
-      @modules.push!(CudaModuleEntry.new(module_id: mid, ctx_id: cid, raw_module: endian.read_le_u64(mod_out.as_bytes, 0_u64), owner_group_id: owner_group_id, alive: true))
+      @modules.push!(CudaModuleEntry.new(module_id: mid, ctx_id: cid, raw_module: raw_m, owner_group_id: owner_group_id, alive: true))
       return encode_cuda_resp_u64(gpu.CUDA_SUCCESS, mid)
     elsif opcode == op.OP_CUDA_MODULE_UNLOAD
       cid = match r.read_u64! when Ok(v) then v when Err(_) then return encode_cuda_resp_status(gpu.CUDA_ERROR_INVALID_VALUE) end
@@ -897,32 +811,19 @@ impl CudaSessionEngine
         end
       end
       return encode_cuda_resp_u64(gpu.CUDA_ERROR_INVALID_HANDLE, 0_u64) if !found
-      mut name_c = Array[UInt8].with_capacity(fname.size.to_u64 + 1_u64)
-      for ni in 0...fname.size
-        name_c.push!(fname.byte_at(ni))
+      raw_fn = match cops.exec_module_get_function(@driver, raw_mod, fname)
+        when Ok(f)   then f
+        when Err(rc) then return encode_cuda_resp_u64(rc, 0_u64)
       end
-      name_c.push!(0_u8)
-      mut fn_out = Array[UInt8].filled(8_u64, 0_u8)
-      rc = trusted(reason: "invoking cuModuleGetFunction") do Ffi.call[UInt32](@driver.fn_module_get_function, fn_out.as_mut_ptr, cu_ptr_from_u64(raw_mod), name_c.as_ptr) end
-      return encode_cuda_resp_u64(rc, 0_u64) if rc != gpu.CUDA_SUCCESS
       fid = @next_func_id; @next_func_id += 1_u64
-      @funcs.push!(CudaFuncEntry.new(func_id: fid, ctx_id: cid, module_id: mid, raw_func: endian.read_le_u64(fn_out.as_bytes, 0_u64), alive: true))
+      @funcs.push!(CudaFuncEntry.new(func_id: fid, ctx_id: cid, module_id: mid, raw_func: raw_fn, alive: true))
       return encode_cuda_resp_u64(gpu.CUDA_SUCCESS, fid)
     else
       cid = match r.read_u64! when Ok(v) then v when Err(_) then return encode_cuda_resp_param_info(gpu.CUDA_ERROR_INVALID_VALUE, Array[UInt32].new, Array[UInt32].new) end
       fid = match r.read_u64! when Ok(v) then v when Err(_) then return encode_cuda_resp_param_info(gpu.CUDA_ERROR_INVALID_VALUE, Array[UInt32].new, Array[UInt32].new) end
       rc_b = bind_ctx!(cid); return encode_cuda_resp_param_info(rc_b, Array[UInt32].new, Array[UInt32].new) if rc_b != gpu.CUDA_SUCCESS
       fn_ptr = match resolve_func_ptr(cid, fid) when Some(p) then p when None then return encode_cuda_resp_param_info(gpu.CUDA_ERROR_INVALID_HANDLE, Array[UInt32].new, Array[UInt32].new) end
-      return encode_cuda_resp_param_info(gpu.CUDA_ERROR_NOT_SUPPORTED, Array[UInt32].new, Array[UInt32].new) if Ffi.null?(@driver.fn_func_get_param_info)
-      mut offs = Array[UInt32].new; mut szs = Array[UInt32].new
-      mut off_buf = Array[UInt8].filled(8_u64, 0_u8); mut sz_buf = Array[UInt8].filled(8_u64, 0_u8)
-      for pidx in 0_u64...CUDA_MAX_KERNEL_PARAMS
-        rc_p = trusted(reason: "invoking cuFuncGetParamInfo") do Ffi.call[UInt32](@driver.fn_func_get_param_info, fn_ptr, pidx, off_buf.as_mut_ptr, sz_buf.as_mut_ptr) end
-        break if rc_p != gpu.CUDA_SUCCESS
-        offs.push!(endian.read_le_u64(off_buf.as_bytes, 0_u64).to_u32)
-        szs.push!(endian.read_le_u64(sz_buf.as_bytes, 0_u64).to_u32)
-      end
-      return encode_cuda_resp_param_info(gpu.CUDA_SUCCESS, offs, szs)
+      return cops.exec_func_get_param_info(@driver, fn_ptr)
     end
   end
 

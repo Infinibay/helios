@@ -15,6 +15,7 @@ import cache as cache
 import gpu_backend as gpu
 import present_ipc as pipc
 import vk_exec as vk_exec
+import vk_structs as vs
 import session_auth as sa
 import session_resources as res
 
@@ -38,12 +39,23 @@ def dispatch_vk_create_image!(mut contexts: Array[res.VmContextEntry], ctx_idx: 
   height = match r.read_u32! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateImage missing height") end
   vk_fmt = match r.read_u32! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateImage missing format") end
   usage = match r.read_u32! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateImage missing usage") end
-  if !vk_exec.vk_image_extent_valid?(width, height, 1_u32)
+  depth = match r.read_u32! when Ok(v) then (if v == 0_u32 then 1_u32 else v end) when Err(_) then 1_u32 end
+  img_type = match r.read_u32! when Ok(v) then v when Err(_) then 1_u32 end
+  mip_lvls = match r.read_u32! when Ok(v) then (if v == 0_u32 then 1_u32 else v end) when Err(_) then 1_u32 end
+  arr_layers = match r.read_u32! when Ok(v) then (if v == 0_u32 then 1_u32 else v end) when Err(_) then 1_u32 end
+  samples = match r.read_u32! when Ok(v) then (if v == 0_u32 then 1_u32 else v end) when Err(_) then 1_u32 end
+  img_flags = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  if !vk_exec.vk_image_extent_valid?(width, height, depth)
     return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateImage invalid extent")
   end
   mut vk_img: UInt64 = 0_u64
   if vk_dev.alive?
-    vk_img = match vk_dev.create_image_2d!(width, height, vk_fmt, usage, vk_exec.VK_IMAGE_TILING_OPTIMAL)
+    desc = vs.VkImageDesc.new(
+      width: width, height: height, depth: depth, image_type: img_type, vk_format: vk_fmt,
+      mip_levels: mip_lvls, array_layers: arr_layers, samples: samples,
+      tiling: vk_exec.VK_IMAGE_TILING_OPTIMAL, usage: usage, flags: img_flags
+    )
+    vk_img = match vk_dev.create_image_ext!(desc)
       when Ok(img) then img
       when Err(rc)
         log_vk_failure(contexts[ctx_idx].context_id, "vkCreateImage", rc, "image creation failed")
@@ -141,13 +153,27 @@ def dispatch_vk_create_image_view!(mut contexts: Array[res.VmContextEntry], ctx_
   img_raw = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateImageView missing image") end
   vk_fmt = match r.read_u32! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateImageView missing format") end
   aspect = match r.read_u32! when Ok(v) then v when Err(_) then vk_exec.VK_IMAGE_ASPECT_COLOR_BIT end
+  vtype = match r.read_u32! when Ok(v) then v when Err(_) then 1_u32 end
+  bmip = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  lcnt = match r.read_u32! when Ok(v) then (if v == 0_u32 then 1_u32 else v end) when Err(_) then 1_u32 end
+  blay = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  acnt = match r.read_u32! when Ok(v) then (if v == 0_u32 then 1_u32 else v end) when Err(_) then 1_u32 end
+  sw_r = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  sw_g = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  sw_b = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  sw_a = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
   img = match contexts[ctx_idx].images.get_clone(handle.HeliosHandle.from_raw(img_raw))
     when Ok(im) then im
     when Err(e) then return sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid image handle")
   end
   mut vk_h: UInt64 = 0_u64
   if vk_dev.alive? && img.vk_handle != 0_u64
-    vk_h = match vk_dev.create_image_view_2d!(img.vk_handle, vk_fmt, aspect)
+    vdesc = vs.VkImageViewDesc.new(
+      image: img.vk_handle, view_type: vtype, vk_format: vk_fmt, aspect_mask: aspect,
+      base_mip: bmip, level_count: lcnt, base_layer: blay, layer_count: acnt,
+      swizzle_r: sw_r, swizzle_g: sw_g, swizzle_b: sw_b, swizzle_a: sw_a
+    )
+    vk_h = match vk_dev.create_image_view_ext!(vdesc)
       when Ok(v) then v
       when Err(rc)
         log_vk_failure(contexts[ctx_idx].context_id, "vkCreateImageView", rc, "image view creation failed")
@@ -181,9 +207,13 @@ def dispatch_vk_create_sampler!(mut contexts: Array[res.VmContextEntry], ctx_idx
   mag = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
   min_f = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
   addr = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  mm = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  min_lod = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  max_lod = match r.read_u32! when Ok(v) then v when Err(_) then vk_exec.F32_MAX_LOD_1000_BITS end
   mut vk_h: UInt64 = 0_u64
   if vk_dev.alive?
-    vk_h = match vk_dev.create_sampler_basic!(mag, min_f, addr)
+    sdesc = vs.VkSamplerDesc.new(mag_filter: mag, min_filter: min_f, addr_mode: addr, mipmap_mode: mm, min_lod_bits: min_lod, max_lod_bits: max_lod)
+    vk_h = match vk_dev.create_sampler_ext!(sdesc)
       when Ok(s) then s
       when Err(rc)
         log_vk_failure(contexts[ctx_idx].context_id, "vkCreateSampler", rc, "sampler creation failed")
@@ -449,11 +479,102 @@ def dispatch_vk_destroy_pipeline_layout!(mut contexts: Array[res.VmContextEntry]
   end
 end
 
+def read_spec_constants!(mut r: codec.BinReader) -> (Array[vs.VkSpecMapEntry], Array[UInt8])
+  mut entries = Array[vs.VkSpecMapEntry].new
+  mut data = Array[UInt8].new
+  cnt = match r.read_u32! when Ok(v) then v when Err(_) then return (take entries, take data) end
+  return (take entries, take data) if cnt == 0_u32 || cnt > 64_u32
+  for _i in 0_u32...cnt
+    cid = match r.read_u32! when Ok(v) then v when Err(_) then break end
+    off = match r.read_u32! when Ok(v) then v when Err(_) then break end
+    sz = match r.read_u32! when Ok(v) then v when Err(_) then break end
+    entries.push!(vs.VkSpecMapEntry.new(constant_id: cid, offset: off, size: sz))
+  end
+  match r.read_bytes_capped!(65536_u64)
+    when Ok(bs)
+      for bi in 0_u64...bs.size
+        data.push!(bs[bi])
+      end
+    when Err(_) then ()
+  end
+  (take entries, take data)
+end
+
+def read_stencil_op!(mut r: codec.BinReader) -> vs.VkStencilOpDesc
+  f_op = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  p_op = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  df_op = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  cmp = match r.read_u32! when Ok(v) then v when Err(_) then 7_u32 end
+  cmask = match r.read_u32! when Ok(v) then v when Err(_) then 0xFF_u32 end
+  wmask = match r.read_u32! when Ok(v) then v when Err(_) then 0xFF_u32 end
+  ref_v = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  vs.VkStencilOpDesc.new(fail_op: f_op, pass_op: p_op, depth_fail_op: df_op, compare_op: cmp, compare_mask: cmask, write_mask: wmask, reference: ref_v)
+end
+
+def parse_graphics_pipeline_ext!(mut r: codec.BinReader, mut d: vs.VkGraphicsPipelineDesc)
+  magic = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  return if magic != vk_exec.VK_GPIP_EXT_MAGIC
+  d.topology = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.polygon_mode = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.cull_mode = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.front_face = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.depth_bias_enable = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.depth_bias_const_bits = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.depth_bias_slope_bits = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.depth_test_enable = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.depth_write_enable = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.depth_compare_op = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.stencil_test_enable = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.front_stencil = read_stencil_op!(mut r)
+  d.back_stencil = read_stencil_op!(mut r)
+  d.blend_enable = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.src_color = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.dst_color = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.color_op = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.src_alpha = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.dst_alpha = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.alpha_op = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.color_write_mask = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.blend_const_r = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.blend_const_g = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.blend_const_b = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.blend_const_a = match r.read_u32! when Ok(v) then v when Err(_) then return end
+  d.samples = match r.read_u32! when Ok(v) then (if v == 0_u32 then 1_u32 else v end) when Err(_) then return end
+  vb_cnt = match r.read_u32! when Ok(v) then (if v > 32_u32 then 32_u32 else v end) when Err(_) then 0_u32 end
+  for _vi in 0_u32...vb_cnt
+    b = match r.read_u32! when Ok(v) then v when Err(_) then break end
+    st = match r.read_u32! when Ok(v) then v when Err(_) then break end
+    ir = match r.read_u32! when Ok(v) then v when Err(_) then break end
+    d.vertex_bindings.push!(vs.VkVertexBindingDesc.new(binding: b, stride: st, input_rate: ir))
+  end
+  va_cnt = match r.read_u32! when Ok(v) then (if v > 64_u32 then 64_u32 else v end) when Err(_) then 0_u32 end
+  for _ai in 0_u32...va_cnt
+    loc = match r.read_u32! when Ok(v) then v when Err(_) then break end
+    b = match r.read_u32! when Ok(v) then v when Err(_) then break end
+    fmt = match r.read_u32! when Ok(v) then v when Err(_) then break end
+    off = match r.read_u32! when Ok(v) then v when Err(_) then break end
+    d.vertex_attrs.push!(vs.VkVertexAttrDesc.new(location: loc, binding: b, vk_format: fmt, offset: off))
+  end
+  dyn_cnt = match r.read_u32! when Ok(v) then (if v > 32_u32 then 32_u32 else v end) when Err(_) then 0_u32 end
+  if dyn_cnt > 0_u32
+    mut dyns = Array[UInt32].with_capacity(dyn_cnt.to_u64)
+    for _di in 0_u32...dyn_cnt
+      ds_v = match r.read_u32! when Ok(v) then v when Err(_) then break end
+      dyns.push!(ds_v)
+    end
+    d.dynamic_states = take dyns
+  end
+  (se, sd) = read_spec_constants!(mut r)
+  d.spec_entries = take se
+  d.spec_data = take sd
+end
+
 def dispatch_vk_create_compute_pipeline!(mut contexts: Array[res.VmContextEntry], ctx_idx: UInt64, mut vk_dev: vk_exec.VkExecDevice, payload: Bytes) -> sa.DispatchOutcome
   mut r = codec.BinReader.from_bytes(payload)
   sh_raw = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateComputePipeline missing shader") end
   pl_raw = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateComputePipeline missing layout") end
   entry = match r.read_str_capped!(256_u64) when Ok(s) then s when Err(_) then "main" end
+  (spec_entries, spec_data) = read_spec_constants!(mut r)
   sh = match contexts[ctx_idx].shaders.get_clone(handle.HeliosHandle.from_raw(sh_raw))
     when Ok(s)  then s
     when Err(e) then return sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid shader handle")
@@ -464,7 +585,7 @@ def dispatch_vk_create_compute_pipeline!(mut contexts: Array[res.VmContextEntry]
   end
   mut vk_h: UInt64 = 0_u64
   if vk_dev.alive? && sh.vk_handle != 0_u64 && pl.vk_handle != 0_u64
-    vk_h = match vk_dev.create_compute_pipeline!(sh.vk_handle, entry, pl.vk_handle)
+    vk_h = match vk_dev.create_compute_pipeline_ext!(sh.vk_handle, entry, pl.vk_handle, spec_entries, spec_data)
       when Ok(p) then p
       when Err(rc)
         log_vk_failure(contexts[ctx_idx].context_id, "vkCreateComputePipelines", rc, "compute pipeline failed")
@@ -490,13 +611,17 @@ def dispatch_vk_create_graphics_pipeline!(mut contexts: Array[res.VmContextEntry
   pl_raw = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateGraphicsPipeline missing layout") end
   rp_raw = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateGraphicsPipeline missing render_pass") end
   entry = match r.read_str_capped!(256_u64) when Ok(s) then s when Err(_) then "main" end
-  vs = match contexts[ctx_idx].shaders.get_clone(handle.HeliosHandle.from_raw(vs_raw))
+  vsh = match contexts[ctx_idx].shaders.get_clone(handle.HeliosHandle.from_raw(vs_raw))
     when Ok(s)  then s
     when Err(e) then return sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid vert shader handle")
   end
-  fs = match contexts[ctx_idx].shaders.get_clone(handle.HeliosHandle.from_raw(fs_raw))
-    when Ok(s)  then s
-    when Err(e) then return sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid frag shader handle")
+  mut fs_vk: UInt64 = 0_u64
+  if fs_raw != 0_u64
+    fsh = match contexts[ctx_idx].shaders.get_clone(handle.HeliosHandle.from_raw(fs_raw))
+      when Ok(s)  then s
+      when Err(e) then return sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid frag shader handle")
+    end
+    fs_vk = fsh.vk_handle
   end
   pl = match contexts[ctx_idx].pipeline_layouts.get_clone(handle.HeliosHandle.from_raw(pl_raw))
     when Ok(l)  then l
@@ -506,9 +631,11 @@ def dispatch_vk_create_graphics_pipeline!(mut contexts: Array[res.VmContextEntry
     when Ok(p)  then p
     when Err(e) then return sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid render pass handle")
   end
+  mut desc = vs.default_graphics_pipeline_desc(vsh.vk_handle, fs_vk, entry, pl.vk_handle, rp.vk_handle)
+  parse_graphics_pipeline_ext!(mut r, mut desc)
   mut vk_h: UInt64 = 0_u64
-  if vk_dev.alive? && vs.vk_handle != 0_u64 && fs.vk_handle != 0_u64 && pl.vk_handle != 0_u64 && rp.vk_handle != 0_u64
-    vk_h = match vk_dev.create_graphics_pipeline!(vs.vk_handle, fs.vk_handle, entry, pl.vk_handle, rp.vk_handle)
+  if vk_dev.alive? && vsh.vk_handle != 0_u64 && pl.vk_handle != 0_u64 && rp.vk_handle != 0_u64
+    vk_h = match vk_dev.create_graphics_pipeline_ext!(desc)
       when Ok(p) then p
       when Err(rc)
         log_vk_failure(contexts[ctx_idx].context_id, "vkCreateGraphicsPipelines", rc, "graphics pipeline failed")
@@ -542,9 +669,24 @@ def dispatch_vk_create_render_pass!(mut contexts: Array[res.VmContextEntry], ctx
   mut r = codec.BinReader.from_bytes(payload)
   vk_fmt = match r.read_u32! when Ok(v) then v when Err(_) then vk_exec.VK_FORMAT_R8G8B8A8_UNORM end
   final_lay = match r.read_u32! when Ok(v) then v when Err(_) then vk_exec.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL end
+  c_load = match r.read_u32! when Ok(v) then v when Err(_) then 1_u32 end
+  c_store = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  c_init = match r.read_u32! when Ok(v) then v when Err(_) then vk_exec.VK_IMAGE_LAYOUT_UNDEFINED end
+  d_fmt = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  d_load = match r.read_u32! when Ok(v) then v when Err(_) then 1_u32 end
+  d_store = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  s_load = match r.read_u32! when Ok(v) then v when Err(_) then 1_u32 end
+  s_store = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  samples = match r.read_u32! when Ok(v) then (if v == 0_u32 then 1_u32 else v end) when Err(_) then 1_u32 end
+  d_final = match r.read_u32! when Ok(v) then v when Err(_) then vk_exec.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL end
   mut vk_h: UInt64 = 0_u64
   if vk_dev.alive?
-    vk_h = match vk_dev.create_color_render_pass!(vk_fmt, final_lay)
+    rp_desc = vs.VkRenderPassDesc.new(
+      color_format: vk_fmt, color_final_layout: final_lay, color_load_op: c_load, color_store_op: c_store,
+      color_initial_layout: c_init, depth_format: d_fmt, depth_load_op: d_load, depth_store_op: d_store,
+      stencil_load_op: s_load, stencil_store_op: s_store, samples: samples, depth_final_layout: d_final
+    )
+    vk_h = match vk_dev.create_render_pass_ext!(rp_desc)
       when Ok(rp) then rp
       when Err(rc)
         log_vk_failure(contexts[ctx_idx].context_id, "vkCreateRenderPass", rc, "render pass failed")
@@ -588,9 +730,21 @@ def dispatch_vk_create_framebuffer!(mut contexts: Array[res.VmContextEntry], ctx
     when Ok(v)  then v
     when Err(e) then return sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid image view handle")
   end
+  mut vk_views = Array[UInt64].with_capacity(4_u64)
+  if iv.vk_handle != 0_u64 then vk_views.push!(iv.vk_handle) end
+  extra_cnt = match r.read_u32! when Ok(v) then (if v > 8_u32 then 8_u32 else v end) when Err(_) then 0_u32 end
+  for _ei in 0_u32...extra_cnt
+    e_raw = match r.read_u64! when Ok(v) then v when Err(_) then break end
+    eiv = match contexts[ctx_idx].image_views.get_clone(handle.HeliosHandle.from_raw(e_raw))
+      when Ok(v)  then v
+      when Err(e) then return sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid extra image view handle")
+    end
+    if eiv.vk_handle != 0_u64 then vk_views.push!(eiv.vk_handle) end
+  end
+  layers = match r.read_u32! when Ok(v) then (if v == 0_u32 then 1_u32 else v end) when Err(_) then 1_u32 end
   mut vk_h: UInt64 = 0_u64
-  if vk_dev.alive? && rp.vk_handle != 0_u64 && iv.vk_handle != 0_u64
-    vk_h = match vk_dev.create_framebuffer!(rp.vk_handle, iv.vk_handle, width, height)
+  if vk_dev.alive? && rp.vk_handle != 0_u64 && vk_views.size > 0
+    vk_h = match vk_dev.create_framebuffer_ext!(rp.vk_handle, vk_views, width, height, layers)
       when Ok(fb) then fb
       when Err(rc)
         log_vk_failure(contexts[ctx_idx].context_id, "vkCreateFramebuffer", rc, "framebuffer failed")

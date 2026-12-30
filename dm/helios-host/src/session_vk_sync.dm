@@ -354,11 +354,12 @@ end
 def dispatch_vk_create_query_pool!(mut contexts: Array[res.VmContextEntry], ctx_idx: UInt64, mut vk_dev: vk_exec.VkExecDevice, payload: Bytes) -> sa.DispatchOutcome
   mut r = codec.BinReader.from_bytes(payload)
   qcnt = match r.read_u32! when Ok(v) then v when Err(_) then 2_u32 end
+  qtype = match r.read_u32! when Ok(v) then v when Err(_) then vk_exec.VK_QUERY_TYPE_TIMESTAMP end
   mut vk_h: UInt64 = 0_u64
   if vk_dev.alive?
-    vk_h = match vk_dev.create_timestamp_query_pool!(qcnt)
+    vk_h = match vk_dev.create_query_pool_typed!(qtype, qcnt)
       when Ok(qp)  then qp
-      when Err(rc) then return sa.DispatchOutcome.err_reply(rc, op.HeliosErrorCode::UnsupportedFeature, "vkCreateQueryPool failed or timestamps unsupported")
+      when Err(rc) then return sa.DispatchOutcome.err_reply(rc, op.HeliosErrorCode::UnsupportedFeature, "vkCreateQueryPool failed or query type unsupported")
     end
   end
   match contexts[ctx_idx].query_pools.insert!(res.VkObjResource.new(vk_handle: vk_h))
