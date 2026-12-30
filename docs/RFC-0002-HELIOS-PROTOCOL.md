@@ -300,11 +300,18 @@ Offset   Width  Field                         Description
 - Bit 5 (`0x0020`): `ENCODER_OVERLOADED`.
 - Bit 6 (`0x0040`): `DISPLAY_DISCONNECTED`.
 
-#### `sync_slots[480]` Partitioning
+#### `sync_slots[480]` Partitioning & WSI `2*k` Parity Invariant (`0x1100`)
 
 - `SYNC_SLOT_NONE = 0xFFFF` (`u16` sentinel indicating no assigned slot).
-- Slots `0..383`: Dynamically allocated timeline semaphore progress counters (host writes monotonic `u64` counter with Release ordering; guest polls locally with zero RPC round-trips for `vkGetSemaphoreCounterValue` and `vkWaitSemaphores`).
-- Slots `384..479` (96 slots = 48 even/odd pairs): Reserved for WSI swapchain acquire/present synchronization pairs `(acquire_slot = 384 + 2*k, present_slot = 384 + 2*k + 1)`.
+- Slots `0..383`: Dynamically allocated fence / timeline semaphore progress counters (host writes monotonic `u64` counter with Release ordering; guest polls locally with zero RPC round-trips for `vkGetSemaphoreCounterValue`, `vkWaitSemaphores`, and `vkWaitForFences`).
+- Slots `384..479` (96 slots = 48 even/odd pairs): Reserved for WSI swapchain acquire/present synchronization pairs `(acquire_slot = 384 + 2*j, present_slot = 384 + 2*j + 1)` for `j in 0..47`, returned by `OP_WSI_CREATE_SWAPCHAIN` as `(timeline_sync_slot, present_id_sync_slot)`.
+- **MANDATORY WSI Timeline Slot Odd/Even (`2*k`) Parity Protocol**:
+  - On `OP_WSI_CREATE_SWAPCHAIN`, the host MUST initialize both `sync_slots[acquire_slot]` and `sync_slots[present_slot]` to `0` (Release) and initialize the swapchain's internal `encode_done_val = 0`.
+  - Each swapchain present `k` (`k = 1, 2, 3, ...`) uses a **2-phase odd/even timeline counter** satisfying strict monotonicity `2*(k - 1) < 2*k - 1 < 2*k`:
+    - **Odd value `render_done_val = 2*k - 1`** (`1, 3, 5, ...`): GPU render completion / encode in-flight watermark (supplied to HPRS as `PresentSlot.wait_timeline_value`). While `sync_slots[acquire_slot]` holds an odd value, frame `k` is still in-flight in the host encoder.
+    - **Even value `encode_done_val = 2*k`** (`2, 4, 6, ...`): Encode / readback completion watermark (`PresentSlot.signal_timeline_value`). Upon completing present `k`, the host **MUST** advance `encode_done_val` by **`+2` (`encode_done_val += 2`)** — NEVER `+1` — and publish the even value `2*k` to `sync_slots[acquire_slot]` with **Release** ordering across **all** present modes (`DirectZeroCopy`, `ReadbackShm`, and `ReadbackStream`), while publishing the monotonic `present_id` (`1, 2, 3, ...`) to `sync_slots[present_slot]` with Release ordering.
+  > **Rationale / Failure Modes Prevented (DXVK 2.6+ Frame-Pacer Stall):**
+  > Guest ICDs and DXVK 2.6+ FramePacers wait on `sync_slots[acquire_slot] >= 2*k` (even values) before recycling swapchain images. Incrementing `encode_done_val` by `+1` leaves the slot permanently odd or lagging by a factor of 2, causing an unrecoverable WSI deadlock (observed in live DXVK 2.6+ titles such as Quasimorph hanging at frame 19) and triggering diagnostic odd-slot stall alerts (`L3-SYNC-01`).
 
 ### 1.4 QueueTable & `QueuePairControl` (`0x2000`, Stride 512 Bytes)
 
@@ -1161,8 +1168,11 @@ Every CUDA reply payload begins with a 1-byte variant tag followed immediately b
 | `1` | `ReadbackShm` | Host copies rendered image to host-cached staging buffer (`0x0E -> 0x0A -> 0x06`) and delivers pixels to guest/streamer via SHM. |
 | `2` | `ReadbackStream` | Host reads back image and returns encoded pixel rows inline in `OP_WSI_PRESENT` reply (used on TCP/VSOCK streams or when `HPRS` is unavailable). |
 
-**Fallback Transitions**:
-- On `OP_WSI_CREATE_SWAPCHAIN`, the host attempts `DirectZeroCopy` (if `FEAT_ZERO_COPY_PRESENT` is negotiated and `HPRS` accepts `RegisterSwapchainImage`). If `HPRS` is disconnected, rejects registration, or returns `PresentAck.status == FALLBACK_STAGING (1)` or `SURFACE_NOT_FOUND (2)`, the host transparently transitions the swapchain to `ReadbackShm` (on SHM) or `ReadbackStream` (on stream) and reports the updated `effective_mode` in `HostStatusBlock.pacing_flags` and `OP_WSI_PRESENT`.
+**Per-Frame `PresentMode` Gating, Sync-Slot Signaling & Fallback Transitions**:
+- **Swapchain Creation & Slot Reset (MUST)**: On `OP_WSI_CREATE_SWAPCHAIN`, the host allocates a WSI sync pair `(acquire_slot, present_slot)` from `sync_slots[384..479]`, resets both slots to `0` (`encode_done_val = 0`), and attempts `HPRS` export (`RegisterSwapchainImage`) only when the requested/effective mode is `DirectZeroCopy (0)` and `HPRS` is connected (`direct_present_capable = 1` iff export succeeds).
+- **Per-Frame `PresentMode::DirectZeroCopy` HPRS Gate (MUST)**: On every `OP_WSI_PRESENT`, even when the swapchain was exported at creation (`direct_present_capable == 1`), the host **MUST** execute the `HPRS` `PresentSlot` path **if and only if** `req.mode == PresentMode::DirectZeroCopy (0)` (and `direct_exported && present_ipc.connected?`). When the guest explicitly requests `ReadbackShm (1)` or `ReadbackStream (2)` in `WsiPresentReq.mode`, the host **MUST NOT** divert the frame to `HPRS`; it MUST execute the requested readback path (`copy_image_to_buffer_with_waits!` into `readback_buffer_handle` for `ReadbackShm`, or inline `stream_pixels` for `ReadbackStream`) after honoring `wait_semaphores`.
+- **Automatic Fallback**: If `req.mode == DirectZeroCopy (0)` but `HPRS` is disconnected, export failed, or `PresentAck.status` is `FALLBACK_STAGING (1)` or `SURFACE_NOT_FOUND (2)`, the host transparently falls back to `ReadbackShm` (when `readback_buffer_handle != 0`) or `ReadbackStream` for that frame and reports the updated `effective_mode` in `HostStatusBlock.pacing_flags`.
+- **Mandatory `encode_done_val` `+2` Parity Update (MUST)**: After completing presentation (via `DirectZeroCopy`, `ReadbackShm`, or `ReadbackStream`), the host **MUST** advance `encode_done_val += 2` (`2, 4, 6, ...`, strictly even `2*k`, see Section 1.3), write `encode_done_val` to `HostStatusBlock.sync_slots[acquire_slot]` with Release ordering, and write `present_id` (`> 0`) to `HostStatusBlock.sync_slots[present_slot]` with Release ordering.
 - **Readback Optimizations (Dirty-Row Diffing & `PIXEL_ENCODING_RLE4`)**:
   - For `ReadbackStream` / `ReadbackShm`, the host tracks previous-frame row hashes and transmits only changed horizontal spans. If `3` consecutive frames have `> 80%` dirty rows (e.g., full-screen 3D motion/video), the host bypasses per-row diffing for the next `60` frames to avoid wasted hashing overhead.
   - Pixel spans MAY be encoded with `PIXEL_ENCODING_RLE4` over 4-byte BGRA/RGBA pixels:
@@ -1231,11 +1241,13 @@ Offset  Size  Field                   Description
 +0x10   8 B   surface_id              Registered surface ID
 +0x18   4 B   image_index             Registered swapchain slot index to encode
 +0x1C   4 B   reserved                Zero (u32)
-+0x20   8 B   wait_timeline_value     Timeline semaphore value GPU signals on render done
-+0x28   8 B   signal_timeline_value   Timeline value streamer signals when slot free
++0x20   8 B   wait_timeline_value     Odd timeline value 2*k - 1 signaled by GPU on render done
++0x28   8 B   signal_timeline_value   Even timeline value 2*k signaled by streamer when encode done
 +0x30   8 B   present_id              Monotonic frame presentation ID
 +0x38   8 B   guest_submit_ns         Monotonic timestamp at present submit (ns)
 ```
+
+- **GPU-Side Timeline Monotonicity (MUST)**: When using an exported Vulkan timeline semaphore with `DirectZeroCopy`, present `k` (`k >= 1`) uses `wait_timeline_value = 2*k - 1` (odd) and `signal_timeline_value = 2*k` (even). For `k > 1`, the GPU submission that signals `2*k - 1` MUST also wait on the previous frame's `2*(k - 1)` so pipelined Vulkan `2*k - 1` signals can never overtake streamer/CUDA `2*(k - 1)` signals (`VUID-vkQueueSubmit-pSignalSemaphores-03264`).
 
 - **`flags` (`+0x06`, `u16`)**:
   - Bit 0 (`1`): `PRESENT_FLAG_FORCE_IDR` (force encoder keyframe).
@@ -1302,20 +1314,40 @@ The Helios host exposes a lightweight HTTP/1.1 JSON control plane (default TCP p
 #### Transport & Security Constraints
 
 - **Maximum Request Size**: `64 KiB` (`65,536` bytes) total headers + body. Requests exceeding `64 KiB` MUST be rejected immediately with **HTTP `413 Payload Too Large`**.
-- **Mutating-Method Authentication**: When a control secret is configured, all mutating HTTP methods (`POST`, `DELETE`, `PUT`) MUST include header `X-Helios-Secret: <secret>`, verified in **constant time**; missing or invalid secrets MUST receive **HTTP `401 Unauthorized`**. Read-only `GET` probes (`/v1/health`, `/v1/gpus`, `/v1/vms`, `/v1/vms/{vm_id}/shm-diag`) remain accessible for monitoring.
+- **Mutating-Method Authentication & Secret Env Precedence**: The host loads its HTTP control secret from `HELIOS_SECRET`, falling back to `HELIOS_AUTH_SECRET` when `HELIOS_SECRET` is unset (allowing unified secret provisioning with the stream HMAC secret in Section 3.4). When a control secret is configured (non-empty), **all** mutating HTTP methods (`POST`, `DELETE`, `PUT` — including `/v1/vms/{vm_id}/register`, `/v1/vms/{vm_id}/vram-policy`, `/v1/vms/{vm_id}/debug-trace`, `DELETE /v1/vms/{vm_id}`, and `POST /v1/diag/active-probe`) MUST include header `X-Helios-Secret: <secret>`, verified in **constant time**; missing or invalid secrets MUST receive **HTTP `401 Unauthorized`**. Read-only `GET` endpoints (`/v1/health`, `/v1/gpus`, `/v1/vms`, `/v1/vms/{vm_id}/shm-diag`, `/v1/vms/{vm_id}/debug-trace`, `/v1/diag/gpu-caps`) remain accessible without the secret for zero-PII monitoring.
 - **Registry Limits**: Maximum `256` concurrently registered VMs (`MAX_REGISTERED_VMS = 256`); `vm_id` MUST consist strictly of safe identifier characters (rejecting path traversal or control bytes with **HTTP `400 Bad Request`**).
 
 #### Canonical Endpoints & JSON Schemas
 
-| Method & Path | Status | Request Body (JSON) | Response Body (JSON) |
-| :--- | :--- | :--- | :--- |
-| `GET /v1/health` | `200` | *(none)* | `{"status":"ok","gpu_count":N,"active_vms":M,"sandbox_mode":"...","cuda_available":bool}` |
-| `GET /v1/gpus` | `200` | *(none)* | Array of `{"gpu_index":u32,"pci_bus":null\|str,"device_name":str,"vendor":str,"vendor_id":u32,"device_id":u32,"api_version":u32,"vram_bytes":u64,"supports_external_memory_host":bool,"supports_robustness2":bool,"supports_device_fault":bool,"bda_allowed":bool}` |
-| `GET /v1/vms` | `200` | *(none)* | Array of VM records (see `POST /v1/vms/{vm_id}/register` response) |
-| `POST /v1/vms/{vm_id}/register` | `200` / `400` | `{"shm_path":str,"shm_size_mib":u64,"queues"\|"queue_count":1..32,"gpu_index":0..64,"vsock_cid":u32,"vram_hard_mb"\|"vram_hard_mib":u64,"vram_soft_mb"\|"vram_soft_mib":u64,"drr_weight":1..16}` | `{"vm_id":str,"shm_path":str,"shm_size_mib":u64,"vsock_cid":u32\|null,"gpu_index":u32,"mode":str,"pid":i64,"vram_used_bytes":u64,"vram_soft_limit_bytes":u64,"vram_hard_limit_bytes":u64,"pressure_level":0..2}` |
-| `GET /v1/vms/{vm_id}/shm-diag` | `200` / `404` | *(none)* | `{"vm_id":str,"now_monotonic_ms":i64,"host_state":u32,"guest_state":u32,"queue_count":u32,"session_epoch":u64,"active_features":u64,"status_block":{...12 fields...},"queues":[{"queue_id":u32,"cmd_head":u64,"cmd_tail":u64,"cmd_pending_bytes":u64,"produced_cmd_seq":u64,"consumed_cmd_seq":u64,"comp_head":u64,"comp_tail":u64,"comp_pending_bytes":u64,"produced_comp_seq":u64,"consumed_comp_seq":u64}]}` |
-| `POST /v1/vms/{vm_id}/vram-policy` | `200` / `400` / `404` | `{"vram_hard_mb"\|"hard_limit_mib":u64(>0),"vram_soft_mb"\|"soft_limit_mib":u64}` | `{"vm_id":str,"used_bytes":u64,"soft_limit_bytes":u64,"hard_limit_bytes":u64,"pressure_level":0..2}` |
-| `DELETE /v1/vms/{vm_id}` | `200` / `404` | *(none)* | `{"deleted":"<vm_id>"}` |
+| Method & Path | Status | Auth | Request Body (JSON) | Response Body (JSON) |
+| :--- | :--- | :--- | :--- | :--- |
+| `GET /v1/health` | `200` | Read-only | *(none)* | `{"status":"ok","gpu_count":N,"active_vms":M,"sandbox_mode":"...","cuda_available":bool}` |
+| `GET /v1/gpus` | `200` | Read-only | *(none)* | Array of `{"gpu_index":u32,"pci_bus":null\|str,"device_name":str,"vendor":str,"vendor_id":u32,"device_id":u32,"api_version":u32,"vram_bytes":u64,"supports_external_memory_host":bool,"supports_robustness2":bool,"supports_device_fault":bool,"bda_allowed":bool}` |
+| `GET /v1/vms` | `200` | Read-only | *(none)* | Array of VM records (see `POST /v1/vms/{vm_id}/register` response) |
+| `POST /v1/vms/{vm_id}/register` | `200` / `400` | `X-Helios-Secret` | `{"shm_path":str,"shm_size_mib":u64,"queues"\|"queue_count":1..32,"gpu_index":0..64,"vsock_cid":u32,"vram_hard_mb"\|"vram_hard_mib":u64,"vram_soft_mb"\|"vram_soft_mib":u64,"drr_weight":1..16}` | `{"vm_id":str,"shm_path":str,"shm_size_mib":u64,"vsock_cid":u32\|null,"gpu_index":u32,"mode":str,"pid":i64,"vram_used_bytes":u64,"vram_soft_limit_bytes":u64,"vram_hard_limit_bytes":u64,"pressure_level":0..2}` |
+| `GET /v1/vms/{vm_id}/shm-diag` | `200` / `404` | Read-only | *(none)* | `{"vm_id":str,"now_monotonic_ms":i64,"host_state":u32,"guest_state":u32,"queue_count":u32,"session_epoch":u64,"active_features":u64,"status_block":{...12 fields...},"queues":[{"queue_id":u32,"cmd_head":u64,"cmd_tail":u64,"cmd_pending_bytes":u64,"produced_cmd_seq":u64,"consumed_cmd_seq":u64,"comp_head":u64,"comp_tail":u64,"comp_pending_bytes":u64,"produced_comp_seq":u64,"consumed_comp_seq":u64}]}` |
+| `POST /v1/vms/{vm_id}/vram-policy` | `200` / `400` / `404` | `X-Helios-Secret` | `{"vram_hard_mb"\|"hard_limit_mib":u64(>0),"vram_soft_mb"\|"soft_limit_mib":u64}` | `{"vm_id":str,"used_bytes":u64,"soft_limit_bytes":u64,"hard_limit_bytes":u64,"pressure_level":0..2}` |
+| `POST /v1/vms/{vm_id}/debug-trace` | `200` / `400` | `X-Helios-Secret` | `{"enabled":bool (default true),"ttl_sec":u32}` *(clamped to `[60, 7200]`; `0`/omitted -> `1800`)* | `{"vm_id_registered":bool,"enabled":bool,"ttl_sec":u32,"remaining_sec":u64,"entries_count":u32}` |
+| `GET /v1/vms/{vm_id}/debug-trace` | `200` / `400` | Read-only | *(none)* | `{"enabled":bool,"remaining_sec":u64,"entries":[{"ts_ms":u64,"opcode":u16,"code":i32,"counter":u64}]}` *(max `256` entries, chronological order)* |
+| `DELETE /v1/vms/{vm_id}` | `200` / `404` | `X-Helios-Secret` | *(none)* | `{"deleted":"<vm_id>"}` *(also destroys any debug-trace state for `vm_id`)* |
+| `GET /v1/diag/gpu-caps` | `200` | Read-only | *(none)* | `{"status":"ok","proto_ver":u32,"version":str,"gpu_count":u64,"gpus":[{"gpu_pseudo":"gpu-00","vendor":"nvidia"\|"amd"\|"intel"\|"cpu"\|"other","api_version_str":"1.3.x","vram_total_mb":u64,"vram_free_mb":u64,"ext_mem_host":bool,"robustness2":bool,"bda_allowed":bool}],"seccomp_mode":0..2,"af_vsock_ok":bool,"active_vms":u64}` |
+| `POST /v1/diag/active-probe` | `200` | `X-Helios-Secret` | *(empty or `{}`)* | `{"ok":bool,"vk_ok":bool,"vram_delta_bytes":u64,"cas_ok":bool,"gpu_count":u64,"duration_ms":u64}` |
+
+### 7.3 Zero-PII Diagnostics, Atomic Daemon-Meta Heartbeat & Bounded Debug-Trace Contract
+
+To support non-disruptive fleet diagnostics without host `/proc` sharing, `docker.sock` access, or PII exposure:
+
+1. **Atomic Shared-Volume Heartbeat (`/run/helios/daemon-meta.json`)**:
+   - The host daemon MUST write `/run/helios/daemon-meta.json` at startup and refresh it every `10` seconds via write-to-temp (`daemon-meta.json.tmp`) followed by atomic `rename(2)` so peer containers never observe partial JSON.
+   - Schema (strictly Zero-PII — NO hostnames, VM names, GPU UUIDs, or PCI BDFs):
+     `{"daemon":"helios-host","proto_ver":1,"version":"...","netns_inode":u64,"pidns_inode":u64,"fd_count":u64,"gpus":u64,"vms":u64,"ts_unix":u64}`.
+   - Peer orchestrators compare `netns_inode` and `pidns_inode` (parsed from `/proc/self/ns/{net,pid}`) and check heartbeat freshness (`ts_unix <= now_unix && now_unix - ts_unix <= 30`) to detect `service:backend` namespace orphans without sibling `/proc` mounts.
+2. **Bounded Per-VM Debug-Trace Ring (`POST/GET /v1/vms/{vm_id}/debug-trace`)**:
+   - Each armed `vm_id` allocates at most a fixed `256`-entry circular buffer of Zero-PII numeric structs (`{ts_ms, opcode, code, counter}`); disabling or unregistering `vm_id` clears the buffer immediately (`0` entries when off).
+   - TTL MUST be clamped monotonically to `[60, 7200]` seconds (`0` -> default `1800` seconds) against `CLOCK_MONOTONIC`; once expired, the host self-disables and zeroes the ring independently of the control plane. Debug-trace mode MUST NEVER enable `VK_LAYER_KHRONOS_validation` on live sessions.
+3. **Isolated Non-Destructive Active Probe (`POST /v1/diag/active-probe`)**:
+   - MUST execute exclusively against an isolated ephemeral SPIR-V CAS instance and the synthetic VM identifier `"__diag_ephemeral__"` (`soft_limit = 8 MiB`, `hard_limit = 16 MiB`, `overcommit_allowed = false`), NEVER mutating or evicting live VMs.
+   - MUST verify Vulkan GPU enumeration (`vk_ok`), isolated SPIR-V BLAKE3 CAS validation (`cas_ok`), and VRAM ledger reserve+release+unregister hygiene asserting `vram_delta_bytes == 0` (`ok == (vk_ok && cas_ok && reserve_ok && vram_delta_bytes == 0)`).
 
 ---
 
@@ -1335,5 +1367,5 @@ An independent guest, broker, host, or display-streamer implementation MUST pass
 | **C8** | `HostShadow` Coherency | 256-byte dirty-block readback preserves concurrent unflushed CPU writes (`preserve_cpu_dirty`), forces merge gap `0` when GPU readbacks are pending, and clears OS write-watch bits only on fully covered 4 KiB pages. |
 | **C9** | `HCMD` Stream & Compute/Gfx | `"HCMD"` v1 16B header + 8B-aligned records splice secondary CBs cleanly, execute real compute/graphics shaders with `"GPIP"` state, dynamic UBO offsets, depth-only render passes, and authentic hardware memory requirements. |
 | **C10** | CUDA Proxy & Tags | All 40 `OP_CUDA_*` opcodes (`0x0A01..0x0A28`) emit exact 1-byte tags `0..8`, enforce `ParamInfo` caching & `cuModuleUnload` eviction, pipeline async launches/copies, execute single-copy BulkArena HtoD/DtoH, and return `CUDA_ERROR_NO_DEVICE (100)` on non-NVIDIA hosts. |
-| **C11** | WSI & `HPRS` Zero-Copy | `/run/helios/present.sock` (`SOCK_SEQPACKET`, `0660`, `SO_PEERCRED`) completes 168B `RegisterSwapchainImage` (`SCM_RIGHTS` FD + `device_uuid`) -> 64B `PresentSlot` -> 48B `PresentAck`, and degrades cleanly to `ReadbackShm`/`ReadbackStream` with `RLE4` on fallback. |
-| **C12** | Multi-Vendor & HTTP `:9454` | Headless host never enables swapchain extensions, selects `HOST_VISIBLE` `COHERENT_SHM` via `vkGetMemoryHostPointerPropertiesEXT`, applies iGPU unified-memory quota rule, enforces `64 KiB` HTTP cap (`413`) and constant-time `X-Helios-Secret` (`401`). |
+| **C11** | WSI & `HPRS` Zero-Copy | `/run/helios/present.sock` (`SOCK_SEQPACKET`, `0660`, `SO_PEERCRED`) completes 168B `RegisterSwapchainImage` (`SCM_RIGHTS` FD + `device_uuid`) -> 64B `PresentSlot` (`wait = 2*k - 1`, `signal = 2*k`) -> 48B `PresentAck`; `OP_WSI_PRESENT` gates HPRS strictly on `req.mode == DirectZeroCopy (0)`, honors `ReadbackShm`/`ReadbackStream` (with `RLE4`) even on exported swapchains, and advances `sync_slots[acquire_slot]` by `+2` (strictly even `2*k`) on every present across all modes. |
+| **C12** | Multi-Vendor, HTTP `:9454` & Diag | Headless host never enables swapchain extensions, selects `HOST_VISIBLE` `COHERENT_SHM` via `vkGetMemoryHostPointerPropertiesEXT`, applies iGPU unified-memory quota rule, enforces `64 KiB` HTTP cap (`413`) and constant-time `X-Helios-Secret` (`HELIOS_SECRET` -> `HELIOS_AUTH_SECRET` fallback, `401`), publishes atomic `/run/helios/daemon-meta.json`, clamps `/v1/vms/{vm_id}/debug-trace` TTL to `[60, 7200]` (`256`-entry ring), and passes `/v1/diag/gpu-caps` & `/v1/diag/active-probe` (`__diag_ephemeral__`, `vram_delta_bytes == 0`). |
