@@ -131,11 +131,51 @@ fi
 
 cp -f "${SCRIPT_DIR}/install-helios-guest.sh" "${OUT_DIR}/install-helios-guest.sh"
 chmod +x "${OUT_DIR}/install-helios-guest.sh"
+bash -n "${OUT_DIR}/install-helios-guest.sh"
 cp -f "${SCRIPT_DIR}/helios_icd.json" "${OUT_DIR}/helios_icd.json"
 cp -f "${SCRIPT_DIR}/README.md" "${OUT_DIR}/README.md"
 if [[ -d "${SCRIPT_DIR}/helios-shm-kmod" ]]; then
   cp -r "${SCRIPT_DIR}/helios-shm-kmod" "${OUT_DIR}/helios-shm-kmod"
 fi
+
+# Smoke-test the staged Linux installer into an isolated DESTDIR so packaging regressions
+# (missing env files, broken systemd ordering, missing udev rules, or broken uninstall) fail at build time.
+SMOKE_DIR="$(mktemp -d)"
+trap 'rm -rf "${SMOKE_DIR}"' EXIT
+echo "[helios-linux-bundle] Smoke-testing staged install-helios-guest.sh (DESTDIR)..."
+"${OUT_DIR}/install-helios-guest.sh" --no-deps --destdir "${SMOKE_DIR}" >/dev/null
+for req_rel in \
+  "etc/environment" \
+  "etc/environment.d/60-helios-gpu.conf" \
+  "etc/profile.d/helios-gpu.sh" \
+  "etc/X11/Xsession.d/60helios-gpu" \
+  "etc/udev/rules.d/90-helios-ivshmem.rules" \
+  "etc/systemd/system/helios-guest-agent.service" \
+  "usr/local/bin/helios-guest-agent" \
+  "usr/local/bin/helios-ctl" \
+  "usr/local/bin/helios-gl" \
+  "etc/chromium.d/60-helios-gpu" \
+  "etc/firefox/policies/policies.json"; do
+  if [[ ! -f "${SMOKE_DIR}/${req_rel}" ]]; then
+    echo "ERROR: staged install smoke test missing ${req_rel}" >&2
+    exit 1
+  fi
+done
+if ! grep -q "Before=display-manager.service graphical.target" "${SMOKE_DIR}/etc/systemd/system/helios-guest-agent.service"; then
+  echo "ERROR: helios-guest-agent.service missing display-manager ordering" >&2
+  exit 1
+fi
+if ! grep -q "VK_ICD_FILENAMES=" "${SMOKE_DIR}/etc/environment.d/60-helios-gpu.conf"; then
+  echo "ERROR: 60-helios-gpu.conf missing VK_ICD_FILENAMES" >&2
+  exit 1
+fi
+if ! grep -q "MESA_LOADER_DRIVER_OVERRIDE=zink" "${SMOKE_DIR}/etc/environment"; then
+  echo "ERROR: /etc/environment missing MESA_LOADER_DRIVER_OVERRIDE=zink" >&2
+  exit 1
+fi
+"${OUT_DIR}/install-helios-guest.sh" --uninstall --destdir "${SMOKE_DIR}" >/dev/null
+rm -rf "${SMOKE_DIR}"
+trap - EXIT
 
 (
   cd "${OUT_DIR}"
