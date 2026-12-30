@@ -319,11 +319,16 @@ def test_cdylib_vk_exports_and_lifecycle!
 end
 
 def test_cdylib_vk_live_shm_broker_and_bulk_arena!
-  # Real 16 MiB memfd SHM region + BulkArena + 8 MiB COHERENT_SHM sub-slab + helios-guest-agent Unix broker (`SCM_RIGHTS`)!
-  region = shm_reg.ShmRegion.create_memfd("helios-vk-cdylib-shm-e2e", 16_u64 * MIB) or do assert(false); return end
+  # Real 32 MiB memfd SHM region + BulkArena + 16 MiB COHERENT_SHM super-slab + helios-guest-agent Unix broker (`SCM_RIGHTS`)!
+  region = shm_reg.ShmRegion.create_memfd("helios-vk-cdylib-shm-e2e", 32_u64 * MIB) or do assert(false); return end
   host_reg = region.clone_region
-  cfg = shm_geom.ShmLayoutConfig.compact_for_testing(1_u32) with { total_shm_size: 16_u64 * MIB }
+  cfg = shm_geom.ShmLayoutConfig.compact_for_testing(1_u32) with { total_shm_size: 32_u64 * MIB }
   mut host_sess = shm_reg.ShmHostSession.init(take host_reg, cfg) or do assert(false); return end
+  host_coh_off = host_sess.geometry.coherent_heap_offset
+  host_coh_sz = host_sess.geometry.coherent_heap_size
+  assert(host_coh_off > 0_u64 && host_coh_sz >= 16_u64 * MIB)
+  host_ss = shm_geom.compute_super_slab_geometry(host_coh_sz)
+  assert(host_ss.slab_count >= 1_u32 && host_ss.slab_size >= 16_u64 * MIB)
   mut host_ch = host_sess.take_queue_channel!(0_u32) or do assert(false); return end
 
   init_reg = region.clone_region
@@ -349,7 +354,7 @@ def test_cdylib_vk_live_shm_broker_and_bulk_arena!
   srv_reg = region.clone_region
   task_scope do |scope|
     srv = scope.spawn(take srv_reg) do |take sr|
-      _res = ga_unix.serve_region(sock_path, take sr, 1_u32, 2_u32, stop_addr)
+      _res = ga_unix.serve_region_with_slab_size(sock_path, take sr, 1_u32, host_ss.slab_count, host_ss.slab_size, stop_addr)
     end
 
     # Host SHM poller handling inline AND G2H/H2G FLAG_BULK_REF BulkArena RPCs!
@@ -378,6 +383,13 @@ def test_cdylib_vk_live_shm_broker_and_bulk_arena!
                 end
                 if hdr.opcode == op.OP_VK_REGISTER_SHM_MEMORY
                   reg_shm_rpcs += 1_u32
+                  # CRITICAL `#415` INVARIANT: COHERENT_SHM BAR2 offset MUST be >= coherent_heap_offset (NEVER 0 / Superblock / Rings!)
+                  assert(inline_slice.size >= 20_u64)
+                  mut rr = pcodec.BinReader.new(inline_slice)
+                  reg_sz = rr.read_u64! or do assert(false); 0_u64 end
+                  reg_off = rr.read_u64! or do assert(false); 0_u64 end
+                  assert(reg_off >= host_coh_off)
+                  assert(reg_off + reg_sz <= host_coh_off + host_coh_sz)
                 end
                 if (hdr.flags & op.FLAG_SYNC_REPLY) != 0_u16
                   rep = if hdr.opcode == op.OP_VK_CREATE_INSTANCE
@@ -585,7 +597,9 @@ def test_cdylib_vk_live_shm_broker_and_bulk_arena!
     queue_id: 0_u32, max_inline: 0_u32, qt_off: 0_u64,
     cmd_off: 0_u64, cmd_cap: 0_u64, comp_off: 0_u64, comp_cap: 0_u64,
     ba_off: 0_u64, ba_sz: 0_u64, g2h_off: 0_u64, g2h_cap: 0_u64,
-    h2g_off: 0_u64, h2g_cap: 0_u64, active_features: 0_u64
+    h2g_off: 0_u64, h2g_cap: 0_u64,
+    coh_heap_off: 0_u64, coh_heap_sz: 0_u64, slab_size: 0_u64, slab_count: 0_u32,
+    active_features: 0_u64
   )
   empty_p = Array[UInt8].new
   assert(tr.raw_shm_call_rpc!(empty_raw, op.OP_CTRL_PING, 1_u64, 0_u64, empty_p.as_bytes).err?)
@@ -829,7 +843,9 @@ def test_wave2_five_vk_fixes_and_coverage!
     broker_fd: -1_i32, shm_fd: -1_i32, shm_base: 0_u64, shm_len: 0_u64,
     queue_id: 0_u32, max_inline: 65536_u32, qt_off: 0_u64, cmd_off: 0_u64, cmd_cap: 65536_u64,
     comp_off: 0_u64, comp_cap: 65536_u64, ba_off: 0_u64, ba_sz: 4194304_u64,
-    g2h_off: 0_u64, g2h_cap: 2097152_u64, h2g_off: 0_u64, h2g_cap: 2097152_u64, active_features: 0_u64
+    g2h_off: 0_u64, g2h_cap: 2097152_u64, h2g_off: 0_u64, h2g_cap: 2097152_u64,
+    coh_heap_off: 0_u64, coh_heap_sz: 0_u64, slab_size: 0_u64, slab_count: 0_u32,
+    active_features: 0_u64
   )
   test.eq!(tr.vk_shm_max_chunk_bytes(dummy_raw), 1048320_u64)
   empty_b = Array[UInt8].new
@@ -1088,6 +1104,20 @@ def test_wave4_extended_wire_wsi_secondary_cb_and_coverage!
   test.eq!(trusted(reason: "vkGetPipelineCacheData full read") do Ffi.call[Int32](p_gpcd, Ffi.null, 1_u64, Mem.addr_of(pc_sz), pc_out.as_ptr) end, sc.VK_SUCCESS)
   test.eq!(Mem.volatile_read_u32(pc_out.as_ptr), 32_u32)
   test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(pc_out.as_ptr, 4)), 1_u32)
+
+  # 6. `#415` defense-in-depth: lease_or_bump_shm_slab! MUST return None when coh_heap_off == 0 or slab_count == 0
+  vkst.acquire_lock!
+  vkst.store_raw_shm!(tr.ShmRawTransport.new(
+    broker_fd: -1_i32, shm_fd: -1_i32, shm_base: 0_u64, shm_len: 64_u64 * MIB,
+    queue_id: 0_u32, max_inline: 65536_u32, qt_off: 0_u64, cmd_off: 0_u64, cmd_cap: 65536_u64,
+    comp_off: 0_u64, comp_cap: 65536_u64, ba_off: 0_u64, ba_sz: 0_u64,
+    g2h_off: 0_u64, g2h_cap: 0_u64, h2g_off: 0_u64, h2g_cap: 0_u64,
+    coh_heap_off: 0_u64, coh_heap_sz: 32_u64 * MIB, slab_size: 16777216_u64, slab_count: 2_u32,
+    active_features: 0_u64
+  ))
+  assert(vkst.lease_or_bump_shm_slab!(4096_u64).none?)
+  vkst.close_live_transport_and_shadows!
+  vkst.release_lock!
 end
 
 def main -> Int32

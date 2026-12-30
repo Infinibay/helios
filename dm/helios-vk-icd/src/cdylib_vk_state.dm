@@ -7,6 +7,7 @@
 module HeliosVkIcdCdylibState
 
 import std.os.ffi as ffi
+import helios_shm.geometry as shm_geom
 import helios_proto.opcodes as op
 import helios_proto.debug_trace as dt
 import transport as tr
@@ -97,6 +98,10 @@ static mut G_SHM_G2H_OFF: UInt64 = 0_u64
 static mut G_SHM_G2H_CAP: UInt64 = 0_u64
 static mut G_SHM_H2G_OFF: UInt64 = 0_u64
 static mut G_SHM_H2G_CAP: UInt64 = 0_u64
+static mut G_SHM_COH_OFF: UInt64 = 0_u64
+static mut G_SHM_COH_SZ: UInt64 = 0_u64
+static mut G_SHM_SLAB_UNIT_SZ: UInt64 = 0_u64
+static mut G_SHM_SLAB_TOTAL_CNT: UInt32 = 0_u32
 static mut G_NEXT_SEQ: UInt64 = 2_u64
 static mut G_ACTIVE_FEATS: UInt64 = 0_u64
 static mut G_INST_CTX_ID: UInt64 = 0_u64
@@ -145,6 +150,7 @@ static mut G_COHERENT_SHM_ENABLED: UInt32 = 0_u32
 static mut G_COHERENT_SHM_MT: UInt32 = 0xFFFFFFFF_u32
 static mut G_SHM_SLAB_ID: UInt32 = 0_u32
 static mut G_SHM_SLAB_CHUNKS: UInt32 = 0_u32
+static mut G_SHM_SLAB_REL_BASE: UInt32 = 0_u32
 static mut G_SHM_SLAB_BASE: UInt64 = 0_u64
 static mut G_SHM_SLAB_SIZE: UInt64 = 0_u64
 static mut G_SHM_SLAB_CURSOR: UInt64 = 0_u64
@@ -761,6 +767,10 @@ pub def store_raw_shm!(r: tr.ShmRawTransport)
     Mem.volatile_write_u64(Mem.addr_of(G_SHM_G2H_CAP), r.g2h_cap)
     Mem.volatile_write_u64(Mem.addr_of(G_SHM_H2G_OFF), r.h2g_off)
     Mem.volatile_write_u64(Mem.addr_of(G_SHM_H2G_CAP), r.h2g_cap)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_COH_OFF), r.coh_heap_off)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_COH_SZ), r.coh_heap_sz)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_UNIT_SZ), r.slab_size)
+    Mem.volatile_write_u32(Mem.addr_of(G_SHM_SLAB_TOTAL_CNT), r.slab_count)
     Mem.volatile_write_u64(Mem.addr_of(G_ACTIVE_FEATS), r.active_features)
     Mem.volatile_write_u64(Mem.addr_of(G_NEXT_SEQ), 2_u64)
   end
@@ -796,6 +806,10 @@ pub def load_raw_shm -> tr.ShmRawTransport
       g2h_cap: Mem.volatile_read_u64(Mem.addr_of(G_SHM_G2H_CAP)),
       h2g_off: Mem.volatile_read_u64(Mem.addr_of(G_SHM_H2G_OFF)),
       h2g_cap: Mem.volatile_read_u64(Mem.addr_of(G_SHM_H2G_CAP)),
+      coh_heap_off: Mem.volatile_read_u64(Mem.addr_of(G_SHM_COH_OFF)),
+      coh_heap_sz: Mem.volatile_read_u64(Mem.addr_of(G_SHM_COH_SZ)),
+      slab_size: Mem.volatile_read_u64(Mem.addr_of(G_SHM_SLAB_UNIT_SZ)),
+      slab_count: Mem.volatile_read_u32(Mem.addr_of(G_SHM_SLAB_TOTAL_CNT)),
       active_features: Mem.volatile_read_u64(Mem.addr_of(G_ACTIVE_FEATS))
     )
   end
@@ -894,6 +908,13 @@ end
 
 pub def lease_or_bump_shm_slab!(aligned_sz: UInt64) -> Option[UInt64]
   raw_shm = load_raw_shm
+  valid_slab_sz = raw_shm.slab_size == 16777216_u64 || raw_shm.slab_size == 33554432_u64 ||
+                  raw_shm.slab_size == 67108864_u64 || raw_shm.slab_size == 134217728_u64
+  if raw_shm.coh_heap_off == 0_u64 || raw_shm.coh_heap_off > 4294967296_u64 ||
+     raw_shm.coh_heap_sz == 0_u64 || !valid_slab_sz ||
+     raw_shm.slab_count == 0_u32 || raw_shm.slab_count > 256_u32
+    return None
+  end
   slab_sz = trusted(reason: "read cached BAR2 sub-slab size") do Mem.volatile_read_u64(Mem.addr_of(G_SHM_SLAB_SIZE)) end
   slab_pos = trusted(reason: "read cached BAR2 sub-slab cursor") do Mem.volatile_read_u64(Mem.addr_of(G_SHM_SLAB_CURSOR)) end
   need_new_slab = slab_sz == 0_u64 || slab_pos > slab_sz || aligned_sz > (slab_sz - slab_pos)
@@ -906,10 +927,19 @@ pub def lease_or_bump_shm_slab!(aligned_sz: UInt64) -> Option[UInt64]
     end
     match tr.raw_shm_request_chunk!(raw_shm, rid, req_bytes)
       when Ok(grant) then
-        trusted(reason: "cache leased BAR2 COHERENT_SHM sub-slab") do
+        if grant.slab_id.to_u32 >= raw_shm.slab_count || grant.base_offset.to_u64 + grant.size_bytes > raw_shm.slab_size
+          _ = tr.raw_shm_release_chunk!(raw_shm, rid, grant.slab_id, grant.chunk_count, grant.base_offset)
+          return None
+        end
+        slab_bar2_off = shm_geom.super_slab_byte_offset(
+          raw_shm.coh_heap_off, raw_shm.slab_size, grant.slab_id.to_u64, raw_shm.slab_count.to_u64
+        )
+        abs_base = slab_bar2_off + grant.base_offset.to_u64
+        trusted(reason: "cache leased BAR2 COHERENT_SHM sub-slab at absolute BAR2 offset") do
           Mem.volatile_write_u32(Mem.addr_of(G_SHM_SLAB_ID), grant.slab_id.to_u32)
           Mem.volatile_write_u32(Mem.addr_of(G_SHM_SLAB_CHUNKS), grant.chunk_count.to_u32)
-          Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_BASE), grant.base_offset.to_u64)
+          Mem.volatile_write_u32(Mem.addr_of(G_SHM_SLAB_REL_BASE), grant.base_offset)
+          Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_BASE), abs_base)
           Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_SIZE), grant.size_bytes)
           Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_CURSOR), 0_u64)
         end
@@ -918,8 +948,11 @@ pub def lease_or_bump_shm_slab!(aligned_sz: UInt64) -> Option[UInt64]
   end
   cur_sz = trusted(reason: "re-read BAR2 sub-slab size") do Mem.volatile_read_u64(Mem.addr_of(G_SHM_SLAB_SIZE)) end
   cur_pos = trusted(reason: "re-read BAR2 sub-slab cursor") do Mem.volatile_read_u64(Mem.addr_of(G_SHM_SLAB_CURSOR)) end
-  cur_base = trusted(reason: "read BAR2 sub-slab base offset") do Mem.volatile_read_u64(Mem.addr_of(G_SHM_SLAB_BASE)) end
-  if cur_sz > 0_u64 && cur_pos <= cur_sz && aligned_sz <= cur_sz - cur_pos && cur_base + cur_pos + aligned_sz <= raw_shm.shm_len
+  cur_base = trusted(reason: "read BAR2 sub-slab absolute offset") do Mem.volatile_read_u64(Mem.addr_of(G_SHM_SLAB_BASE)) end
+  coh_end = raw_shm.coh_heap_off + raw_shm.coh_heap_sz
+  if cur_sz > 0_u64 && cur_base >= raw_shm.coh_heap_off && cur_pos <= cur_sz &&
+     aligned_sz <= cur_sz - cur_pos && cur_base + cur_pos + aligned_sz <= coh_end &&
+     cur_base + cur_pos + aligned_sz <= raw_shm.shm_len
     Some(cur_base + cur_pos)
   else
     None
@@ -1281,7 +1314,7 @@ pub def close_live_transport_and_shadows!
     if slab_sz > 0_u64
       sid = trusted(reason: "read COHERENT_SHM slab id") do Mem.volatile_read_u32(Mem.addr_of(G_SHM_SLAB_ID)).to_u16 end
       scnt = trusted(reason: "read COHERENT_SHM chunk count") do Mem.volatile_read_u32(Mem.addr_of(G_SHM_SLAB_CHUNKS)).to_u16 end
-      sbase = trusted(reason: "read COHERENT_SHM base offset") do Mem.volatile_read_u64(Mem.addr_of(G_SHM_SLAB_BASE)).to_u32 end
+      sbase = trusted(reason: "read COHERENT_SHM slab-relative base offset") do Mem.volatile_read_u32(Mem.addr_of(G_SHM_SLAB_REL_BASE)) end
       _ = tr.raw_shm_release_chunk!(raw, 0xFFFF_u16, sid, scnt, sbase)
     end
     tr.raw_shm_close!(raw)
@@ -1306,9 +1339,14 @@ pub def close_live_transport_and_shadows!
     Mem.volatile_write_u32(Mem.addr_of(G_COHERENT_SHM_MT), 0xFFFFFFFF_u32)
     Mem.volatile_write_u32(Mem.addr_of(G_SHM_SLAB_ID), 0_u32)
     Mem.volatile_write_u32(Mem.addr_of(G_SHM_SLAB_CHUNKS), 0_u32)
+    Mem.volatile_write_u32(Mem.addr_of(G_SHM_SLAB_REL_BASE), 0_u32)
     Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_BASE), 0_u64)
     Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_SIZE), 0_u64)
     Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_CURSOR), 0_u64)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_COH_OFF), 0_u64)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_COH_SZ), 0_u64)
+    Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_UNIT_SZ), 0_u64)
+    Mem.volatile_write_u32(Mem.addr_of(G_SHM_SLAB_TOTAL_CNT), 0_u32)
     Mem.volatile_write_u32(Mem.addr_of(G_PUSH_CONST_LEN), 0_u32)
     Mem.volatile_write_u32(Mem.addr_of(G_UPDATE_BUF_LEN), 0_u32)
     Mem.volatile_write_u32(Mem.addr_of(G_EXT_CMD_STAGE_LEN), 0_u32)

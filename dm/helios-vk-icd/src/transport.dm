@@ -439,6 +439,10 @@ pub struct ShmRawTransport
   g2h_cap: UInt64
   h2g_off: UInt64
   h2g_cap: UInt64
+  coh_heap_off: UInt64
+  coh_heap_sz: UInt64
+  slab_size: UInt64
+  slab_count: UInt32
   active_features: UInt64
 end
 
@@ -508,11 +512,16 @@ def parse_mapped_raw_shm(
     h2g_off = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (bq_off + shm_c.BQC_OFF_H2G + shm_c.BSAC_OFF_OFFSET).to_i64))
     h2g_cap = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, (bq_off + shm_c.BQC_OFF_H2G + shm_c.BSAC_OFF_CAPACITY).to_i64))
   end
+  coh_heap_off = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, shm_c.SB_OFF_COHERENT_HEAP_OFFSET.to_i64))
+  coh_heap_sz = Mem.volatile_read_u64(Ffi.ptr_add(base_ptr, shm_c.SB_OFF_COHERENT_HEAP_SIZE.to_i64))
+  ss = shm_geom.compute_super_slab_geometry(coh_heap_sz)
   Ok(ShmRawTransport.new(
     broker_fd: dup_broker_fd, shm_fd: bar2_fd, shm_base: base_u64, shm_len: shm_len,
     queue_id: qid, max_inline: max_inline, qt_off: qt_off, cmd_off: cmd_off, cmd_cap: cmd_cap,
     comp_off: comp_off, comp_cap: comp_cap, ba_off: ba_off, ba_sz: ba_sz,
     g2h_off: g2h_off, g2h_cap: g2h_cap, h2g_off: h2g_off, h2g_cap: h2g_cap,
+    coh_heap_off: coh_heap_off, coh_heap_sz: coh_heap_sz,
+    slab_size: ss.slab_size, slab_count: ss.slab_count,
     active_features: sb.load_active_features
   ))
 end
