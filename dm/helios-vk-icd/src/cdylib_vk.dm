@@ -229,7 +229,7 @@ end
 def live_vk_enumerate_device_extension_properties(_phys: RawPtr, _p_layer: RawPtr, p_count: RawPtr, p_props: RawPtr) -> Int32
   return sc.VK_ERROR_INITIALIZATION_FAILED if Ffi.null?(p_count)
   # Advertise extensions wired end-to-end (incl. Mesa 26.2 Zink Vulkan 1.3 required=True set).
-  total: UInt32 = 12_u32
+  total: UInt32 = 14_u32
   if Ffi.null?(p_props)
     Mem.volatile_write_u32(p_count, total)
     return sc.VK_SUCCESS
@@ -248,6 +248,8 @@ def live_vk_enumerate_device_extension_properties(_phys: RawPtr, _p_layer: RawPt
   if to_w > 9_u32  then st.write_ext_entry(p_props, 9_u32, "VK_KHR_descriptor_update_template", 1_u32) end
   if to_w > 10_u32 then st.write_ext_entry(p_props, 10_u32, "VK_KHR_dynamic_rendering", 1_u32) end
   if to_w > 11_u32 then st.write_ext_entry(p_props, 11_u32, "VK_EXT_robustness2", 1_u32) end
+  if to_w > 12_u32 then st.write_ext_entry(p_props, 12_u32, "VK_EXT_custom_border_color", 12_u32) end
+  if to_w > 13_u32 then st.write_ext_entry(p_props, 13_u32, "VK_EXT_line_rasterization", 1_u32) end
   Mem.volatile_write_u32(p_count, to_w)
   if to_w < total then sc.VK_INCOMPLETE else sc.VK_SUCCESS end
 end

@@ -258,12 +258,12 @@ def test_cdylib_vk_exports_and_lifecycle!
   test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(rob2f_buf.as_ptr, 16 + vko.VK_ROB2_FEAT_OFF_NULL_DESC)), 1_u32)
   test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(m5f_buf.as_ptr, 16 + vko.VK_M5_FEAT_OFF_MAINTENANCE5)), 1_u32)
 
-  # Verify all 12 device extensions advertised (incl. dynamic_rendering, maintenance5, robustness2)
+  # Verify all 14 device extensions advertised (incl. dynamic_rendering, maintenance5, robustness2, custom_border_color, line_rasterization)
   n_dext = cstr_buf("vkEnumerateDeviceExtensionProperties")
   p_dext = cvk.cdylib_vk_icd_get_physical_device_proc_addr(inst_ptr, n_dext.as_ptr)
   mut dext_cnt: UInt32 = 0_u32
   test.eq!(trusted(reason: "enum dev ext count") do Ffi.call[Int32](p_dext, phys_ptr, Ffi.null, Mem.addr_of(dext_cnt), Ffi.null) end, sc.VK_SUCCESS)
-  test.eq!(dext_cnt, 12_u32)
+  test.eq!(dext_cnt, 14_u32)
 
   # Compat physical device queries
   n_tools = cstr_buf("vkGetPhysicalDeviceToolProperties")
@@ -1028,6 +1028,19 @@ def test_wave2_five_vk_fixes_and_coverage!
   p_cd = cvk.cdylib_vk_icd_get_instance_proc_addr(inst, n_cd.as_ptr)
   mut dev: RawPtr = Ffi.null
   test.eq!(trusted(reason: "W2 vkCreateDevice") do Ffi.call[Int32](p_cd, phys, Ffi.null, Ffi.null, Mem.addr_of(dev)) end, sc.VK_SUCCESS)
+
+  # Verify vkGetDescriptorSetLayoutSupport + VariableDescriptorCountLayoutSupport (Mesa 26.2 Zink zink_context_create)
+  n_dsls = cstr_buf("vkGetDescriptorSetLayoutSupport")
+  p_dsls = cvk.cdylib_vk_get_device_proc_addr(dev, n_dsls.as_ptr)
+  mut dsl_var = Array[UInt8].filled(24, 0_u8)
+  Mem.volatile_write_u32(dsl_var.as_ptr, vko.VK_STYPE_DSL_VAR_COUNT_SUPPORT)
+  mut dsl_supp = Array[UInt8].filled(24, 0_u8)
+  Mem.volatile_write_u64(Ffi.ptr_add(dsl_supp.as_ptr, 8), ffi.ptr_to_u64(dsl_var.as_ptr))
+  trusted(reason: "invoke vkGetDescriptorSetLayoutSupport") do
+    Ffi.call[Int64](p_dsls, dev, Ffi.null, dsl_supp.as_ptr)
+  end
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(dsl_supp.as_ptr, 16)), 1_u32)
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(dsl_var.as_ptr, 16)), 65536_u32)
   p_cimg = cvk.cdylib_vk_get_device_proc_addr(dev, n_cimg.as_ptr)
   p_dimg = cvk.cdylib_vk_get_device_proc_addr(dev, n_dimg.as_ptr)
   p_imr = cvk.cdylib_vk_get_device_proc_addr(dev, n_imr.as_ptr)

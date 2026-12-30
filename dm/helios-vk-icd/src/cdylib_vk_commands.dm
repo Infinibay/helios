@@ -607,6 +607,32 @@ def live_vk_get_rendering_area_granularity(_dev: RawPtr, _p_info: RawPtr, p_gran
 end
 
 #[extern_c(no_unwind)]
+def live_vk_get_descriptor_set_layout_support(_dev: RawPtr, _p_ci: RawPtr, p_support: RawPtr)
+  return if Ffi.null?(p_support)
+  ptr_sz = Mem.size_of[RawPtr]()
+  off = vko.vk_chain_payload_offset(ptr_sz)
+  pnext_off = vko.vk_pnext_offset(ptr_sz)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_support, off), 1_u32)
+  mut cur_u64 = if ptr_sz == 4_u64
+    Mem.volatile_read_u32(Ffi.ptr_add(p_support, pnext_off)).to_u64
+  else
+    Mem.volatile_read_u64(Ffi.ptr_add(p_support, pnext_off))
+  end
+  for _depth in 0...vko.VK_MAX_PNEXT_DEPTH
+    break if cur_u64 == 0_u64
+    node = trusted(reason: "walk VkDescriptorSetLayoutSupport pNext chain") do ffi.u64_to_ptr(cur_u64) end
+    if Mem.volatile_read_u32(node) == vko.VK_STYPE_DSL_VAR_COUNT_SUPPORT
+      Mem.volatile_write_u32(Ffi.ptr_add(node, off), 65536_u32)
+    end
+    cur_u64 = if ptr_sz == 4_u64
+      Mem.volatile_read_u32(Ffi.ptr_add(node, pnext_off)).to_u64
+    else
+      Mem.volatile_read_u64(Ffi.ptr_add(node, pnext_off))
+    end
+  end
+end
+
+#[extern_c(no_unwind)]
 def live_vk_cmd_bind_pipeline(cb: RawPtr, bind_point: UInt32, pipeline: UInt64)
   st.acquire_lock!
   st.push_recorded_cmd_for!(st.cb_slot_from_ptr(cb), st.REC_OP_BIND_PIPELINE, bind_point.to_u64, pipeline, 0_u64, 0_u64, 0_u64)
@@ -1473,7 +1499,8 @@ pub def resolve_cmd_proc(p_name: RawPtr) -> RawPtr
   elsif st.cstr_eq?(p_name, "vkCmdBindVertexBuffers") then return Ffi.ptr_add(live_vk_cmd_bind_vertex_buffers, 0)
   elsif st.cstr_eq?(p_name, "vkCmdBindIndexBuffer") then return Ffi.ptr_add(live_vk_cmd_bind_index_buffer, 0)
   elsif st.cstr_eq?(p_name, "vkCmdBindIndexBuffer2") || st.cstr_eq?(p_name, "vkCmdBindIndexBuffer2KHR") then return Ffi.ptr_add(live_vk_cmd_bind_index_buffer2, 0)
-  elsif st.cstr_eq?(p_name, "vkGetRenderingAreaGranularity") || st.cstr_eq?(p_name, "vkGetRenderingAreaGranularityKHR") then return Ffi.ptr_add(live_vk_get_rendering_area_granularity, 0)
+  elsif st.cstr_eq?(p_name, "vkGetRenderAreaGranularity") || st.cstr_eq?(p_name, "vkGetRenderingAreaGranularity") || st.cstr_eq?(p_name, "vkGetRenderingAreaGranularityKHR") then return Ffi.ptr_add(live_vk_get_rendering_area_granularity, 0)
+  elsif st.cstr_eq?(p_name, "vkGetDescriptorSetLayoutSupport") || st.cstr_eq?(p_name, "vkGetDescriptorSetLayoutSupportKHR") then return Ffi.ptr_add(live_vk_get_descriptor_set_layout_support, 0)
   elsif st.cstr_eq?(p_name, "vkCmdBindPipeline") then return Ffi.ptr_add(live_vk_cmd_bind_pipeline, 0)
   elsif st.cstr_eq?(p_name, "vkCmdBindDescriptorSets") then return Ffi.ptr_add(live_vk_cmd_bind_descriptor_sets, 0)
   elsif st.cstr_eq?(p_name, "vkCmdPushConstants") then return Ffi.ptr_add(live_vk_cmd_push_constants, 0)

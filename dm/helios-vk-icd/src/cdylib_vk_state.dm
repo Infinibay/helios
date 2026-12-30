@@ -783,6 +783,13 @@ pub def fill_snapshot_features_pnext_node(node: RawPtr, stype: UInt32, off: Int6
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_ROB2_FEAT_OFF_NULL_DESC), 1_u32)
   elsif stype == vko.VK_STYPE_MAINTENANCE5_FEATURES_KHR
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_M5_FEAT_OFF_MAINTENANCE5), 1_u32)
+  elsif stype == vko.VK_STYPE_CUSTOM_BORDER_COLOR_FEATURES_EXT
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + 4), 1_u32)
+  elsif stype == vko.VK_STYPE_LINE_RAST_FEATURES_EXT
+    for li in 0...6
+      Mem.volatile_write_u32(Ffi.ptr_add(node, off + li * 4), 1_u32)
+    end
   elsif stype == vko.VK_STYPE_TIMELINE_SEM_FEATURES ||
         stype == vko.VK_STYPE_SYNC2_FEATURES ||
         stype == vko.VK_STYPE_HOST_QUERY_RESET_FEATURES ||
@@ -854,6 +861,10 @@ pub def fill_snapshot_pnext_node(node: RawPtr, stype: UInt32, off: Int64)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_M5_PROPS_OFF_POLY_POINT_SIZE), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_M5_PROPS_OFF_NON_STRICT_1PX), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_M5_PROPS_OFF_NON_STRICT_WIDE), 1_u32)
+  elsif stype == vko.VK_STYPE_CUSTOM_BORDER_COLOR_PROPS_EXT
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off), 4000_u32)
+  elsif stype == vko.VK_STYPE_LINE_RAST_PROPS_EXT
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off), 8_u32)
   end
 end
 
