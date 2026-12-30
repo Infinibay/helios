@@ -484,15 +484,17 @@ def present_dxvk_swapchain!(
   vk_img = if img_idx < contexts[ctx_idx].dxvk.swapchains[si].vk_images.size then contexts[ctx_idx].dxvk.swapchains[si].vk_images[img_idx] else 0_u64 end
   pid = if req.present_id > 0_u64 then req.present_id else contexts[ctx_idx].dxvk.swapchains[si].last_present_id + 1_u64 end
   contexts[ctx_idx].dxvk.swapchains[si].last_present_id = pid
-  enc_val = contexts[ctx_idx].dxvk.swapchains[si].encode_done_val + 1_u64
+  # FramePacer / ReadbackShm timeline slots advance by 2*k (2, 4, 6, ...).
+  enc_val = contexts[ctx_idx].dxvk.swapchains[si].encode_done_val + 2_u64
   contexts[ctx_idx].dxvk.swapchains[si].encode_done_val = enc_val
   mut wait_sems = Array[abi.VkSemSubmitEntry].new
   for wi in 0_u64...req.wait_semaphores.size
     vh = contexts[ctx_idx].dxvk.semaphores.get(req.wait_semaphores[wi].raw)
     if vh != 0_u64 then wait_sems.push!(abi.VkSemSubmitEntry.new(semaphore: vh, value: 0_u64, stage_mask: 0x0001_0000_u64)) end
   end
+  want_direct = match req.mode when present.PresentMode::DirectZeroCopy then true when _ then false end
   mut direct_acked = false
-  if direct_exp && present_ipc.connected? && exp_buf != 0_u64 && vk_dev.alive? && vk_img != 0_u64
+  if want_direct && direct_exp && present_ipc.connected? && exp_buf != 0_u64 && vk_dev.alive? && vk_img != 0_u64
     _ = vk_dev.copy_image_to_buffer_with_waits!(vk_img, exp_buf, w_px, h_px, dffi.VK_IMAGE_LAYOUT_GENERAL, wait_sems)
     wait_sems = Array[abi.VkSemSubmitEntry].new
     slot_msg = present.present_slot_new(0_u16, contexts[ctx_idx].context_id, surface_id, req.image_index, 0_u64, pid, pid, 0_u64)
@@ -501,13 +503,12 @@ def present_dxvk_swapchain!(
       when _ then ()
     end
   end
-  mut pixels = Array[UInt8].new
-  mut shm_len: UInt32 = 0_u32
+  mut pixels = Array[UInt8].new; mut shm_len: UInt32 = 0_u32
   if !direct_acked && vk_dev.alive? && vk_img != 0_u64
     rb_buf = find_icd_vk_buf(contexts, ctx_idx, req.readback_buffer_handle.raw)
     if rb_buf != 0_u64
       rc_cp = vk_dev.copy_image_to_buffer_with_waits!(vk_img, rb_buf, w_px, h_px, dffi.VK_IMAGE_LAYOUT_GENERAL, wait_sems)
-      if rc_cp == gpu.VK_SUCCESS then shm_len = stride * h_px end
+      if rc_cp == gpu.VK_SUCCESS then shm_len = stride * h_px else log_err(contexts[ctx_idx].context_id, "WsiPresent(DXVK)", rc_cp, "ReadbackShm copy failed") end
     else
       match vk_dev.readback_image_rgba_with_waits!(vk_img, w_px, h_px, bpp, dffi.VK_IMAGE_LAYOUT_GENERAL, wait_sems)
         when Ok(px) then pixels = take px
@@ -522,8 +523,7 @@ def present_dxvk_swapchain!(
     stream_pixels: take pixels, pixel_encoding: present.PIXEL_ENCODING_RAW,
     dirty_y_start: 0_u32, dirty_y_end: h_px, shm_payload_len: shm_len
   )
-  mut w = codec.BinWriter.create
-  _ = resp.encode(mut w)
+  mut w = codec.BinWriter.create; _ = resp.encode(mut w)
   sa.DispatchOutcome.ok_reply(w.to_array)
 end
 

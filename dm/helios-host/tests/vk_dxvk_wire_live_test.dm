@@ -818,8 +818,11 @@ def test_live_dxvk_wire_compute_graphics_wsi_end_to_end
   t.eq!(pr_px[mid + 1_u64], 255_u8)
   t.eq!(pr_px[mid + 2_u64], 0_u8)
   t.eq!(pr_px[mid + 3_u64], 255_u8)
+  # Present #1 advances timeline_sync_slot by 2*k -> 2, present_id_sync_slot -> 1
+  t.eq!(read_slot(sb_view, sc_resp.timeline_sync_slot), 2_u64)
+  t.eq!(read_slot(sb_view, sc_resp.present_id_sync_slot), 1_u64)
 
-  # 8b. WsiPresent (ReadbackShm into COHERENT_SHM rb_buf_h!) -> verify shm_payload_len + green pixel in SHM!
+  # 8b. WsiPresent #2 (ReadbackShm into COHERENT_SHM rb_buf_h!) -> timeline_sync_slot == 4, present_id == 2 + green pixel in SHM!
   pr_shm = present.WsiPresentReq.new(
     swapchain_handle: handle.HeliosHandle.from_raw(sc_h),
     image_index: 0_u32, wait_semaphores: Array[handle.HeliosHandle].new,
@@ -839,11 +842,25 @@ def test_live_dxvk_wire_compute_graphics_wsi_end_to_end
   t.eq!(shm_backing[shm_px_off + 1_u64], 255_u8)
   t.eq!(shm_backing[shm_px_off + 2_u64], 0_u8)
   t.eq!(shm_backing[shm_px_off + 3_u64], 255_u8)
-
-  # 9. Verify WSI present sync_slots advanced, WsiWaitForPresent, destroy + full context teardown -> assert vram == 0!
-  t.eq!(read_slot(sb_view, sc_resp.timeline_sync_slot), 2_u64)
+  t.eq!(read_slot(sb_view, sc_resp.timeline_sync_slot), 4_u64)
   t.eq!(read_slot(sb_view, sc_resp.present_id_sync_slot), 2_u64)
-  wfp_ok = present.WsiWaitForPresentReq.new(swapchain_handle: handle.HeliosHandle.from_raw(sc_h), present_id: 2_u64, timeout_ns: 1_000_000_u64)
+
+  # 8c. WsiPresent #3 (ReadbackShm, present_id=7) -> proves 3 consecutive presents advance timeline_sync_slot to 2, 4, 6 AND overwrite SHM!
+  shm_backing[shm_px_off + 1_u64] = 0_u8
+  pr_shm3 = present.WsiPresentReq.new(
+    swapchain_handle: handle.HeliosHandle.from_raw(sc_h),
+    image_index: 0_u32, wait_semaphores: Array[handle.HeliosHandle].new,
+    present_id: 7_u64, mode: present.PresentMode::ReadbackShm,
+    readback_buffer_handle: handle.HeliosHandle.from_raw(rb_buf_h), flags: 0_u32
+  )
+  mut w_prs3 = codec.BinWriter.create; pr_shm3.encode(mut w_prs3)
+  assert_vk_ok("s46b", call_pkt!(mut vm, op.OP_WSI_PRESENT, dev_ctx, w_prs3.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
+  t.eq!(shm_backing[shm_px_off + 1_u64], 255_u8)
+
+  # 9. Verify 3rd present sync_slots (timeline == 6, present_id == 7), WsiWaitForPresent, destroy + full context teardown -> assert vram == 0!
+  t.eq!(read_slot(sb_view, sc_resp.timeline_sync_slot), 6_u64)
+  t.eq!(read_slot(sb_view, sc_resp.present_id_sync_slot), 7_u64)
+  wfp_ok = present.WsiWaitForPresentReq.new(swapchain_handle: handle.HeliosHandle.from_raw(sc_h), present_id: 7_u64, timeout_ns: 1_000_000_u64)
   mut w_wfp1 = codec.BinWriter.create; wfp_ok.encode(mut w_wfp1)
   assert_vk_ok("s47", call_pkt!(mut vm, op.OP_WSI_WAIT_FOR_PRESENT, dev_ctx, w_wfp1.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
   wfp_to = present.WsiWaitForPresentReq.new(swapchain_handle: handle.HeliosHandle.from_raw(sc_h), present_id: 99_u64, timeout_ns: 1_000_000_u64)
