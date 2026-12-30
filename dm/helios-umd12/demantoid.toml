@@ -1,0 +1,14 @@
+[package]
+name = "helios-umd12"
+version = "0.1.0"
+edition = "2026"
+description = "100% pure-Demantoid Windows D3D12 FL 12_0 / WebGPU Dawn User-Mode Driver (WDDM 2.0/2.1, x64 + WoW64 x86)"
+authors = ["Infinibay Contributors"]
+license = "AGPL-3.0-or-later"
+
+[build]
+entry = "src/main.dm"
+
+[verify]
+verify_gate = true
+specs_lock = "specs.lock"
