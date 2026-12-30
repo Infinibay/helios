@@ -17,6 +17,7 @@ import cdylib_vk_state as st
 import cdylib_vk_memory as cmem
 import cdylib_vk_sync_objs as cso
 import cdylib_vk_commands as ccmd
+import cdylib_vk_wsi as cwsi
 
 # ============================================================================
 # 1. Instance, PhysicalDevice & Logical Device C-ABI Implementations
@@ -227,25 +228,21 @@ end
 #[extern_c(no_unwind)]
 def live_vk_enumerate_device_extension_properties(_phys: RawPtr, _p_layer: RawPtr, p_count: RawPtr, p_props: RawPtr) -> Int32
   return sc.VK_ERROR_INITIALIZATION_FAILED if Ffi.null?(p_count)
-  total: UInt32 = 12_u32
+  # Only advertise extensions 100% wired end-to-end (prevents unbound-SSBO Xid 109 on unwired push_descriptor/EDS/dynrender).
+  total: UInt32 = 7_u32
   if Ffi.null?(p_props)
     Mem.volatile_write_u32(p_count, total)
     return sc.VK_SUCCESS
   end
   cap = Mem.volatile_read_u32(p_count)
   to_w = if cap < total then cap else total end
-  if to_w > 0_u32  then st.write_ext_entry(p_props, 0_u32, "VK_KHR_swapchain", 70_u32) end
-  if to_w > 1_u32  then st.write_ext_entry(p_props, 1_u32, "VK_KHR_dynamic_rendering", 1_u32) end
-  if to_w > 2_u32  then st.write_ext_entry(p_props, 2_u32, "VK_KHR_synchronization2", 1_u32) end
-  if to_w > 3_u32  then st.write_ext_entry(p_props, 3_u32, "VK_KHR_timeline_semaphore", 2_u32) end
-  if to_w > 4_u32  then st.write_ext_entry(p_props, 4_u32, "VK_KHR_buffer_device_address", 1_u32) end
-  if to_w > 5_u32  then st.write_ext_entry(p_props, 5_u32, "VK_EXT_extended_dynamic_state", 1_u32) end
-  if to_w > 6_u32  then st.write_ext_entry(p_props, 6_u32, "VK_EXT_extended_dynamic_state2", 1_u32) end
-  if to_w > 7_u32  then st.write_ext_entry(p_props, 7_u32, "VK_EXT_extended_dynamic_state3", 2_u32) end
-  if to_w > 8_u32  then st.write_ext_entry(p_props, 8_u32, "VK_KHR_push_descriptor", 2_u32) end
-  if to_w > 9_u32  then st.write_ext_entry(p_props, 9_u32, "VK_KHR_maintenance4", 2_u32) end
-  if to_w > 10_u32 then st.write_ext_entry(p_props, 10_u32, "VK_KHR_copy_commands2", 1_u32) end
-  if to_w > 11_u32 then st.write_ext_entry(p_props, 11_u32, "VK_EXT_robustness2", 1_u32) end
+  if to_w > 0_u32 then st.write_ext_entry(p_props, 0_u32, "VK_KHR_swapchain", 70_u32) end
+  if to_w > 1_u32 then st.write_ext_entry(p_props, 1_u32, "VK_KHR_synchronization2", 1_u32) end
+  if to_w > 2_u32 then st.write_ext_entry(p_props, 2_u32, "VK_KHR_timeline_semaphore", 2_u32) end
+  if to_w > 3_u32 then st.write_ext_entry(p_props, 3_u32, "VK_KHR_buffer_device_address", 1_u32) end
+  if to_w > 4_u32 then st.write_ext_entry(p_props, 4_u32, "VK_KHR_maintenance4", 2_u32) end
+  if to_w > 5_u32 then st.write_ext_entry(p_props, 5_u32, "VK_KHR_copy_commands2", 1_u32) end
+  if to_w > 6_u32 then st.write_ext_entry(p_props, 6_u32, "VK_EXT_robustness2", 1_u32) end
   Mem.volatile_write_u32(p_count, to_w)
   if to_w < total then sc.VK_INCOMPLETE else sc.VK_SUCCESS end
 end
@@ -313,8 +310,8 @@ def live_vk_get_device_queue2(dev: RawPtr, p_info: RawPtr, p_queue: RawPtr)
   mut qi: UInt32 = 0_u32
   if !Ffi.null?(p_info)
     off = vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())
-    qf = Mem.volatile_read_u32(Ffi.ptr_add(p_info, off + 4))
-    qi = Mem.volatile_read_u32(Ffi.ptr_add(p_info, off + 8))
+    qf = Mem.volatile_read_u32(Ffi.ptr_add(p_info, off + vko.VK_DEV_QUEUE2_OFF_FAMILY))
+    qi = Mem.volatile_read_u32(Ffi.ptr_add(p_info, off + vko.VK_DEV_QUEUE2_OFF_INDEX))
   end
   live_vk_get_device_queue(dev, qf, qi, p_queue)
 end
@@ -360,6 +357,8 @@ def resolve_live_dev_proc(p_name: RawPtr) -> RawPtr
   return pm if !Ffi.null?(pm)
   ps = cso.resolve_sync_obj_proc(p_name)
   return ps if !Ffi.null?(ps)
+  pw = cwsi.resolve_wsi_proc(p_name)
+  return pw if !Ffi.null?(pw)
   ccmd.resolve_cmd_proc(p_name)
 end
 

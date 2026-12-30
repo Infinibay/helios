@@ -608,6 +608,199 @@ impl CmdRecorder
     true
   end
 
+  # `#379` `CMD_OP_BEGIN_END_QUERY (0x0045)`: bit31=0 BeginQuery, bit31=1 EndQuery.
+  pub def begin_end_query!(qp_h: UInt64, query: UInt32, flags_op: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING || qp_h == 0_u64
+    mut p = Array[UInt8].with_capacity(16_u64)
+    push_u64_le!(mut p, qp_h)
+    push_u32_le!(mut p, query)
+    push_u32_le!(mut p, flags_op)
+    @writer.push_raw_record!(cs.CMD_OP_BEGIN_END_QUERY, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def pipeline_barrier_image_ext!(
+    src_st: UInt32, dst_st: UInt32, src_ac: UInt32, dst_ac: UInt32,
+    img_h: UInt64, old_lay: UInt32, new_lay: UInt32,
+    aspect: UInt32, base_mip: UInt32, level_cnt: UInt32, base_layer: UInt32, layer_cnt: UInt32
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING || img_h == 0_u64
+    mut p = Array[UInt8].with_capacity(52_u64)
+    push_u32_le!(mut p, src_st); push_u32_le!(mut p, dst_st)
+    push_u32_le!(mut p, src_ac); push_u32_le!(mut p, dst_ac)
+    push_u64_le!(mut p, img_h)
+    push_u32_le!(mut p, old_lay); push_u32_le!(mut p, new_lay)
+    push_u32_le!(mut p, aspect); push_u32_le!(mut p, base_mip)
+    push_u32_le!(mut p, level_cnt); push_u32_le!(mut p, base_layer); push_u32_le!(mut p, layer_cnt)
+    @writer.push_raw_record!(cs.CMD_OP_PIPELINE_BARRIER2, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def begin_render_pass_ext!(
+    rp_h: UInt64, fb_h: UInt64, w: UInt32, h: UInt32,
+    c0: UInt32, c1: UInt32, c2: UInt32, c3: UInt32,
+    has_depth_clear: UInt32, depth_bits: UInt32, stencil_u32: UInt32
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING || rp_h == 0_u64 || fb_h == 0_u64
+    mut p = Array[UInt8].with_capacity(52_u64)
+    push_u64_le!(mut p, rp_h); push_u64_le!(mut p, fb_h)
+    push_u32_le!(mut p, w); push_u32_le!(mut p, h)
+    push_u32_le!(mut p, c0); push_u32_le!(mut p, c1); push_u32_le!(mut p, c2); push_u32_le!(mut p, c3)
+    push_u32_le!(mut p, has_depth_clear); push_u32_le!(mut p, depth_bits); push_u32_le!(mut p, stencil_u32)
+    @writer.push_raw_record!(cs.CMD_OP_BEGIN_RENDER_PASS2, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def copy_buffer_to_image_ext!(
+    src_buf: UInt64, dst_img: UInt64, dst_lay: UInt32, w: UInt32, h: UInt32, aspect: UInt32,
+    buf_off: UInt64, row_len: UInt32, img_h: UInt32, mip: UInt32, base_layer: UInt32, layer_cnt: UInt32,
+    ox: UInt32, oy: UInt32, oz: UInt32, depth: UInt32
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING || src_buf == 0_u64 || dst_img == 0_u64
+    mut p = Array[UInt8].with_capacity(76_u64)
+    push_u64_le!(mut p, src_buf); push_u64_le!(mut p, dst_img)
+    push_u32_le!(mut p, dst_lay); push_u32_le!(mut p, w); push_u32_le!(mut p, h); push_u32_le!(mut p, aspect)
+    push_u64_le!(mut p, buf_off); push_u32_le!(mut p, row_len); push_u32_le!(mut p, img_h)
+    push_u32_le!(mut p, mip); push_u32_le!(mut p, base_layer); push_u32_le!(mut p, layer_cnt)
+    push_u32_le!(mut p, ox); push_u32_le!(mut p, oy); push_u32_le!(mut p, oz); push_u32_le!(mut p, depth)
+    @writer.push_raw_record!(cs.CMD_OP_COPY_BUFFER_TO_IMAGE2, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def copy_image_to_buffer_ext!(
+    src_img: UInt64, src_lay: UInt32, dst_buf: UInt64, dst_mem_raw: UInt64, w: UInt32, h: UInt32, aspect: UInt32,
+    buf_off: UInt64, row_len: UInt32, img_h: UInt32, mip: UInt32, base_layer: UInt32, layer_cnt: UInt32,
+    ox: UInt32, oy: UInt32, oz: UInt32, depth: UInt32
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING || src_img == 0_u64 || dst_buf == 0_u64
+    mut p = Array[UInt8].with_capacity(76_u64)
+    push_u64_le!(mut p, src_img); push_u64_le!(mut p, dst_buf)
+    push_u32_le!(mut p, src_lay); push_u32_le!(mut p, w); push_u32_le!(mut p, h); push_u32_le!(mut p, aspect)
+    push_u64_le!(mut p, buf_off); push_u32_le!(mut p, row_len); push_u32_le!(mut p, img_h)
+    push_u32_le!(mut p, mip); push_u32_le!(mut p, base_layer); push_u32_le!(mut p, layer_cnt)
+    push_u32_le!(mut p, ox); push_u32_le!(mut p, oy); push_u32_le!(mut p, oz); push_u32_le!(mut p, depth)
+    @writer.push_raw_record!(cs.CMD_OP_COPY_IMAGE_TO_BUFFER2, 0_u16, p.as_bytes)
+    eff_d = if depth == 0_u32 then 1_u64 else depth.to_u64 end
+    eff_l = if layer_cnt == 0_u32 then 1_u64 else layer_cnt.to_u64 end
+    record_gpu_write!(dst_mem_raw, buf_off, w.to_u64 * h.to_u64 * eff_d * eff_l * 4_u64)
+    true
+  end
+
+  pub def copy_image_ext!(
+    src_img: UInt64, dst_img: UInt64, src_lay: UInt32, dst_lay: UInt32, w: UInt32, h: UInt32, aspect: UInt32,
+    depth: UInt32, smip: UInt32, sbase: UInt32, slayers: UInt32, sx: UInt32, sy: UInt32, sz: UInt32,
+    dmip: UInt32, dbase: UInt32, dlayers: UInt32, dx: UInt32, dy: UInt32, dz: UInt32
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING || src_img == 0_u64 || dst_img == 0_u64
+    mut p = Array[UInt8].with_capacity(88_u64)
+    push_u64_le!(mut p, src_img); push_u64_le!(mut p, dst_img)
+    push_u32_le!(mut p, src_lay); push_u32_le!(mut p, dst_lay)
+    push_u32_le!(mut p, w); push_u32_le!(mut p, h); push_u32_le!(mut p, aspect); push_u32_le!(mut p, depth)
+    push_u32_le!(mut p, smip); push_u32_le!(mut p, sbase); push_u32_le!(mut p, slayers)
+    push_u32_le!(mut p, sx); push_u32_le!(mut p, sy); push_u32_le!(mut p, sz)
+    push_u32_le!(mut p, dmip); push_u32_le!(mut p, dbase); push_u32_le!(mut p, dlayers)
+    push_u32_le!(mut p, dx); push_u32_le!(mut p, dy); push_u32_le!(mut p, dz)
+    @writer.push_raw_record!(cs.CMD_OP_COPY_IMAGE2, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def blit_image_ext!(
+    src_img: UInt64, dst_img: UInt64, src_lay: UInt32, dst_lay: UInt32,
+    sw: UInt32, sh: UInt32, dw: UInt32, dh: UInt32, aspect: UInt32, filter: UInt32,
+    sx0: UInt32, sy0: UInt32, sz0: UInt32, sx1: UInt32, sy1: UInt32, sz1: UInt32,
+    dx0: UInt32, dy0: UInt32, dz0: UInt32, dx1: UInt32, dy1: UInt32, dz1: UInt32,
+    smip: UInt32, dmip: UInt32, slayer: UInt32, dlayer: UInt32, layer_cnt: UInt32
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING || src_img == 0_u64 || dst_img == 0_u64
+    mut p = Array[UInt8].with_capacity(116_u64)
+    push_u64_le!(mut p, src_img); push_u64_le!(mut p, dst_img)
+    push_u32_le!(mut p, src_lay); push_u32_le!(mut p, dst_lay)
+    push_u32_le!(mut p, sw); push_u32_le!(mut p, sh); push_u32_le!(mut p, dw); push_u32_le!(mut p, dh)
+    push_u32_le!(mut p, aspect); push_u32_le!(mut p, filter)
+    push_u32_le!(mut p, sx0); push_u32_le!(mut p, sy0); push_u32_le!(mut p, sz0)
+    push_u32_le!(mut p, sx1); push_u32_le!(mut p, sy1); push_u32_le!(mut p, sz1)
+    push_u32_le!(mut p, dx0); push_u32_le!(mut p, dy0); push_u32_le!(mut p, dz0)
+    push_u32_le!(mut p, dx1); push_u32_le!(mut p, dy1); push_u32_le!(mut p, dz1)
+    push_u32_le!(mut p, smip); push_u32_le!(mut p, dmip)
+    push_u32_le!(mut p, slayer); push_u32_le!(mut p, dlayer); push_u32_le!(mut p, layer_cnt)
+    @writer.push_raw_record!(cs.CMD_OP_BLIT_IMAGE2, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def clear_color_image_ext!(
+    img_h: UInt64, lay: UInt32, c0: UInt32, c1: UInt32, c2: UInt32, c3: UInt32,
+    aspect: UInt32, base_mip: UInt32, level_cnt: UInt32, base_layer: UInt32, layer_cnt: UInt32
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING || img_h == 0_u64
+    mut p = Array[UInt8].with_capacity(48_u64)
+    push_u64_le!(mut p, img_h); push_u32_le!(mut p, lay)
+    push_u32_le!(mut p, c0); push_u32_le!(mut p, c1); push_u32_le!(mut p, c2); push_u32_le!(mut p, c3)
+    push_u32_le!(mut p, aspect); push_u32_le!(mut p, base_mip); push_u32_le!(mut p, level_cnt)
+    push_u32_le!(mut p, base_layer); push_u32_le!(mut p, layer_cnt)
+    @writer.push_raw_record!(cs.CMD_OP_CLEAR_COLOR_IMAGE, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def draw_indirect!(buf_h: UInt64, offset: UInt64, draw_cnt: UInt32, stride: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING || buf_h == 0_u64
+    mut p = Array[UInt8].with_capacity(24_u64)
+    push_u64_le!(mut p, buf_h); push_u64_le!(mut p, offset)
+    push_u32_le!(mut p, draw_cnt); push_u32_le!(mut p, stride)
+    @writer.push_raw_record!(cs.CMD_OP_DRAW_INDIRECT, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def draw_indexed_indirect!(buf_h: UInt64, offset: UInt64, draw_cnt: UInt32, stride: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING || buf_h == 0_u64
+    mut p = Array[UInt8].with_capacity(24_u64)
+    push_u64_le!(mut p, buf_h); push_u64_le!(mut p, offset)
+    push_u32_le!(mut p, draw_cnt); push_u32_le!(mut p, stride)
+    @writer.push_raw_record!(cs.CMD_OP_DRAW_INDEXED_INDIRECT, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def set_depth_bias!(const_bits: UInt32, clamp_bits: UInt32, slope_bits: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    mut p = Array[UInt8].with_capacity(12_u64)
+    push_u32_le!(mut p, const_bits); push_u32_le!(mut p, clamp_bits); push_u32_le!(mut p, slope_bits)
+    @writer.push_raw_record!(cs.CMD_OP_SET_DEPTH_BIAS, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def set_blend_constants!(c0: UInt32, c1: UInt32, c2: UInt32, c3: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    mut p = Array[UInt8].with_capacity(16_u64)
+    push_u32_le!(mut p, c0); push_u32_le!(mut p, c1); push_u32_le!(mut p, c2); push_u32_le!(mut p, c3)
+    @writer.push_raw_record!(cs.CMD_OP_SET_BLEND_CONSTANTS, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def set_stencil_mask_ref!(kind: UInt32, face: UInt32, val: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    mut p = Array[UInt8].with_capacity(12_u64)
+    push_u32_le!(mut p, kind); push_u32_le!(mut p, face); push_u32_le!(mut p, val)
+    @writer.push_raw_record!(cs.CMD_OP_SET_STENCIL_MASK_REF, 0_u16, p.as_bytes)
+    true
+  end
+
+  pub def set_line_width!(width_bits: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    mut p = Array[UInt8].with_capacity(4_u64)
+    push_u32_le!(mut p, width_bits)
+    @writer.push_raw_record!(cs.CMD_OP_SET_LINE_WIDTH, 0_u16, p.as_bytes)
+    true
+  end
+
+  # Emits a pre-encoded HCMD record payload verbatim (used by staged extended transfer/blit/barrier/RP records).
+  pub def push_raw_hcmd_record!(opcode: UInt16, payload: Bytes, dst_mem_raw: UInt64, write_len: UInt64) -> Bool
+    return false if @state != CMD_STATE_RECORDING
+    @writer.push_raw_record!(opcode, 0_u16, payload)
+    if dst_mem_raw != 0_u64 && write_len > 0_u64
+      record_gpu_write!(dst_mem_raw, 0_u64, write_len)
+    end
+    true
+  end
+
   pub def fill_buffer!(
     dst_buf: UInt64,
     dst_mem_raw: UInt64,

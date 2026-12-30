@@ -45,14 +45,23 @@ pub const REC_OP_RESET_EVENT: UInt32 = 25_u32
 pub const REC_OP_WAIT_EVENT: UInt32 = 26_u32
 pub const REC_OP_UPDATE_BUFFER: UInt32 = 27_u32
 pub const REC_OP_DISPATCH_INDIRECT: UInt32 = 28_u32
+pub const REC_OP_BEGIN_END_QUERY: UInt32 = 29_u32
+pub const REC_OP_DRAW_INDIRECT: UInt32 = 30_u32
+pub const REC_OP_DRAW_INDEXED_INDIRECT: UInt32 = 31_u32
+pub const REC_OP_SET_DEPTH_BIAS: UInt32 = 32_u32
+pub const REC_OP_SET_BLEND_CONSTANTS: UInt32 = 33_u32
+pub const REC_OP_SET_STENCIL_MASK_REF: UInt32 = 34_u32
+pub const REC_OP_SET_LINE_WIDTH: UInt32 = 35_u32
+pub const REC_OP_EXT_RECORD: UInt32 = 36_u32
 
 pub const MEM_FLAG_SHM: UInt32 = 1_u32
 pub const MEM_FLAG_HOST_COHERENT: UInt32 = 2_u32
 pub const MEM_FLAG_MAPPED: UInt32 = 4_u32
 pub const MEM_FLAG_HOST_VISIBLE: UInt32 = 8_u32
 pub const MAX_TRACKED_OBJS: Int64 = 256
-pub const MAX_CB_SLOTS: Int64 = 16
+pub const MAX_CB_SLOTS: Int64 = 32
 pub const CMDS_PER_CB: Int64 = 64
+pub const EXT_CMD_STAGE_CAP: UInt64 = 65536_u64
 
 # ============================================================================
 # 1. Static BSS Runtime State (Zero Heap Boxing, Protected by G_LIVE_VK_LOCK)
@@ -64,7 +73,7 @@ static mut G_LIVE_VK_INST_HANDLE: FixedArray[UInt64, 2] = FixedArray.filled(0x01
 static mut G_LIVE_VK_PHYS_HANDLE: FixedArray[UInt64, 2] = FixedArray.filled(0x01CDC0DE_u64)
 static mut G_LIVE_VK_DEV_HANDLE: FixedArray[UInt64, 2] = FixedArray.filled(0x01CDC0DE_u64)
 static mut G_LIVE_VK_QUEUE_HANDLE: FixedArray[UInt64, 32] = FixedArray.filled(0x01CDC0DE_u64)
-static mut G_LIVE_VK_CMD_HANDLES: FixedArray[UInt64, 32] = FixedArray.filled(0x01CDC0DE_u64)
+static mut G_LIVE_VK_CMD_HANDLES: FixedArray[UInt64, 64] = FixedArray.filled(0x01CDC0DE_u64)
 static mut G_LIVE_VK_NEXT_CMD_SLOT: UInt32 = 0_u32
 
 # Live transport state (`G_TRANSPORT_KIND`: 0=none, 1=SHM broker, 3=TCP stream)
@@ -158,19 +167,21 @@ static mut G_IMG_WIDTHS: FixedArray[UInt32, 256] = FixedArray.filled(0_u32)
 static mut G_IMG_HEIGHTS: FixedArray[UInt32, 256] = FixedArray.filled(0_u32)
 static mut G_IMG_FORMATS: FixedArray[UInt32, 256] = FixedArray.filled(0_u32)
 
-# Per-CB CmdRecorder staging rings: 16 CB slots x 64 commands = 1024 entries (0 RPCs during vkCmd*)
-static mut G_CMD_COUNTS: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
+# Per-CB CmdRecorder staging rings: 32 CB slots x 64 commands = 2048 entries (0 RPCs during vkCmd*)
+static mut G_CMD_COUNTS: FixedArray[UInt32, 32] = FixedArray.filled(0_u32)
 static mut G_CMD_LAST_CB_SLOT: UInt32 = 0_u32
-static mut G_CMD_OPS: FixedArray[UInt32, 1024] = FixedArray.filled(0_u32)
-static mut G_CMD_A0: FixedArray[UInt64, 1024] = FixedArray.filled(0_u64)
-static mut G_CMD_A1: FixedArray[UInt64, 1024] = FixedArray.filled(0_u64)
-static mut G_CMD_A2: FixedArray[UInt64, 1024] = FixedArray.filled(0_u64)
-static mut G_CMD_A3: FixedArray[UInt64, 1024] = FixedArray.filled(0_u64)
-static mut G_CMD_A4: FixedArray[UInt64, 1024] = FixedArray.filled(0_u64)
+static mut G_CMD_OPS: FixedArray[UInt32, 2048] = FixedArray.filled(0_u32)
+static mut G_CMD_A0: FixedArray[UInt64, 2048] = FixedArray.filled(0_u64)
+static mut G_CMD_A1: FixedArray[UInt64, 2048] = FixedArray.filled(0_u64)
+static mut G_CMD_A2: FixedArray[UInt64, 2048] = FixedArray.filled(0_u64)
+static mut G_CMD_A3: FixedArray[UInt64, 2048] = FixedArray.filled(0_u64)
+static mut G_CMD_A4: FixedArray[UInt64, 2048] = FixedArray.filled(0_u64)
 static mut G_PUSH_CONST_BUF: FixedArray[UInt8, 2048] = FixedArray.filled(0_u8)
 static mut G_PUSH_CONST_LEN: UInt32 = 0_u32
 static mut G_UPDATE_BUF_DATA: FixedArray[UInt8, 131072] = FixedArray.filled(0_u8)
 static mut G_UPDATE_BUF_LEN: UInt32 = 0_u32
+static mut G_EXT_CMD_STAGE: FixedArray[UInt8, 65536] = FixedArray.filled(0_u8)
+static mut G_EXT_CMD_STAGE_LEN: UInt32 = 0_u32
 
 # ============================================================================
 # 2. C-String, Pointer & Spinlock Primitives
@@ -347,10 +358,10 @@ pub def gpu_pending_readback? -> Bool
 end
 
 pub def alloc_cmd_handle -> RawPtr
-  trusted(reason: "allocate dispatchable VkCommandBuffer handle slot (0..15)") do
+  trusted(reason: "allocate dispatchable VkCommandBuffer handle slot (0..31)") do
     s = Mem.volatile_read_u32(Mem.addr_of(G_LIVE_VK_NEXT_CMD_SLOT))
-    slot = s & 15_u32
-    Mem.volatile_write_u32(Mem.addr_of(G_LIVE_VK_NEXT_CMD_SLOT), (slot + 1_u32) & 15_u32)
+    slot = s & 31_u32
+    Mem.volatile_write_u32(Mem.addr_of(G_LIVE_VK_NEXT_CMD_SLOT), (slot + 1_u32) & 31_u32)
     p = Ffi.ptr_add(Mem.addr_of(G_LIVE_VK_CMD_HANDLES), slot.to_i64 * 16)
     Mem.volatile_write_u64(p, vko.VK_ICD_LOADER_MAGIC)
     Mem.volatile_write_u64(Ffi.ptr_add(p, vko.VK_DISPATCH_HANDLE_ID_OFF), (slot + 1_u32).to_u64)
@@ -362,7 +373,7 @@ pub def cb_slot_from_ptr(cb: RawPtr) -> Int64
   return 0 if Ffi.null?(cb)
   trusted(reason: "decode command buffer slot index from dispatchable handle") do
     id = Mem.volatile_read_u64(Ffi.ptr_add(cb, vko.VK_DISPATCH_HANDLE_ID_OFF))
-    if id >= 1_u64 && id <= 16_u64 then (id - 1_u64).to_i64 else 0 end
+    if id >= 1_u64 && id <= 32_u64 then (id - 1_u64).to_i64 else 0 end
   end
 end
 
@@ -615,14 +626,15 @@ pub def fill_snapshot_features_pnext_node(node: RawPtr, stype: UInt32, off: Int6
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_FEAT_OFF_INLINE_UBO), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_FEAT_OFF_DEMOTE_HELPER), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_FEAT_OFF_SYNC2), 1_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_FEAT_OFF_DYNAMIC_RENDERING), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_FEAT_OFF_DYNAMIC_RENDERING), 0_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_FEAT_OFF_MAINTENANCE4), 1_u32)
   elsif stype == vko.VK_STYPE_BDA_FEATURES
     bda_flag = trusted(reason: "read cached BDA support flag") do Mem.volatile_read_u32(Mem.addr_of(G_SNAP_BDA_SUPPORTED)) end
     Mem.volatile_write_u32(Ffi.ptr_add(node, off), bda_flag)
+  elsif stype == vko.VK_STYPE_DYNAMIC_RENDERING_FEATURES
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off), 0_u32)
   elsif stype == vko.VK_STYPE_TIMELINE_SEM_FEATURES ||
         stype == vko.VK_STYPE_SYNC2_FEATURES ||
-        stype == vko.VK_STYPE_DYNAMIC_RENDERING_FEATURES ||
         stype == vko.VK_STYPE_HOST_QUERY_RESET_FEATURES ||
         stype == vko.VK_STYPE_MAINTENANCE4_FEATURES
     Mem.volatile_write_u32(Ffi.ptr_add(node, off), 1_u32)
@@ -1189,6 +1201,41 @@ pub def read_update_buf_slice(off: UInt32, size: UInt32) -> Array[UInt8]
   out
 end
 
+# Appends pre-encoded extended HCMD payload bytes into 64 KiB BSS staging ring for `REC_OP_EXT_RECORD`.
+pub def stash_ext_cmd_bytes!(src: Bytes) -> UInt32
+  sz = src.size.to_u32
+  return EXT_CMD_STAGE_CAP.to_u32 if sz == 0_u32 || sz.to_u64 > EXT_CMD_STAGE_CAP
+  trusted(reason: "append extended HCMD record payload bytes into 64 KiB BSS staging ring") do
+    mut cur = Mem.volatile_read_u32(Mem.addr_of(G_EXT_CMD_STAGE_LEN))
+    if cur.to_u64 + sz.to_u64 > EXT_CMD_STAGE_CAP
+      cur = 0_u32
+    end
+    ffi.memmove!(Ffi.ptr_add(Mem.addr_of(G_EXT_CMD_STAGE), cur.to_i64), src.as_ptr, sz.to_u64)
+    Mem.volatile_write_u32(Mem.addr_of(G_EXT_CMD_STAGE_LEN), cur + sz)
+    cur
+  end
+end
+
+pub def read_ext_cmd_slice(off: UInt32, size: UInt32) -> Array[UInt8]
+  mut out = Array[UInt8].with_capacity(size.to_size)
+  return out if size == 0_u32 || off.to_u64 + size.to_u64 > EXT_CMD_STAGE_CAP
+  out.resize!(size.to_size)
+  trusted(reason: "copy staged extended HCMD record bytes for replay") do
+    ffi.memmove!(out.as_mut_ptr, Ffi.ptr_add(Mem.addr_of(G_EXT_CMD_STAGE), off.to_i64), size.to_u64)
+  end
+  out
+end
+
+# Inlines all recorded entries from secondary CB `src_slot` into primary CB `dst_slot` (`vkCmdExecuteCommands`).
+pub def copy_cb_cmds_into!(src_slot: Int64, dst_slot: Int64)
+  return if src_slot == dst_slot || src_slot < 0 || src_slot >= MAX_CB_SLOTS || dst_slot < 0 || dst_slot >= MAX_CB_SLOTS
+  cnt = cmd_ring_count_for(src_slot)
+  for ci in 0...cnt.to_i64
+    e = read_cmd_ring_entry_for(src_slot, ci)
+    push_recorded_cmd_for!(dst_slot, e.op_kind, e.a0, e.a1, e.a2, e.a3, e.a4)
+  end
+end
+
 pub def cmd_ring_count_for(cb_slot: Int64) -> UInt32
   s = if cb_slot < 0 || cb_slot >= MAX_CB_SLOTS then 0 else cb_slot end
   trusted(reason: "read recorded command count for CB slot") do
@@ -1249,6 +1296,7 @@ pub def close_live_transport_and_shadows!
     Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_CURSOR), 0_u64)
     Mem.volatile_write_u32(Mem.addr_of(G_PUSH_CONST_LEN), 0_u32)
     Mem.volatile_write_u32(Mem.addr_of(G_UPDATE_BUF_LEN), 0_u32)
+    Mem.volatile_write_u32(Mem.addr_of(G_EXT_CMD_STAGE_LEN), 0_u32)
     Mem.volatile_write_u32(Mem.addr_of(G_GPU_PENDING_READBACK), 0_u32)
     Mem.volatile_write_u32(Mem.addr_of(G_CMD_LAST_CB_SLOT), 0_u32)
     for cs in 0...MAX_CB_SLOTS

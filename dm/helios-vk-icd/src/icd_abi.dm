@@ -989,6 +989,52 @@ def lookup_vk13_cmd_proc(p_name: RawPtr) -> RawPtr
   Ffi.null
 end
 
+def lookup_device_ok_or_void_proc(p_name: RawPtr) -> RawPtr
+  if cstr_ptr_eq?(p_name, "vkFlushMappedMemoryRanges") || cstr_ptr_eq?(p_name, "vkInvalidateMappedMemoryRanges") ||
+     cstr_ptr_eq?(p_name, "vkBindBufferMemory") || cstr_ptr_eq?(p_name, "vkBindBufferMemory2") ||
+     cstr_ptr_eq?(p_name, "vkBindBufferMemory2KHR") || cstr_ptr_eq?(p_name, "vkBindImageMemory") ||
+     cstr_ptr_eq?(p_name, "vkBindImageMemory2") || cstr_ptr_eq?(p_name, "vkBindImageMemory2KHR") ||
+     cstr_ptr_eq?(p_name, "vkQueueSubmit") || cstr_ptr_eq?(p_name, "vkQueueSubmit2") ||
+     cstr_ptr_eq?(p_name, "vkQueueSubmit2KHR") || cstr_ptr_eq?(p_name, "vkQueueWaitIdle") ||
+     cstr_ptr_eq?(p_name, "vkDeviceWaitIdle") || cstr_ptr_eq?(p_name, "vkQueueBindSparse") ||
+     cstr_ptr_eq?(p_name, "vkResetFences") || cstr_ptr_eq?(p_name, "vkGetFenceStatus") ||
+     cstr_ptr_eq?(p_name, "vkWaitForFences") || cstr_ptr_eq?(p_name, "vkWaitSemaphores") ||
+     cstr_ptr_eq?(p_name, "vkWaitSemaphoresKHR") || cstr_ptr_eq?(p_name, "vkSignalSemaphore") ||
+     cstr_ptr_eq?(p_name, "vkSignalSemaphoreKHR") || cstr_ptr_eq?(p_name, "vkGetSemaphoreWin32HandleKHR") ||
+     cstr_ptr_eq?(p_name, "vkImportSemaphoreWin32HandleKHR") || cstr_ptr_eq?(p_name, "vkGetEventStatus") ||
+     cstr_ptr_eq?(p_name, "vkSetEvent") || cstr_ptr_eq?(p_name, "vkResetEvent") ||
+     cstr_ptr_eq?(p_name, "vkGetQueryPoolResults") || cstr_ptr_eq?(p_name, "vkGetPipelineCacheData") ||
+     cstr_ptr_eq?(p_name, "vkMergePipelineCaches") || cstr_ptr_eq?(p_name, "vkResetDescriptorPool") ||
+     cstr_ptr_eq?(p_name, "vkAllocateDescriptorSets") || cstr_ptr_eq?(p_name, "vkFreeDescriptorSets") ||
+     cstr_ptr_eq?(p_name, "vkResetCommandPool") || cstr_ptr_eq?(p_name, "vkBeginCommandBuffer") ||
+     cstr_ptr_eq?(p_name, "vkEndCommandBuffer") || cstr_ptr_eq?(p_name, "vkResetCommandBuffer") ||
+     cstr_ptr_eq?(p_name, "vkSetPrivateData") || cstr_ptr_eq?(p_name, "vkSetPrivateDataEXT") ||
+     cstr_ptr_eq?(p_name, "vkGetCalibratedTimestampsEXT") || cstr_ptr_eq?(p_name, "vkGetCalibratedTimestampsKHR") ||
+     cstr_ptr_eq?(p_name, "vkQueuePresentKHR") || cstr_ptr_eq?(p_name, "vkWaitForPresentKHR") ||
+     cstr_ptr_eq?(p_name, "vkGetDeviceGroupSurfacePresentModes2EXT") || cstr_ptr_eq?(p_name, "vkGetRefreshCycleDurationGOOGLE") ||
+     cstr_ptr_eq?(p_name, "vkGetPastPresentationTimingGOOGLE") || cstr_ptr_eq?(p_name, "vkAcquireFullScreenExclusiveModeEXT") ||
+     cstr_ptr_eq?(p_name, "vkReleaseFullScreenExclusiveModeEXT")
+    return Ffi.ptr_add(vk_result_ok_entrypoint, 0)
+  elsif cstr_ptr_eq?(p_name, "vkFreeCommandBuffers") || cstr_ptr_eq?(p_name, "vkTrimCommandPool") ||
+        cstr_ptr_eq?(p_name, "vkTrimCommandPoolKHR") || cstr_ptr_eq?(p_name, "vkUpdateDescriptorSets") ||
+        cstr_ptr_eq?(p_name, "vkUpdateDescriptorSetWithTemplate") || cstr_ptr_eq?(p_name, "vkUpdateDescriptorSetWithTemplateKHR") ||
+        cstr_ptr_eq?(p_name, "vkGetDescriptorSetLayoutSupport") || cstr_ptr_eq?(p_name, "vkGetDescriptorSetLayoutSupportKHR") ||
+        cstr_ptr_eq?(p_name, "vkGetDeviceMemoryCommitment") || cstr_ptr_eq?(p_name, "vkGetImageSparseMemoryRequirements") ||
+        cstr_ptr_eq?(p_name, "vkGetImageSparseMemoryRequirements2") || cstr_ptr_eq?(p_name, "vkGetImageSparseMemoryRequirements2KHR") ||
+        cstr_ptr_eq?(p_name, "vkGetDeviceImageSparseMemoryRequirements") || cstr_ptr_eq?(p_name, "vkGetDeviceImageSparseMemoryRequirementsKHR") ||
+        cstr_ptr_eq?(p_name, "vkGetImageSubresourceLayout") || cstr_ptr_eq?(p_name, "vkGetImageSubresourceLayout2") ||
+        cstr_ptr_eq?(p_name, "vkGetImageSubresourceLayout2EXT") || cstr_ptr_eq?(p_name, "vkGetImageSubresourceLayout2KHR") ||
+        cstr_ptr_eq?(p_name, "vkGetDeviceImageSubresourceLayout") || cstr_ptr_eq?(p_name, "vkGetDeviceImageSubresourceLayoutKHR") ||
+        cstr_ptr_eq?(p_name, "vkGetRenderAreaGranularity") || cstr_ptr_eq?(p_name, "vkGetRenderingAreaGranularity") ||
+        cstr_ptr_eq?(p_name, "vkGetRenderingAreaGranularityKHR") || cstr_ptr_eq?(p_name, "vkResetQueryPool") ||
+        cstr_ptr_eq?(p_name, "vkResetQueryPoolEXT") || cstr_ptr_eq?(p_name, "vkGetPrivateData") ||
+        cstr_ptr_eq?(p_name, "vkGetPrivateDataEXT") || cstr_ptr_eq?(p_name, "vkGetDeviceGroupPeerMemoryFeatures") ||
+        cstr_ptr_eq?(p_name, "vkGetDeviceGroupPeerMemoryFeaturesKHR")
+    return Ffi.ptr_add(vk_void_entrypoint, 0)
+  end
+  lookup_vk13_cmd_proc(p_name)
+end
+
 def lookup_device_proc(p_name: RawPtr) -> RawPtr
   if cstr_ptr_eq?(p_name, "vkGetDeviceProcAddr")
     return Ffi.ptr_add(vk_get_device_proc_addr, 0)
@@ -1062,49 +1108,8 @@ def lookup_device_proc(p_name: RawPtr) -> RawPtr
     return Ffi.ptr_add(vk_acquire_next_image, 0)
   elsif cstr_ptr_eq?(p_name, "vkAcquireNextImage2KHR")
     return Ffi.ptr_add(vk_acquire_next_image2, 0)
-  elsif cstr_ptr_eq?(p_name, "vkFlushMappedMemoryRanges") || cstr_ptr_eq?(p_name, "vkInvalidateMappedMemoryRanges") ||
-        cstr_ptr_eq?(p_name, "vkBindBufferMemory") || cstr_ptr_eq?(p_name, "vkBindBufferMemory2") ||
-        cstr_ptr_eq?(p_name, "vkBindBufferMemory2KHR") || cstr_ptr_eq?(p_name, "vkBindImageMemory") ||
-        cstr_ptr_eq?(p_name, "vkBindImageMemory2") || cstr_ptr_eq?(p_name, "vkBindImageMemory2KHR") ||
-        cstr_ptr_eq?(p_name, "vkQueueSubmit") || cstr_ptr_eq?(p_name, "vkQueueSubmit2") ||
-        cstr_ptr_eq?(p_name, "vkQueueSubmit2KHR") || cstr_ptr_eq?(p_name, "vkQueueWaitIdle") ||
-        cstr_ptr_eq?(p_name, "vkDeviceWaitIdle") || cstr_ptr_eq?(p_name, "vkQueueBindSparse") ||
-        cstr_ptr_eq?(p_name, "vkResetFences") || cstr_ptr_eq?(p_name, "vkGetFenceStatus") ||
-        cstr_ptr_eq?(p_name, "vkWaitForFences") || cstr_ptr_eq?(p_name, "vkWaitSemaphores") ||
-        cstr_ptr_eq?(p_name, "vkWaitSemaphoresKHR") || cstr_ptr_eq?(p_name, "vkSignalSemaphore") ||
-        cstr_ptr_eq?(p_name, "vkSignalSemaphoreKHR") || cstr_ptr_eq?(p_name, "vkGetSemaphoreWin32HandleKHR") ||
-        cstr_ptr_eq?(p_name, "vkImportSemaphoreWin32HandleKHR") || cstr_ptr_eq?(p_name, "vkGetEventStatus") ||
-        cstr_ptr_eq?(p_name, "vkSetEvent") || cstr_ptr_eq?(p_name, "vkResetEvent") ||
-        cstr_ptr_eq?(p_name, "vkGetQueryPoolResults") || cstr_ptr_eq?(p_name, "vkGetPipelineCacheData") ||
-        cstr_ptr_eq?(p_name, "vkMergePipelineCaches") || cstr_ptr_eq?(p_name, "vkResetDescriptorPool") ||
-        cstr_ptr_eq?(p_name, "vkAllocateDescriptorSets") || cstr_ptr_eq?(p_name, "vkFreeDescriptorSets") ||
-        cstr_ptr_eq?(p_name, "vkResetCommandPool") || cstr_ptr_eq?(p_name, "vkBeginCommandBuffer") ||
-        cstr_ptr_eq?(p_name, "vkEndCommandBuffer") || cstr_ptr_eq?(p_name, "vkResetCommandBuffer") ||
-        cstr_ptr_eq?(p_name, "vkSetPrivateData") || cstr_ptr_eq?(p_name, "vkSetPrivateDataEXT") ||
-        cstr_ptr_eq?(p_name, "vkGetCalibratedTimestampsEXT") || cstr_ptr_eq?(p_name, "vkGetCalibratedTimestampsKHR") ||
-        cstr_ptr_eq?(p_name, "vkQueuePresentKHR") || cstr_ptr_eq?(p_name, "vkWaitForPresentKHR") ||
-        cstr_ptr_eq?(p_name, "vkGetDeviceGroupSurfacePresentModes2EXT") || cstr_ptr_eq?(p_name, "vkGetRefreshCycleDurationGOOGLE") ||
-        cstr_ptr_eq?(p_name, "vkGetPastPresentationTimingGOOGLE") || cstr_ptr_eq?(p_name, "vkAcquireFullScreenExclusiveModeEXT") ||
-        cstr_ptr_eq?(p_name, "vkReleaseFullScreenExclusiveModeEXT")
-    return Ffi.ptr_add(vk_result_ok_entrypoint, 0)
-  elsif cstr_ptr_eq?(p_name, "vkFreeCommandBuffers") || cstr_ptr_eq?(p_name, "vkTrimCommandPool") ||
-        cstr_ptr_eq?(p_name, "vkTrimCommandPoolKHR") || cstr_ptr_eq?(p_name, "vkUpdateDescriptorSets") ||
-        cstr_ptr_eq?(p_name, "vkUpdateDescriptorSetWithTemplate") || cstr_ptr_eq?(p_name, "vkUpdateDescriptorSetWithTemplateKHR") ||
-        cstr_ptr_eq?(p_name, "vkGetDescriptorSetLayoutSupport") || cstr_ptr_eq?(p_name, "vkGetDescriptorSetLayoutSupportKHR") ||
-        cstr_ptr_eq?(p_name, "vkGetDeviceMemoryCommitment") || cstr_ptr_eq?(p_name, "vkGetImageSparseMemoryRequirements") ||
-        cstr_ptr_eq?(p_name, "vkGetImageSparseMemoryRequirements2") || cstr_ptr_eq?(p_name, "vkGetImageSparseMemoryRequirements2KHR") ||
-        cstr_ptr_eq?(p_name, "vkGetDeviceImageSparseMemoryRequirements") || cstr_ptr_eq?(p_name, "vkGetDeviceImageSparseMemoryRequirementsKHR") ||
-        cstr_ptr_eq?(p_name, "vkGetImageSubresourceLayout") || cstr_ptr_eq?(p_name, "vkGetImageSubresourceLayout2") ||
-        cstr_ptr_eq?(p_name, "vkGetImageSubresourceLayout2EXT") || cstr_ptr_eq?(p_name, "vkGetImageSubresourceLayout2KHR") ||
-        cstr_ptr_eq?(p_name, "vkGetDeviceImageSubresourceLayout") || cstr_ptr_eq?(p_name, "vkGetDeviceImageSubresourceLayoutKHR") ||
-        cstr_ptr_eq?(p_name, "vkGetRenderAreaGranularity") || cstr_ptr_eq?(p_name, "vkGetRenderingAreaGranularity") ||
-        cstr_ptr_eq?(p_name, "vkGetRenderingAreaGranularityKHR") || cstr_ptr_eq?(p_name, "vkResetQueryPool") ||
-        cstr_ptr_eq?(p_name, "vkResetQueryPoolEXT") || cstr_ptr_eq?(p_name, "vkGetPrivateData") ||
-        cstr_ptr_eq?(p_name, "vkGetPrivateDataEXT") || cstr_ptr_eq?(p_name, "vkGetDeviceGroupPeerMemoryFeatures") ||
-        cstr_ptr_eq?(p_name, "vkGetDeviceGroupPeerMemoryFeaturesKHR")
-    return Ffi.ptr_add(vk_void_entrypoint, 0)
   end
-  lookup_vk13_cmd_proc(p_name)
+  lookup_device_ok_or_void_proc(p_name)
 end
 
 # ============================================================================

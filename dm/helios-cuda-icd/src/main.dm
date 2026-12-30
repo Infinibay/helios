@@ -7,6 +7,7 @@
 module HeliosCudaIcdMain
 
 import std.core.endian as endian
+import helios_proto.debug_trace as dt
 import cuda_core as cc
 import cuda_struct_offsets as cso
 import cuda_abi as abi
@@ -160,6 +161,47 @@ pub verified total def verify_cuda_batch_launch_configs?(
   ok
 end
 
+def probe_live_cuda_ptx_kernel!(mut cli: transport.CudaTransportClient, ctx_id: UInt64, dptr: UInt64) -> Int32
+  ptx_src = ".version 7.0\n.target sm_52\n.address_size 64\n.visible .entry write_magic(.param .u64 out_ptr) {\n  .reg .u64 %rd1;\n  .reg .u32 %r1;\n  ld.param.u64 %rd1, [out_ptr];\n  mov.u32 %r1, 0xCAFEBABE;\n  st.global.u32 [%rd1], %r1;\n  ret;\n}\n\0"
+  mod_id = match cli.live_module_load_data!(ctx_id, ptx_src.as_bytes)
+    when Ok(m)  then m
+    when Err(e) then puts("helios-cuda-icd live-probe FAIL (cuModuleLoadData=#{dt.cu_result_name(e)})"); return 1_i32
+  end
+  defer do _ = cli.live_module_unload!(ctx_id, mod_id) end
+  func_id = match cli.live_module_get_function!(ctx_id, mod_id, "write_magic")
+    when Ok(f)  then f
+    when Err(e) then puts("helios-cuda-icd live-probe FAIL (cuModuleGetFunction=#{dt.cu_result_name(e)})"); return 1_i32
+  end
+  mut p0 = Array[UInt8].with_capacity(8_u64)
+  dptr_le = endian.write_le_u64(dptr)
+  for k in 0...8
+    p0.push!(dptr_le[k])
+  end
+  mut kparams = Array[Array[UInt8]].new
+  kparams.push!(p0)
+  mut empty_extra = Array[UInt8].new
+  rc_launch = cli.live_launch_kernel!(ctx_id, func_id, 1_u32, 1_u32, 1_u32, 1_u32, 1_u32, 1_u32, 0_u32, 0_u64, kparams, empty_extra.as_bytes)
+  if rc_launch != cc.CUDA_SUCCESS
+    puts("helios-cuda-icd live-probe FAIL (cuLaunchKernel=#{dt.cu_result_name(rc_launch)})")
+    return 1_i32
+  end
+  rc_sync = cli.live_ctx_synchronize!(ctx_id)
+  if rc_sync != cc.CUDA_SUCCESS
+    puts("helios-cuda-icd live-probe FAIL (cuCtxSynchronize=#{dt.cu_result_name(rc_sync)})")
+    return 1_i32
+  end
+  out4 = match cli.live_memcpy_dtoh!(ctx_id, dptr, None, 4_u64)
+    when Ok(b)  then b
+    when Err(e) then puts("helios-cuda-icd live-probe FAIL (post-kernel DtoH=#{dt.cu_result_name(e)})"); return 1_i32
+  end
+  got_magic = endian.read_le_u32(out4.as_bytes, 0_u64)
+  if got_magic != 0xCAFEBABE_u32
+    puts("helios-cuda-icd live-probe FAIL (kernel magic=#{got_magic})")
+    return 1_i32
+  end
+  0_i32
+end
+
 def run_live_cuda_probe -> Int32
   mut cli = match transport.CudaTransportClient.connect_from_env
     when Ok(c)  then c
@@ -168,49 +210,45 @@ def run_live_cuda_probe -> Int32
       return 1_i32
   end
   defer do cli.close! end
-
   rc_init = cli.live_init!(0_u32)
   if rc_init != cc.CUDA_SUCCESS
-    puts("helios-cuda-icd live-probe FAIL (cuInit=#{rc_init})")
+    puts("helios-cuda-icd live-probe FAIL (cuInit=#{dt.cu_result_name(rc_init)})")
     return 1_i32
   end
   dev_cnt = match cli.live_device_get_count!
     when Ok(n)  then n
-    when Err(e) then puts("helios-cuda-icd live-probe FAIL (cuDeviceGetCount=#{e})"); return 1_i32
+    when Err(e) then puts("helios-cuda-icd live-probe FAIL (cuDeviceGetCount=#{dt.cu_result_name(e)})"); return 1_i32
   end
   dev_name = match cli.live_device_get_name!(0_i32)
     when Ok(s)  then s
-    when Err(e) then puts("helios-cuda-icd live-probe FAIL (cuDeviceGetName=#{e})"); return 1_i32
+    when Err(e) then puts("helios-cuda-icd live-probe FAIL (cuDeviceGetName=#{dt.cu_result_name(e)})"); return 1_i32
   end
   total_mem = match cli.live_device_total_mem!(0_i32)
     when Ok(m)  then m
-    when Err(e) then puts("helios-cuda-icd live-probe FAIL (cuDeviceTotalMem=#{e})"); return 1_i32
+    when Err(e) then puts("helios-cuda-icd live-probe FAIL (cuDeviceTotalMem=#{dt.cu_result_name(e)})"); return 1_i32
   end
   ctx_id = match cli.live_ctx_create!(0_i32, 0_u32)
     when Ok(c)  then c
-    when Err(e) then puts("helios-cuda-icd live-probe FAIL (cuCtxCreate=#{e})"); return 1_i32
+    when Err(e) then puts("helios-cuda-icd live-probe FAIL (cuCtxCreate=#{dt.cu_result_name(e)})"); return 1_i32
   end
   defer do _ = cli.live_ctx_destroy!(ctx_id) end
-
   dptr = match cli.live_mem_alloc!(ctx_id, 64_u64)
     when Ok(p)  then p
-    when Err(e) then puts("helios-cuda-icd live-probe FAIL (cuMemAlloc=#{e})"); return 1_i32
+    when Err(e) then puts("helios-cuda-icd live-probe FAIL (cuMemAlloc=#{dt.cu_result_name(e)})"); return 1_i32
   end
   defer do _ = cli.live_mem_free!(ctx_id, dptr) end
-
-  # 64B VRAM HtoD -> DtoH round-trip check
   mut tx = Array[UInt8].with_capacity(64_u64)
   for i in 0...64
     tx.push!(((i * 7 + 13) & 255).to_u8)
   end
   rc_h2d = cli.live_memcpy_htod!(ctx_id, dptr, None, tx.as_bytes)
   if rc_h2d != cc.CUDA_SUCCESS
-    puts("helios-cuda-icd live-probe FAIL (cuMemcpyHtoD=#{rc_h2d})")
+    puts("helios-cuda-icd live-probe FAIL (cuMemcpyHtoD=#{dt.cu_result_name(rc_h2d)})")
     return 1_i32
   end
   rx = match cli.live_memcpy_dtoh!(ctx_id, dptr, None, 64_u64)
     when Ok(b)  then b
-    when Err(e) then puts("helios-cuda-icd live-probe FAIL (cuMemcpyDtoH=#{e})"); return 1_i32
+    when Err(e) then puts("helios-cuda-icd live-probe FAIL (cuMemcpyDtoH=#{dt.cu_result_name(e)})"); return 1_i32
   end
   if rx.size != 64_u64
     puts("helios-cuda-icd live-probe FAIL (dtoh size=#{rx.size})")
@@ -222,47 +260,8 @@ def run_live_cuda_probe -> Int32
       return 1_i32
     end
   end
-
-  # Real PTX kernel execution on GPU: writes 0xCAFEBABE to dptr[0]
-  ptx_src = ".version 7.0\n.target sm_52\n.address_size 64\n.visible .entry write_magic(.param .u64 out_ptr) {\n  .reg .u64 %rd1;\n  .reg .u32 %r1;\n  ld.param.u64 %rd1, [out_ptr];\n  mov.u32 %r1, 0xCAFEBABE;\n  st.global.u32 [%rd1], %r1;\n  ret;\n}\n\0"
-  mod_id = match cli.live_module_load_data!(ctx_id, ptx_src.as_bytes)
-    when Ok(m)  then m
-    when Err(e) then puts("helios-cuda-icd live-probe FAIL (cuModuleLoadData=#{e})"); return 1_i32
-  end
-  defer do _ = cli.live_module_unload!(ctx_id, mod_id) end
-
-  func_id = match cli.live_module_get_function!(ctx_id, mod_id, "write_magic")
-    when Ok(f)  then f
-    when Err(e) then puts("helios-cuda-icd live-probe FAIL (cuModuleGetFunction=#{e})"); return 1_i32
-  end
-
-  mut p0 = Array[UInt8].with_capacity(8_u64)
-  dptr_le = endian.write_le_u64(dptr)
-  for k in 0...8
-    p0.push!(dptr_le[k])
-  end
-  mut kparams = Array[Array[UInt8]].new
-  kparams.push!(p0)
-  mut empty_extra = Array[UInt8].new
-  rc_launch = cli.live_launch_kernel!(ctx_id, func_id, 1_u32, 1_u32, 1_u32, 1_u32, 1_u32, 1_u32, 0_u32, 0_u64, kparams, empty_extra.as_bytes)
-  if rc_launch != cc.CUDA_SUCCESS
-    puts("helios-cuda-icd live-probe FAIL (cuLaunchKernel=#{rc_launch})")
-    return 1_i32
-  end
-  rc_sync = cli.live_ctx_synchronize!(ctx_id)
-  if rc_sync != cc.CUDA_SUCCESS
-    puts("helios-cuda-icd live-probe FAIL (cuCtxSynchronize=#{rc_sync})")
-    return 1_i32
-  end
-  out4 = match cli.live_memcpy_dtoh!(ctx_id, dptr, None, 4_u64)
-    when Ok(b)  then b
-    when Err(e) then puts("helios-cuda-icd live-probe FAIL (post-kernel DtoH=#{e})"); return 1_i32
-  end
-  got_magic = endian.read_le_u32(out4.as_bytes, 0_u64)
-  if got_magic != 0xCAFEBABE_u32
-    puts("helios-cuda-icd live-probe FAIL (kernel magic=#{got_magic})")
-    return 1_i32
-  end
+  rc_ptx = probe_live_cuda_ptx_kernel!(mut cli, ctx_id, dptr)
+  return rc_ptx if rc_ptx != 0_i32
   puts("helios-cuda-icd live-probe PASS (devices=#{dev_cnt}, gpu='#{dev_name}', vram=#{total_mem}, vram_64b=ok, ptx_kernel=0xCAFEBABE)")
   0_i32
 end

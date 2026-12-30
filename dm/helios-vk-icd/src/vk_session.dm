@@ -11,6 +11,7 @@ import helios_proto.opcodes as op
 import helios_proto.codec as pcodec
 import helios_proto.handle as ph
 import helios_proto.present as pp
+import helios_proto.debug_trace as dt
 import shadow_core as sc
 import handles as h
 import memory as mem
@@ -149,90 +150,13 @@ pub def encode_create_context_req(app_name: StrView, api_version: UInt32) -> Res
   Ok(bw.buf)
 end
 
-# Decodes `CreateContextResp` (`context_id` + leading `PhysicalDeviceSnapshot` header through
-# `queue_families` & `memory_types`) byte-for-byte with Rust `helios-proto/src/vulkan/capabilities/mod.rs`.
-pub def decode_create_context_resp_summary(payload: Bytes) -> Result[VkContextSummary, String]
-  mut br = pcodec.BinReader.new(payload)
-  ctx_id = match br.read_u64!
-    when Ok(v)  then v
-    when Err(_) then return Err("truncated CreateContextResp.context_id")
-  end
-  api_ver = match br.read_u32!
-    when Ok(v)  then v
-    when Err(_) then return Err("truncated snapshot.api_version")
-  end
-  drv_ver = match br.read_u32!
-    when Ok(v)  then v
-    when Err(_) then return Err("truncated snapshot.driver_version")
-  end
-  vendor_id = match br.read_u32!
-    when Ok(v)  then v
-    when Err(_) then return Err("truncated snapshot.vendor_id")
-  end
-  device_id = match br.read_u32!
-    when Ok(v)  then v
-    when Err(_) then return Err("truncated snapshot.device_id")
-  end
-  device_type = match br.read_i32!
-    when Ok(v)  then v
-    when Err(_) then return Err("truncated snapshot.device_type")
-  end
-  dev_name = match br.read_str_capped!(256_u64)
-    when Ok(s)  then s.to_string
-    when Err(_) then return Err("truncated snapshot.device_name")
-  end
-  # pipeline_cache_uuid (16B) + device_uuid (16B)
-  uuids_raw = match br.read_exact!(32_u64)
-    when Ok(b)  then b
-    when Err(_) then return Err("truncated snapshot UUIDs")
-  end
-  mut pc_uuid: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
-  mut dev_uuid: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
-  for ui in 0...16
-    pc_uuid[ui] = uuids_raw.byte_at(ui.to_size)
-    dev_uuid[ui] = uuids_raw.byte_at((16 + ui).to_size)
-  end
-  drv_id = match br.read_i32!
-    when Ok(v)  then v
-    when Err(_) then return Err("truncated snapshot.driver_id")
-  end
-  drv_name = match br.read_str_capped!(256_u64)
-    when Ok(s)  then s.to_string
-    when Err(_) then return Err("truncated snapshot.driver_name")
-  end
-  drv_info = match br.read_str_capped!(256_u64)
-    when Ok(s)  then s.to_string
-    when Err(_) then return Err("truncated snapshot.driver_info")
-  end
-  # conformance_version(4) + subgroup_size(4) + timestamp_period(4) + max_memory_allocation_count(4) + 6*u64(48) = 64B
-  scalars_raw = match br.read_exact!(64_u64)
-    when Ok(b)  then b
-    when Err(_) then return Err("truncated snapshot scalar limits")
-  end
-  mut conf_ver: FixedArray[UInt8, 4] = FixedArray.filled(0_u8)
-  for ci in 0...4
-    conf_ver[ci] = scalars_raw.byte_at(ci.to_size)
-  end
-  raw_sg_sz = endian.read_le_u32(scalars_raw, 4_u64)
-  sg_sz = if raw_sg_sz == 0_u32 then 32_u32 else raw_sg_sz end
-  coh_en = match br.read_bool!
-    when Ok(v)  then v
-    when Err(_) then return Err("truncated snapshot.coherent_shm_enabled")
-  end
-  coh_idx = match br.read_u32!
-    when Ok(v)  then v
-    when Err(_) then return Err("truncated snapshot.coherent_shm_memory_type_index")
-  end
-  bda = match br.read_bool!
-    when Ok(v)  then v
-    when Err(_) then return Err("truncated snapshot.bda_supported")
-  end
-  _ = match br.read_bool! # robustness2_enabled
-    when Ok(_)  then
-    when Err(_) then return Err("truncated snapshot.robustness2_enabled")
-  end
+struct SnapshotMemTables
+  host_vis_idx: UInt32
+  memory_types: Array[VkMemoryTypeInfo]
+  memory_heaps: Array[VkMemoryHeapInfo]
+end
 
-  # queue_families: u32 len + len * (6 * u32 = 24B)
+def decode_snapshot_queue_families!(mut br: pcodec.BinReader) -> Result[Array[VkQueueFamilyInfo], String]
   qf_len = match br.read_u32!
     when Ok(v)  then v
     when Err(_) then return Err("truncated snapshot.queue_families len")
@@ -255,16 +179,19 @@ pub def decode_create_context_resp_summary(payload: Bytes) -> Result[VkContextSu
       granularity_z: q_gz
     ))
   end
+  Ok(qf_list)
+end
 
-  # memory_types: u32 len + len * (property_flags: u32, heap_index: u32)
+def decode_snapshot_mem_tables!(mut br: pcodec.BinReader) -> Result[SnapshotMemTables, String]
   mt_len = match br.read_u32!
     when Ok(v)  then v
     when Err(_) then return Err("truncated snapshot.memory_types len")
   end
   return Err("memory_types len exceeds cap") if mt_len > 32_u32
   mut mt_list = Array[VkMemoryTypeInfo].with_capacity(mt_len.to_size)
-  host_vis_idx: UInt32 = 1_u32
-  found_hv = false
+  mut host_vis_idx: UInt32 = 1_u32
+  mut found_hv = false
+  want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
   for mi in 0...mt_len.to_i64
     pflags = match br.read_u32!
       when Ok(v)  then v
@@ -275,20 +202,14 @@ pub def decode_create_context_resp_summary(payload: Bytes) -> Result[VkContextSu
       when Err(_) then return Err("truncated memory_type.heap_index")
     end
     mt_list.push!(VkMemoryTypeInfo.new(property_flags: pflags, heap_index: hidx))
-    want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
     if !found_hv && (pflags & want) == want
       host_vis_idx = mi.to_u32
       found_hv = true
     end
   end
-
-  # Optional memory_heaps (may be absent in minimal unit-test mocks; decode when >= 4 bytes remain)
   mut mh_list = Array[VkMemoryHeapInfo].new
   if br.remaining >= 4_u64
-    mh_len = match br.read_u32!
-      when Ok(v)  then v
-      when Err(_) then 0_u32
-    end
+    mh_len = match br.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
     if mh_len <= 16_u32 && br.remaining >= mh_len.to_u64 * 12_u64
       for _hi in 0...mh_len.to_i64
         h_sz = match br.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
@@ -297,7 +218,49 @@ pub def decode_create_context_resp_summary(payload: Bytes) -> Result[VkContextSu
       end
     end
   end
+  Ok(SnapshotMemTables.new(host_vis_idx: host_vis_idx, memory_types: mt_list, memory_heaps: mh_list))
+end
 
+# Decodes `CreateContextResp` (`context_id` + leading `PhysicalDeviceSnapshot` header through
+# `queue_families`, `memory_types` & `memory_heaps`).
+pub def decode_create_context_resp_summary(payload: Bytes) -> Result[VkContextSummary, String]
+  mut br = pcodec.BinReader.new(payload)
+  ctx_id = match br.read_u64! when Ok(v) then v when Err(_) then return Err("truncated CreateContextResp.context_id") end
+  api_ver = match br.read_u32! when Ok(v) then v when Err(_) then return Err("truncated snapshot.api_version") end
+  drv_ver = match br.read_u32! when Ok(v) then v when Err(_) then return Err("truncated snapshot.driver_version") end
+  vendor_id = match br.read_u32! when Ok(v) then v when Err(_) then return Err("truncated snapshot.vendor_id") end
+  device_id = match br.read_u32! when Ok(v) then v when Err(_) then return Err("truncated snapshot.device_id") end
+  device_type = match br.read_i32! when Ok(v) then v when Err(_) then return Err("truncated snapshot.device_type") end
+  dev_name = match br.read_str_capped!(256_u64) when Ok(s) then s.to_string when Err(_) then return Err("truncated snapshot.device_name") end
+  uuids_raw = match br.read_exact!(32_u64) when Ok(b) then b when Err(_) then return Err("truncated snapshot UUIDs") end
+  mut pc_uuid: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  mut dev_uuid: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  for ui in 0...16
+    pc_uuid[ui] = uuids_raw.byte_at(ui.to_size)
+    dev_uuid[ui] = uuids_raw.byte_at((16 + ui).to_size)
+  end
+  drv_id = match br.read_i32! when Ok(v) then v when Err(_) then return Err("truncated snapshot.driver_id") end
+  drv_name = match br.read_str_capped!(256_u64) when Ok(s) then s.to_string when Err(_) then return Err("truncated snapshot.driver_name") end
+  drv_info = match br.read_str_capped!(256_u64) when Ok(s) then s.to_string when Err(_) then return Err("truncated snapshot.driver_info") end
+  scalars_raw = match br.read_exact!(64_u64) when Ok(b) then b when Err(_) then return Err("truncated snapshot scalar limits") end
+  mut conf_ver: FixedArray[UInt8, 4] = FixedArray.filled(0_u8)
+  for ci in 0...4
+    conf_ver[ci] = scalars_raw.byte_at(ci.to_size)
+  end
+  raw_sg_sz = endian.read_le_u32(scalars_raw, 4_u64)
+  sg_sz = if raw_sg_sz == 0_u32 then 32_u32 else raw_sg_sz end
+  coh_en = match br.read_bool! when Ok(v) then v when Err(_) then return Err("truncated snapshot.coherent_shm_enabled") end
+  coh_idx = match br.read_u32! when Ok(v) then v when Err(_) then return Err("truncated snapshot.coherent_shm_memory_type_index") end
+  bda = match br.read_bool! when Ok(v) then v when Err(_) then return Err("truncated snapshot.bda_supported") end
+  _ = match br.read_bool! when Ok(_) then when Err(_) then return Err("truncated snapshot.robustness2_enabled") end
+  qf_list = match decode_snapshot_queue_families!(mut br)
+    when Ok(v)  then v
+    when Err(e) then return Err(e)
+  end
+  mem_tbl = match decode_snapshot_mem_tables!(mut br)
+    when Ok(v)  then v
+    when Err(e) then return Err(e)
+  end
   Ok(VkContextSummary.new(
     context_id: ctx_id,
     api_version: api_ver,
@@ -316,12 +279,12 @@ pub def decode_create_context_resp_summary(payload: Bytes) -> Result[VkContextSu
     coherent_shm_memory_type_index: coh_idx,
     bda_supported: bda,
     subgroup_size: sg_sz,
-    queue_family_count: qf_len,
-    memory_type_count: mt_len,
-    host_visible_memory_type_index: host_vis_idx,
+    queue_family_count: qf_list.size.to_u32,
+    memory_type_count: mem_tbl.memory_types.size.to_u32,
+    host_visible_memory_type_index: mem_tbl.host_vis_idx,
     queue_families: qf_list,
-    memory_types: mt_list,
-    memory_heaps: mh_list
+    memory_types: mem_tbl.memory_types,
+    memory_heaps: mem_tbl.memory_heaps
   ))
 end
 
@@ -722,6 +685,25 @@ pub def encode_create_image_req(
   bw.buf
 end
 
+# Extended `#379` `OP_VK_CREATE_IMAGE` payload: `[w, h, fmt, usage, depth, imgType, mipLevels, arrayLayers, samples, flags]`.
+pub def encode_create_image_ext_req(
+  width: UInt32, height: UInt32, vk_format: UInt32, usage: UInt32,
+  depth: UInt32, img_type: UInt32, mip_levels: UInt32, array_layers: UInt32, samples: UInt32, flags: UInt32
+) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(40_u64)
+  bw.write_u32!(width)
+  bw.write_u32!(height)
+  bw.write_u32!(vk_format)
+  bw.write_u32!(usage)
+  bw.write_u32!(depth)
+  bw.write_u32!(img_type)
+  bw.write_u32!(mip_levels)
+  bw.write_u32!(array_layers)
+  bw.write_u32!(samples)
+  bw.write_u32!(flags)
+  bw.buf
+end
+
 pub def encode_bind_image_memory_req(img_h: UInt64, mem_h: UInt64, offset: UInt64) -> Array[UInt8]
   mut bw = pcodec.BinWriter.with_capacity(24_u64)
   bw.write_u64!(img_h)
@@ -738,11 +720,47 @@ pub def encode_create_image_view_req(img_h: UInt64, vk_format: UInt32, aspect_ma
   bw.buf
 end
 
+# Extended `#379` `OP_VK_CREATE_IMAGE_VIEW` payload with viewType, subresourceRange & component swizzle.
+pub def encode_create_image_view_ext_req(
+  img_h: UInt64, vk_format: UInt32, aspect_mask: UInt32,
+  view_type: UInt32, base_mip: UInt32, level_cnt: UInt32, base_layer: UInt32, layer_cnt: UInt32,
+  swiz_r: UInt32, swiz_g: UInt32, swiz_b: UInt32, swiz_a: UInt32
+) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(52_u64)
+  bw.write_u64!(img_h)
+  bw.write_u32!(vk_format)
+  bw.write_u32!(aspect_mask)
+  bw.write_u32!(view_type)
+  bw.write_u32!(base_mip)
+  bw.write_u32!(level_cnt)
+  bw.write_u32!(base_layer)
+  bw.write_u32!(layer_cnt)
+  bw.write_u32!(swiz_r)
+  bw.write_u32!(swiz_g)
+  bw.write_u32!(swiz_b)
+  bw.write_u32!(swiz_a)
+  bw.buf
+end
+
 pub def encode_create_sampler_req(mag: UInt32, min_f: UInt32, addr_u: UInt32) -> Array[UInt8]
   mut bw = pcodec.BinWriter.with_capacity(12_u64)
   bw.write_u32!(mag)
   bw.write_u32!(min_f)
   bw.write_u32!(addr_u)
+  bw.buf
+end
+
+# Extended `#382` `OP_VK_CREATE_SAMPLER` payload with mipmapMode, minLod, maxLod.
+pub def encode_create_sampler_ext_req(
+  mag: UInt32, min_f: UInt32, addr_u: UInt32, mipmap_mode: UInt32, min_lod_bits: UInt32, max_lod_bits: UInt32
+) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(24_u64)
+  bw.write_u32!(mag)
+  bw.write_u32!(min_f)
+  bw.write_u32!(addr_u)
+  bw.write_u32!(mipmap_mode)
+  bw.write_u32!(min_lod_bits)
+  bw.write_u32!(max_lod_bits)
   bw.buf
 end
 
@@ -753,6 +771,28 @@ pub def encode_create_render_pass_req(vk_format: UInt32, final_layout: UInt32) -
   bw.buf
 end
 
+# Extended `#379`/`#382` `OP_VK_CREATE_RENDER_PASS2` payload with color/depth/stencil ops, samples & depth finalLayout.
+pub def encode_create_render_pass_ext_req(
+  color_fmt: UInt32, color_final_lay: UInt32, color_load_op: UInt32, color_store_op: UInt32, color_init_lay: UInt32,
+  depth_fmt: UInt32, depth_load_op: UInt32, depth_store_op: UInt32, stencil_load_op: UInt32, stencil_store_op: UInt32,
+  samples: UInt32, depth_final_lay: UInt32
+) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(48_u64)
+  bw.write_u32!(color_fmt)
+  bw.write_u32!(color_final_lay)
+  bw.write_u32!(color_load_op)
+  bw.write_u32!(color_store_op)
+  bw.write_u32!(color_init_lay)
+  bw.write_u32!(depth_fmt)
+  bw.write_u32!(depth_load_op)
+  bw.write_u32!(depth_store_op)
+  bw.write_u32!(stencil_load_op)
+  bw.write_u32!(stencil_store_op)
+  bw.write_u32!(samples)
+  bw.write_u32!(depth_final_lay)
+  bw.buf
+end
+
 pub def encode_create_framebuffer_req(rp_h: UInt64, iv_h: UInt64, width: UInt32, height: UInt32) -> Array[UInt8]
   mut bw = pcodec.BinWriter.with_capacity(24_u64)
   bw.write_u64!(rp_h)
@@ -760,6 +800,47 @@ pub def encode_create_framebuffer_req(rp_h: UInt64, iv_h: UInt64, width: UInt32,
   bw.write_u32!(width)
   bw.write_u32!(height)
   bw.buf
+end
+
+# Extended `#379` `OP_VK_CREATE_FRAMEBUFFER` payload with extra attachments & layers.
+pub def encode_create_framebuffer_ext_req(
+  rp_h: UInt64, iv0_h: UInt64, width: UInt32, height: UInt32, extra_ivs: Array[UInt64], layers: UInt32
+) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(32_u64 + extra_ivs.size.to_u64 * 8_u64)
+  bw.write_u64!(rp_h)
+  bw.write_u64!(iv0_h)
+  bw.write_u32!(width)
+  bw.write_u32!(height)
+  bw.write_u32!(extra_ivs.size.to_u32)
+  for i in 0...extra_ivs.size.to_i64
+    bw.write_u64!(extra_ivs[i])
+  end
+  bw.write_u32!(if layers == 0_u32 then 1_u32 else layers end)
+  bw.buf
+end
+
+# Extended `#379` `OP_VK_CREATE_COMPUTE_PIPELINES` payload with optional specialization constants.
+pub def encode_create_compute_pipeline_ext_req(
+  shader_h: UInt64, layout_h: UInt64, entry_name: StrView, spec_triples: Array[UInt32], spec_data: Bytes
+) -> Result[Array[UInt8], String]
+  spec_cnt = (spec_triples.size / 3_u64).to_u32
+  mut bw = pcodec.BinWriter.with_capacity(32_u64 + entry_name.size.to_u64 + spec_cnt.to_u64 * 12_u64 + spec_data.size)
+  bw.write_u64!(shader_h)
+  bw.write_u64!(layout_h)
+  match bw.write_str!(entry_name)
+    when Ok(_)  then
+    when Err(_) then return Err("encode CreateComputePipelineExtReq failed")
+  end
+  bw.write_u32!(spec_cnt)
+  for i in 0...spec_cnt.to_i64
+    bw.write_u32!(spec_triples[i * 3])
+    bw.write_u32!(spec_triples[i * 3 + 1])
+    bw.write_u32!(spec_triples[i * 3 + 2])
+  end
+  match bw.write_bytes!(spec_data)
+    when Ok(_)  then Ok(bw.buf)
+    when Err(_) then Err("encode CreateComputePipelineExtReq spec_data failed")
+  end
 end
 
 pub def encode_create_graphics_pipeline_req(
@@ -773,6 +854,53 @@ pub def encode_create_graphics_pipeline_req(
   match bw.write_str!(entry_name)
     when Ok(_)  then Ok(bw.buf)
     when Err(_) then Err("encode CreateGraphicsPipelineReq failed")
+  end
+end
+
+pub const GFX_PIPE_EXT_MAGIC: UInt32 = 0x47504950_u32
+
+# Extended `#379` `OP_VK_CREATE_GRAPHICS_PIPELINES` payload (`0x47504950` magic + 38 fixed u32s + VBs/VAs/dyns/spec).
+pub def encode_create_graphics_pipeline_ext_req(
+  vs_h: UInt64, fs_h: UInt64, pl_h: UInt64, rp_h: UInt64, entry_name: StrView,
+  fixed_u32s: Array[UInt32], vb_triples: Array[UInt32], va_quads: Array[UInt32],
+  dyn_states: Array[UInt32], spec_triples: Array[UInt32], spec_data: Bytes
+) -> Result[Array[UInt8], String]
+  mut bw = pcodec.BinWriter.with_capacity(256_u64 + entry_name.size.to_u64 + spec_data.size)
+  bw.write_u64!(vs_h)
+  bw.write_u64!(fs_h)
+  bw.write_u64!(pl_h)
+  bw.write_u64!(rp_h)
+  match bw.write_str!(entry_name)
+    when Ok(_)  then
+    when Err(_) then return Err("encode CreateGraphicsPipelineExtReq failed")
+  end
+  bw.write_u32!(GFX_PIPE_EXT_MAGIC)
+  for i in 0...38
+    v = if i.to_u64 < fixed_u32s.size then fixed_u32s[i] else 0_u32 end
+    bw.write_u32!(v)
+  end
+  vb_cnt = (vb_triples.size / 3_u64).to_u32
+  bw.write_u32!(vb_cnt)
+  for i in 0...(vb_cnt.to_i64 * 3)
+    bw.write_u32!(vb_triples[i])
+  end
+  va_cnt = (va_quads.size / 4_u64).to_u32
+  bw.write_u32!(va_cnt)
+  for i in 0...(va_cnt.to_i64 * 4)
+    bw.write_u32!(va_quads[i])
+  end
+  bw.write_u32!(dyn_states.size.to_u32)
+  for i in 0...dyn_states.size.to_i64
+    bw.write_u32!(dyn_states[i])
+  end
+  spec_cnt = (spec_triples.size / 3_u64).to_u32
+  bw.write_u32!(spec_cnt)
+  for i in 0...(spec_cnt.to_i64 * 3)
+    bw.write_u32!(spec_triples[i])
+  end
+  match bw.write_bytes!(spec_data)
+    when Ok(_)  then Ok(bw.buf)
+    when Err(_) then Err("encode CreateGraphicsPipelineExtReq spec_data failed")
   end
 end
 
@@ -1020,7 +1148,7 @@ impl VkLiveSession
     end
     if cd.vk_result != sc.VK_SUCCESS
       @slots.free!(slot)
-      return Err("OP_VK_CREATE_DEVICE returned vk_result=#{cd.vk_result}")
+      return Err("OP_VK_CREATE_DEVICE failed: #{dt.vk_result_name(cd.vk_result)}")
     end
     @device_slot = slot
     @device_ctx_id = ctx_id
@@ -1052,7 +1180,7 @@ impl VkLiveSession
       when Ok(v)  then v
       when Err(e) then return Err(e)
     end
-    return Err("OP_VK_ALLOCATE_MEMORY failed vk_result=#{vk_res}") if vk_res != sc.VK_SUCCESS
+    return Err("OP_VK_ALLOCATE_MEMORY failed: #{dt.vk_result_name(vk_res)}") if vk_res != sc.VK_SUCCESS
 
     if !@mem_mgr.allocate_shadow!(mem_h, size, true, false)
       return Err("duplicate HostShadow allocation")
@@ -1083,7 +1211,7 @@ impl VkLiveSession
       when Ok(v)  then v
       when Err(e) then return Err(e)
     end
-    return Err("OP_VK_CREATE_BUFFER failed vk_result=#{cb_res}") if cb_res != sc.VK_SUCCESS
+    return Err("OP_VK_CREATE_BUFFER failed: #{dt.vk_result_name(cb_res)}") if cb_res != sc.VK_SUCCESS
 
     req_bind = encode_bind_buffer_memory_req(buf_h, mem_handle_raw, mem_offset)
     rep_bind = match @transport.call_rpc!(op.OP_VK_BIND_BUFFER_MEMORY2, @device_ctx_id, req_bind.as_bytes)
@@ -1094,7 +1222,7 @@ impl VkLiveSession
       when Ok(v)  then v
       when Err(e) then return Err(e)
     end
-    return Err("OP_VK_BIND_BUFFER_MEMORY2 failed vk_result=#{bind_res}") if bind_res != sc.VK_SUCCESS
+    return Err("OP_VK_BIND_BUFFER_MEMORY2 failed: #{dt.vk_result_name(bind_res)}") if bind_res != sc.VK_SUCCESS
     Ok(buf_h)
   end
 
@@ -1129,7 +1257,7 @@ impl VkLiveSession
       when Ok(v)  then v
       when Err(e) then return Err(e)
     end
-    return Err("OP_VK_CREATE_FENCE failed vk_result=#{vk_res}") if vk_res != sc.VK_SUCCESS
+    return Err("OP_VK_CREATE_FENCE failed: #{dt.vk_result_name(vk_res)}") if vk_res != sc.VK_SUCCESS
     Ok(fence_h)
   end
 
@@ -1171,7 +1299,7 @@ impl VkLiveSession
             when Ok(v)  then v
             when Err(e) then return Err(e)
           end
-          return Err("OP_VK_WRITE_MEMORY_RANGE failed vk_result=#{wres}") if wres != sc.VK_SUCCESS
+          return Err("OP_VK_WRITE_MEMORY_RANGE failed: #{dt.vk_result_name(wres)}") if wres != sc.VK_SUCCESS
           flushed_ranges += 1_u64
           di += 1_u64
         end
@@ -1195,7 +1323,7 @@ impl VkLiveSession
       when Ok(v)  then v
       when Err(e) then return Err(e)
     end
-    return Err("OP_VK_QUEUE_SUBMIT2 failed vk_result=#{sres}") if sres != sc.VK_SUCCESS
+    return Err("OP_VK_QUEUE_SUBMIT2 failed: #{dt.vk_result_name(sres)}") if sres != sc.VK_SUCCESS
 
     # Phase 2 -> 3: Mark GPU writes AFTER submit
     if !@mem_mgr.advance_submit_phase!(sc.SUBMIT_PHASE_MARKED_GPU_WRITES)
@@ -1226,7 +1354,7 @@ impl VkLiveSession
       when Ok(v)  then v
       when Err(e) then return Err(e)
     end
-    return Err("OP_VK_WAIT_FOR_FENCES failed vk_result=#{wres}") if wres != sc.VK_SUCCESS
+    return Err("OP_VK_WAIT_FOR_FENCES failed: #{dt.vk_result_name(wres)}") if wres != sc.VK_SUCCESS
 
     rreq = encode_read_memory_range_req(mem_handle_raw, read_offset, read_size)
     rrep = match @transport.call_rpc!(op.OP_VK_READ_MEMORY_RANGE, @device_ctx_id, rreq.as_bytes)
@@ -1237,7 +1365,7 @@ impl VkLiveSession
       when Ok(v)  then v
       when Err(e) then return Err(e)
     end
-    return Err("OP_VK_READ_MEMORY_RANGE failed vk_result=#{rr.vk_result}") if rr.vk_result != sc.VK_SUCCESS
+    return Err("OP_VK_READ_MEMORY_RANGE failed: #{dt.vk_result_name(rr.vk_result)}") if rr.vk_result != sc.VK_SUCCESS
 
     written = match @mem_mgr.apply_post_wait_readback!(mem_handle_raw, read_offset, rr.data)
       when Some(w) then w
@@ -1259,7 +1387,7 @@ impl VkLiveSession
       when Ok(v)  then v
       when Err(e) then return Err(e)
     end
-    return Err("OP_VK_DEVICE_WAIT_IDLE failed vk_result=#{vk_res}") if vk_res != sc.VK_SUCCESS
+    return Err("OP_VK_DEVICE_WAIT_IDLE failed: #{dt.vk_result_name(vk_res)}") if vk_res != sc.VK_SUCCESS
     Ok(Unit)
   end
 

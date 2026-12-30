@@ -49,7 +49,10 @@ def try_alloc_coherent_shm!(dev_ctx: UInt64, req_mt: UInt32, mt_props: UInt32, s
     when Some(o) then o
     when None    then return None
   end
-  type_bits: UInt32 = if req_mt < 32_u32 then (1_u32 << req_mt) else 0xFFFFFFFF_u32 end
+  # When system HOST_VISIBLE|HOST_COHERENT (`0x06`) is requested, map onto host `coherent_shm_mt` (`0x0E` cached superset)
+  # so `OP_VK_REGISTER_SHM_MEMORY` matches host `vkGetMemoryHostPointerPropertiesEXT` and restores <50 us fence RTT!
+  eff_mt = if is_sys_hc && st.coherent_shm_mt < 32_u32 then st.coherent_shm_mt else req_mt end
+  type_bits: UInt32 = if eff_mt < 32_u32 then (1_u32 << eff_mt) else 0xFFFFFFFF_u32 end
   reg_req = vks.encode_register_shm_memory_req(aligned_sz, shm_off, type_bits)
   match st.live_call_rpc!(op.OP_VK_REGISTER_SHM_MEMORY, dev_ctx, reg_req.as_bytes)
     when Ok(rep) then
@@ -497,23 +500,27 @@ def live_vk_create_image(_dev: RawPtr, p_ci: RawPtr, _p_alloc: RawPtr, p_img: Ra
   return sc.VK_ERROR_INITIALIZATION_FAILED if Ffi.null?(p_img)
   st.acquire_lock!
   off = vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())
+  flags = if Ffi.null?(p_ci) then 0_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IMG_CI_OFF_FLAGS)) end
+  img_type = if Ffi.null?(p_ci) then 1_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IMG_CI_OFF_TYPE)) end
   fmt = if Ffi.null?(p_ci) then 37_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IMG_CI_OFF_FORMAT)) end
   w = if Ffi.null?(p_ci) then 1_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IMG_CI_OFF_EXTENT_W)) end
   h = if Ffi.null?(p_ci) then 1_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IMG_CI_OFF_EXTENT_H)) end
+  d = if Ffi.null?(p_ci) then 1_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IMG_CI_OFF_EXTENT_D)) end
   mips = if Ffi.null?(p_ci) then 1_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IMG_CI_OFF_MIP_LEVELS)) end
   layers = if Ffi.null?(p_ci) then 1_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IMG_CI_OFF_ARRAY_LAYERS)) end
   samples = if Ffi.null?(p_ci) then 1_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IMG_CI_OFF_SAMPLES)) end
-  tiling = if Ffi.null?(p_ci) then 0_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IMG_CI_OFF_TILING)) end
   usage = if Ffi.null?(p_ci) then 0x1F_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IMG_CI_OFF_USAGE)) end
   safe_w = if w == 0_u32 then 1_u32 else w end
   safe_h = if h == 0_u32 then 1_u32 else h end
+  safe_d = if d == 0_u32 then 1_u32 else d end
+  safe_mips = if mips == 0_u32 then 1_u32 else mips end
   safe_layers = if layers == 0_u32 then 1_u32 else layers end
   safe_samples = if samples == 0_u32 then 1_u32 else samples end
 
   dev_ctx = st.dev_ctx_id
   mut img_h: UInt64 = 0_u64
   if dev_ctx != 0_u64
-    req = vks.encode_create_image_req(safe_w, safe_h, fmt, usage, tiling, if mips == 0_u32 then 1_u32 else mips end, safe_layers, safe_samples)
+    req = vks.encode_create_image_ext_req(safe_w, safe_h, fmt, usage, safe_d, img_type, safe_mips, safe_layers, safe_samples, flags)
     match st.live_call_rpc!(op.OP_VK_CREATE_IMAGE, dev_ctx, req.as_bytes)
       when Ok(rep) then
         match vks.decode_u64_handle_resp(rep.as_bytes)
@@ -524,7 +531,7 @@ def live_vk_create_image(_dev: RawPtr, p_ci: RawPtr, _p_alloc: RawPtr, p_img: Ra
     end
   end
   if img_h == 0_u64 then img_h = st.next_obj_handle end
-  est_raw = safe_w.to_u64 * safe_h.to_u64 * fallback_vk_format_bpp(fmt) * safe_layers.to_u64 * safe_samples.to_u64
+  est_raw = safe_w.to_u64 * safe_h.to_u64 * safe_d.to_u64 * fallback_vk_format_bpp(fmt) * safe_layers.to_u64 * safe_samples.to_u64
   est_sz = ((est_raw + 65535_u64) & 0xFFFFFFFFFFFF0000_u64)
   safe_est = if est_sz < 65536_u64 then 65536_u64 else est_sz end
   st.record_img_slot!(img_h, safe_est, 4096_u64, 0xFFFFFFFF_u32, safe_w, safe_h, fmt)

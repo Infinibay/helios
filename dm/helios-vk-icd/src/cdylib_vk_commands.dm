@@ -9,12 +9,155 @@ module HeliosVkIcdCdylibCommands
 import std.os.ffi as ffi
 import std.core.endian as endian
 import helios_proto.opcodes as op
+import helios_proto.codec as pcodec
+import helios_proto.cmd_stream as cs
 import shadow_core as sc
 import cmd_recorder as cmd
 import vk_session as vks
 import vk_struct_offsets as vko
 import cdylib_vk_state as st
 import cdylib_vk_memory as cmem
+
+def stage_ext_hcmd_for!(cb_slot: Int64, hcmd_op: UInt16, payload: Bytes, dst_mem: UInt64, write_len: UInt64)
+  off = st.stash_ext_cmd_bytes!(payload)
+  if off.to_u64 < st.EXT_CMD_STAGE_CAP
+    st.push_recorded_cmd_for!(cb_slot, st.REC_OP_EXT_RECORD, hcmd_op.to_u64, off.to_u64, payload.size.to_u64, dst_mem, write_len)
+  end
+end
+
+def stage_buf_img_copy_region!(
+  cb_slot: Int64, hcmd_op: UInt16, a_h: UInt64, b_h: UInt64, layout: UInt32,
+  reg_ptr: RawPtr, is_v2: Bool, dst_mem: UInt64
+)
+  bo = if is_v2 then vko.VK_BIC2_OFF_BUF_OFF else vko.VK_BIC_OFF_BUF_OFF end
+  rl = if is_v2 then vko.VK_BIC2_OFF_ROW_LEN else vko.VK_BIC_OFF_ROW_LEN end
+  ih = if is_v2 then vko.VK_BIC2_OFF_IMG_H else vko.VK_BIC_OFF_IMG_H end
+  ao = if is_v2 then vko.VK_BIC2_OFF_ASPECT else vko.VK_BIC_OFF_ASPECT end
+  mo = if is_v2 then vko.VK_BIC2_OFF_MIP_LVL else vko.VK_BIC_OFF_MIP_LVL end
+  bl = if is_v2 then vko.VK_BIC2_OFF_BASE_LAYER else vko.VK_BIC_OFF_BASE_LAYER end
+  lc = if is_v2 then vko.VK_BIC2_OFF_LAYER_CNT else vko.VK_BIC_OFF_LAYER_CNT end
+  ox = if is_v2 then vko.VK_BIC2_OFF_OFF_X else vko.VK_BIC_OFF_OFF_X end
+  oy = if is_v2 then vko.VK_BIC2_OFF_OFF_Y else vko.VK_BIC_OFF_OFF_Y end
+  oz = if is_v2 then vko.VK_BIC2_OFF_OFF_Z else vko.VK_BIC_OFF_OFF_Z end
+  ew = if is_v2 then vko.VK_BIC2_OFF_EXTENT_W else vko.VK_BIC_OFF_EXTENT_W end
+  eh = if is_v2 then vko.VK_BIC2_OFF_EXTENT_H else vko.VK_BIC_OFF_EXTENT_H end
+  ed = if is_v2 then vko.VK_BIC2_OFF_EXTENT_D else vko.VK_BIC_OFF_EXTENT_D end
+  buf_off = Mem.volatile_read_u64(Ffi.ptr_add(reg_ptr, bo))
+  row_len = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, rl))
+  img_h = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, ih))
+  asp = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, ao))
+  mip = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, mo))
+  base_lay = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, bl))
+  lay_cnt = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, lc))
+  off_x = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, ox))
+  off_y = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, oy))
+  off_z = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, oz))
+  w = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, ew))
+  h = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, eh))
+  d = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, ed))
+  safe_lc = if lay_cnt == 0_u32 then 1_u32 else lay_cnt end
+  safe_d = if d == 0_u32 then 1_u32 else d end
+  mut bw = pcodec.BinWriter.with_capacity(76_u64)
+  bw.write_u64!(a_h); bw.write_u64!(b_h)
+  bw.write_u32!(layout); bw.write_u32!(w); bw.write_u32!(h); bw.write_u32!(if asp == 0_u32 then 1_u32 else asp end)
+  bw.write_u64!(buf_off); bw.write_u32!(row_len); bw.write_u32!(img_h)
+  bw.write_u32!(mip); bw.write_u32!(base_lay); bw.write_u32!(safe_lc)
+  bw.write_u32!(off_x); bw.write_u32!(off_y); bw.write_u32!(off_z); bw.write_u32!(safe_d)
+  wlen = if dst_mem != 0_u64 then w.to_u64 * h.to_u64 * safe_d.to_u64 * safe_lc.to_u64 * 4_u64 else 0_u64 end
+  stage_ext_hcmd_for!(cb_slot, hcmd_op, bw.buf.as_bytes, dst_mem, wlen)
+end
+
+def stage_img_copy_region!(
+  cb_slot: Int64, src_img: UInt64, src_lay: UInt32, dst_img: UInt64, dst_lay: UInt32, reg_ptr: RawPtr, base_off: Int64
+)
+  asp = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_COPY_OFF_ASPECT))
+  smip = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_COPY_OFF_SRC_MIP))
+  sbase = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_COPY_OFF_SRC_LAYER))
+  slays = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_COPY_OFF_SRC_LAYER_CNT))
+  sx = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_COPY_OFF_SRC_X))
+  sy = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_COPY_OFF_SRC_Y))
+  sz = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_COPY_OFF_SRC_Z))
+  dmip = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_COPY_OFF_DST_MIP))
+  dbase = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_COPY_OFF_DST_LAYER))
+  dlays = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_COPY_OFF_DST_LAYER_CNT))
+  dx = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_COPY_OFF_DST_X))
+  dy = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_COPY_OFF_DST_Y))
+  dz = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_COPY_OFF_DST_Z))
+  w = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_COPY_OFF_EXTENT_W))
+  h = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_COPY_OFF_EXTENT_H))
+  d = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_COPY_OFF_EXTENT_D))
+  mut bw = pcodec.BinWriter.with_capacity(88_u64)
+  bw.write_u64!(src_img); bw.write_u64!(dst_img)
+  bw.write_u32!(src_lay); bw.write_u32!(dst_lay)
+  bw.write_u32!(w); bw.write_u32!(h)
+  bw.write_u32!(if asp == 0_u32 then 1_u32 else asp end)
+  bw.write_u32!(if d == 0_u32 then 1_u32 else d end)
+  bw.write_u32!(smip); bw.write_u32!(sbase); bw.write_u32!(if slays == 0_u32 then 1_u32 else slays end)
+  bw.write_u32!(sx); bw.write_u32!(sy); bw.write_u32!(sz)
+  bw.write_u32!(dmip); bw.write_u32!(dbase); bw.write_u32!(if dlays == 0_u32 then 1_u32 else dlays end)
+  bw.write_u32!(dx); bw.write_u32!(dy); bw.write_u32!(dz)
+  stage_ext_hcmd_for!(cb_slot, cs.CMD_OP_COPY_IMAGE2, bw.buf.as_bytes, 0_u64, 0_u64)
+end
+
+def stage_img_blit_region!(
+  cb_slot: Int64, src_img: UInt64, src_lay: UInt32, dst_img: UInt64, dst_lay: UInt32, filter: UInt32, reg_ptr: RawPtr, base_off: Int64
+)
+  asp = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_BLIT_OFF_ASPECT))
+  smip = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_BLIT_OFF_SRC_MIP))
+  slay = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_BLIT_OFF_SRC_LAYER))
+  lcnt = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_BLIT_OFF_LAYER_CNT))
+  sx0 = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_BLIT_OFF_SRC0_X))
+  sy0 = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_BLIT_OFF_SRC0_Y))
+  sz0 = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_BLIT_OFF_SRC0_Z))
+  sx1 = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_BLIT_OFF_SRC1_X))
+  sy1 = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_BLIT_OFF_SRC1_Y))
+  sz1 = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_BLIT_OFF_SRC1_Z))
+  dmip = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_BLIT_OFF_DST_MIP))
+  dlay = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_BLIT_OFF_DST_LAYER))
+  dx0 = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_BLIT_OFF_DST0_X))
+  dy0 = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_BLIT_OFF_DST0_Y))
+  dz0 = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_BLIT_OFF_DST0_Z))
+  dx1 = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_BLIT_OFF_DST1_X))
+  dy1 = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_BLIT_OFF_DST1_Y))
+  dz1 = Mem.volatile_read_u32(Ffi.ptr_add(reg_ptr, base_off + vko.VK_IMG_BLIT_OFF_DST1_Z))
+  sw = if sx1.to_i32 > sx0.to_i32 then (sx1.to_i32 - sx0.to_i32).to_u32 else (sx0.to_i32 - sx1.to_i32).to_u32 end
+  sh = if sy1.to_i32 > sy0.to_i32 then (sy1.to_i32 - sy0.to_i32).to_u32 else (sy0.to_i32 - sy1.to_i32).to_u32 end
+  dw = if dx1.to_i32 > dx0.to_i32 then (dx1.to_i32 - dx0.to_i32).to_u32 else (dx0.to_i32 - dx1.to_i32).to_u32 end
+  dh = if dy1.to_i32 > dy0.to_i32 then (dy1.to_i32 - dy0.to_i32).to_u32 else (dy0.to_i32 - dy1.to_i32).to_u32 end
+  mut bw = pcodec.BinWriter.with_capacity(116_u64)
+  bw.write_u64!(src_img); bw.write_u64!(dst_img)
+  bw.write_u32!(src_lay); bw.write_u32!(dst_lay)
+  bw.write_u32!(if sw == 0_u32 then 1_u32 else sw end); bw.write_u32!(if sh == 0_u32 then 1_u32 else sh end)
+  bw.write_u32!(if dw == 0_u32 then 1_u32 else dw end); bw.write_u32!(if dh == 0_u32 then 1_u32 else dh end)
+  bw.write_u32!(if asp == 0_u32 then 1_u32 else asp end); bw.write_u32!(filter)
+  bw.write_u32!(sx0); bw.write_u32!(sy0); bw.write_u32!(sz0)
+  bw.write_u32!(sx1); bw.write_u32!(sy1); bw.write_u32!(sz1)
+  bw.write_u32!(dx0); bw.write_u32!(dy0); bw.write_u32!(dz0)
+  bw.write_u32!(dx1); bw.write_u32!(dy1); bw.write_u32!(dz1)
+  bw.write_u32!(smip); bw.write_u32!(dmip); bw.write_u32!(slay); bw.write_u32!(dlay)
+  bw.write_u32!(if lcnt == 0_u32 then 1_u32 else lcnt end)
+  stage_ext_hcmd_for!(cb_slot, cs.CMD_OP_BLIT_IMAGE2, bw.buf.as_bytes, 0_u64, 0_u64)
+end
+
+def stage_img_barrier_ext!(
+  cb_slot: Int64, src_st: UInt32, dst_st: UInt32, src_ac: UInt32, dst_ac: UInt32,
+  img_h: UInt64, old_l: UInt32, new_l: UInt32, subres_ptr: RawPtr
+)
+  asp = Mem.volatile_read_u32(Ffi.ptr_add(subres_ptr, vko.VK_SUBRES_RANGE_OFF_ASPECT))
+  bmip = Mem.volatile_read_u32(Ffi.ptr_add(subres_ptr, vko.VK_SUBRES_RANGE_OFF_BASE_MIP))
+  lcnt = Mem.volatile_read_u32(Ffi.ptr_add(subres_ptr, vko.VK_SUBRES_RANGE_OFF_LEVEL_CNT))
+  blay = Mem.volatile_read_u32(Ffi.ptr_add(subres_ptr, vko.VK_SUBRES_RANGE_OFF_BASE_LAYER))
+  lycnt = Mem.volatile_read_u32(Ffi.ptr_add(subres_ptr, vko.VK_SUBRES_RANGE_OFF_LAYER_CNT))
+  mut bw = pcodec.BinWriter.with_capacity(52_u64)
+  bw.write_u32!(src_st); bw.write_u32!(dst_st)
+  bw.write_u32!(src_ac); bw.write_u32!(dst_ac)
+  bw.write_u64!(img_h)
+  bw.write_u32!(old_l); bw.write_u32!(new_l)
+  bw.write_u32!(if asp == 0_u32 then 1_u32 else asp end)
+  bw.write_u32!(bmip); bw.write_u32!(if lcnt == 0_u32 then 0xFFFFFFFF_u32 else lcnt end)
+  bw.write_u32!(blay); bw.write_u32!(if lycnt == 0_u32 then 0xFFFFFFFF_u32 else lycnt end)
+  stage_ext_hcmd_for!(cb_slot, cs.CMD_OP_PIPELINE_BARRIER2, bw.buf.as_bytes, 0_u64, 0_u64)
+end
 
 # ============================================================================
 # 1. Per-Command-Buffer Local Recording (0 RPCs during vkCmd*!)
@@ -106,11 +249,7 @@ def live_vk_cmd_copy_buf_to_img(cb: RawPtr, src_buf: UInt64, dst_img: UInt64, ds
   st.acquire_lock!
   s = st.cb_slot_from_ptr(cb)
   for ri in 0...cnt.to_i64
-    base = Ffi.ptr_add(p_regs, ri * vko.VK_BIC_STRIDE)
-    asp = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_BIC_OFF_ASPECT))
-    w = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_BIC_OFF_EXTENT_W))
-    h = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_BIC_OFF_EXTENT_H))
-    st.push_recorded_cmd_for!(s, st.REC_OP_COPY_BUF_TO_IMG, src_buf, dst_img, dst_lay.to_u64, (w.to_u64 | (h.to_u64 << 32_u64)), asp.to_u64)
+    stage_buf_img_copy_region!(s, cs.CMD_OP_COPY_BUFFER_TO_IMAGE2, src_buf, dst_img, dst_lay, Ffi.ptr_add(p_regs, ri * vko.VK_BIC_STRIDE), false, 0_u64)
   end
   st.release_lock!
 end
@@ -129,11 +268,7 @@ def live_vk_cmd_copy_buf_to_img2(cb: RawPtr, p_info: RawPtr)
   st.acquire_lock!
   s = st.cb_slot_from_ptr(cb)
   for ri in 0...cnt.to_i64
-    base = Ffi.ptr_add(p_reg, ri * vko.VK_BIC2_STRIDE)
-    asp = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_BIC2_OFF_ASPECT))
-    w = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_BIC2_OFF_EXTENT_W))
-    h = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_BIC2_OFF_EXTENT_H))
-    st.push_recorded_cmd_for!(s, st.REC_OP_COPY_BUF_TO_IMG, src_buf, dst_img, dst_lay.to_u64, (w.to_u64 | (h.to_u64 << 32_u64)), asp.to_u64)
+    stage_buf_img_copy_region!(s, cs.CMD_OP_COPY_BUFFER_TO_IMAGE2, src_buf, dst_img, dst_lay, Ffi.ptr_add(p_reg, ri * vko.VK_BIC2_STRIDE), true, 0_u64)
   end
   st.release_lock!
 end
@@ -143,12 +278,10 @@ def live_vk_cmd_copy_img_to_buf(cb: RawPtr, src_img: UInt64, src_lay: UInt32, ds
   return if cnt == 0_u32 || Ffi.null?(p_regs)
   st.acquire_lock!
   s = st.cb_slot_from_ptr(cb)
+  b_idx = st.find_buf_slot(dst_buf)
+  dst_mem = if b_idx >= 0 then st.buf_slot_mem(b_idx) else 0_u64 end
   for ri in 0...cnt.to_i64
-    base = Ffi.ptr_add(p_regs, ri * vko.VK_BIC_STRIDE)
-    asp = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_BIC_OFF_ASPECT))
-    w = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_BIC_OFF_EXTENT_W))
-    h = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_BIC_OFF_EXTENT_H))
-    st.push_recorded_cmd_for!(s, st.REC_OP_COPY_IMG_TO_BUF, src_img, dst_buf, src_lay.to_u64, (w.to_u64 | (h.to_u64 << 32_u64)), asp.to_u64)
+    stage_buf_img_copy_region!(s, cs.CMD_OP_COPY_IMAGE_TO_BUFFER2, src_img, dst_buf, src_lay, Ffi.ptr_add(p_regs, ri * vko.VK_BIC_STRIDE), false, dst_mem)
   end
   st.release_lock!
 end
@@ -166,12 +299,10 @@ def live_vk_cmd_copy_img_to_buf2(cb: RawPtr, p_info: RawPtr)
   p_reg = trusted(reason: "read VkCopyImageToBufferInfo2.pRegions") do ffi.u64_to_ptr(p_reg_u64) end
   st.acquire_lock!
   s = st.cb_slot_from_ptr(cb)
+  b_idx = st.find_buf_slot(dst_buf)
+  dst_mem = if b_idx >= 0 then st.buf_slot_mem(b_idx) else 0_u64 end
   for ri in 0...cnt.to_i64
-    base = Ffi.ptr_add(p_reg, ri * vko.VK_BIC2_STRIDE)
-    asp = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_BIC2_OFF_ASPECT))
-    w = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_BIC2_OFF_EXTENT_W))
-    h = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_BIC2_OFF_EXTENT_H))
-    st.push_recorded_cmd_for!(s, st.REC_OP_COPY_IMG_TO_BUF, src_img, dst_buf, src_lay.to_u64, (w.to_u64 | (h.to_u64 << 32_u64)), asp.to_u64)
+    stage_buf_img_copy_region!(s, cs.CMD_OP_COPY_IMAGE_TO_BUFFER2, src_img, dst_buf, src_lay, Ffi.ptr_add(p_reg, ri * vko.VK_BIC2_STRIDE), true, dst_mem)
   end
   st.release_lock!
 end
@@ -182,11 +313,27 @@ def live_vk_cmd_copy_image(cb: RawPtr, src_img: UInt64, src_lay: UInt32, dst_img
   st.acquire_lock!
   s = st.cb_slot_from_ptr(cb)
   for ri in 0...cnt.to_i64
-    base = Ffi.ptr_add(p_regs, ri * vko.VK_IMG_COPY_STRIDE)
-    asp = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_IMG_COPY_OFF_ASPECT))
-    w = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_IMG_COPY_OFF_EXTENT_W))
-    h = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_IMG_COPY_OFF_EXTENT_H))
-    st.push_recorded_cmd_for!(s, st.REC_OP_COPY_IMG, src_img, dst_img, (src_lay.to_u64 | (dst_lay.to_u64 << 32_u64)), (w.to_u64 | (h.to_u64 << 32_u64)), asp.to_u64)
+    stage_img_copy_region!(s, src_img, src_lay, dst_img, dst_lay, Ffi.ptr_add(p_regs, ri * vko.VK_IMG_COPY_STRIDE), 0)
+  end
+  st.release_lock!
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_copy_image2(cb: RawPtr, p_info: RawPtr)
+  return if Ffi.null?(p_info)
+  off = vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())
+  src_img = Mem.volatile_read_u64(Ffi.ptr_add(p_info, off + vko.VK_COPY_IMG2_OFF_SRC))
+  src_lay = Mem.volatile_read_u32(Ffi.ptr_add(p_info, off + vko.VK_COPY_IMG2_OFF_SRC_LAY))
+  dst_img = Mem.volatile_read_u64(Ffi.ptr_add(p_info, off + vko.VK_COPY_IMG2_OFF_DST))
+  dst_lay = Mem.volatile_read_u32(Ffi.ptr_add(p_info, off + vko.VK_COPY_IMG2_OFF_DST_LAY))
+  cnt = Mem.volatile_read_u32(Ffi.ptr_add(p_info, off + vko.VK_COPY_IMG2_OFF_CNT))
+  p_reg_u64 = Mem.volatile_read_u64(Ffi.ptr_add(p_info, off + vko.VK_COPY_IMG2_OFF_PREG))
+  return if cnt == 0_u32 || p_reg_u64 == 0_u64
+  p_reg = trusted(reason: "read VkCopyImageInfo2.pRegions") do ffi.u64_to_ptr(p_reg_u64) end
+  st.acquire_lock!
+  s = st.cb_slot_from_ptr(cb)
+  for ri in 0...cnt.to_i64
+    stage_img_copy_region!(s, src_img, src_lay, dst_img, dst_lay, Ffi.ptr_add(p_reg, ri * vko.VK_IMG_COPY2_STRIDE), off)
   end
   st.release_lock!
 end
@@ -197,35 +344,64 @@ def live_vk_cmd_blit_image(cb: RawPtr, src_img: UInt64, src_lay: UInt32, dst_img
   st.acquire_lock!
   s = st.cb_slot_from_ptr(cb)
   for ri in 0...cnt.to_i64
-    base = Ffi.ptr_add(p_regs, ri * vko.VK_IMG_BLIT_STRIDE)
-    asp = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_IMG_BLIT_OFF_ASPECT))
-    sw = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_IMG_BLIT_OFF_SRC1_X))
-    sh = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_IMG_BLIT_OFF_SRC1_Y))
-    dw = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_IMG_BLIT_OFF_DST1_X))
-    dh = Mem.volatile_read_u32(Ffi.ptr_add(base, vko.VK_IMG_BLIT_OFF_DST1_Y))
-    st.push_recorded_cmd_for!(
-      s, st.REC_OP_BLIT_IMG, src_img, dst_img,
-      (src_lay.to_u64 | (dst_lay.to_u64 << 32_u64)),
-      (sw.to_u64 | (sh.to_u64 << 32_u64)),
-      (dw.to_u64 | (dh.to_u64 << 32_u64)) ^ (((asp & 0xFFFF_u32).to_u64 | ((filter & 0xFFFF_u32).to_u64 << 16_u64)) & 0_u64)
-    )
+    stage_img_blit_region!(s, src_img, src_lay, dst_img, dst_lay, filter, Ffi.ptr_add(p_regs, ri * vko.VK_IMG_BLIT_STRIDE), 0)
   end
   st.release_lock!
 end
 
 #[extern_c(no_unwind)]
-def live_vk_cmd_clear_color_image(cb: RawPtr, img_h: UInt64, layout: UInt32, p_col: RawPtr, _rcnt: UInt32, p_ranges: RawPtr)
-  return if img_h == 0_u64 || Ffi.null?(p_col)
-  c0 = Mem.volatile_read_u32(p_col)
-  c1 = Mem.volatile_read_u32(Ffi.ptr_add(p_col, 4))
-  c2 = Mem.volatile_read_u32(Ffi.ptr_add(p_col, 8))
-  c3 = Mem.volatile_read_u32(Ffi.ptr_add(p_col, 12))
-  asp = if Ffi.null?(p_ranges) then 1_u32 else Mem.volatile_read_u32(p_ranges) end
+def live_vk_cmd_blit_image2(cb: RawPtr, p_info: RawPtr)
+  return if Ffi.null?(p_info)
+  off = vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())
+  src_img = Mem.volatile_read_u64(Ffi.ptr_add(p_info, off + vko.VK_COPY_IMG2_OFF_SRC))
+  src_lay = Mem.volatile_read_u32(Ffi.ptr_add(p_info, off + vko.VK_COPY_IMG2_OFF_SRC_LAY))
+  dst_img = Mem.volatile_read_u64(Ffi.ptr_add(p_info, off + vko.VK_COPY_IMG2_OFF_DST))
+  dst_lay = Mem.volatile_read_u32(Ffi.ptr_add(p_info, off + vko.VK_COPY_IMG2_OFF_DST_LAY))
+  cnt = Mem.volatile_read_u32(Ffi.ptr_add(p_info, off + vko.VK_COPY_IMG2_OFF_CNT))
+  p_reg_u64 = Mem.volatile_read_u64(Ffi.ptr_add(p_info, off + vko.VK_COPY_IMG2_OFF_PREG))
+  flt = Mem.volatile_read_u32(Ffi.ptr_add(p_info, off + vko.VK_BLIT_IMG2_OFF_FILTER))
+  return if cnt == 0_u32 || p_reg_u64 == 0_u64
+  p_reg = trusted(reason: "read VkBlitImageInfo2.pRegions") do ffi.u64_to_ptr(p_reg_u64) end
   st.acquire_lock!
-  st.push_recorded_cmd_for!(
-    st.cb_slot_from_ptr(cb), st.REC_OP_CLEAR_COLOR_IMG,
-    img_h, layout.to_u64, (c0.to_u64 | (c1.to_u64 << 32_u64)), (c2.to_u64 | (c3.to_u64 << 32_u64)), asp.to_u64
-  )
+  s = st.cb_slot_from_ptr(cb)
+  for ri in 0...cnt.to_i64
+    stage_img_blit_region!(s, src_img, src_lay, dst_img, dst_lay, flt, Ffi.ptr_add(p_reg, ri * vko.VK_IMG_BLIT2_STRIDE), off)
+  end
+  st.release_lock!
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_clear_color_image(cb: RawPtr, img_h: UInt64, layout: UInt32, p_col: RawPtr, rcnt: UInt32, p_ranges: RawPtr)
+  return if img_h == 0_u64 || Ffi.null?(p_col)
+  c0 = Mem.volatile_read_u32(Ffi.ptr_add(p_col, vko.VK_CLEAR_VAL_OFF_C0))
+  c1 = Mem.volatile_read_u32(Ffi.ptr_add(p_col, vko.VK_CLEAR_VAL_OFF_C1))
+  c2 = Mem.volatile_read_u32(Ffi.ptr_add(p_col, vko.VK_CLEAR_VAL_OFF_C2))
+  c3 = Mem.volatile_read_u32(Ffi.ptr_add(p_col, vko.VK_CLEAR_VAL_OFF_C3))
+  n_rng = if rcnt == 0_u32 || Ffi.null?(p_ranges) then 1_u32 else rcnt end
+  st.acquire_lock!
+  s = st.cb_slot_from_ptr(cb)
+  for ri in 0...n_rng.to_i64
+    mut asp: UInt32 = 1_u32
+    mut bmip: UInt32 = 0_u32
+    mut lcnt: UInt32 = 1_u32
+    mut blay: UInt32 = 0_u32
+    mut lycnt: UInt32 = 1_u32
+    if !Ffi.null?(p_ranges)
+      rp = Ffi.ptr_add(p_ranges, ri * vko.VK_SUBRES_RANGE_STRIDE)
+      asp = Mem.volatile_read_u32(Ffi.ptr_add(rp, vko.VK_SUBRES_RANGE_OFF_ASPECT))
+      bmip = Mem.volatile_read_u32(Ffi.ptr_add(rp, vko.VK_SUBRES_RANGE_OFF_BASE_MIP))
+      lcnt = Mem.volatile_read_u32(Ffi.ptr_add(rp, vko.VK_SUBRES_RANGE_OFF_LEVEL_CNT))
+      blay = Mem.volatile_read_u32(Ffi.ptr_add(rp, vko.VK_SUBRES_RANGE_OFF_BASE_LAYER))
+      lycnt = Mem.volatile_read_u32(Ffi.ptr_add(rp, vko.VK_SUBRES_RANGE_OFF_LAYER_CNT))
+    end
+    mut bw = pcodec.BinWriter.with_capacity(48_u64)
+    bw.write_u64!(img_h); bw.write_u32!(layout)
+    bw.write_u32!(c0); bw.write_u32!(c1); bw.write_u32!(c2); bw.write_u32!(c3)
+    bw.write_u32!(if asp == 0_u32 then 1_u32 else asp end)
+    bw.write_u32!(bmip); bw.write_u32!(if lcnt == 0_u32 then 1_u32 else lcnt end)
+    bw.write_u32!(blay); bw.write_u32!(if lycnt == 0_u32 then 1_u32 else lycnt end)
+    stage_ext_hcmd_for!(s, cs.CMD_OP_CLEAR_COLOR_IMAGE, bw.buf.as_bytes, 0_u64, 0_u64)
+  end
   st.release_lock!
 end
 
@@ -245,12 +421,7 @@ def live_vk_cmd_pipeline_barrier(
       old_l = Mem.volatile_read_u32(Ffi.ptr_add(base, off + vko.VK_IMG_BAR_OFF_OLD_LAY))
       new_l = Mem.volatile_read_u32(Ffi.ptr_add(base, off + vko.VK_IMG_BAR_OFF_NEW_LAY))
       img_h = Mem.volatile_read_u64(Ffi.ptr_add(base, off + vko.VK_IMG_BAR_OFF_IMG))
-      st.push_recorded_cmd_for!(
-        s, st.REC_OP_BARRIER_IMAGE,
-        (src_st.to_u64 | (dst_st.to_u64 << 32_u64)),
-        (src_ac.to_u64 | (dst_ac.to_u64 << 32_u64)),
-        img_h, old_l.to_u64, new_l.to_u64
-      )
+      stage_img_barrier_ext!(s, src_st, dst_st, src_ac, dst_ac, img_h, old_l, new_l, Ffi.ptr_add(base, off + vko.VK_IMG_BAR_OFF_SUBRES))
     end
   else
     mut src_ac: UInt32 = 0x10000_u32 # MEMORY_WRITE
@@ -290,12 +461,7 @@ def live_vk_cmd_pipeline_barrier2(cb: RawPtr, p_dep: RawPtr)
       old_l = Mem.volatile_read_u32(Ffi.ptr_add(base, off + vko.VK_IMG_BAR2_OFF_OLD_LAY))
       new_l = Mem.volatile_read_u32(Ffi.ptr_add(base, off + vko.VK_IMG_BAR2_OFF_NEW_LAY))
       img_h = Mem.volatile_read_u64(Ffi.ptr_add(base, off + vko.VK_IMG_BAR2_OFF_IMG))
-      st.push_recorded_cmd_for!(
-        s, st.REC_OP_BARRIER_IMAGE,
-        (src_st.to_u64 | (dst_st.to_u64 << 32_u64)),
-        (src_ac.to_u64 | (dst_ac.to_u64 << 32_u64)),
-        img_h, old_l.to_u64, new_l.to_u64
-      )
+      stage_img_barrier_ext!(s, src_st, dst_st, src_ac, dst_ac, img_h, old_l, new_l, Ffi.ptr_add(base, off + vko.VK_IMG_BAR2_OFF_SUBRES))
     end
   else
     mut src_st: UInt32 = 0x10000_u32
@@ -333,18 +499,29 @@ def live_vk_cmd_begin_render_pass(cb: RawPtr, p_bi: RawPtr, _contents: UInt32)
   mut c1: UInt32 = 0_u32
   mut c2: UInt32 = 0_u32
   mut c3: UInt32 = vko.VK_F32_ONE_BITS
+  mut has_dc: UInt32 = 0_u32
+  mut d_bits: UInt32 = vko.VK_F32_ONE_BITS
+  mut s_u32: UInt32 = 0_u32
   if cc > 0_u32 && p_cl_u64 != 0_u64
-    p_cl = trusted(reason: "read first VkClearValue") do ffi.u64_to_ptr(p_cl_u64) end
-    c0 = Mem.volatile_read_u32(p_cl)
-    c1 = Mem.volatile_read_u32(Ffi.ptr_add(p_cl, 4))
-    c2 = Mem.volatile_read_u32(Ffi.ptr_add(p_cl, 8))
-    c3 = Mem.volatile_read_u32(Ffi.ptr_add(p_cl, 12))
+    p_cl = trusted(reason: "read VkClearValue array") do ffi.u64_to_ptr(p_cl_u64) end
+    c0 = Mem.volatile_read_u32(Ffi.ptr_add(p_cl, vko.VK_CLEAR_VAL_OFF_C0))
+    c1 = Mem.volatile_read_u32(Ffi.ptr_add(p_cl, vko.VK_CLEAR_VAL_OFF_C1))
+    c2 = Mem.volatile_read_u32(Ffi.ptr_add(p_cl, vko.VK_CLEAR_VAL_OFF_C2))
+    c3 = Mem.volatile_read_u32(Ffi.ptr_add(p_cl, vko.VK_CLEAR_VAL_OFF_C3))
+    if cc >= 2_u32
+      p_cl1 = Ffi.ptr_add(p_cl, vko.VK_CLEAR_VAL_STRIDE)
+      has_dc = 1_u32
+      d_bits = Mem.volatile_read_u32(Ffi.ptr_add(p_cl1, vko.VK_CLEAR_VAL_OFF_C0))
+      s_u32 = Mem.volatile_read_u32(Ffi.ptr_add(p_cl1, vko.VK_CLEAR_VAL_OFF_C1))
+    end
   end
+  mut bw = pcodec.BinWriter.with_capacity(52_u64)
+  bw.write_u64!(rp_h); bw.write_u64!(fb_h)
+  bw.write_u32!(w); bw.write_u32!(ht)
+  bw.write_u32!(c0); bw.write_u32!(c1); bw.write_u32!(c2); bw.write_u32!(c3)
+  bw.write_u32!(has_dc); bw.write_u32!(d_bits); bw.write_u32!(s_u32)
   st.acquire_lock!
-  st.push_recorded_cmd_for!(
-    st.cb_slot_from_ptr(cb), st.REC_OP_BEGIN_RP,
-    rp_h, fb_h, (w.to_u64 | (ht.to_u64 << 32_u64)), (c0.to_u64 | (c1.to_u64 << 32_u64)), (c2.to_u64 | (c3.to_u64 << 32_u64))
-  )
+  stage_ext_hcmd_for!(st.cb_slot_from_ptr(cb), cs.CMD_OP_BEGIN_RENDER_PASS2, bw.buf.as_bytes, 0_u64, 0_u64)
   st.release_lock!
 end
 
@@ -358,12 +535,12 @@ end
 #[extern_c(no_unwind)]
 def live_vk_cmd_set_viewport(cb: RawPtr, _first: UInt32, cnt: UInt32, p_vps: RawPtr)
   return if cnt == 0_u32 || Ffi.null?(p_vps)
-  x = Mem.volatile_read_u32(p_vps)
-  y = Mem.volatile_read_u32(Ffi.ptr_add(p_vps, 4))
-  w = Mem.volatile_read_u32(Ffi.ptr_add(p_vps, 8))
-  ht = Mem.volatile_read_u32(Ffi.ptr_add(p_vps, 12))
-  mn = Mem.volatile_read_u32(Ffi.ptr_add(p_vps, 16))
-  mx = Mem.volatile_read_u32(Ffi.ptr_add(p_vps, 20))
+  x = Mem.volatile_read_u32(Ffi.ptr_add(p_vps, vko.VK_VIEWPORT_OFF_X))
+  y = Mem.volatile_read_u32(Ffi.ptr_add(p_vps, vko.VK_VIEWPORT_OFF_Y))
+  w = Mem.volatile_read_u32(Ffi.ptr_add(p_vps, vko.VK_VIEWPORT_OFF_W))
+  ht = Mem.volatile_read_u32(Ffi.ptr_add(p_vps, vko.VK_VIEWPORT_OFF_H))
+  mn = Mem.volatile_read_u32(Ffi.ptr_add(p_vps, vko.VK_VIEWPORT_OFF_MIN_D))
+  mx = Mem.volatile_read_u32(Ffi.ptr_add(p_vps, vko.VK_VIEWPORT_OFF_MAX_D))
   st.acquire_lock!
   st.push_recorded_cmd_for!(
     st.cb_slot_from_ptr(cb), st.REC_OP_SET_VIEWPORT,
@@ -380,10 +557,10 @@ end
 #[extern_c(no_unwind)]
 def live_vk_cmd_set_scissor(cb: RawPtr, _first: UInt32, cnt: UInt32, p_scs: RawPtr)
   return if cnt == 0_u32 || Ffi.null?(p_scs)
-  x = Mem.volatile_read_u32(p_scs)
-  y = Mem.volatile_read_u32(Ffi.ptr_add(p_scs, 4))
-  w = Mem.volatile_read_u32(Ffi.ptr_add(p_scs, 8))
-  ht = Mem.volatile_read_u32(Ffi.ptr_add(p_scs, 12))
+  x = Mem.volatile_read_u32(Ffi.ptr_add(p_scs, vko.VK_SCISSOR_OFF_X))
+  y = Mem.volatile_read_u32(Ffi.ptr_add(p_scs, vko.VK_SCISSOR_OFF_Y))
+  w = Mem.volatile_read_u32(Ffi.ptr_add(p_scs, vko.VK_SCISSOR_OFF_W))
+  ht = Mem.volatile_read_u32(Ffi.ptr_add(p_scs, vko.VK_SCISSOR_OFF_H))
   st.acquire_lock!
   st.push_recorded_cmd_for!(
     st.cb_slot_from_ptr(cb), st.REC_OP_SET_SCISSOR,
@@ -546,9 +723,174 @@ def live_vk_cmd_wait_events(cb: RawPtr, ev_cnt: UInt32, p_evs: RawPtr, src_st: U
   st.release_lock!
 end
 
+#[extern_c(no_unwind)]
+def live_vk_cmd_set_event2(cb: RawPtr, ev_h: UInt64, _p_dep: RawPtr)
+  live_vk_cmd_set_event(cb, ev_h, 0x10000_u32)
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_reset_event2(cb: RawPtr, ev_h: UInt64, stage_mask: UInt64)
+  st_u32 = if stage_mask.to_u32 == 0_u32 then 0x10000_u32 else stage_mask.to_u32 end
+  live_vk_cmd_reset_event(cb, ev_h, st_u32)
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_wait_events2(cb: RawPtr, ev_cnt: UInt32, p_evs: RawPtr, _p_deps: RawPtr)
+  live_vk_cmd_wait_events(cb, ev_cnt, p_evs, 0x10000_u32, 0x10000_u32, 0_u32, Ffi.null, 0_u32, Ffi.null, 0_u32, Ffi.null)
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_begin_query(cb: RawPtr, qp_h: UInt64, query: UInt32, flags: UInt32)
+  return if qp_h == 0_u64
+  st.acquire_lock!
+  st.push_recorded_cmd_for!(st.cb_slot_from_ptr(cb), st.REC_OP_BEGIN_END_QUERY, qp_h, query.to_u64, (flags & 0x7FFFFFFF_u32).to_u64, 0_u64, 0_u64)
+  st.release_lock!
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_end_query(cb: RawPtr, qp_h: UInt64, query: UInt32)
+  return if qp_h == 0_u64
+  st.acquire_lock!
+  st.push_recorded_cmd_for!(st.cb_slot_from_ptr(cb), st.REC_OP_BEGIN_END_QUERY, qp_h, query.to_u64, 0x80000000_u64, 0_u64, 0_u64)
+  st.release_lock!
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_execute_commands(cb: RawPtr, sec_cnt: UInt32, p_sec_cbs: RawPtr)
+  return if sec_cnt == 0_u32 || Ffi.null?(p_sec_cbs)
+  st.acquire_lock!
+  pri_slot = st.cb_slot_from_ptr(cb)
+  safe_cnt = if sec_cnt > 32_u32 then 32_u32 else sec_cnt end
+  for i in 0...safe_cnt.to_i64
+    sec_u64 = Mem.volatile_read_u64(Ffi.ptr_add(p_sec_cbs, i * 8))
+    if sec_u64 != 0_u64
+      sec_slot = st.cb_slot_from_ptr(trusted(reason: "decode secondary VkCommandBuffer handle") do ffi.u64_to_ptr(sec_u64) end)
+      st.copy_cb_cmds_into!(sec_slot, pri_slot)
+    end
+  end
+  st.release_lock!
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_draw_indirect(cb: RawPtr, buf_h: UInt64, offset: UInt64, draw_cnt: UInt32, stride: UInt32)
+  return if buf_h == 0_u64 || draw_cnt == 0_u32
+  st.acquire_lock!
+  st.push_recorded_cmd_for!(st.cb_slot_from_ptr(cb), st.REC_OP_DRAW_INDIRECT, buf_h, offset, draw_cnt.to_u64, stride.to_u64, 0_u64)
+  st.release_lock!
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_draw_indexed_indirect(cb: RawPtr, buf_h: UInt64, offset: UInt64, draw_cnt: UInt32, stride: UInt32)
+  return if buf_h == 0_u64 || draw_cnt == 0_u32
+  st.acquire_lock!
+  st.push_recorded_cmd_for!(st.cb_slot_from_ptr(cb), st.REC_OP_DRAW_INDEXED_INDIRECT, buf_h, offset, draw_cnt.to_u64, stride.to_u64, 0_u64)
+  st.release_lock!
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_set_depth_bias(cb: RawPtr, const_f: Float32, clamp_f: Float32, slope_f: Float32)
+  c_bits = const_f.to_bits
+  cl_bits = clamp_f.to_bits
+  s_bits = slope_f.to_bits
+  st.acquire_lock!
+  st.push_recorded_cmd_for!(st.cb_slot_from_ptr(cb), st.REC_OP_SET_DEPTH_BIAS, c_bits.to_u64, cl_bits.to_u64, s_bits.to_u64, 0_u64, 0_u64)
+  st.release_lock!
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_set_blend_constants(cb: RawPtr, p_consts: RawPtr)
+  return if Ffi.null?(p_consts)
+  c0 = Mem.volatile_read_u32(Ffi.ptr_add(p_consts, vko.VK_CLEAR_VAL_OFF_C0))
+  c1 = Mem.volatile_read_u32(Ffi.ptr_add(p_consts, vko.VK_CLEAR_VAL_OFF_C1))
+  c2 = Mem.volatile_read_u32(Ffi.ptr_add(p_consts, vko.VK_CLEAR_VAL_OFF_C2))
+  c3 = Mem.volatile_read_u32(Ffi.ptr_add(p_consts, vko.VK_CLEAR_VAL_OFF_C3))
+  st.acquire_lock!
+  st.push_recorded_cmd_for!(st.cb_slot_from_ptr(cb), st.REC_OP_SET_BLEND_CONSTANTS, (c0.to_u64 | (c1.to_u64 << 32_u64)), (c2.to_u64 | (c3.to_u64 << 32_u64)), 0_u64, 0_u64, 0_u64)
+  st.release_lock!
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_set_stencil_compare_mask(cb: RawPtr, face: UInt32, mask: UInt32)
+  st.acquire_lock!
+  st.push_recorded_cmd_for!(st.cb_slot_from_ptr(cb), st.REC_OP_SET_STENCIL_MASK_REF, 0_u64, face.to_u64, mask.to_u64, 0_u64, 0_u64)
+  st.release_lock!
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_set_stencil_write_mask(cb: RawPtr, face: UInt32, mask: UInt32)
+  st.acquire_lock!
+  st.push_recorded_cmd_for!(st.cb_slot_from_ptr(cb), st.REC_OP_SET_STENCIL_MASK_REF, 1_u64, face.to_u64, mask.to_u64, 0_u64, 0_u64)
+  st.release_lock!
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_set_stencil_reference(cb: RawPtr, face: UInt32, ref_val: UInt32)
+  st.acquire_lock!
+  st.push_recorded_cmd_for!(st.cb_slot_from_ptr(cb), st.REC_OP_SET_STENCIL_MASK_REF, 2_u64, face.to_u64, ref_val.to_u64, 0_u64, 0_u64)
+  st.release_lock!
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_set_line_width(cb: RawPtr, width_f: Float32)
+  st.acquire_lock!
+  st.push_recorded_cmd_for!(st.cb_slot_from_ptr(cb), st.REC_OP_SET_LINE_WIDTH, width_f.to_bits.to_u64, 0_u64, 0_u64, 0_u64, 0_u64)
+  st.release_lock!
+end
+
 # ============================================================================
 # 2. HCMD Stream Materialization, QueueSubmit[2] & Queue/DeviceWaitIdle
 # ============================================================================
+
+def replay_staged_cmd_extra!(mut rec: cmd.CmdRecorder, e: st.StagedCmdEntry)
+  opk = e.op_kind
+  if opk == st.REC_OP_CLEAR_COLOR_IMG
+    _ = rec.clear_color_image!(e.a0, e.a1.to_u32, e.a2.to_u32, (e.a2 >> 32_u64).to_u32, e.a3.to_u32, (e.a3 >> 32_u64).to_u32, e.a4.to_u32)
+  elsif opk == st.REC_OP_BEGIN_RP
+    _ = rec.begin_render_pass!(e.a0, e.a1, e.a2.to_u32, (e.a2 >> 32_u64).to_u32, e.a3.to_u32, (e.a3 >> 32_u64).to_u32, e.a4.to_u32, (e.a4 >> 32_u64).to_u32)
+  elsif opk == st.REC_OP_END_RP
+    _ = rec.end_render_pass!
+  elsif opk == st.REC_OP_SET_VIEWPORT
+    _ = rec.set_viewport_raw!(e.a0.to_u32, (e.a0 >> 32_u64).to_u32, e.a1.to_u32, (e.a1 >> 32_u64).to_u32, e.a2.to_u32, (e.a2 >> 32_u64).to_u32)
+  elsif opk == st.REC_OP_SET_SCISSOR
+    _ = rec.set_scissor_raw!(e.a0.to_u32, (e.a0 >> 32_u64).to_u32, e.a1.to_u32, (e.a1 >> 32_u64).to_u32)
+  elsif opk == st.REC_OP_BIND_VTX_BUF
+    _ = rec.bind_vertex_buffer!(e.a0.to_u32, e.a1, e.a2)
+  elsif opk == st.REC_OP_BIND_IDX_BUF
+    _ = rec.bind_index_buffer!(e.a0, e.a1, e.a2.to_u32)
+  elsif opk == st.REC_OP_RESET_QP
+    _ = rec.reset_query_pool!(e.a0, e.a1.to_u32, e.a2.to_u32)
+  elsif opk == st.REC_OP_WRITE_TS
+    _ = rec.write_timestamp_replay!(e.a0, e.a1.to_u32, e.a2.to_u32)
+  elsif opk == st.REC_OP_SET_EVENT
+    _ = rec.set_event!(e.a0, e.a1.to_u32)
+  elsif opk == st.REC_OP_RESET_EVENT
+    _ = rec.reset_event!(e.a0, e.a1.to_u32)
+  elsif opk == st.REC_OP_WAIT_EVENT
+    _ = rec.wait_event!(e.a0, e.a1.to_u32, e.a2.to_u32)
+  elsif opk == st.REC_OP_UPDATE_BUFFER
+    ub_bytes = st.read_update_buf_slice(e.a4.to_u32, e.a3.to_u32)
+    _ = rec.update_buffer!(e.a0, e.a1, e.a2, ub_bytes)
+  elsif opk == st.REC_OP_DISPATCH_INDIRECT
+    _ = rec.dispatch_indirect!(e.a0, e.a1)
+  elsif opk == st.REC_OP_BEGIN_END_QUERY
+    _ = rec.begin_end_query!(e.a0, e.a1.to_u32, e.a2.to_u32)
+  elsif opk == st.REC_OP_DRAW_INDIRECT
+    _ = rec.draw_indirect!(e.a0, e.a1, e.a2.to_u32, e.a3.to_u32)
+  elsif opk == st.REC_OP_DRAW_INDEXED_INDIRECT
+    _ = rec.draw_indexed_indirect!(e.a0, e.a1, e.a2.to_u32, e.a3.to_u32)
+  elsif opk == st.REC_OP_SET_DEPTH_BIAS
+    _ = rec.set_depth_bias!(e.a0.to_u32, e.a1.to_u32, e.a2.to_u32)
+  elsif opk == st.REC_OP_SET_BLEND_CONSTANTS
+    _ = rec.set_blend_constants!(e.a0.to_u32, (e.a0 >> 32_u64).to_u32, e.a1.to_u32, (e.a1 >> 32_u64).to_u32)
+  elsif opk == st.REC_OP_SET_STENCIL_MASK_REF
+    _ = rec.set_stencil_mask_ref!(e.a0.to_u32, e.a1.to_u32, e.a2.to_u32)
+  elsif opk == st.REC_OP_SET_LINE_WIDTH
+    _ = rec.set_line_width!(e.a0.to_u32)
+  elsif opk == st.REC_OP_EXT_RECORD
+    ext_bytes = st.read_ext_cmd_slice(e.a1.to_u32, e.a2.to_u32)
+    _ = rec.push_raw_hcmd_record!(e.a0.to_u16, ext_bytes.as_bytes, e.a3, e.a4)
+  end
+end
 
 def replay_cb_into_hcmd_bytes(cb_slot: Int64) -> Option[Array[UInt8]]
   mut rec = cmd.CmdRecorder.create(false, sc.VK_QUEUE_GRAPHICS_BIT)
@@ -603,41 +945,80 @@ def replay_cb_into_hcmd_bytes(cb_slot: Int64) -> Option[Array[UInt8]]
       _ = rec.copy_image!(e.a0, e.a1, e.a2.to_u32, (e.a2 >> 32_u64).to_u32, e.a3.to_u32, (e.a3 >> 32_u64).to_u32, e.a4.to_u32)
     elsif opk == st.REC_OP_BLIT_IMG
       _ = rec.blit_image!(e.a0, e.a1, e.a2.to_u32, (e.a2 >> 32_u64).to_u32, e.a3.to_u32, (e.a3 >> 32_u64).to_u32, e.a4.to_u32, (e.a4 >> 32_u64).to_u32, 1_u32, 0_u32)
-    elsif opk == st.REC_OP_CLEAR_COLOR_IMG
-      _ = rec.clear_color_image!(e.a0, e.a1.to_u32, e.a2.to_u32, (e.a2 >> 32_u64).to_u32, e.a3.to_u32, (e.a3 >> 32_u64).to_u32, e.a4.to_u32)
-    elsif opk == st.REC_OP_BEGIN_RP
-      _ = rec.begin_render_pass!(e.a0, e.a1, e.a2.to_u32, (e.a2 >> 32_u64).to_u32, e.a3.to_u32, (e.a3 >> 32_u64).to_u32, e.a4.to_u32, (e.a4 >> 32_u64).to_u32)
-    elsif opk == st.REC_OP_END_RP
-      _ = rec.end_render_pass!
-    elsif opk == st.REC_OP_SET_VIEWPORT
-      _ = rec.set_viewport_raw!(e.a0.to_u32, (e.a0 >> 32_u64).to_u32, e.a1.to_u32, (e.a1 >> 32_u64).to_u32, e.a2.to_u32, (e.a2 >> 32_u64).to_u32)
-    elsif opk == st.REC_OP_SET_SCISSOR
-      _ = rec.set_scissor_raw!(e.a0.to_u32, (e.a0 >> 32_u64).to_u32, e.a1.to_u32, (e.a1 >> 32_u64).to_u32)
-    elsif opk == st.REC_OP_BIND_VTX_BUF
-      _ = rec.bind_vertex_buffer!(e.a0.to_u32, e.a1, e.a2)
-    elsif opk == st.REC_OP_BIND_IDX_BUF
-      _ = rec.bind_index_buffer!(e.a0, e.a1, e.a2.to_u32)
-    elsif opk == st.REC_OP_RESET_QP
-      _ = rec.reset_query_pool!(e.a0, e.a1.to_u32, e.a2.to_u32)
-    elsif opk == st.REC_OP_WRITE_TS
-      _ = rec.write_timestamp_replay!(e.a0, e.a1.to_u32, e.a2.to_u32)
-    elsif opk == st.REC_OP_SET_EVENT
-      _ = rec.set_event!(e.a0, e.a1.to_u32)
-    elsif opk == st.REC_OP_RESET_EVENT
-      _ = rec.reset_event!(e.a0, e.a1.to_u32)
-    elsif opk == st.REC_OP_WAIT_EVENT
-      _ = rec.wait_event!(e.a0, e.a1.to_u32, e.a2.to_u32)
-    elsif opk == st.REC_OP_UPDATE_BUFFER
-      ub_bytes = st.read_update_buf_slice(e.a4.to_u32, e.a3.to_u32)
-      _ = rec.update_buffer!(e.a0, e.a1, e.a2, ub_bytes)
-    elsif opk == st.REC_OP_DISPATCH_INDIRECT
-      _ = rec.dispatch_indirect!(e.a0, e.a1)
+    else
+      replay_staged_cmd_extra!(mut rec, e)
     end
   end
   match rec.end_recording!
     when Ok(hcmd) then Some(hcmd)
     when Err(_)   then None
   end
+end
+
+struct ParsedSubmitSems
+  w_sems: Array[UInt64]
+  w_vals: Array[UInt64]
+  w_stgs: Array[UInt64]
+  s_sems: Array[UInt64]
+  s_vals: Array[UInt64]
+  s_stgs: Array[UInt64]
+end
+
+def parse_vk_submit_info_sems(sp: RawPtr, off: Int64, pnext_off: Int64) -> ParsedSubmitSems
+  mut tl_w_cnt: UInt32 = 0_u32
+  mut tl_w_ptr: UInt64 = 0_u64
+  mut tl_s_cnt: UInt32 = 0_u32
+  mut tl_s_ptr: UInt64 = 0_u64
+  mut cur_pn = Mem.volatile_read_u64(Ffi.ptr_add(sp, pnext_off))
+  for _d in 0...vko.VK_MAX_PNEXT_DEPTH
+    break if cur_pn == 0_u64
+    node = trusted(reason: "walk VkSubmitInfo.pNext") do ffi.u64_to_ptr(cur_pn) end
+    if Mem.volatile_read_u32(node) == vko.VK_STYPE_TIMELINE_SEM_SUBMIT_INFO
+      tl_w_cnt = Mem.volatile_read_u32(Ffi.ptr_add(node, off + vko.VK_TL_SUBMIT_OFF_WAIT_CNT))
+      tl_w_ptr = Mem.volatile_read_u64(Ffi.ptr_add(node, off + vko.VK_TL_SUBMIT_OFF_PWAIT_VALS))
+      tl_s_cnt = Mem.volatile_read_u32(Ffi.ptr_add(node, off + vko.VK_TL_SUBMIT_OFF_SIG_CNT))
+      tl_s_ptr = Mem.volatile_read_u64(Ffi.ptr_add(node, off + vko.VK_TL_SUBMIT_OFF_PSIG_VALS))
+      break
+    end
+    cur_pn = Mem.volatile_read_u64(Ffi.ptr_add(node, pnext_off))
+  end
+  wcnt = Mem.volatile_read_u32(Ffi.ptr_add(sp, off + vko.VK_SUBMIT_OFF_WAIT_CNT))
+  p_ws_u64 = Mem.volatile_read_u64(Ffi.ptr_add(sp, off + vko.VK_SUBMIT_OFF_PWAIT_SEMS))
+  p_wst_u64 = Mem.volatile_read_u64(Ffi.ptr_add(sp, off + vko.VK_SUBMIT_OFF_PWAIT_STAGES))
+  mut w_sems = Array[UInt64].new
+  mut w_vals = Array[UInt64].new
+  mut w_stgs = Array[UInt64].new
+  if wcnt > 0_u32 && p_ws_u64 != 0_u64
+    p_ws = trusted(reason: "read VkSubmitInfo.pWaitSemaphores") do ffi.u64_to_ptr(p_ws_u64) end
+    safe_w = if wcnt > 64_u32 then 64_u32 else wcnt end
+    for wi in 0...safe_w.to_i64
+      w_sems.push!(Mem.volatile_read_u64(Ffi.ptr_add(p_ws, wi * 8)))
+      wv = if wi.to_u32 < tl_w_cnt && tl_w_ptr != 0_u64
+        trusted(reason: "read timeline wait value") do Mem.volatile_read_u64(Ffi.ptr_add(ffi.u64_to_ptr(tl_w_ptr), wi * 8)) end
+      else 0_u64 end
+      wst = if p_wst_u64 != 0_u64
+        trusted(reason: "read wait dst stage mask") do Mem.volatile_read_u32(Ffi.ptr_add(ffi.u64_to_ptr(p_wst_u64), wi * 4)).to_u64 end
+      else 0x10000_u64 end
+      w_vals.push!(wv); w_stgs.push!(wst)
+    end
+  end
+  scnt = Mem.volatile_read_u32(Ffi.ptr_add(sp, off + vko.VK_SUBMIT_OFF_SIG_CNT))
+  p_ss_u64 = Mem.volatile_read_u64(Ffi.ptr_add(sp, off + vko.VK_SUBMIT_OFF_PSIG_SEMS))
+  mut s_sems = Array[UInt64].new
+  mut s_vals = Array[UInt64].new
+  mut s_stgs = Array[UInt64].new
+  if scnt > 0_u32 && p_ss_u64 != 0_u64
+    p_ss = trusted(reason: "read VkSubmitInfo.pSignalSemaphores") do ffi.u64_to_ptr(p_ss_u64) end
+    safe_s = if scnt > 64_u32 then 64_u32 else scnt end
+    for ssi in 0...safe_s.to_i64
+      s_sems.push!(Mem.volatile_read_u64(Ffi.ptr_add(p_ss, ssi * 8)))
+      sv = if ssi.to_u32 < tl_s_cnt && tl_s_ptr != 0_u64
+        trusted(reason: "read timeline signal value") do Mem.volatile_read_u64(Ffi.ptr_add(ffi.u64_to_ptr(tl_s_ptr), ssi * 8)) end
+      else 0_u64 end
+      s_vals.push!(sv); s_stgs.push!(0x10000_u64)
+    end
+  end
+  ParsedSubmitSems.new(w_sems: w_sems, w_vals: w_vals, w_stgs: w_stgs, s_sems: s_sems, s_vals: s_vals, s_stgs: s_stgs)
 end
 
 #[extern_c(no_unwind)]
@@ -665,65 +1046,7 @@ def live_vk_queue_submit(queue: RawPtr, submit_cnt: UInt32, p_submits: RawPtr, f
       mut flushed_any = false
       for si in 0...submit_cnt.to_i64
         sp = Ffi.ptr_add(p_submits, si * vko.VK_SUBMIT_INFO_STRIDE)
-        # Check optional VkTimelineSemaphoreSubmitInfo in pNext
-        mut tl_w_cnt: UInt32 = 0_u32
-        mut tl_w_ptr: UInt64 = 0_u64
-        mut tl_s_cnt: UInt32 = 0_u32
-        mut tl_s_ptr: UInt64 = 0_u64
-        mut cur_pn = Mem.volatile_read_u64(Ffi.ptr_add(sp, pnext_off))
-        for _d in 0...vko.VK_MAX_PNEXT_DEPTH
-          break if cur_pn == 0_u64
-          node = trusted(reason: "walk VkSubmitInfo.pNext") do ffi.u64_to_ptr(cur_pn) end
-          if Mem.volatile_read_u32(node) == vko.VK_STYPE_TIMELINE_SEM_SUBMIT_INFO
-            tl_w_cnt = Mem.volatile_read_u32(Ffi.ptr_add(node, off + vko.VK_TL_SUBMIT_OFF_WAIT_CNT))
-            tl_w_ptr = Mem.volatile_read_u64(Ffi.ptr_add(node, off + vko.VK_TL_SUBMIT_OFF_PWAIT_VALS))
-            tl_s_cnt = Mem.volatile_read_u32(Ffi.ptr_add(node, off + vko.VK_TL_SUBMIT_OFF_SIG_CNT))
-            tl_s_ptr = Mem.volatile_read_u64(Ffi.ptr_add(node, off + vko.VK_TL_SUBMIT_OFF_PSIG_VALS))
-            break
-          end
-          cur_pn = Mem.volatile_read_u64(Ffi.ptr_add(node, pnext_off))
-        end
-
-        wcnt = Mem.volatile_read_u32(Ffi.ptr_add(sp, off + vko.VK_SUBMIT_OFF_WAIT_CNT))
-        p_ws_u64 = Mem.volatile_read_u64(Ffi.ptr_add(sp, off + vko.VK_SUBMIT_OFF_PWAIT_SEMS))
-        p_wst_u64 = Mem.volatile_read_u64(Ffi.ptr_add(sp, off + vko.VK_SUBMIT_OFF_PWAIT_STAGES))
-        mut w_sems = Array[UInt64].new
-        mut w_vals = Array[UInt64].new
-        mut w_stgs = Array[UInt64].new
-        if wcnt > 0_u32 && p_ws_u64 != 0_u64
-          p_ws = trusted(reason: "read VkSubmitInfo.pWaitSemaphores") do ffi.u64_to_ptr(p_ws_u64) end
-          safe_w = if wcnt > 64_u32 then 64_u32 else wcnt end
-          for wi in 0...safe_w.to_i64
-            w_sems.push!(Mem.volatile_read_u64(Ffi.ptr_add(p_ws, wi * 8)))
-            wv = if wi.to_u32 < tl_w_cnt && tl_w_ptr != 0_u64
-              trusted(reason: "read timeline wait value") do Mem.volatile_read_u64(Ffi.ptr_add(ffi.u64_to_ptr(tl_w_ptr), wi * 8)) end
-            else 0_u64 end
-            wst = if p_wst_u64 != 0_u64
-              trusted(reason: "read wait dst stage mask") do Mem.volatile_read_u32(Ffi.ptr_add(ffi.u64_to_ptr(p_wst_u64), wi * 4)).to_u64 end
-            else 0x10000_u64 end
-            w_vals.push!(wv)
-            w_stgs.push!(wst)
-          end
-        end
-
-        scnt = Mem.volatile_read_u32(Ffi.ptr_add(sp, off + vko.VK_SUBMIT_OFF_SIG_CNT))
-        p_ss_u64 = Mem.volatile_read_u64(Ffi.ptr_add(sp, off + vko.VK_SUBMIT_OFF_PSIG_SEMS))
-        mut s_sems = Array[UInt64].new
-        mut s_vals = Array[UInt64].new
-        mut s_stgs = Array[UInt64].new
-        if scnt > 0_u32 && p_ss_u64 != 0_u64
-          p_ss = trusted(reason: "read VkSubmitInfo.pSignalSemaphores") do ffi.u64_to_ptr(p_ss_u64) end
-          safe_s = if scnt > 64_u32 then 64_u32 else scnt end
-          for ssi in 0...safe_s.to_i64
-            s_sems.push!(Mem.volatile_read_u64(Ffi.ptr_add(p_ss, ssi * 8)))
-            sv = if ssi.to_u32 < tl_s_cnt && tl_s_ptr != 0_u64
-              trusted(reason: "read timeline signal value") do Mem.volatile_read_u64(Ffi.ptr_add(ffi.u64_to_ptr(tl_s_ptr), ssi * 8)) end
-            else 0_u64 end
-            s_vals.push!(sv)
-            s_stgs.push!(0x10000_u64)
-          end
-        end
-
+        sems = parse_vk_submit_info_sems(sp, off, pnext_off)
         cb_cnt = Mem.volatile_read_u32(Ffi.ptr_add(sp, off + vko.VK_SUBMIT_OFF_CB_CNT))
         p_cbs_u64 = Mem.volatile_read_u64(Ffi.ptr_add(sp, off + vko.VK_SUBMIT_OFF_PCBS))
         mut streams = Array[Array[UInt8]].new
@@ -735,12 +1058,10 @@ def live_vk_queue_submit(queue: RawPtr, submit_cnt: UInt32, p_submits: RawPtr, f
             slot = if cb_u64 != 0_u64
               st.cb_slot_from_ptr(trusted(reason: "convert CB handle u64 to RawPtr") do ffi.u64_to_ptr(cb_u64) end)
             else 0 end
-            if st.cmd_ring_count_for(slot) > 0_u32
-              if !flushed_any
-                cmem.flush_all_coherent_shadows_locked!
-                st.mark_gpu_pending_readback!(true)
-                flushed_any = true
-              end
+            if st.cmd_ring_count_for(slot) > 0_u32 && !flushed_any
+              cmem.flush_all_coherent_shadows_locked!
+              st.mark_gpu_pending_readback!(true)
+              flushed_any = true
             end
             if hcmd = replay_cb_into_hcmd_bytes(slot)
               streams.push!(hcmd)
@@ -748,7 +1069,7 @@ def live_vk_queue_submit(queue: RawPtr, submit_cnt: UInt32, p_submits: RawPtr, f
           end
         end
         sub_fence = if si + 1 == submit_cnt.to_i64 then fence_h else 0_u64 end
-        match vks.encode_queue_submit2_full_req(qf_idx, q_idx, sub_fence, 1_u64, w_sems, w_vals, w_stgs, s_sems, s_vals, s_stgs, streams)
+        match vks.encode_queue_submit2_full_req(qf_idx, q_idx, sub_fence, 1_u64, sems.w_sems, sems.w_vals, sems.w_stgs, sems.s_sems, sems.s_vals, sems.s_stgs, streams)
           when Ok(sreq) then _ = st.live_send_async!(op.OP_VK_QUEUE_SUBMIT2, dev_ctx, sreq.as_bytes)
           when Err(_)   then
         end
@@ -1098,16 +1419,25 @@ pub def resolve_cmd_proc(p_name: RawPtr) -> RawPtr
   elsif st.cstr_eq?(p_name, "vkCmdCopyImageToBuffer") then return Ffi.ptr_add(live_vk_cmd_copy_img_to_buf, 0)
   elsif st.cstr_eq?(p_name, "vkCmdCopyImageToBuffer2") || st.cstr_eq?(p_name, "vkCmdCopyImageToBuffer2KHR") then return Ffi.ptr_add(live_vk_cmd_copy_img_to_buf2, 0)
   elsif st.cstr_eq?(p_name, "vkCmdCopyImage") then return Ffi.ptr_add(live_vk_cmd_copy_image, 0)
+  elsif st.cstr_eq?(p_name, "vkCmdCopyImage2") || st.cstr_eq?(p_name, "vkCmdCopyImage2KHR") then return Ffi.ptr_add(live_vk_cmd_copy_image2, 0)
   elsif st.cstr_eq?(p_name, "vkCmdBlitImage") then return Ffi.ptr_add(live_vk_cmd_blit_image, 0)
+  elsif st.cstr_eq?(p_name, "vkCmdBlitImage2") || st.cstr_eq?(p_name, "vkCmdBlitImage2KHR") then return Ffi.ptr_add(live_vk_cmd_blit_image2, 0)
   elsif st.cstr_eq?(p_name, "vkCmdClearColorImage") then return Ffi.ptr_add(live_vk_cmd_clear_color_image, 0)
   elsif st.cstr_eq?(p_name, "vkCmdPipelineBarrier") then return Ffi.ptr_add(live_vk_cmd_pipeline_barrier, 0)
   elsif st.cstr_eq?(p_name, "vkCmdPipelineBarrier2") || st.cstr_eq?(p_name, "vkCmdPipelineBarrier2KHR") then return Ffi.ptr_add(live_vk_cmd_pipeline_barrier2, 0)
   elsif st.cstr_eq?(p_name, "vkCmdBeginRenderPass") || st.cstr_eq?(p_name, "vkCmdBeginRenderPass2") || st.cstr_eq?(p_name, "vkCmdBeginRenderPass2KHR") then return Ffi.ptr_add(live_vk_cmd_begin_render_pass, 0)
   elsif st.cstr_eq?(p_name, "vkCmdEndRenderPass") || st.cstr_eq?(p_name, "vkCmdEndRenderPass2") || st.cstr_eq?(p_name, "vkCmdEndRenderPass2KHR") then return Ffi.ptr_add(live_vk_cmd_end_render_pass, 0)
+  elsif st.cstr_eq?(p_name, "vkCmdExecuteCommands") then return Ffi.ptr_add(live_vk_cmd_execute_commands, 0)
   elsif st.cstr_eq?(p_name, "vkCmdSetViewport") then return Ffi.ptr_add(live_vk_cmd_set_viewport, 0)
   elsif st.cstr_eq?(p_name, "vkCmdSetViewportWithCount") || st.cstr_eq?(p_name, "vkCmdSetViewportWithCountEXT") then return Ffi.ptr_add(live_vk_cmd_set_viewport_with_count, 0)
   elsif st.cstr_eq?(p_name, "vkCmdSetScissor") then return Ffi.ptr_add(live_vk_cmd_set_scissor, 0)
   elsif st.cstr_eq?(p_name, "vkCmdSetScissorWithCount") || st.cstr_eq?(p_name, "vkCmdSetScissorWithCountEXT") then return Ffi.ptr_add(live_vk_cmd_set_scissor_with_count, 0)
+  elsif st.cstr_eq?(p_name, "vkCmdSetDepthBias") then return Ffi.ptr_add(live_vk_cmd_set_depth_bias, 0)
+  elsif st.cstr_eq?(p_name, "vkCmdSetBlendConstants") then return Ffi.ptr_add(live_vk_cmd_set_blend_constants, 0)
+  elsif st.cstr_eq?(p_name, "vkCmdSetStencilCompareMask") then return Ffi.ptr_add(live_vk_cmd_set_stencil_compare_mask, 0)
+  elsif st.cstr_eq?(p_name, "vkCmdSetStencilWriteMask") then return Ffi.ptr_add(live_vk_cmd_set_stencil_write_mask, 0)
+  elsif st.cstr_eq?(p_name, "vkCmdSetStencilReference") then return Ffi.ptr_add(live_vk_cmd_set_stencil_reference, 0)
+  elsif st.cstr_eq?(p_name, "vkCmdSetLineWidth") then return Ffi.ptr_add(live_vk_cmd_set_line_width, 0)
   elsif st.cstr_eq?(p_name, "vkCmdBindVertexBuffers") then return Ffi.ptr_add(live_vk_cmd_bind_vertex_buffers, 0)
   elsif st.cstr_eq?(p_name, "vkCmdBindIndexBuffer") then return Ffi.ptr_add(live_vk_cmd_bind_index_buffer, 0)
   elsif st.cstr_eq?(p_name, "vkCmdBindPipeline") then return Ffi.ptr_add(live_vk_cmd_bind_pipeline, 0)
@@ -1115,21 +1445,27 @@ pub def resolve_cmd_proc(p_name: RawPtr) -> RawPtr
   elsif st.cstr_eq?(p_name, "vkCmdPushConstants") then return Ffi.ptr_add(live_vk_cmd_push_constants, 0)
   elsif st.cstr_eq?(p_name, "vkCmdDraw") then return Ffi.ptr_add(live_vk_cmd_draw, 0)
   elsif st.cstr_eq?(p_name, "vkCmdDrawIndexed") then return Ffi.ptr_add(live_vk_cmd_draw_indexed, 0)
+  elsif st.cstr_eq?(p_name, "vkCmdDrawIndirect") then return Ffi.ptr_add(live_vk_cmd_draw_indirect, 0)
+  elsif st.cstr_eq?(p_name, "vkCmdDrawIndexedIndirect") then return Ffi.ptr_add(live_vk_cmd_draw_indexed_indirect, 0)
   elsif st.cstr_eq?(p_name, "vkCmdDispatch") then return Ffi.ptr_add(live_vk_cmd_dispatch, 0)
   elsif st.cstr_eq?(p_name, "vkCmdDispatchIndirect") then return Ffi.ptr_add(live_vk_cmd_dispatch_indirect, 0)
   elsif st.cstr_eq?(p_name, "vkCmdResetQueryPool") then return Ffi.ptr_add(live_vk_cmd_reset_query_pool, 0)
+  elsif st.cstr_eq?(p_name, "vkCmdBeginQuery") then return Ffi.ptr_add(live_vk_cmd_begin_query, 0)
+  elsif st.cstr_eq?(p_name, "vkCmdEndQuery") then return Ffi.ptr_add(live_vk_cmd_end_query, 0)
   elsif st.cstr_eq?(p_name, "vkCmdWriteTimestamp") then return Ffi.ptr_add(live_vk_cmd_write_timestamp, 0)
   elsif st.cstr_eq?(p_name, "vkCmdWriteTimestamp2") || st.cstr_eq?(p_name, "vkCmdWriteTimestamp2KHR") then return Ffi.ptr_add(live_vk_cmd_write_timestamp2, 0)
   elsif st.cstr_eq?(p_name, "vkCmdSetEvent") then return Ffi.ptr_add(live_vk_cmd_set_event, 0)
+  elsif st.cstr_eq?(p_name, "vkCmdSetEvent2") || st.cstr_eq?(p_name, "vkCmdSetEvent2KHR") then return Ffi.ptr_add(live_vk_cmd_set_event2, 0)
   elsif st.cstr_eq?(p_name, "vkCmdResetEvent") then return Ffi.ptr_add(live_vk_cmd_reset_event, 0)
+  elsif st.cstr_eq?(p_name, "vkCmdResetEvent2") || st.cstr_eq?(p_name, "vkCmdResetEvent2KHR") then return Ffi.ptr_add(live_vk_cmd_reset_event2, 0)
   elsif st.cstr_eq?(p_name, "vkCmdWaitEvents") then return Ffi.ptr_add(live_vk_cmd_wait_events, 0)
+  elsif st.cstr_eq?(p_name, "vkCmdWaitEvents2") || st.cstr_eq?(p_name, "vkCmdWaitEvents2KHR") then return Ffi.ptr_add(live_vk_cmd_wait_events2, 0)
   elsif st.cstr_eq?(p_name, "vkQueueSubmit") then return Ffi.ptr_add(live_vk_queue_submit, 0)
   elsif st.cstr_eq?(p_name, "vkQueueSubmit2") || st.cstr_eq?(p_name, "vkQueueSubmit2KHR") then return Ffi.ptr_add(live_vk_queue_submit2, 0)
   elsif st.cstr_eq?(p_name, "vkQueueWaitIdle") then return Ffi.ptr_add(live_vk_queue_wait_idle, 0)
   elsif st.cstr_eq?(p_name, "vkDeviceWaitIdle") then return Ffi.ptr_add(live_vk_device_wait_idle, 0)
-  elsif st.cstr_eq?(p_name, "vkCreateCommandPool") || st.cstr_eq?(p_name, "vkCreateSwapchainKHR") then return Ffi.ptr_add(live_vk_create_nondisp, 0)
-  elsif st.cstr_eq?(p_name, "vkDestroyCommandPool") || st.cstr_eq?(p_name, "vkDestroySwapchainKHR") then return Ffi.ptr_add(live_vk_destroy_nondisp, 0)
-  elsif st.cstr_eq?(p_name, "vkAcquireNextImageKHR") then return Ffi.ptr_add(live_vk_acquire_next_image, 0)
+  elsif st.cstr_eq?(p_name, "vkCreateCommandPool") then return Ffi.ptr_add(live_vk_create_nondisp, 0)
+  elsif st.cstr_eq?(p_name, "vkDestroyCommandPool") then return Ffi.ptr_add(live_vk_destroy_nondisp, 0)
   end
   Ffi.null
 end

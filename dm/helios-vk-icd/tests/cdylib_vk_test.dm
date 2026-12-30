@@ -27,6 +27,8 @@ import src.cdylib_vk_state as vkst
 import src.cdylib_vk_memory as vkmem
 import src.cdylib_vk_sync_objs as vkso
 import src.cdylib_vk_commands as vkcmd
+import src.cdylib_vk_pipeline as vkpipe
+import src.cdylib_vk_wsi as vkwsi
 import src.cdylib_vk as cvk
 
 const MIB: UInt64 = 1048576_u64
@@ -943,7 +945,7 @@ def test_wave2_five_vk_fixes_and_coverage!
   test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(f12.as_ptr, 16 + vko.VK_VK12_FEAT_OFF_TIMELINE_SEM)), 1_u32)
   test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(f12.as_ptr, 16 + vko.VK_VK12_FEAT_OFF_BDA)), 1_u32)
   test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(f13.as_ptr, 16 + vko.VK_VK13_FEAT_OFF_SYNC2)), 1_u32)
-  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(f13.as_ptr, 16 + vko.VK_VK13_FEAT_OFF_DYNAMIC_RENDERING)), 1_u32)
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(f13.as_ptr, 16 + vko.VK_VK13_FEAT_OFF_DYNAMIC_RENDERING)), 0_u32)
 
   # Bug #1: 1280x720 RGBA8 VkImage -> vkGetImageMemoryRequirements MUST be >= 3,686,400 (NOT 4096!)
   p_cd = cvk.cdylib_vk_icd_get_instance_proc_addr(inst, n_cd.as_ptr)
@@ -975,11 +977,84 @@ def test_wave2_five_vk_fixes_and_coverage!
   end
 end
 
+def test_wave4_extended_wire_wsi_secondary_cb_and_coverage!
+  # 1. Extended `#379`/`#382` vk_session wire encoders (exact byte lengths)
+  img_req = vks.encode_create_image_ext_req(256_u32, 256_u32, 37_u32, 0x1F_u32, 16_u32, 2_u32, 9_u32, 8_u32, 1_u32, 0x10_u32)
+  test.eq!(img_req.size, 40_u64)
+  iv_req = vks.encode_create_image_view_ext_req(10_u64, 37_u32, 1_u32, 4_u32, 0_u32, 9_u32, 0_u32, 8_u32, 3_u32, 4_u32, 5_u32, 6_u32)
+  test.eq!(iv_req.size, 52_u64)
+  samp_req = vks.encode_create_sampler_ext_req(1_u32, 1_u32, 0_u32, 1_u32, 0_u32, 0x447A0000_u32)
+  test.eq!(samp_req.size, 24_u64)
+  rp_req = vks.encode_create_render_pass_ext_req(37_u32, 6_u32, 1_u32, 0_u32, 0_u32, 126_u32, 1_u32, 0_u32, 1_u32, 0_u32, 1_u32, 3_u32)
+  test.eq!(rp_req.size, 48_u64)
+  mut extra_ivs = Array[UInt64].new; extra_ivs.push!(22_u64)
+  fb_req = vks.encode_create_framebuffer_ext_req(1_u64, 21_u64, 128_u32, 128_u32, extra_ivs, 1_u32)
+  test.eq!(fb_req.size, 40_u64)
+  mut spec_t = Array[UInt32].new; spec_t.push!(0_u32); spec_t.push!(0_u32); spec_t.push!(4_u32)
+  mut spec_d = Array[UInt8].filled(4, 7_u8)
+  assert(vks.encode_create_compute_pipeline_ext_req(1_u64, 2_u64, "main", spec_t, spec_d.as_bytes).ok?)
+  mut fixed = Array[UInt32].filled(38, 0_u32)
+  mut vbs = Array[UInt32].new; vbs.push!(0_u32); vbs.push!(16_u32); vbs.push!(0_u32)
+  mut vas = Array[UInt32].new; vas.push!(0_u32); vas.push!(0_u32); vas.push!(106_u32); vas.push!(0_u32)
+  mut dyns = Array[UInt32].new; dyns.push!(0_u32)
+  assert(vks.encode_create_graphics_pipeline_ext_req(1_u64, 2_u64, 3_u64, 4_u64, "main", fixed, vbs, vas, dyns, spec_t, spec_d.as_bytes).ok?)
+
+  # 2. Pipeline parser helpers (`cdylib_vk_pipeline`)
+  test.eq!(vkpipe.read_cstr_bounded(cstr_buf("entry_main").as_ptr, 64), "entry_main")
+  sp_empty = vkpipe.parse_spec_info(0_u64)
+  test.eq!(sp_empty.triples.size, 0_u64)
+  mut cp_ci = Array[UInt8].filled(96, 0_u8)
+  Mem.volatile_write_u64(Ffi.ptr_add(cp_ci.as_ptr, 16 + vko.VK_COMPUTE_PIPE_CI_OFF_STAGE_MODULE), 10_u64)
+  Mem.volatile_write_u64(Ffi.ptr_add(cp_ci.as_ptr, 16 + vko.VK_COMPUTE_PIPE_CI_OFF_LAYOUT), 20_u64)
+  assert(vkpipe.encode_live_compute_pipeline_ci(cp_ci.as_ptr, 16).ok?)
+  mut gp_ci = Array[UInt8].filled(144, 0_u8)
+  assert(vkpipe.encode_live_graphics_pipeline_ci(gp_ci.as_ptr, 16).none?)
+
+  # 3. Extended CmdRecorder `#379` emitters + raw staging & secondary CB inline copy
+  mut rec = cmd.CmdRecorder.create(false, sc.VK_QUEUE_GRAPHICS_BIT)
+  assert(rec.begin!(0_u16))
+  assert(rec.begin_end_query!(10_u64, 0_u32, 0_u32))
+  assert(rec.begin_end_query!(10_u64, 0_u32, 0x80000000_u32))
+  assert(rec.pipeline_barrier_image_ext!(0x10000_u32, 0x10000_u32, 0_u32, 0x1000_u32, 10_u64, 0_u32, 3_u32, 2_u32, 0_u32, 1_u32, 0_u32, 1_u32))
+  assert(rec.begin_render_pass_ext!(20_u64, 21_u64, 64_u32, 64_u32, 0_u32, 0_u32, 0_u32, vko.VK_F32_ONE_BITS, 1_u32, vko.VK_F32_ONE_BITS, 0_u32))
+  assert(rec.copy_buffer_to_image_ext!(1_u64, 2_u64, 7_u32, 32_u32, 32_u32, 1_u32, 64_u64, 64_u32, 32_u32, 1_u32, 0_u32, 1_u32, 4_u32, 4_u32, 0_u32, 1_u32))
+  assert(rec.copy_image_to_buffer_ext!(2_u64, 6_u32, 1_u64, 9_u64, 32_u32, 32_u32, 1_u32, 0_u64, 32_u32, 32_u32, 0_u32, 0_u32, 1_u32, 0_u32, 0_u32, 0_u32, 1_u32))
+  assert(rec.copy_image_ext!(2_u64, 3_u64, 6_u32, 7_u32, 16_u32, 16_u32, 1_u32, 1_u32, 0_u32, 0_u32, 1_u32, 0_u32, 0_u32, 0_u32, 0_u32, 0_u32, 1_u32, 4_u32, 4_u32, 0_u32))
+  assert(rec.blit_image_ext!(2_u64, 3_u64, 6_u32, 7_u32, 32_u32, 32_u32, 32_u32, 32_u32, 1_u32, 1_u32, 0_u32, 0_u32, 0_u32, 32_u32, 32_u32, 1_u32, 0_u32, 32_u32, 0_u32, 32_u32, 0_u32, 1_u32, 0_u32, 0_u32, 0_u32, 0_u32, 1_u32))
+  assert(rec.clear_color_image_ext!(2_u64, 7_u32, 0_u32, 0_u32, 0_u32, vko.VK_F32_ONE_BITS, 1_u32, 1_u32, 2_u32, 0_u32, 1_u32))
+  assert(rec.draw_indirect!(5_u64, 0_u64, 2_u32, 16_u32))
+  assert(rec.draw_indexed_indirect!(5_u64, 0_u64, 2_u32, 20_u32))
+  assert(rec.set_depth_bias!(0_u32, 0_u32, vko.VK_F32_ONE_BITS))
+  assert(rec.set_blend_constants!(0_u32, 0_u32, 0_u32, vko.VK_F32_ONE_BITS))
+  assert(rec.set_stencil_mask_ref!(2_u32, 3_u32, 0xFF_u32))
+  assert(rec.set_line_width!(vko.VK_F32_ONE_BITS))
+  assert(rec.push_raw_hcmd_record!(0x003D_u16, spec_d.as_bytes, 0_u64, 0_u64))
+  assert(rec.end_recording!.ok?)
+
+  # 4. Extended cmd staging ring + secondary CB inline copy + WSI resolver
+  ext_off = vkst.stash_ext_cmd_bytes!(spec_d.as_bytes)
+  ext_out = vkst.read_ext_cmd_slice(ext_off, 4_u32)
+  test.eq!(ext_out.size, 4_u64)
+  test.eq!(ext_out[0], 7_u8)
+  vkst.reset_cb_ring!(1)
+  vkst.reset_cb_ring!(2)
+  vkst.push_recorded_cmd_for!(2, vkst.REC_OP_DRAW, 3_u64, 1_u64, 0_u64, 0_u64, 0_u64)
+  vkst.copy_cb_cmds_into!(2, 1)
+  test.eq!(vkst.cmd_ring_count_for(1), 1_u32)
+  assert(!Ffi.null?(vkwsi.resolve_wsi_proc(cstr_buf("vkCreateSwapchainKHR").as_ptr)))
+  assert(!Ffi.null?(vkwsi.resolve_wsi_proc(cstr_buf("vkAcquireNextImageKHR").as_ptr)))
+  assert(!Ffi.null?(vkwsi.resolve_wsi_proc(cstr_buf("vkQueuePresentKHR").as_ptr)))
+  assert(!Ffi.null?(vkcmd.resolve_cmd_proc(cstr_buf("vkCmdExecuteCommands").as_ptr)))
+  assert(!Ffi.null?(vkcmd.resolve_cmd_proc(cstr_buf("vkCmdBeginQuery").as_ptr)))
+  assert(!Ffi.null?(vkcmd.resolve_cmd_proc(cstr_buf("vkCmdSetEvent2").as_ptr)))
+end
+
 def main -> Int32
   test_amd_intel_nvidia_driver_id_resolution!
   test_cdylib_vk_exports_and_lifecycle!
   test_cdylib_vk_live_shm_broker_and_bulk_arena!
   test_bug_b_4mib_buffer_compute_pipelines_and_helpers!
   test_wave2_five_vk_fixes_and_coverage!
+  test_wave4_extended_wire_wsi_secondary_cb_and_coverage!
   0_i32
 end

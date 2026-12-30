@@ -17,16 +17,10 @@ import vk_session as vks
 import vk_struct_offsets as vko
 import cdylib_vk_state as st
 import cdylib_vk_memory as cmem
+import cdylib_vk_pipeline as cpipe
 
-def read_cstr_bounded(cstr_ptr: RawPtr, max_len: Int64) -> String
-  return "main" if Ffi.null?(cstr_ptr)
-  mut s = String.new
-  for i in 0...max_len
-    b = Mem.volatile_read_u8(Ffi.ptr_add(cstr_ptr, i))
-    break if b == 0_u8
-    s.push_byte!(b)
-  end
-  if s.empty? then "main" else s end
+def is_depth_stencil_vk_format?(fmt: UInt32) -> Bool
+  fmt >= 124_u32 && fmt <= 130_u32
 end
 
 def call_create_handle_rpc!(opcode: UInt16, req_bytes: Bytes) -> UInt64
@@ -75,10 +69,38 @@ def live_vk_create_image_view(_dev: RawPtr, p_ci: RawPtr, _p_alloc: RawPtr, p_iv
   return sc.VK_ERROR_INITIALIZATION_FAILED if Ffi.null?(p_iv)
   st.acquire_lock!
   off = vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())
-  img_h = if Ffi.null?(p_ci) then 0_u64 else Mem.volatile_read_u64(Ffi.ptr_add(p_ci, off + vko.VK_IV_CI_OFF_IMAGE)) end
-  fmt = if Ffi.null?(p_ci) then 37_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IV_CI_OFF_FORMAT)) end
-  asp = if Ffi.null?(p_ci) then 1_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IV_CI_OFF_ASPECT)) end
-  req = vks.encode_create_image_view_req(img_h, fmt, if asp == 0_u32 then 1_u32 else asp end)
+  mut img_h: UInt64 = 0_u64
+  mut view_type: UInt32 = 1_u32
+  mut fmt: UInt32 = 37_u32
+  mut swiz_r: UInt32 = 0_u32
+  mut swiz_g: UInt32 = 0_u32
+  mut swiz_b: UInt32 = 0_u32
+  mut swiz_a: UInt32 = 0_u32
+  mut asp: UInt32 = 1_u32
+  mut base_mip: UInt32 = 0_u32
+  mut lvl_cnt: UInt32 = 1_u32
+  mut base_lay: UInt32 = 0_u32
+  mut lay_cnt: UInt32 = 1_u32
+  if !Ffi.null?(p_ci)
+    img_h = Mem.volatile_read_u64(Ffi.ptr_add(p_ci, off + vko.VK_IV_CI_OFF_IMAGE))
+    view_type = Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IV_CI_OFF_VIEW_TYPE))
+    fmt = Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IV_CI_OFF_FORMAT))
+    swiz_r = Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IV_CI_OFF_SWIZ_R))
+    swiz_g = Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IV_CI_OFF_SWIZ_G))
+    swiz_b = Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IV_CI_OFF_SWIZ_B))
+    swiz_a = Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IV_CI_OFF_SWIZ_A))
+    a = Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IV_CI_OFF_ASPECT))
+    asp = if a == 0_u32 then 1_u32 else a end
+    base_mip = Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IV_CI_OFF_BASE_MIP))
+    lc = Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IV_CI_OFF_LEVEL_CNT))
+    lvl_cnt = if lc == 0_u32 then 1_u32 else lc end
+    base_lay = Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IV_CI_OFF_BASE_LAYER))
+    lyc = Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_IV_CI_OFF_LAYER_CNT))
+    lay_cnt = if lyc == 0_u32 then 1_u32 else lyc end
+  end
+  req = vks.encode_create_image_view_ext_req(
+    img_h, fmt, asp, view_type, base_mip, lvl_cnt, base_lay, lay_cnt, swiz_r, swiz_g, swiz_b, swiz_a
+  )
   out_h = call_create_handle_rpc!(op.OP_VK_CREATE_IMAGE_VIEW, req.as_bytes)
   Mem.volatile_write_u64(p_iv, out_h)
   st.release_lock!
@@ -97,8 +119,11 @@ def live_vk_create_sampler(_dev: RawPtr, p_ci: RawPtr, _p_alloc: RawPtr, p_samp:
   off = vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())
   mag = if Ffi.null?(p_ci) then 0_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_SAMP_CI_OFF_MAG)) end
   min_f = if Ffi.null?(p_ci) then 0_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_SAMP_CI_OFF_MIN)) end
+  mm = if Ffi.null?(p_ci) then 0_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_SAMP_CI_OFF_MIPMAP_MODE)) end
   addr = if Ffi.null?(p_ci) then 0_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_SAMP_CI_OFF_ADDR_U)) end
-  req = vks.encode_create_sampler_req(mag, min_f, addr)
+  min_lod = if Ffi.null?(p_ci) then 0_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_SAMP_CI_OFF_MIN_LOD)) end
+  max_lod = if Ffi.null?(p_ci) then 0x447A0000_u32 else Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_SAMP_CI_OFF_MAX_LOD)) end
+  req = vks.encode_create_sampler_ext_req(mag, min_f, addr, mm, min_lod, max_lod)
   out_h = call_create_handle_rpc!(op.OP_VK_CREATE_SAMPLER, req.as_bytes)
   Mem.volatile_write_u64(p_samp, out_h)
   st.release_lock!
@@ -110,23 +135,73 @@ def live_vk_destroy_sampler(_dev: RawPtr, h_val: UInt64, _p_alloc: RawPtr)
   send_destroy_rpc!(op.OP_VK_DESTROY_SAMPLER, h_val)
 end
 
-#[extern_c(no_unwind)]
-def live_vk_create_render_pass(_dev: RawPtr, p_ci: RawPtr, _p_alloc: RawPtr, p_rp: RawPtr) -> Int32
-  return sc.VK_ERROR_INITIALIZATION_FAILED if Ffi.null?(p_rp)
-  st.acquire_lock!
-  mut fmt: UInt32 = 37_u32
-  mut final_lay: UInt32 = 6_u32 # TRANSFER_SRC_OPTIMAL
+def encode_render_pass_from_attachments(p_ci: RawPtr, is_v2: Bool) -> Array[UInt8]
+  mut color_fmt: UInt32 = 37_u32
+  mut color_final: UInt32 = 6_u32
+  mut color_load: UInt32 = 1_u32
+  mut color_store: UInt32 = 0_u32
+  mut color_init: UInt32 = 0_u32
+  mut depth_fmt: UInt32 = 0_u32
+  mut depth_load: UInt32 = 1_u32
+  mut depth_store: UInt32 = 0_u32
+  mut stencil_load: UInt32 = 1_u32
+  mut stencil_store: UInt32 = 0_u32
+  mut samples: UInt32 = 1_u32
+  mut depth_final: UInt32 = 3_u32
+  mut found_color = false
   if !Ffi.null?(p_ci)
     off = vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())
     cnt = Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_RP_CI_OFF_ATT_COUNT))
     p_att_u64 = Mem.volatile_read_u64(Ffi.ptr_add(p_ci, off + vko.VK_RP_CI_OFF_PATT))
-    if cnt > 0_u32 && p_att_u64 != 0_u64
-      p_att = trusted(reason: "read first VkAttachmentDescription") do ffi.u64_to_ptr(p_att_u64) end
-      fmt = Mem.volatile_read_u32(Ffi.ptr_add(p_att, vko.VK_ATT_DESC_OFF_FORMAT))
-      final_lay = Mem.volatile_read_u32(Ffi.ptr_add(p_att, vko.VK_ATT_DESC_OFF_FINAL_LAYOUT))
+    safe_cnt = if cnt > 16_u32 then 16_u32 else cnt end
+    if safe_cnt > 0_u32 && p_att_u64 != 0_u64
+      p_base = trusted(reason: "read VkAttachmentDescription[2] array") do ffi.u64_to_ptr(p_att_u64) end
+      stride = if is_v2 then vko.VK_ATT_DESC2_STRIDE else vko.VK_ATT_DESC_STRIDE end
+      f_off = if is_v2 then vko.VK_ATT_DESC2_OFF_FORMAT else vko.VK_ATT_DESC_OFF_FORMAT end
+      s_off = if is_v2 then vko.VK_ATT_DESC2_OFF_SAMPLES else vko.VK_ATT_DESC_OFF_SAMPLES end
+      lo_off = if is_v2 then vko.VK_ATT_DESC2_OFF_LOAD_OP else vko.VK_ATT_DESC_OFF_LOAD_OP end
+      so_off = if is_v2 then vko.VK_ATT_DESC2_OFF_STORE_OP else vko.VK_ATT_DESC_OFF_STORE_OP end
+      slo_off = if is_v2 then vko.VK_ATT_DESC2_OFF_STENCIL_LOAD_OP else vko.VK_ATT_DESC_OFF_STENCIL_LOAD_OP end
+      sso_off = if is_v2 then vko.VK_ATT_DESC2_OFF_STENCIL_STORE_OP else vko.VK_ATT_DESC_OFF_STENCIL_STORE_OP end
+      il_off = if is_v2 then vko.VK_ATT_DESC2_OFF_INITIAL_LAYOUT else vko.VK_ATT_DESC_OFF_INITIAL_LAYOUT end
+      fl_off = if is_v2 then vko.VK_ATT_DESC2_OFF_FINAL_LAYOUT else vko.VK_ATT_DESC_OFF_FINAL_LAYOUT end
+      for ai in 0...safe_cnt.to_i64
+        ap = Ffi.ptr_add(p_base, ai * stride)
+        afmt = Mem.volatile_read_u32(Ffi.ptr_add(ap, f_off))
+        asmp = Mem.volatile_read_u32(Ffi.ptr_add(ap, s_off))
+        if asmp > 0_u32 then samples = asmp end
+        if is_depth_stencil_vk_format?(afmt)
+          depth_fmt = afmt
+          depth_load = Mem.volatile_read_u32(Ffi.ptr_add(ap, lo_off))
+          depth_store = Mem.volatile_read_u32(Ffi.ptr_add(ap, so_off))
+          stencil_load = Mem.volatile_read_u32(Ffi.ptr_add(ap, slo_off))
+          stencil_store = Mem.volatile_read_u32(Ffi.ptr_add(ap, sso_off))
+          depth_final = Mem.volatile_read_u32(Ffi.ptr_add(ap, fl_off))
+        elsif !found_color
+          found_color = true
+          color_fmt = afmt
+          color_load = Mem.volatile_read_u32(Ffi.ptr_add(ap, lo_off))
+          color_store = Mem.volatile_read_u32(Ffi.ptr_add(ap, so_off))
+          color_init = Mem.volatile_read_u32(Ffi.ptr_add(ap, il_off))
+          color_final = Mem.volatile_read_u32(Ffi.ptr_add(ap, fl_off))
+        end
+      end
+      if !found_color && depth_fmt != 0_u32
+        color_fmt = 0_u32
+      end
     end
   end
-  req = vks.encode_create_render_pass_req(fmt, final_lay)
+  vks.encode_create_render_pass_ext_req(
+    color_fmt, color_final, color_load, color_store, color_init,
+    depth_fmt, depth_load, depth_store, stencil_load, stencil_store, samples, depth_final
+  )
+end
+
+#[extern_c(no_unwind)]
+def live_vk_create_render_pass(_dev: RawPtr, p_ci: RawPtr, _p_alloc: RawPtr, p_rp: RawPtr) -> Int32
+  return sc.VK_ERROR_INITIALIZATION_FAILED if Ffi.null?(p_rp)
+  st.acquire_lock!
+  req = encode_render_pass_from_attachments(p_ci, false)
   out_h = call_create_handle_rpc!(op.OP_VK_CREATE_RENDER_PASS2, req.as_bytes)
   Mem.volatile_write_u64(p_rp, out_h)
   st.release_lock!
@@ -137,19 +212,7 @@ end
 def live_vk_create_render_pass2(_dev: RawPtr, p_ci: RawPtr, _p_alloc: RawPtr, p_rp: RawPtr) -> Int32
   return sc.VK_ERROR_INITIALIZATION_FAILED if Ffi.null?(p_rp)
   st.acquire_lock!
-  mut fmt: UInt32 = 37_u32
-  mut final_lay: UInt32 = 6_u32
-  if !Ffi.null?(p_ci)
-    off = vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())
-    cnt = Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_RP_CI_OFF_ATT_COUNT))
-    p_att_u64 = Mem.volatile_read_u64(Ffi.ptr_add(p_ci, off + vko.VK_RP_CI_OFF_PATT))
-    if cnt > 0_u32 && p_att_u64 != 0_u64
-      p_att = trusted(reason: "read first VkAttachmentDescription2") do ffi.u64_to_ptr(p_att_u64) end
-      fmt = Mem.volatile_read_u32(Ffi.ptr_add(p_att, vko.VK_ATT_DESC2_OFF_FORMAT))
-      final_lay = Mem.volatile_read_u32(Ffi.ptr_add(p_att, vko.VK_ATT_DESC2_OFF_FINAL_LAYOUT))
-    end
-  end
-  req = vks.encode_create_render_pass_req(fmt, final_lay)
+  req = encode_render_pass_from_attachments(p_ci, true)
   out_h = call_create_handle_rpc!(op.OP_VK_CREATE_RENDER_PASS2, req.as_bytes)
   Mem.volatile_write_u64(p_rp, out_h)
   st.release_lock!
@@ -166,21 +229,32 @@ def live_vk_create_framebuffer(_dev: RawPtr, p_ci: RawPtr, _p_alloc: RawPtr, p_f
   return sc.VK_ERROR_INITIALIZATION_FAILED if Ffi.null?(p_fb)
   st.acquire_lock!
   mut rp_h: UInt64 = 0_u64
-  mut iv_h: UInt64 = 0_u64
+  mut iv0_h: UInt64 = 0_u64
+  mut extra_ivs = Array[UInt64].new
   mut w: UInt32 = 1_u32
   mut ht: UInt32 = 1_u32
+  mut layers: UInt32 = 1_u32
   if !Ffi.null?(p_ci)
     off = vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())
     rp_h = Mem.volatile_read_u64(Ffi.ptr_add(p_ci, off + vko.VK_FB_CI_OFF_RP))
     cnt = Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_FB_CI_OFF_ATT_COUNT))
     p_att_u64 = Mem.volatile_read_u64(Ffi.ptr_add(p_ci, off + vko.VK_FB_CI_OFF_PATT))
-    if cnt > 0_u32 && p_att_u64 != 0_u64
-      iv_h = trusted(reason: "read first framebuffer attachment VkImageView") do Mem.volatile_read_u64(ffi.u64_to_ptr(p_att_u64)) end
+    safe_cnt = if cnt > 16_u32 then 16_u32 else cnt end
+    if safe_cnt > 0_u32 && p_att_u64 != 0_u64
+      p_att = trusted(reason: "read VkFramebufferCreateInfo.pAttachments") do ffi.u64_to_ptr(p_att_u64) end
+      iv0_h = Mem.volatile_read_u64(p_att)
+      for ai in 1...safe_cnt.to_i64
+        extra_ivs.push!(Mem.volatile_read_u64(Ffi.ptr_add(p_att, ai * 8)))
+      end
     end
     w = Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_FB_CI_OFF_WIDTH))
     ht = Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_FB_CI_OFF_HEIGHT))
+    ly = Mem.volatile_read_u32(Ffi.ptr_add(p_ci, off + vko.VK_FB_CI_OFF_LAYERS))
+    if ly > 0_u32 then layers = ly end
   end
-  req = vks.encode_create_framebuffer_req(rp_h, iv_h, if w == 0_u32 then 1_u32 else w end, if ht == 0_u32 then 1_u32 else ht end)
+  req = vks.encode_create_framebuffer_ext_req(
+    rp_h, iv0_h, if w == 0_u32 then 1_u32 else w end, if ht == 0_u32 then 1_u32 else ht end, extra_ivs, layers
+  )
   out_h = call_create_handle_rpc!(op.OP_VK_CREATE_FRAMEBUFFER, req.as_bytes)
   Mem.volatile_write_u64(p_fb, out_h)
   st.release_lock!
@@ -408,15 +482,7 @@ def live_vk_create_compute_pipelines(
     mut out_h: UInt64 = 0_u64
     if st.dev_ctx_id != 0_u64 && !Ffi.null?(p_cis)
       ci_ptr = Ffi.ptr_add(p_cis, i * vko.VK_COMPUTE_PIPE_CI_STRIDE)
-      sh_h = Mem.volatile_read_u64(Ffi.ptr_add(ci_ptr, off + vko.VK_COMPUTE_PIPE_CI_OFF_STAGE_MODULE))
-      p_name_u64 = Mem.volatile_read_u64(Ffi.ptr_add(ci_ptr, off + vko.VK_COMPUTE_PIPE_CI_OFF_STAGE_PNAME))
-      pl_h = Mem.volatile_read_u64(Ffi.ptr_add(ci_ptr, off + vko.VK_COMPUTE_PIPE_CI_OFF_LAYOUT))
-      entry = if p_name_u64 != 0_u64
-        read_cstr_bounded(trusted(reason: "read compute shader pName") do ffi.u64_to_ptr(p_name_u64) end, 128)
-      else
-        "main"
-      end
-      match vks.encode_create_compute_pipeline_req(sh_h, pl_h, entry)
+      match cpipe.encode_live_compute_pipeline_ci(ci_ptr, off)
         when Ok(req) then out_h = call_create_handle_rpc!(op.OP_VK_CREATE_COMPUTE_PIPELINES, req.as_bytes)
         when Err(_)  then
       end
@@ -439,36 +505,8 @@ def live_vk_create_graphics_pipelines(
     mut out_h: UInt64 = 0_u64
     if st.dev_ctx_id != 0_u64 && !Ffi.null?(p_cis)
       ci_ptr = Ffi.ptr_add(p_cis, i * vko.VK_GFX_PIPE_CI_STRIDE)
-      scnt = Mem.volatile_read_u32(Ffi.ptr_add(ci_ptr, off + vko.VK_GFX_PIPE_CI_OFF_STAGE_COUNT))
-      p_st_u64 = Mem.volatile_read_u64(Ffi.ptr_add(ci_ptr, off + vko.VK_GFX_PIPE_CI_OFF_PSTAGES))
-      pl_h = Mem.volatile_read_u64(Ffi.ptr_add(ci_ptr, off + vko.VK_GFX_PIPE_CI_OFF_LAYOUT))
-      rp_h = Mem.volatile_read_u64(Ffi.ptr_add(ci_ptr, off + vko.VK_GFX_PIPE_CI_OFF_RP))
-      mut vs_h: UInt64 = 0_u64
-      mut fs_h: UInt64 = 0_u64
-      mut entry = "main".to_string
-      if scnt > 0_u32 && p_st_u64 != 0_u64
-        p_st = trusted(reason: "read VkGraphicsPipelineCreateInfo.pStages") do ffi.u64_to_ptr(p_st_u64) end
-        safe_sc = if scnt > 8_u32 then 8_u32 else scnt end
-        for si in 0...safe_sc.to_i64
-          sp = Ffi.ptr_add(p_st, si * vko.VK_SHADER_STAGE_CI_STRIDE)
-          stage_bit = Mem.volatile_read_u32(Ffi.ptr_add(sp, vko.VK_SHADER_STAGE_CI_OFF_STAGE))
-          mod_h = Mem.volatile_read_u64(Ffi.ptr_add(sp, vko.VK_SHADER_STAGE_CI_OFF_MODULE))
-          if stage_bit == 1_u32
-            vs_h = mod_h
-            pn = Mem.volatile_read_u64(Ffi.ptr_add(sp, vko.VK_SHADER_STAGE_CI_OFF_PNAME))
-            if pn != 0_u64
-              entry = read_cstr_bounded(trusted(reason: "read VS pName") do ffi.u64_to_ptr(pn) end, 128)
-            end
-          elsif stage_bit == 16_u32
-            fs_h = mod_h
-          end
-        end
-      end
-      if vs_h != 0_u64 && fs_h != 0_u64 && pl_h != 0_u64 && rp_h != 0_u64
-        match vks.encode_create_graphics_pipeline_req(vs_h, fs_h, pl_h, rp_h, entry)
-          when Ok(req) then out_h = call_create_handle_rpc!(op.OP_VK_CREATE_GRAPHICS_PIPELINES, req.as_bytes)
-          when Err(_)  then
-        end
+      if req = cpipe.encode_live_graphics_pipeline_ci(ci_ptr, off)
+        out_h = call_create_handle_rpc!(op.OP_VK_CREATE_GRAPHICS_PIPELINES, req.as_bytes)
       end
     end
     if out_h == 0_u64 then out_h = st.next_obj_handle end
