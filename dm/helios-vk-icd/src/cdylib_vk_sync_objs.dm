@@ -7,6 +7,8 @@
 module HeliosVkIcdCdylibSyncObjs
 
 import std.os.ffi as ffi
+import std.os.time as ostime
+import std.sync.thread as sthread
 import helios_proto.opcodes as op
 import helios_proto.handle as ph
 import shadow_core as sc
@@ -536,22 +538,42 @@ def live_vk_get_fence_status(_dev: RawPtr, fence_h: UInt64) -> Int32
   rc
 end
 
+const VK_TIMEOUT_RC: Int32 = 2_i32
+const WAIT_SLICE_MAX_NS: UInt64 = 25_000_000_u64
+
 #[extern_c(no_unwind)]
 def live_vk_wait_for_fences(_dev: RawPtr, count: UInt32, p_fences: RawPtr, wait_all: UInt32, timeout: UInt64) -> Int32
   return sc.VK_SUCCESS if count == 0_u32 || Ffi.null?(p_fences)
-  st.acquire_lock!
   safe_cnt = if count > 64_u32 then 64_u32 else count end
   mut fhs = Array[UInt64].with_capacity(safe_cnt.to_size)
   for i in 0...safe_cnt.to_i64
     fhs.push!(Mem.volatile_read_u64(Ffi.ptr_add(p_fences, i * 8)))
   end
-  req = vks.encode_wait_for_fences_multi_req(fhs, wait_all != 0_u32, timeout)
-  rc = call_result_rpc_locked!(op.OP_VK_WAIT_FOR_FENCES, req.as_bytes, sc.VK_SUCCESS)
-  if rc == sc.VK_SUCCESS
-    cmem.invalidate_all_coherent_shadows_locked!
+  start_ns = ostime.monotonic_ns
+  while true
+    elapsed = (ostime.monotonic_ns - start_ns).to_u64
+    rem = if timeout == 0xFFFFFFFFFFFFFFFF_u64
+      WAIT_SLICE_MAX_NS
+    elsif elapsed >= timeout
+      0_u64
+    else
+      timeout - elapsed
+    end
+    slice_ns = if rem > WAIT_SLICE_MAX_NS then WAIT_SLICE_MAX_NS else rem end
+    st.acquire_lock!
+    req = vks.encode_wait_for_fences_multi_req(fhs, wait_all != 0_u32, slice_ns)
+    rc = call_result_rpc_locked!(op.OP_VK_WAIT_FOR_FENCES, req.as_bytes, sc.VK_SUCCESS)
+    if rc == sc.VK_SUCCESS
+      cmem.invalidate_all_coherent_shadows_locked!
+      st.release_lock!
+      return sc.VK_SUCCESS
+    end
+    st.release_lock!
+    return rc if rc != VK_TIMEOUT_RC
+    return VK_TIMEOUT_RC if timeout == 0_u64 || (timeout != 0xFFFFFFFFFFFFFFFF_u64 && (ostime.monotonic_ns - start_ns).to_u64 >= timeout)
+    sthread.yield_now!
   end
-  st.release_lock!
-  rc
+  VK_TIMEOUT_RC
 end
 
 #[extern_c(no_unwind)]
@@ -619,14 +641,31 @@ def live_vk_wait_semaphores(_dev: RawPtr, p_info: RawPtr, timeout_ns: UInt64) ->
     sems.push!(Mem.volatile_read_u64(Ffi.ptr_add(p_sems, i * 8)))
     vals.push!(Mem.volatile_read_u64(Ffi.ptr_add(p_vals, i * 8)))
   end
-  st.acquire_lock!
-  req = vks.encode_wait_semaphores_req(sems, vals, flags, timeout_ns)
-  rc = call_result_rpc_locked!(op.OP_VK_WAIT_SEMAPHORES, req.as_bytes, sc.VK_SUCCESS)
-  if rc == sc.VK_SUCCESS
-    cmem.invalidate_all_coherent_shadows_locked!
+  start_ns = ostime.monotonic_ns
+  while true
+    elapsed = (ostime.monotonic_ns - start_ns).to_u64
+    rem = if timeout_ns == 0xFFFFFFFFFFFFFFFF_u64
+      WAIT_SLICE_MAX_NS
+    elsif elapsed >= timeout_ns
+      0_u64
+    else
+      timeout_ns - elapsed
+    end
+    slice_ns = if rem > WAIT_SLICE_MAX_NS then WAIT_SLICE_MAX_NS else rem end
+    st.acquire_lock!
+    req = vks.encode_wait_semaphores_req(sems, vals, flags, slice_ns)
+    rc = call_result_rpc_locked!(op.OP_VK_WAIT_SEMAPHORES, req.as_bytes, sc.VK_SUCCESS)
+    if rc == sc.VK_SUCCESS
+      cmem.invalidate_all_coherent_shadows_locked!
+      st.release_lock!
+      return sc.VK_SUCCESS
+    end
+    st.release_lock!
+    return rc if rc != VK_TIMEOUT_RC
+    return VK_TIMEOUT_RC if timeout_ns == 0_u64 || (timeout_ns != 0xFFFFFFFFFFFFFFFF_u64 && (ostime.monotonic_ns - start_ns).to_u64 >= timeout_ns)
+    sthread.yield_now!
   end
-  st.release_lock!
-  rc
+  VK_TIMEOUT_RC
 end
 
 #[extern_c(no_unwind)]

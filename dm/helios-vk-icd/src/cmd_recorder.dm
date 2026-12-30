@@ -251,6 +251,56 @@ impl CmdRecorder
     true
   end
 
+  # Layout matches `helios-host/src/vk_replay.dm`:
+  #   u32 bind_point, u32 first_set, u64 layout_h, u32 set_cnt(1), u32 dyn_cnt, u64 set_h, u32 dyn_offsets[dyn_cnt]
+  pub def bind_descriptor_sets_dyn!(
+    bind_point: UInt32,
+    first_set: UInt32,
+    layout_h: UInt64,
+    desc_set_h: UInt64,
+    dyn_offsets: Array[UInt32]
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING || layout_h == 0_u64 || desc_set_h == 0_u64
+    dcnt = if dyn_offsets.size > 32_u64 then 32_u32 else dyn_offsets.size.to_u32 end
+    mut payload = Array[UInt8].with_capacity(32_u64 + dcnt.to_u64 * 4_u64)
+    push_u32_le!(mut payload, bind_point)
+    push_u32_le!(mut payload, first_set)
+    push_u64_le!(mut payload, layout_h)
+    push_u32_le!(mut payload, 1_u32)
+    push_u32_le!(mut payload, dcnt)
+    push_u64_le!(mut payload, desc_set_h)
+    for di in 0...dcnt.to_i64
+      push_u32_le!(mut payload, dyn_offsets[di])
+    end
+    @writer.push_raw_record!(cs.CMD_OP_BIND_DESCRIPTOR_SETS, 0_u16, payload.as_bytes)
+    true
+  end
+
+  pub def dispatch_indirect!(buf_h: UInt64, offset: UInt64) -> Bool
+    return false if @state != CMD_STATE_RECORDING || buf_h == 0_u64
+    mut payload = Array[UInt8].with_capacity(16_u64)
+    push_u64_le!(mut payload, buf_h)
+    push_u64_le!(mut payload, offset)
+    @writer.push_raw_record!(cs.CMD_OP_DISPATCH_INDIRECT, 0_u16, payload.as_bytes)
+    mark_bound_storage_descriptors_written!
+    true
+  end
+
+  # Layout matches `helios-host/src/vk_replay.dm:411`: u64 qp_h, u32 stage, u32 query (16B)
+  pub def write_timestamp_replay!(qp_h: UInt64, stage: UInt32, query: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING || qp_h == 0_u64
+    if !sc.queue_supports_timestamps?(@queue_flags.to_u64)
+      @timestamps_skipped += 1_u64
+      return false
+    end
+    mut payload = Array[UInt8].with_capacity(16_u64)
+    push_u64_le!(mut payload, qp_h)
+    push_u32_le!(mut payload, stage)
+    push_u32_le!(mut payload, query)
+    @writer.push_raw_record!(cs.CMD_OP_WRITE_TIMESTAMP2, 0_u16, payload.as_bytes)
+    true
+  end
+
   # Layout matches `helios-host/src/vk_exec.dm`: u64 layout_h, u32 stage_flags, u32 offset, u32 size, u32 pad, bytes[size]
   pub def push_constants!(
     layout_h: UInt64,

@@ -7,6 +7,7 @@
 module HeliosVkIcdCdylibCommands
 
 import std.os.ffi as ffi
+import std.core.endian as endian
 import helios_proto.opcodes as op
 import shadow_core as sc
 import cmd_recorder as cmd
@@ -424,15 +425,46 @@ def live_vk_cmd_bind_pipeline(cb: RawPtr, bind_point: UInt32, pipeline: UInt64)
 end
 
 #[extern_c(no_unwind)]
+def live_vk_cmd_update_buffer(cb: RawPtr, dst_buf: UInt64, dst_off: UInt64, data_sz: UInt64, p_data: RawPtr)
+  return if dst_buf == 0_u64 || data_sz == 0_u64 || data_sz > 65536_u64 || (data_sz % 4_u64) != 0_u64 || Ffi.null?(p_data)
+  st.acquire_lock!
+  s = st.cb_slot_from_ptr(cb)
+  b_idx = st.find_buf_slot(dst_buf)
+  mem_h = if b_idx >= 0 then st.buf_slot_mem(b_idx) else 0_u64 end
+  stage_off = st.stash_update_buf_bytes!(p_data, data_sz.to_u32)
+  if stage_off < 131072_u32
+    st.push_recorded_cmd_for!(s, st.REC_OP_UPDATE_BUFFER, dst_buf, mem_h, dst_off, data_sz, stage_off.to_u64)
+  end
+  st.release_lock!
+end
+
+#[extern_c(no_unwind)]
+def live_vk_cmd_dispatch_indirect(cb: RawPtr, buf_h: UInt64, offset: UInt64)
+  return if buf_h == 0_u64
+  st.acquire_lock!
+  st.push_recorded_cmd_for!(st.cb_slot_from_ptr(cb), st.REC_OP_DISPATCH_INDIRECT, buf_h, offset, 0_u64, 0_u64, 0_u64)
+  st.release_lock!
+end
+
+#[extern_c(no_unwind)]
 def live_vk_cmd_bind_descriptor_sets(
-  cb: RawPtr, bind_point: UInt32, layout: UInt64, first_set: UInt32, set_cnt: UInt32, p_sets: RawPtr, _dyn_cnt: UInt32, _p_dyns: RawPtr
+  cb: RawPtr, bind_point: UInt32, layout: UInt64, first_set: UInt32, set_cnt: UInt32, p_sets: RawPtr, dyn_cnt: UInt32, p_dyns: RawPtr
 )
   return if set_cnt == 0_u32 || Ffi.null?(p_sets)
   st.acquire_lock!
   s = st.cb_slot_from_ptr(cb)
+  mut dyn_packed: UInt64 = 0_u64
+  if dyn_cnt > 0_u32 && !Ffi.null?(p_dyns)
+    safe_dc = if dyn_cnt > 32_u32 then 32_u32 else dyn_cnt end
+    dyn_off = st.stash_push_constants!(p_dyns, safe_dc * 4_u32)
+    if dyn_off < 2048_u32
+      dyn_packed = safe_dc.to_u64 | (dyn_off.to_u64 << 32_u64)
+    end
+  end
   for si in 0...set_cnt.to_i64
     ds_h = Mem.volatile_read_u64(Ffi.ptr_add(p_sets, si * 8))
-    st.push_recorded_cmd_for!(s, st.REC_OP_BIND_DESC_SET, bind_point.to_u64, (first_set + si.to_u32).to_u64, layout, ds_h, 0_u64)
+    per_set_dyn = if si == 0 then dyn_packed else 0_u64 end
+    st.push_recorded_cmd_for!(s, st.REC_OP_BIND_DESC_SET, bind_point.to_u64, (first_set + si.to_u32).to_u64, layout, ds_h, per_set_dyn)
   end
   st.release_lock!
 end
@@ -534,7 +566,20 @@ def replay_cb_into_hcmd_bytes(cb_slot: Int64) -> Option[Array[UInt8]]
     elsif opk == st.REC_OP_BIND_PIPELINE
       _ = rec.bind_pipeline!(e.a0.to_u32, e.a1)
     elsif opk == st.REC_OP_BIND_DESC_SET
-      _ = rec.bind_descriptor_sets!(e.a0.to_u32, e.a1.to_u32, e.a2, e.a3)
+      dcnt = e.a4.to_u32
+      if dcnt > 0_u32 && dcnt <= 32_u32
+        doff = (e.a4 >> 32_u64).to_u32
+        raw_d = st.read_push_constants_slice(doff, dcnt * 4_u32)
+        mut dyns = Array[UInt32].with_capacity(dcnt.to_size)
+        for di in 0...dcnt.to_i64
+          if (di.to_u64 + 1_u64) * 4_u64 <= raw_d.size.to_u64
+            dyns.push!(endian.read_le_u32(raw_d.as_bytes, di.to_u64 * 4_u64))
+          end
+        end
+        _ = rec.bind_descriptor_sets_dyn!(e.a0.to_u32, e.a1.to_u32, e.a2, e.a3, dyns)
+      else
+        _ = rec.bind_descriptor_sets!(e.a0.to_u32, e.a1.to_u32, e.a2, e.a3)
+      end
     elsif opk == st.REC_OP_PUSH_CONSTANTS
       pc_bytes = st.read_push_constants_slice(e.a4.to_u32, e.a3.to_u32)
       _ = rec.push_constants!(e.a0, e.a1.to_u32, e.a2.to_u32, pc_bytes.as_bytes)
@@ -575,13 +620,18 @@ def replay_cb_into_hcmd_bytes(cb_slot: Int64) -> Option[Array[UInt8]]
     elsif opk == st.REC_OP_RESET_QP
       _ = rec.reset_query_pool!(e.a0, e.a1.to_u32, e.a2.to_u32)
     elsif opk == st.REC_OP_WRITE_TS
-      _ = rec.write_timestamp2!(e.a0, e.a1.to_u32, e.a2.to_u32)
+      _ = rec.write_timestamp_replay!(e.a0, e.a1.to_u32, e.a2.to_u32)
     elsif opk == st.REC_OP_SET_EVENT
       _ = rec.set_event!(e.a0, e.a1.to_u32)
     elsif opk == st.REC_OP_RESET_EVENT
       _ = rec.reset_event!(e.a0, e.a1.to_u32)
     elsif opk == st.REC_OP_WAIT_EVENT
       _ = rec.wait_event!(e.a0, e.a1.to_u32, e.a2.to_u32)
+    elsif opk == st.REC_OP_UPDATE_BUFFER
+      ub_bytes = st.read_update_buf_slice(e.a4.to_u32, e.a3.to_u32)
+      _ = rec.update_buffer!(e.a0, e.a1, e.a2, ub_bytes)
+    elsif opk == st.REC_OP_DISPATCH_INDIRECT
+      _ = rec.dispatch_indirect!(e.a0, e.a1)
     end
   end
   match rec.end_recording!
@@ -591,21 +641,28 @@ def replay_cb_into_hcmd_bytes(cb_slot: Int64) -> Option[Array[UInt8]]
 end
 
 #[extern_c(no_unwind)]
-def live_vk_queue_submit(_queue: RawPtr, submit_cnt: UInt32, p_submits: RawPtr, fence_h: UInt64) -> Int32
+def live_vk_queue_submit(queue: RawPtr, submit_cnt: UInt32, p_submits: RawPtr, fence_h: UInt64) -> Int32
   st.acquire_lock!
   dev_ctx = st.dev_ctx_id
   if dev_ctx != 0_u64
-    cmem.flush_all_coherent_shadows_locked!
+    qf_idx = st.queue_family_from_ptr(queue)
+    q_idx = st.queue_index_from_ptr(queue)
     off = vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())
     pnext_off = vko.vk_pnext_offset(Mem.size_of[RawPtr]())
     if submit_cnt == 0_u32 || Ffi.null?(p_submits)
-      if hcmd = replay_cb_into_hcmd_bytes(st.last_cb_slot)
-        match vks.encode_queue_submit2_req(0_u32, 0_u32, fence_h, 1_u64, hcmd.as_bytes)
+      last_s = st.last_cb_slot
+      if st.cmd_ring_count_for(last_s) > 0_u32
+        cmem.flush_all_coherent_shadows_locked!
+        st.mark_gpu_pending_readback!(true)
+      end
+      if hcmd = replay_cb_into_hcmd_bytes(last_s)
+        match vks.encode_queue_submit2_req(qf_idx, q_idx, fence_h, 1_u64, hcmd.as_bytes)
           when Ok(sreq) then _ = st.live_send_async!(op.OP_VK_QUEUE_SUBMIT2, dev_ctx, sreq.as_bytes)
           when Err(_)   then
         end
       end
     else
+      mut flushed_any = false
       for si in 0...submit_cnt.to_i64
         sp = Ffi.ptr_add(p_submits, si * vko.VK_SUBMIT_INFO_STRIDE)
         # Check optional VkTimelineSemaphoreSubmitInfo in pNext
@@ -678,13 +735,20 @@ def live_vk_queue_submit(_queue: RawPtr, submit_cnt: UInt32, p_submits: RawPtr, 
             slot = if cb_u64 != 0_u64
               st.cb_slot_from_ptr(trusted(reason: "convert CB handle u64 to RawPtr") do ffi.u64_to_ptr(cb_u64) end)
             else 0 end
+            if st.cmd_ring_count_for(slot) > 0_u32
+              if !flushed_any
+                cmem.flush_all_coherent_shadows_locked!
+                st.mark_gpu_pending_readback!(true)
+                flushed_any = true
+              end
+            end
             if hcmd = replay_cb_into_hcmd_bytes(slot)
               streams.push!(hcmd)
             end
           end
         end
         sub_fence = if si + 1 == submit_cnt.to_i64 then fence_h else 0_u64 end
-        match vks.encode_queue_submit2_full_req(0_u32, 0_u32, sub_fence, 1_u64, w_sems, w_vals, w_stgs, s_sems, s_vals, s_stgs, streams)
+        match vks.encode_queue_submit2_full_req(qf_idx, q_idx, sub_fence, 1_u64, w_sems, w_vals, w_stgs, s_sems, s_vals, s_stgs, streams)
           when Ok(sreq) then _ = st.live_send_async!(op.OP_VK_QUEUE_SUBMIT2, dev_ctx, sreq.as_bytes)
           when Err(_)   then
         end
@@ -696,20 +760,27 @@ def live_vk_queue_submit(_queue: RawPtr, submit_cnt: UInt32, p_submits: RawPtr, 
 end
 
 #[extern_c(no_unwind)]
-def live_vk_queue_submit2(_queue: RawPtr, submit_cnt: UInt32, p_submits: RawPtr, fence_h: UInt64) -> Int32
+def live_vk_queue_submit2(queue: RawPtr, submit_cnt: UInt32, p_submits: RawPtr, fence_h: UInt64) -> Int32
   st.acquire_lock!
   dev_ctx = st.dev_ctx_id
   if dev_ctx != 0_u64
-    cmem.flush_all_coherent_shadows_locked!
+    qf_idx = st.queue_family_from_ptr(queue)
+    q_idx = st.queue_index_from_ptr(queue)
     off = vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())
     if submit_cnt == 0_u32 || Ffi.null?(p_submits)
-      if hcmd = replay_cb_into_hcmd_bytes(st.last_cb_slot)
-        match vks.encode_queue_submit2_req(0_u32, 0_u32, fence_h, 1_u64, hcmd.as_bytes)
+      last_s = st.last_cb_slot
+      if st.cmd_ring_count_for(last_s) > 0_u32
+        cmem.flush_all_coherent_shadows_locked!
+        st.mark_gpu_pending_readback!(true)
+      end
+      if hcmd = replay_cb_into_hcmd_bytes(last_s)
+        match vks.encode_queue_submit2_req(qf_idx, q_idx, fence_h, 1_u64, hcmd.as_bytes)
           when Ok(sreq) then _ = st.live_send_async!(op.OP_VK_QUEUE_SUBMIT2, dev_ctx, sreq.as_bytes)
           when Err(_)   then
         end
       end
     else
+      mut flushed_any = false
       for si in 0...submit_cnt.to_i64
         sp = Ffi.ptr_add(p_submits, si * vko.VK_SUBMIT2_INFO_STRIDE)
         wcnt = Mem.volatile_read_u32(Ffi.ptr_add(sp, off + vko.VK_SUBMIT2_OFF_WAIT_CNT))
@@ -754,13 +825,20 @@ def live_vk_queue_submit2(_queue: RawPtr, submit_cnt: UInt32, p_submits: RawPtr,
             slot = if cb_u64 != 0_u64
               st.cb_slot_from_ptr(trusted(reason: "convert SubmitInfo2 CB handle") do ffi.u64_to_ptr(cb_u64) end)
             else 0 end
+            if st.cmd_ring_count_for(slot) > 0_u32
+              if !flushed_any
+                cmem.flush_all_coherent_shadows_locked!
+                st.mark_gpu_pending_readback!(true)
+                flushed_any = true
+              end
+            end
             if hcmd = replay_cb_into_hcmd_bytes(slot)
               streams.push!(hcmd)
             end
           end
         end
         sub_fence = if si + 1 == submit_cnt.to_i64 then fence_h else 0_u64 end
-        match vks.encode_queue_submit2_full_req(0_u32, 0_u32, sub_fence, 1_u64, w_sems, w_vals, w_stgs, s_sems, s_vals, s_stgs, streams)
+        match vks.encode_queue_submit2_full_req(qf_idx, q_idx, sub_fence, 1_u64, w_sems, w_vals, w_stgs, s_sems, s_vals, s_stgs, streams)
           when Ok(sreq) then _ = st.live_send_async!(op.OP_VK_QUEUE_SUBMIT2, dev_ctx, sreq.as_bytes)
           when Err(_)   then
         end
@@ -1012,6 +1090,7 @@ pub def resolve_cmd_proc(p_name: RawPtr) -> RawPtr
   elsif st.cstr_eq?(p_name, "vkResetCommandBuffer") then return Ffi.ptr_add(live_vk_reset_command_buffer, 0)
   elsif st.cstr_eq?(p_name, "vkEndCommandBuffer") then return Ffi.ptr_add(live_vk_end_command_buffer, 0)
   elsif st.cstr_eq?(p_name, "vkCmdFillBuffer") then return Ffi.ptr_add(live_vk_cmd_fill_buffer, 0)
+  elsif st.cstr_eq?(p_name, "vkCmdUpdateBuffer") then return Ffi.ptr_add(live_vk_cmd_update_buffer, 0)
   elsif st.cstr_eq?(p_name, "vkCmdCopyBuffer") then return Ffi.ptr_add(live_vk_cmd_copy_buffer, 0)
   elsif st.cstr_eq?(p_name, "vkCmdCopyBuffer2") || st.cstr_eq?(p_name, "vkCmdCopyBuffer2KHR") then return Ffi.ptr_add(live_vk_cmd_copy_buffer2, 0)
   elsif st.cstr_eq?(p_name, "vkCmdCopyBufferToImage") then return Ffi.ptr_add(live_vk_cmd_copy_buf_to_img, 0)
@@ -1037,6 +1116,7 @@ pub def resolve_cmd_proc(p_name: RawPtr) -> RawPtr
   elsif st.cstr_eq?(p_name, "vkCmdDraw") then return Ffi.ptr_add(live_vk_cmd_draw, 0)
   elsif st.cstr_eq?(p_name, "vkCmdDrawIndexed") then return Ffi.ptr_add(live_vk_cmd_draw_indexed, 0)
   elsif st.cstr_eq?(p_name, "vkCmdDispatch") then return Ffi.ptr_add(live_vk_cmd_dispatch, 0)
+  elsif st.cstr_eq?(p_name, "vkCmdDispatchIndirect") then return Ffi.ptr_add(live_vk_cmd_dispatch_indirect, 0)
   elsif st.cstr_eq?(p_name, "vkCmdResetQueryPool") then return Ffi.ptr_add(live_vk_cmd_reset_query_pool, 0)
   elsif st.cstr_eq?(p_name, "vkCmdWriteTimestamp") then return Ffi.ptr_add(live_vk_cmd_write_timestamp, 0)
   elsif st.cstr_eq?(p_name, "vkCmdWriteTimestamp2") || st.cstr_eq?(p_name, "vkCmdWriteTimestamp2KHR") then return Ffi.ptr_add(live_vk_cmd_write_timestamp2, 0)

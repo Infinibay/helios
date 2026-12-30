@@ -43,6 +43,8 @@ pub const REC_OP_WRITE_TS: UInt32 = 23_u32
 pub const REC_OP_SET_EVENT: UInt32 = 24_u32
 pub const REC_OP_RESET_EVENT: UInt32 = 25_u32
 pub const REC_OP_WAIT_EVENT: UInt32 = 26_u32
+pub const REC_OP_UPDATE_BUFFER: UInt32 = 27_u32
+pub const REC_OP_DISPATCH_INDIRECT: UInt32 = 28_u32
 
 pub const MEM_FLAG_SHM: UInt32 = 1_u32
 pub const MEM_FLAG_HOST_COHERENT: UInt32 = 2_u32
@@ -61,7 +63,7 @@ static mut G_VK_DEBUG_MASK: UInt32 = 0_u32
 static mut G_LIVE_VK_INST_HANDLE: FixedArray[UInt64, 2] = FixedArray.filled(0x01CDC0DE_u64)
 static mut G_LIVE_VK_PHYS_HANDLE: FixedArray[UInt64, 2] = FixedArray.filled(0x01CDC0DE_u64)
 static mut G_LIVE_VK_DEV_HANDLE: FixedArray[UInt64, 2] = FixedArray.filled(0x01CDC0DE_u64)
-static mut G_LIVE_VK_QUEUE_HANDLE: FixedArray[UInt64, 2] = FixedArray.filled(0x01CDC0DE_u64)
+static mut G_LIVE_VK_QUEUE_HANDLE: FixedArray[UInt64, 32] = FixedArray.filled(0x01CDC0DE_u64)
 static mut G_LIVE_VK_CMD_HANDLES: FixedArray[UInt64, 32] = FixedArray.filled(0x01CDC0DE_u64)
 static mut G_LIVE_VK_NEXT_CMD_SLOT: UInt32 = 0_u32
 
@@ -118,6 +120,9 @@ static mut G_SNAP_MT_RAW: FixedArray[UInt32, 64] = FixedArray.filled(0_u32)
 static mut G_SNAP_MH_COUNT: UInt32 = 1_u32
 static mut G_SNAP_MH_SIZES: FixedArray[UInt64, 16] = FixedArray.filled(0_u64)
 static mut G_SNAP_MH_FLAGS: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
+static mut G_SNAP_SUBGROUP_SIZE: UInt32 = 32_u32
+static mut G_SNAP_BDA_SUPPORTED: UInt32 = 1_u32
+static mut G_GPU_PENDING_READBACK: UInt32 = 0_u32
 
 # Shadow / COHERENT_SHM memory allocation table (up to 256 live VkDeviceMemory handles)
 static mut G_MEM_HANDLES: FixedArray[UInt64, 256] = FixedArray.filled(0_u64)
@@ -164,6 +169,8 @@ static mut G_CMD_A3: FixedArray[UInt64, 1024] = FixedArray.filled(0_u64)
 static mut G_CMD_A4: FixedArray[UInt64, 1024] = FixedArray.filled(0_u64)
 static mut G_PUSH_CONST_BUF: FixedArray[UInt8, 2048] = FixedArray.filled(0_u8)
 static mut G_PUSH_CONST_LEN: UInt32 = 0_u32
+static mut G_UPDATE_BUF_DATA: FixedArray[UInt8, 131072] = FixedArray.filled(0_u8)
+static mut G_UPDATE_BUF_LEN: UInt32 = 0_u32
 
 # ============================================================================
 # 2. C-String, Pointer & Spinlock Primitives
@@ -299,11 +306,43 @@ pub def init_dev_handle(slot: UInt8, ctx_id: UInt64) -> RawPtr
 end
 
 pub def init_queue_handle -> RawPtr
-  trusted(reason: "write ICD_LOADER_MAGIC to VkQueue handle") do
-    p = Mem.addr_of(G_LIVE_VK_QUEUE_HANDLE)
+  init_queue_handle_for(0_u32, 0_u32)
+end
+
+pub def init_queue_handle_for(qf_idx: UInt32, q_idx: UInt32) -> RawPtr
+  slot = ((qf_idx * 4_u32 + q_idx) & 15_u32).to_i64
+  trusted(reason: "write ICD_LOADER_MAGIC and (qf_idx, q_idx) into VkQueue handle") do
+    p = Ffi.ptr_add(Mem.addr_of(G_LIVE_VK_QUEUE_HANDLE), slot * 16)
     Mem.volatile_write_u64(p, vko.VK_ICD_LOADER_MAGIC)
-    Mem.volatile_write_u64(Ffi.ptr_add(p, vko.VK_DISPATCH_HANDLE_ID_OFF), 1_u64)
+    packed = qf_idx.to_u64 | (q_idx.to_u64 << 32_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(p, vko.VK_DISPATCH_HANDLE_ID_OFF), packed)
     p
+  end
+end
+
+pub def queue_family_from_ptr(q: RawPtr) -> UInt32
+  return 0_u32 if Ffi.null?(q)
+  trusted(reason: "decode queue family index from VkQueue handle") do
+    Mem.volatile_read_u64(Ffi.ptr_add(q, vko.VK_DISPATCH_HANDLE_ID_OFF)).to_u32
+  end
+end
+
+pub def queue_index_from_ptr(q: RawPtr) -> UInt32
+  return 0_u32 if Ffi.null?(q)
+  trusted(reason: "decode queue index from VkQueue handle") do
+    (Mem.volatile_read_u64(Ffi.ptr_add(q, vko.VK_DISPATCH_HANDLE_ID_OFF)) >> 32_u64).to_u32
+  end
+end
+
+pub def mark_gpu_pending_readback!(pending: Bool)
+  trusted(reason: "track whether non-empty GPU work requires HostShadow coherent readback") do
+    Mem.volatile_write_u32(Mem.addr_of(G_GPU_PENDING_READBACK), if pending then 1_u32 else 0_u32 end)
+  end
+end
+
+pub def gpu_pending_readback? -> Bool
+  trusted(reason: "check whether non-empty GPU work requires HostShadow coherent readback") do
+    Mem.volatile_read_u32(Mem.addr_of(G_GPU_PENDING_READBACK)) != 0_u32
   end
 end
 
@@ -450,6 +489,8 @@ pub def store_live_snapshot!(s: vks.VkContextSummary)
     Mem.volatile_write_u32(Mem.addr_of(G_HV_MEM_TYPE), s.host_visible_memory_type_index)
     Mem.volatile_write_u32(Mem.addr_of(G_COHERENT_SHM_ENABLED), if s.coherent_shm_enabled then 1_u32 else 0_u32 end)
     Mem.volatile_write_u32(Mem.addr_of(G_COHERENT_SHM_MT), s.coherent_shm_memory_type_index)
+    Mem.volatile_write_u32(Mem.addr_of(G_SNAP_SUBGROUP_SIZE), if s.subgroup_size == 0_u32 then 32_u32 else s.subgroup_size end)
+    Mem.volatile_write_u32(Mem.addr_of(G_SNAP_BDA_SUPPORTED), if s.bda_supported then 1_u32 else 0_u32 end)
     write_cstr_to_ptr(Mem.addr_of(G_SNAP_DEV_NAME), 256, s.device_name)
     write_cstr_to_ptr(Mem.addr_of(G_SNAP_DRV_NAME), 256, if s.driver_name.empty? then "Helios" else s.driver_name end)
     write_cstr_to_ptr(Mem.addr_of(G_SNAP_DRV_INFO), 256, if s.driver_info.empty? then "Helios Demantoid Vulkan 1.3 ICD" else s.driver_info end)
@@ -566,17 +607,20 @@ pub def fill_snapshot_features_pnext_node(node: RawPtr, stype: UInt32, off: Int6
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK12_FEAT_OFF_IMAGELESS_FB), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK12_FEAT_OFF_UBO_STD_LAYOUT), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK12_FEAT_OFF_SEP_DS_LAYOUTS), 1_u32)
+    bda_flag = trusted(reason: "read cached BDA support flag from live GPU snapshot") do Mem.volatile_read_u32(Mem.addr_of(G_SNAP_BDA_SUPPORTED)) end
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK12_FEAT_OFF_HOST_QUERY_RESET), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK12_FEAT_OFF_TIMELINE_SEM), 1_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK12_FEAT_OFF_BDA), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK12_FEAT_OFF_BDA), bda_flag)
   elsif stype == vko.VK_STYPE_PHYS_DEV_VULKAN_1_3_FEATURES
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_FEAT_OFF_INLINE_UBO), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_FEAT_OFF_DEMOTE_HELPER), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_FEAT_OFF_SYNC2), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_FEAT_OFF_DYNAMIC_RENDERING), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_FEAT_OFF_MAINTENANCE4), 1_u32)
+  elsif stype == vko.VK_STYPE_BDA_FEATURES
+    bda_flag = trusted(reason: "read cached BDA support flag") do Mem.volatile_read_u32(Mem.addr_of(G_SNAP_BDA_SUPPORTED)) end
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off), bda_flag)
   elsif stype == vko.VK_STYPE_TIMELINE_SEM_FEATURES ||
-        stype == vko.VK_STYPE_BDA_FEATURES ||
         stype == vko.VK_STYPE_SYNC2_FEATURES ||
         stype == vko.VK_STYPE_DYNAMIC_RENDERING_FEATURES ||
         stype == vko.VK_STYPE_HOST_QUERY_RESET_FEATURES ||
@@ -601,7 +645,11 @@ pub def fill_snapshot_pnext_node(node: RawPtr, stype: UInt32, off: Int64)
   elsif stype == vko.VK_STYPE_TIMELINE_SEM_PROPS
     Mem.volatile_write_u64(Ffi.ptr_add(node, off), 0x7FFFFFFF_u64)
   elsif stype == vko.VK_STYPE_PHYS_DEV_SUBGROUP_PROPS
-    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_SUBGROUP_PROPS_OFF_SIZE), 32_u32)
+    sg = trusted(reason: "read real host-probed subgroupSize from live snapshot") do
+      v = Mem.volatile_read_u32(Mem.addr_of(G_SNAP_SUBGROUP_SIZE))
+      if v == 0_u32 then 32_u32 else v end
+    end
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_SUBGROUP_PROPS_OFF_SIZE), sg)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_SUBGROUP_PROPS_OFF_STAGES), 0x3F_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_SUBGROUP_PROPS_OFF_OPS), 0xFF_u32)
   elsif stype == vko.VK_STYPE_PHYS_DEV_ID_PROPS || stype == vko.VK_STYPE_PHYS_DEV_VULKAN_1_1_PROPS
@@ -820,13 +868,16 @@ end
 pub def lease_or_bump_shm_slab!(aligned_sz: UInt64) -> Option[UInt64]
   raw_shm = load_raw_shm
   slab_sz = trusted(reason: "read cached BAR2 sub-slab size") do Mem.volatile_read_u64(Mem.addr_of(G_SHM_SLAB_SIZE)) end
-  if slab_sz == 0_u64
+  slab_pos = trusted(reason: "read cached BAR2 sub-slab cursor") do Mem.volatile_read_u64(Mem.addr_of(G_SHM_SLAB_CURSOR)) end
+  need_new_slab = slab_sz == 0_u64 || slab_pos > slab_sz || aligned_sz > (slab_sz - slab_pos)
+  if need_new_slab
+    req_bytes = if aligned_sz > 8388608_u64 then aligned_sz else 8388608_u64 end
     rid = trusted(reason: "increment broker chunk request id") do
       r = Mem.volatile_read_u32(Mem.addr_of(G_BROKER_REQ_ID)).to_u16
       Mem.volatile_write_u32(Mem.addr_of(G_BROKER_REQ_ID), if r == 65535_u16 then 1_u32 else (r + 1_u16).to_u32 end)
       r
     end
-    match tr.raw_shm_request_chunk!(raw_shm, rid, 8388608_u64)
+    match tr.raw_shm_request_chunk!(raw_shm, rid, req_bytes)
       when Ok(grant) then
         trusted(reason: "cache leased BAR2 COHERENT_SHM sub-slab") do
           Mem.volatile_write_u32(Mem.addr_of(G_SHM_SLAB_ID), grant.slab_id.to_u32)
@@ -1115,6 +1166,29 @@ pub def read_push_constants_slice(off: UInt32, size: UInt32) -> Array[UInt8]
   out
 end
 
+pub def stash_update_buf_bytes!(p_data: RawPtr, size: UInt32) -> UInt32
+  return 131072_u32 if Ffi.null?(p_data) || size == 0_u32 || size > 65536_u32
+  trusted(reason: "stage vkCmdUpdateBuffer bytes into 128 KiB BSS ring") do
+    mut cur = Mem.volatile_read_u32(Mem.addr_of(G_UPDATE_BUF_LEN))
+    if cur.to_u64 + size.to_u64 > 131072_u64
+      cur = 0_u32
+    end
+    ffi.memmove!(Ffi.ptr_add(Mem.addr_of(G_UPDATE_BUF_DATA), cur.to_i64), p_data, size.to_u64)
+    Mem.volatile_write_u32(Mem.addr_of(G_UPDATE_BUF_LEN), cur + size)
+    cur
+  end
+end
+
+pub def read_update_buf_slice(off: UInt32, size: UInt32) -> Array[UInt8]
+  mut out = Array[UInt8].with_capacity(size.to_size)
+  return out if size == 0_u32 || off.to_u64 + size.to_u64 > 131072_u64
+  out.resize!(size.to_size)
+  trusted(reason: "copy staged vkCmdUpdateBuffer bytes into HCMD payload") do
+    ffi.memmove!(out.as_mut_ptr, Ffi.ptr_add(Mem.addr_of(G_UPDATE_BUF_DATA), off.to_i64), size.to_u64)
+  end
+  out
+end
+
 pub def cmd_ring_count_for(cb_slot: Int64) -> UInt32
   s = if cb_slot < 0 || cb_slot >= MAX_CB_SLOTS then 0 else cb_slot end
   trusted(reason: "read recorded command count for CB slot") do
@@ -1174,6 +1248,8 @@ pub def close_live_transport_and_shadows!
     Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_SIZE), 0_u64)
     Mem.volatile_write_u64(Mem.addr_of(G_SHM_SLAB_CURSOR), 0_u64)
     Mem.volatile_write_u32(Mem.addr_of(G_PUSH_CONST_LEN), 0_u32)
+    Mem.volatile_write_u32(Mem.addr_of(G_UPDATE_BUF_LEN), 0_u32)
+    Mem.volatile_write_u32(Mem.addr_of(G_GPU_PENDING_READBACK), 0_u32)
     Mem.volatile_write_u32(Mem.addr_of(G_CMD_LAST_CB_SLOT), 0_u32)
     for cs in 0...MAX_CB_SLOTS
       Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_CMD_COUNTS), cs * 4), 0_u32)

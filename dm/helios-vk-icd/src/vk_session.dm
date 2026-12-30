@@ -6,6 +6,7 @@
 
 module HeliosVkIcdSession
 
+import std.core.endian as endian
 import helios_proto.opcodes as op
 import helios_proto.codec as pcodec
 import helios_proto.handle as ph
@@ -98,6 +99,7 @@ pub struct VkContextSummary
   coherent_shm_enabled: Bool
   coherent_shm_memory_type_index: UInt32
   bda_supported: Bool
+  subgroup_size: UInt32
   queue_family_count: UInt32
   memory_type_count: UInt32
   host_visible_memory_type_index: UInt32
@@ -211,6 +213,8 @@ pub def decode_create_context_resp_summary(payload: Bytes) -> Result[VkContextSu
   for ci in 0...4
     conf_ver[ci] = scalars_raw.byte_at(ci.to_size)
   end
+  raw_sg_sz = endian.read_le_u32(scalars_raw, 4_u64)
+  sg_sz = if raw_sg_sz == 0_u32 then 32_u32 else raw_sg_sz end
   coh_en = match br.read_bool!
     when Ok(v)  then v
     when Err(_) then return Err("truncated snapshot.coherent_shm_enabled")
@@ -311,6 +315,7 @@ pub def decode_create_context_resp_summary(payload: Bytes) -> Result[VkContextSu
     coherent_shm_enabled: coh_en,
     coherent_shm_memory_type_index: coh_idx,
     bda_supported: bda,
+    subgroup_size: sg_sz,
     queue_family_count: qf_len,
     memory_type_count: mt_len,
     host_visible_memory_type_index: host_vis_idx,

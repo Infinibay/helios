@@ -37,9 +37,12 @@ def fallback_vk_format_bpp(fmt: UInt32) -> UInt64
 end
 
 # Attempts direct Write-Back BAR2 sub-slab allocation via broker + OP_VK_REGISTER_SHM_MEMORY.
-def try_alloc_coherent_shm!(dev_ctx: UInt64, req_mt: UInt32, safe_sz: UInt64) -> Option[CoherentAllocResult]
+def try_alloc_coherent_shm!(dev_ctx: UInt64, req_mt: UInt32, mt_props: UInt32, safe_sz: UInt64) -> Option[CoherentAllocResult]
   return None if dev_ctx == 0_u64 || st.transport_kind != tr.TRANSPORT_SHM_LEASED
-  return None if !st.coherent_shm_enabled? || req_mt != st.coherent_shm_mt
+  return None if !st.coherent_shm_enabled?
+  want_hc = vks.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vks.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+  is_sys_hc = (mt_props & want_hc) == want_hc && (mt_props & vks.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0_u32
+  return None if req_mt != st.coherent_shm_mt && !is_sys_hc
   return None if safe_sz == 0_u64 || safe_sz > 8388608_u64
   aligned_sz = (safe_sz + 4095_u64) & 0xFFFFFFFFFFFFF000_u64
   shm_off = match st.lease_or_bump_shm_slab!(aligned_sz)
@@ -173,7 +176,9 @@ pub def flush_all_coherent_shadows_locked!
 end
 
 # Pulls updated host bytes for every mapped `HOST_COHERENT` non-SHM `HostShadow` after GPU completion.
+# Zero-cost no-op when no non-empty GPU work was submitted (`!st.gpu_pending_readback?`), restoring <50 us fence RTT!
 pub def invalidate_all_coherent_shadows_locked!
+  return if !st.gpu_pending_readback?
   dev_ctx = st.dev_ctx_id
   return if dev_ctx == 0_u64
   for i in 0...st.MAX_TRACKED_OBJS
@@ -181,6 +186,7 @@ pub def invalidate_all_coherent_shadows_locked!
     next if info.handle == 0_u64 || info.is_shm || !info.is_mapped || !info.is_host_coherent || info.ptr_u64 == 0_u64
     _ = read_host_shadow_range_locked!(dev_ctx, info.handle, info.ptr_u64, info.size, 0_u64, info.size)
   end
+  st.mark_gpu_pending_readback!(false)
 end
 
 #[extern_c(no_unwind)]
@@ -208,7 +214,7 @@ def live_vk_allocate_memory(_dev: RawPtr, p_ai: RawPtr, _p_alloc: RawPtr, p_mem:
   mut final_ptr_u64: UInt64 = 0_u64
   mut used_coherent_shm = false
 
-  if coh = try_alloc_coherent_shm!(dev_ctx, req_mt, safe_sz)
+  if coh = try_alloc_coherent_shm!(dev_ctx, req_mt, mt_props, safe_sz)
     final_mem_h = coh.mem_handle
     final_ptr_u64 = coh.bar2_ptr
     used_coherent_shm = true

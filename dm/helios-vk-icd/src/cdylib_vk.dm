@@ -303,13 +303,20 @@ def live_vk_destroy_device(_dev: RawPtr, _p_alloc: RawPtr)
 end
 
 #[extern_c(no_unwind)]
-def live_vk_get_device_queue(_dev: RawPtr, _qf: UInt32, _qi: UInt32, p_queue: RawPtr)
-  st.write_ptr_out(p_queue, st.init_queue_handle)
+def live_vk_get_device_queue(_dev: RawPtr, qf: UInt32, qi: UInt32, p_queue: RawPtr)
+  st.write_ptr_out(p_queue, st.init_queue_handle_for(qf, qi))
 end
 
 #[extern_c(no_unwind)]
-def live_vk_get_device_queue2(dev: RawPtr, _p_info: RawPtr, p_queue: RawPtr)
-  live_vk_get_device_queue(dev, 0_u32, 0_u32, p_queue)
+def live_vk_get_device_queue2(dev: RawPtr, p_info: RawPtr, p_queue: RawPtr)
+  mut qf: UInt32 = 0_u32
+  mut qi: UInt32 = 0_u32
+  if !Ffi.null?(p_info)
+    off = vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())
+    qf = Mem.volatile_read_u32(Ffi.ptr_add(p_info, off + 4))
+    qi = Mem.volatile_read_u32(Ffi.ptr_add(p_info, off + 8))
+  end
+  live_vk_get_device_queue(dev, qf, qi, p_queue)
 end
 
 # ============================================================================
