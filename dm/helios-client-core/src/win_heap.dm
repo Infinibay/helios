@@ -144,8 +144,8 @@ end
 #[cfg(os = "windows")]
 extern_spec("kernel32", cc: :system)
   def win32_get_process_heap -> RawPtr as "GetProcessHeap"
-  def win32_heap_alloc(heap: RawPtr, flags: UInt32, bytes: Size) -> RawPtr as "HeapAlloc"
-  def win32_heap_realloc(heap: RawPtr, flags: UInt32, mem: RawPtr, bytes: Size) -> RawPtr as "HeapReAlloc"
+  def win32_heap_alloc(heap: RawPtr, flags: UInt32, bytes: RawPtr) -> RawPtr as "HeapAlloc"
+  def win32_heap_realloc(heap: RawPtr, flags: UInt32, mem: RawPtr, bytes: RawPtr) -> RawPtr as "HeapReAlloc"
   def win32_heap_free(heap: RawPtr, flags: UInt32, mem: RawPtr) -> Int32 as "HeapFree"
   def win32_switch_to_thread -> Int32 as "SwitchToThread"
   def win32_sleep(ms: UInt32) as "Sleep"
@@ -168,7 +168,7 @@ def win_raw_alloc_impl(size: UInt64, align: UInt64, zeroed: Bool) -> RawPtr
   end
   return Ffi.null if Ffi.null?(heap)
   raw_ptr = trusted(reason: "allocate freestanding UMD memory via kernel32!HeapAlloc") do
-    kernel32.win32_heap_alloc(heap, flags, raw_sz.to_size)
+    kernel32.win32_heap_alloc(heap, flags, fs_u64_to_ptr(raw_sz))
   end
   return Ffi.null if Ffi.null?(raw_ptr)
   return raw_ptr if eff <= WIN_HEAP_DEFAULT_ALIGN
@@ -217,7 +217,7 @@ def win_raw_realloc_impl(ptr: RawPtr, old_size: UInt64, new_size: UInt64, align:
     return Ffi.null if Ffi.null?(heap)
     req_sz = if new_size == 0_u64 then 1_u64 else new_size end
     return trusted(reason: "resize default-aligned block via kernel32!HeapReAlloc") do
-      kernel32.win32_heap_realloc(heap, 0_u32, ptr, req_sz.to_size)
+      kernel32.win32_heap_realloc(heap, 0_u32, ptr, fs_u64_to_ptr(req_sz))
     end
   end
   # Over-aligned realloc: allocate fresh aligned block, copy min(old, new), free old
