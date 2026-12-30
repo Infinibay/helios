@@ -453,6 +453,7 @@ def dispatch_vk_free_memory!(
         is_dl = contexts[ctx_idx].icd_memories[mi].is_device_local
         msz = contexts[ctx_idx].icd_memories[mi].size
         contexts[ctx_idx].icd_memories[mi].alive = false
+        _ = contexts[ctx_idx].memories.remove!(handle.HeliosHandle.from_raw(raw_h))
         if vk_dev.alive? && vh != 0_u64 then vk_dev.free_memory!(vh) end
         if is_dl
           _ = vram.release!(vm_id, msz)
@@ -483,11 +484,22 @@ def dispatch_vk_free_memory!(
   end
 end
 
-def dispatch_vk_register_shm_memory!(mut contexts: Array[res.VmContextEntry], ctx_idx: UInt64, mut vk_dev: vk_exec.VkExecDevice, payload: Bytes) -> sa.DispatchOutcome
+def dispatch_vk_register_shm_memory!(
+  mut contexts: Array[res.VmContextEntry],
+  ctx_idx: UInt64,
+  mut vk_dev: vk_exec.VkExecDevice,
+  shm_base_addr: UInt64,
+  shm_region_len: UInt64,
+  payload: Bytes
+) -> sa.DispatchOutcome
   mut r = codec.BinReader.from_bytes(payload)
   size = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "RegisterShmMemory missing size") end
-  host_ptr = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "RegisterShmMemory missing host_ptr") end
+  raw_ptr_or_off = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "RegisterShmMemory missing host_ptr") end
   type_bits = match r.read_u32! when Ok(v) then v when Err(_) then 0xFFFF_FFFF_u32 end
+  host_ptr = vk_exec.vk_resolve_shm_host_ptr(shm_base_addr, shm_region_len, raw_ptr_or_off, size)
+  if host_ptr == 0_u64
+    return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "RegisterShmMemory offset/size out of SHM region bounds")
+  end
   req_align = if vk_dev.alive? && vk_dev.min_imported_host_ptr_align >= 4096_u64 && vk_dev.min_imported_host_ptr_align <= 65536_u64 then vk_dev.min_imported_host_ptr_align else 4096_u64 end
   if !vk_exec.vk_host_ptr_aligned?(host_ptr, req_align)
     return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "RegisterShmMemory requires minImportedHostPointerAlignment-aligned host pointer")
@@ -727,6 +739,8 @@ pub def dispatch_vk_mem_local_op!(
   mut vk_dev: vk_exec.VkExecDevice,
   conditional_rendering_enabled: Bool,
   bda_allowed: Bool,
+  shm_base_addr: UInt64,
+  shm_region_len: UInt64,
   payload: Bytes
 ) -> Option[sa.DispatchOutcome]
   if opcode == op.OP_VK_CREATE_BUFFER
@@ -740,7 +754,7 @@ pub def dispatch_vk_mem_local_op!(
   elsif opcode == op.OP_VK_BIND_BUFFER_MEMORY2
     Some(dispatch_vk_bind_buffer_memory!(mut contexts, ctx_idx, mut vk_dev, payload))
   elsif opcode == op.OP_VK_REGISTER_SHM_MEMORY
-    Some(dispatch_vk_register_shm_memory!(mut contexts, ctx_idx, mut vk_dev, payload))
+    Some(dispatch_vk_register_shm_memory!(mut contexts, ctx_idx, mut vk_dev, shm_base_addr, shm_region_len, payload))
   elsif opcode == op.OP_VK_WRITE_MEMORY_RANGE
     Some(dispatch_vk_write_memory_range!(mut contexts, ctx_idx, mut vk_dev, payload))
   elsif opcode == op.OP_VK_READ_MEMORY_RANGE

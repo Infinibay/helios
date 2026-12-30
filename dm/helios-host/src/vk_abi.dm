@@ -373,6 +373,28 @@ pub verified total def vk_clamp_host_queue_count(avail: UInt32) -> res: UInt32
   end
 end
 
+pub verified total def vk_resolve_shm_host_ptr(
+  shm_base: UInt64,
+  shm_len: UInt64,
+  raw_ptr_or_off: UInt64,
+  size: UInt64
+) -> res: UInt64
+  ensures (size == 0_u64 ==> res == 0_u64)
+  ensures (shm_base != 0_u64 && raw_ptr_or_off >= shm_len ==> res == 0_u64)
+  ensures (shm_base != 0_u64 && raw_ptr_or_off < shm_len && size > shm_len - raw_ptr_or_off ==> res == 0_u64)
+  ensures (shm_base != 0_u64 && res != 0_u64 ==> res >= shm_base)
+  ensures (shm_base == 0_u64 && size > 0_u64 ==> res == raw_ptr_or_off)
+
+  if size == 0_u64 then return 0_u64 end
+  if shm_base != 0_u64
+    if raw_ptr_or_off >= shm_len || size > shm_len - raw_ptr_or_off then return 0_u64 end
+    if shm_base > 0xFFFF_FFFF_FFFF_FFFF_u64 - raw_ptr_or_off then return 0_u64 end
+    shm_base + raw_ptr_or_off
+  else
+    raw_ptr_or_off
+  end
+end
+
 # ============================================================================
 # 3. Public Vulkan Descriptor & Result Structs
 # ============================================================================

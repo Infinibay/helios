@@ -131,6 +131,7 @@ pub def vk_driver_id_for_vendor(vendor_id: UInt32) -> Int32 = abi.vk_driver_id_f
 pub def vk_submit_ring_next(cursor: UInt64) -> UInt64 = abi.vk_submit_ring_next(cursor)
 pub def vk_clamp_wait_slice_ns(timeout_ns: UInt64) -> UInt64 = abi.vk_clamp_wait_slice_ns(timeout_ns)
 pub def vk_clamp_host_queue_count(avail: UInt32) -> UInt32 = abi.vk_clamp_host_queue_count(avail)
+pub def vk_resolve_shm_host_ptr(shm_base: UInt64, shm_len: UInt64, raw_ptr_or_off: UInt64, size: UInt64) -> UInt64 = abi.vk_resolve_shm_host_ptr(shm_base, shm_len, raw_ptr_or_off, size)
 
 # ============================================================================
 # 2. Core Device, Buffer, Memory & Command-Pool FFI (`libvulkan.so.1`)
@@ -207,6 +208,7 @@ pub struct VkExecDevice
   pending_tl_submits: Array[PendingTlSubmit]
   submit_cbs: FixedArray[UInt64, 16]
   submit_fences: FixedArray[UInt64, 16]
+  submit_owner_fence: FixedArray[UInt64, 16]
   submit_in_flight: FixedArray[Bool, 16]
   submit_cursor: UInt64
   readback_stg_buf: FixedArray[UInt64, 2]
@@ -254,6 +256,7 @@ impl VkExecDevice
       mapped_mem_handles: Array[UInt64].new, mapped_mem_ptrs: Array[UInt64].new,
       timeline_sem_handles: Array[UInt64].new, pending_tl_submits: Array[PendingTlSubmit].new,
       submit_cbs: FixedArray.filled(0_u64), submit_fences: FixedArray.filled(0_u64),
+      submit_owner_fence: FixedArray.filled(0_u64),
       submit_in_flight: FixedArray.filled(false), submit_cursor: 0_u64,
       readback_stg_buf: FixedArray.filled(0_u64), readback_stg_mem: FixedArray.filled(0_u64),
       readback_stg_cap: FixedArray.filled(0_u64), readback_fences: FixedArray.filled(0_u64),
@@ -288,6 +291,7 @@ impl VkExecDevice
       coherent_mem_handles: Array[UInt64].new, mapped_mem_handles: Array[UInt64].new, mapped_mem_ptrs: Array[UInt64].new,
       timeline_sem_handles: Array[UInt64].new, pending_tl_submits: Array[PendingTlSubmit].new,
       submit_cbs: FixedArray.filled(0_u64), submit_fences: FixedArray.filled(0_u64),
+      submit_owner_fence: FixedArray.filled(0_u64),
       submit_in_flight: FixedArray.filled(false), submit_cursor: 0_u64,
       readback_stg_buf: FixedArray.filled(0_u64), readback_stg_mem: FixedArray.filled(0_u64),
       readback_stg_cap: FixedArray.filled(0_u64), readback_fences: FixedArray.filled(0_u64),
@@ -349,8 +353,9 @@ impl VkExecDevice
       _ = vsync.device_wait_idle!(dp)
     else
       for si in 0...16
-        if @submit_in_flight[si] && @submit_fences[si] != 0_u64
-          _ = vsync.wait_for_fence!(dp, @submit_fences[si], abi.VK_HOST_WAIT_SLICE_NS)
+        if @submit_in_flight[si]
+          owner = if @submit_owner_fence[si] != 0_u64 then @submit_owner_fence[si] else @submit_fences[si] end
+          if owner != 0_u64 then _ = vsync.wait_for_fence!(dp, owner, abi.VK_HOST_WAIT_SLICE_NS) end
         end
       end
     end
@@ -372,6 +377,7 @@ impl VkExecDevice
     end
     @mapped_mem_handles = Array[UInt64].new; @mapped_mem_ptrs = Array[UInt64].new
     @submit_cbs = FixedArray.filled(0_u64); @submit_fences = FixedArray.filled(0_u64)
+    @submit_owner_fence = FixedArray.filled(0_u64)
     @submit_in_flight = FixedArray.filled(false); @submit_cursor = 0_u64
     @readback_stg_buf = FixedArray.filled(0_u64); @readback_stg_mem = FixedArray.filled(0_u64)
     @readback_stg_cap = FixedArray.filled(0_u64); @readback_fences = FixedArray.filled(0_u64)
@@ -432,7 +438,18 @@ impl VkExecDevice
   pub def queue_wait_idle! -> Int32
     return abi.VK_ERROR_DEVICE_LOST if !@alive
     _ = flush_ready_deferred_submits!
-    vsync.queue_wait_idle!(queue_ptr)
+    mut rc = vsync.queue_wait_idle!(queue_ptr)
+    if rc == abi.VK_SUCCESS && @queue_count >= 2_u32
+      for qi in 1_u32...@queue_count
+        q_u64 = @queues_raw[qi.to_int]
+        if q_u64 != 0_u64
+          r_q = vsync.queue_wait_idle!(abi.u64_to_raw(q_u64))
+          if r_q != abi.VK_SUCCESS then rc = r_q end
+        end
+      end
+    end
+    _ = retire_completed_submits!
+    rc
   end
 
   pub def device_wait_idle! -> Int32
@@ -781,12 +798,25 @@ impl VkExecDevice
     if rc == abi.VK_SUCCESS then Ok(endian.read_le_u64(out.as_bytes, 0_u64)) else Err(rc) end
   end
 
+  def retire_slots_for_fence!(done_fence: UInt64)
+    return if done_fence == 0_u64
+    for j in 0...16
+      if @submit_in_flight[j] && (@submit_owner_fence[j] == done_fence || (@submit_owner_fence[j] == 0_u64 && @submit_fences[j] == done_fence))
+        @submit_in_flight[j] = false
+        @submit_owner_fence[j] = 0_u64
+      end
+    end
+  end
+
   pub def retire_completed_submits! -> UInt64
     return 0_u64 if !@alive
     mut retired: UInt64 = 0_u64
     for i in 0...16
-      if @submit_in_flight[i] && @submit_fences[i] != 0_u64 && get_fence_status(@submit_fences[i]) == abi.VK_SUCCESS
-        @submit_in_flight[i] = false; retired += 1_u64
+      if @submit_in_flight[i]
+        owner = if @submit_owner_fence[i] != 0_u64 then @submit_owner_fence[i] else @submit_fences[i] end
+        if owner != 0_u64 && get_fence_status(owner) == abi.VK_SUCCESS
+          @submit_in_flight[i] = false; @submit_owner_fence[i] = 0_u64; retired += 1_u64
+        end
       end
     end
     retired
@@ -805,15 +835,30 @@ impl VkExecDevice
           trusted(reason: "free CB after fence alloc failure") do vkexec.free_cmd_buffers(dev_ptr, @cmd_pool, 1_u32, cbuf.as_ptr) end
           return Err(e)
       end
-      @submit_cbs[si] = cb_h; @submit_fences[si] = fen_h; @submit_in_flight[si] = false
+      @submit_cbs[si] = cb_h; @submit_fences[si] = fen_h; @submit_owner_fence[si] = 0_u64; @submit_in_flight[si] = false
       return Ok(slot)
     end
     if @submit_in_flight[si]
-      rc_w = wait_for_fence!(@submit_fences[si], abi.VK_FENCE_WAIT_TIMEOUT_NS)
-      return Err(rc_w) if rc_w != abi.VK_SUCCESS
-      @submit_in_flight[si] = false
+      owner = if @submit_owner_fence[si] != 0_u64 then @submit_owner_fence[si] else @submit_fences[si] end
+      if owner != 0_u64
+        rc_w = wait_for_fence!(owner, abi.VK_FENCE_WAIT_TIMEOUT_NS)
+        return Err(rc_w) if rc_w != abi.VK_SUCCESS
+        retire_slots_for_fence!(owner)
+      else
+        @submit_in_flight[si] = false
+      end
     end
-    rc_rf = reset_fence!(@submit_fences[si])
+    my_fen = @submit_fences[si]
+    mut fen_busy = false
+    for j in 0...16
+      if @submit_in_flight[j] && @submit_owner_fence[j] == my_fen then fen_busy = true end
+    end
+    if fen_busy && my_fen != 0_u64
+      rc_wf = wait_for_fence!(my_fen, abi.VK_FENCE_WAIT_TIMEOUT_NS)
+      return Err(rc_wf) if rc_wf != abi.VK_SUCCESS
+      retire_slots_for_fence!(my_fen)
+    end
+    rc_rf = reset_fence!(my_fen)
     return Err(rc_rf) if rc_rf != abi.VK_SUCCESS
     rc_rcb = trusted(reason: "vkResetCommandBuffer") do vkexec.reset_cmd_buffer(abi.u64_to_raw(@submit_cbs[si]), 0_u32) end
     if rc_rcb == abi.VK_SUCCESS then Ok(slot) else Err(rc_rcb) end
@@ -890,7 +935,10 @@ impl VkExecDevice
       if is_first_chunk && unmet_tl
         gf_eff = if is_last_chunk then guest_fence_vk else 0_u64 end
         @pending_tl_submits.push!(PendingTlSubmit.new(q_idx: q_idx, cbs: copy_u64_arr(batch_cbs), waits: copy_sem_arr(chunk_waits), signals: copy_sem_arr(chunk_sigs), guest_fence: gf_eff, ring_fence: ring_fence))
-        @submit_in_flight[last_slot] = true
+        for si in 0_u64...batch_slots.size.to_u64
+          s_idx = batch_slots[si].to_int
+          @submit_in_flight[s_idx] = true; @submit_owner_fence[s_idx] = ring_fence
+        end
       else
         rc_sub = if is_last_chunk && guest_fence_vk != 0_u64
           r1 = vsync.submit_cbs_with_semaphores_on_queue_raw!(@api_version, q_ptr, batch_cbs, chunk_waits, chunk_sigs, guest_fence_vk)
@@ -901,7 +949,7 @@ impl VkExecDevice
         return abi.HcmdReplayStats.new(vk_result: rc_sub, records_replayed: recs, dispatches_executed: dispatches, draws_executed: draws, copies_executed: copies, clears_executed: clears) if rc_sub != abi.VK_SUCCESS
         for si in 0_u64...batch_slots.size.to_u64
           s_idx = batch_slots[si].to_int
-          @submit_in_flight[s_idx] = (s_idx == last_slot)
+          @submit_in_flight[s_idx] = true; @submit_owner_fence[s_idx] = ring_fence
         end
       end
       offset += chunk_n
@@ -1007,6 +1055,7 @@ impl VkExecDevice
     rc_sen = vsync.submit_cbs_with_semaphores_on_queue_raw!(@api_version, queue_ptr, Array[UInt64].new, empty_sems, empty_sems, @submit_fences[cb_slot.to_int])
     return rc_sen if rc_sen != abi.VK_SUCCESS
     @submit_in_flight[cb_slot.to_int] = true
+    @submit_owner_fence[cb_slot.to_int] = @submit_fences[cb_slot.to_int]
     @readback_in_flight[s] = true
     abi.VK_SUCCESS
   end

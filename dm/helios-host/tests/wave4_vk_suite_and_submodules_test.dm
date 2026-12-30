@@ -14,6 +14,7 @@ import helios_proto.handle as handle
 import helios_proto.codec as codec
 import helios_proto.auth as auth
 import helios_proto.cmd_stream as cmd_stream
+import helios_shm.region as shm_region
 import gpu_backend as gpu
 import vram_ledger as ledger
 import scheduler as sched
@@ -92,6 +93,13 @@ def test_vk_structs_and_cuda_ops_unit
   t.eq!(blt.size.to_u64, 80_u64)
   t.eq!(endian.read_le_i32(blt.as_bytes, 60_u64), 64_i32)
   t.eq!(endian.read_le_i32(blt.as_bytes, 72_u64), 0_i32)
+
+  # Direct coverage of `vk_resolve_shm_host_ptr`
+  t.eq!(vk_abi.vk_resolve_shm_host_ptr(0x7000_0000_u64, 0x0100_0000_u64, 0x0040_0000_u64, 0x0040_0000_u64), 0x7040_0000_u64)
+  t.eq!(vk_exec.vk_resolve_shm_host_ptr(0x7000_0000_u64, 0x0100_0000_u64, 0x00F0_0000_u64, 0x0040_0000_u64), 0_u64)
+  t.eq!(vk_exec.vk_resolve_shm_host_ptr(0x7000_0000_u64, 0x0100_0000_u64, 0x0100_0000_u64, 4096_u64), 0_u64)
+  t.eq!(vk_exec.vk_resolve_shm_host_ptr(0_u64, 0_u64, 0x1000_0000_u64, 4096_u64), 0x1000_0000_u64)
+  t.eq!(vk_exec.vk_resolve_shm_host_ptr(0_u64, 0_u64, 0x1000_0000_u64, 0_u64), 0_u64)
 
   # Direct coverage of `cuda_exec_ops` helpers
   _ = cops.cu_ptr_from_u64(0_u64)
@@ -297,9 +305,143 @@ def test_live_wave4_dag_queries_and_extended_vk
   puts "  [live] RTX A5000 Wave 4 (3-stage timeline DAG 0->1->2->3, abandoned-submit non-hanging teardown, OCCLUSION query bounded WAIT_BIT, extended Image/RP/Sampler/submodules) PASS"
 end
 
+def build_fill_buf_hcmd(buf_h: UInt64, off: UInt64, sz: UInt64, data: UInt32) -> Array[UInt8]
+  mut cw = cmd_stream.CmdStreamWriter.create
+  mut p = codec.BinWriter.create
+  p.write_u64!(buf_h); p.write_u64!(off); p.write_u64!(sz); p.write_u32!(data)
+  cw.push_raw_record!(cmd_stream.CMD_OP_FILL_BUFFER, 0_u16, p.to_array.as_bytes)
+  _ = cw.finish!
+  cw.buf
+end
+
+def build_submit_multi_cb(q_idx: UInt32, fence_h: UInt64, streams: Array[Bytes]) -> Array[UInt8]
+  mut w = codec.BinWriter.create
+  w.write_u32!(0_u32); w.write_u32!(q_idx); w.write_u64!(fence_h); w.write_u64!(1_u64)
+  w.write_u32!(0_u32); w.write_u32!(0_u32); w.write_u32!(streams.size.to_u32)
+  for si in 0_u64...streams.size.to_u64
+    _ = w.write_bytes!(streams[si])
+  end
+  w.to_array
+end
+
+def test_live_rapid_submit_burst_200_and_coherent_shm_4m
+  mut vm = sess.VmSession.create("vm-burst200-shm", true, true, false)
+  vm.set_shm_hypervisor_bound!(true)
+  match vm.enable_real_vulkan!(None)
+    when Ok(_)  then ()
+    when Err(_)
+      puts "  [skip] no live Vulkan GPU available — skipping burst200 & COHERENT_SHM live test"
+      return ()
+  end
+
+  shm_path = "/dev/shm/helios_host_test_coherent_4m.shm"
+  _ = shm_region.unlink_file(shm_path)
+  region = match shm_region.ShmRegion.create_file(shm_path, 16_777_216_u64)
+    when Ok(r)  then r
+    when Err(_) then assert(false); return ()
+  end
+  _ = vm.register_pinned_shm!(region.base_ptr, region.len)
+
+  mut auth_mgr = sa.AuthManager.create("")
+  mut vram = ledger.HeliosVramLedger.create(2_147_483_648_u64, 1_073_741_824_u64)
+  vram.register_vm!(ledger.VmVramPolicy.new(vm_id: "vm-burst200-shm", hard_limit_bytes: 1_073_741_824_u64, soft_limit_bytes: 536_870_912_u64, overcommit_allowed: false))
+  mut drr = sched.DrrScheduler.create
+  drr.attach_session!("vm-burst200-shm")
+  mut cas = cache.SpirvCas.create(4_194_304_u64)
+
+  mut w_ci = codec.BinWriter.create
+  _ = auth.CreateContextReq.new(app_name: "burst200-shm", api_version: gpu.VK_API_VERSION_1_3).encode(mut w_ci)
+  r_inst = call_pkt!(mut vm, op.OP_VK_CREATE_INSTANCE, 0_u64, w_ci.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
+  inst_cid = endian.read_le_u64(r_inst.reply_payload.as_bytes, 0_u64)
+  dev_cid = inst_cid * 256_u64 + 1_u64
+  mut w_cd = codec.BinWriter.create
+  w_cd.write_u64!(make_icd_handle(handle.HandleType::Device, 1_u32))
+  w_cd.write_u32!(0_u32); w_cd.write_u32!(0_u32); w_cd.write_u32!(1_u32); w_cd.write_u32!(0_u32); w_cd.write_u32!(1_u32); w_cd.write_bool!(true)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_CREATE_DEVICE, dev_cid, w_cd.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+
+  # 1. Live 4 MiB COHERENT_SHM BAR2 offset registration -> GPU FillBuffer -> 0-RPC direct SHM read!
+  shm_off = 4_194_304_u64
+  shm_sz = 4_194_304_u64
+  mut w_reg = codec.BinWriter.create
+  w_reg.write_u64!(shm_sz); w_reg.write_u64!(shm_off); w_reg.write_u32!(0xFFFF_FFFF_u32)
+  r_reg = call_pkt!(mut vm, op.OP_VK_REGISTER_SHM_MEMORY, dev_cid, w_reg.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
+  t.eq!(r_reg.reply_flags, 0_u16)
+  shm_mem_h = endian.read_le_u64(r_reg.reply_payload.as_bytes, 0_u64)
+  assert(shm_mem_h != 0_u64)
+  t.eq!(r_reg.reply_payload[8], 0_u8)
+
+  # Out-of-bounds SHM offset MUST be rejected cleanly
+  mut w_oob = codec.BinWriter.create
+  w_oob.write_u64!(shm_sz); w_oob.write_u64!(16_777_216_u64); w_oob.write_u32!(0xFFFF_FFFF_u32)
+  t.eq!(call_pkt!(mut vm, op.OP_VK_REGISTER_SHM_MEMORY, dev_cid, w_oob.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_flags, op.FLAG_ERROR)
+
+  # Bind 4 MiB buffer to COHERENT_SHM memory
+  buf_h = make_icd_handle(handle.HandleType::Buffer, 101_u32)
+  mut w_cb = codec.BinWriter.create
+  w_cb.write_u64!(buf_h); w_cb.write_u64!(shm_sz); w_cb.write_u32!(vk_abi.VK_BUFFER_USAGE_TRANSFER_SRC | vk_abi.VK_BUFFER_USAGE_TRANSFER_DST | vk_abi.VK_BUFFER_USAGE_STORAGE_BUFFER); w_cb.write_u32!(0_u32); w_cb.write_u32!(0_u32)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_CREATE_BUFFER, dev_cid, w_cb.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+  mut w_bb = codec.BinWriter.create
+  w_bb.write_u32!(1_u32); w_bb.write_u64!(buf_h); w_bb.write_u64!(shm_mem_h); w_bb.write_u64!(0_u64)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_BIND_BUFFER_MEMORY2, dev_cid, w_bb.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+
+  # 2. 200x rapid async single-CB burst + 64x multi-CB (2-CB & 3-CB) burst across queues with fences (0 Xid 32!)
+  mut fences = Array[UInt64].with_capacity(200_u64)
+  for fi in 0_u32...200_u32
+    fh = make_icd_handle(handle.HandleType::Fence, 500_u32 + fi)
+    mut wf = codec.BinWriter.create; wf.write_u64!(fh); wf.write_bool!(false); wf.write_u16!(0xFFFF_u16)
+    t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_CREATE_FENCE, dev_cid, wf.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+    fences.push!(fh)
+  end
+
+  for bi in 0_u32...200_u32
+    hc = build_fill_buf_hcmd(buf_h, 0_u64, 4096_u64, 0x5EED_0000_u32 + bi)
+    mut strms = Array[Bytes].with_capacity(1_u64); strms.push!(hc.as_bytes)
+    sub_req = build_submit_multi_cb(0_u32, fences[bi.to_u64], strms)
+    t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_QUEUE_SUBMIT2, dev_cid, sub_req.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+  end
+
+  # Wait last fence of 200x burst and verify GPU wrote final sentinel directly into BAR2 COHERENT_SHM mmap (0 readback RPC!)
+  mut w_wait = codec.BinWriter.create
+  w_wait.write_u32!(1_u32); w_wait.write_u64!(fences[199_u64]); w_wait.write_bool!(true); w_wait.write_u64!(5_000_000_000_u64)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_WAIT_FOR_FENCES, dev_cid, w_wait.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+  mut direct_val: UInt32 = 0_u32
+  trusted(reason: "verifying GPU-written sentinel directly in zero-copy COHERENT_SHM mmap") do
+    direct_val = Mem.volatile_read_u32(Ffi.ptr_add(region.base_ptr, shm_off.to_i64))
+  end
+  t.eq!(direct_val, 0x5EED_00C7_u32)
+
+  # 64x multi-CB (2-CB) rapid bursts on q0 & q1 (128 CBs wrapping 16-slot submit ring 8x!)
+  for mi in 0_u32...64_u32
+    fh = fences[mi.to_u64]
+    mut wr = codec.BinWriter.create; wr.write_u64!(fh)
+    t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_RESET_FENCES, dev_cid, wr.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+    hc1 = build_fill_buf_hcmd(buf_h, 0_u64, 4096_u64, 0xC04E_0000_u32 + mi)
+    hc2 = build_fill_buf_hcmd(buf_h, 4096_u64, 4096_u64, 0xC04E_5401_u32)
+    mut strms2 = Array[Bytes].with_capacity(2_u64); strms2.push!(hc1.as_bytes); strms2.push!(hc2.as_bytes)
+    sub_req2 = build_submit_multi_cb(mi & 1_u32, fh, strms2)
+    t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_QUEUE_SUBMIT2, dev_cid, sub_req2.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+  end
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_QUEUE_WAIT_IDLE, dev_cid, "".as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+  mut direct_val2: UInt32 = 0_u32
+  trusted(reason: "verifying multi-CB GPU write directly in zero-copy COHERENT_SHM mmap") do
+    direct_val2 = Mem.volatile_read_u32(Ffi.ptr_add(region.base_ptr, (shm_off + 4096_u64).to_i64))
+  end
+  t.eq!(direct_val2, 0xC04E_5401_u32)
+
+  # Free COHERENT_SHM memory cleanly
+  mut w_fm = codec.BinWriter.create; w_fm.write_u64!(shm_mem_h)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_FREE_MEMORY, dev_cid, w_fm.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+
+  vm.unregister_pinned_shm!
+  vm.teardown!(mut vram, None)
+  _ = shm_region.unlink_file(shm_path)
+  puts "  [live] RTX A5000 200x Rapid Async Submit Burst + 64x Multi-CB Multi-Queue Burst + 4 MiB Zero-Copy COHERENT_SHM BAR2 Offset Import PASS"
+end
+
 def main -> Int32
   test_vk_structs_and_cuda_ops_unit
   test_live_wave4_dag_queries_and_extended_vk
+  test_live_rapid_submit_burst_200_and_coherent_shm_4m
   # Verify remaining symbol coverage references cleanly without executing null FFI pointers
   if false
     _ = vobjs.create_compute_pipeline_ext!(Ffi.null, 0_u64, "main", 0_u64, Array[vs.VkSpecMapEntry].new, Array[UInt8].new)

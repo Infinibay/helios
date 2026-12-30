@@ -86,6 +86,8 @@ pub struct VmSession
   bda_allowed: Bool
   conditional_rendering_enabled: Bool
   has_shm_heap: Bool
+  shm_base_addr: UInt64
+  shm_region_len: UInt64
   cuda_available: Bool
   debug_mask: UInt32
   next_context_id: UInt64
@@ -109,6 +111,8 @@ impl VmSession
       bda_allowed: bda_allowed,
       conditional_rendering_enabled: false,
       has_shm_heap: has_shm_heap,
+      shm_base_addr: 0_u64,
+      shm_region_len: 0_u64,
       cuda_available: cuda_available,
       debug_mask: dt.debug_mask_from_env,
       next_context_id: 1_u64,
@@ -135,10 +139,19 @@ impl VmSession
   pub def has_real_vulkan? -> Bool = @vk_dev.alive?
 
   pub def register_pinned_shm!(base_ptr: RawPtr, byte_len: UInt64) -> Bool
+    if Ffi.null?(base_ptr) || byte_len == 0_u64
+      @shm_base_addr = 0_u64
+      @shm_region_len = 0_u64
+      return false
+    end
+    @shm_base_addr = ffi.ptr_to_u64(base_ptr)
+    @shm_region_len = byte_len
     @cuda_engine.register_pinned_shm!(base_ptr, byte_len)
   end
 
   pub def unregister_pinned_shm!
+    @shm_base_addr = 0_u64
+    @shm_region_len = 0_u64
     @cuda_engine.unregister_pinned_shm!
   end
 
@@ -536,7 +549,7 @@ impl VmSession
   end
 
   def dispatch_context_vk_local_op!(ctx_idx: UInt64, opcode: UInt16, payload: Bytes) -> sa.DispatchOutcome
-    match vk_mem.dispatch_vk_mem_local_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, @conditional_rendering_enabled, @bda_allowed, payload)
+    match vk_mem.dispatch_vk_mem_local_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, @conditional_rendering_enabled, @bda_allowed, @shm_base_addr, @shm_region_len, payload)
       when Some(out) then return out
       when None      then ()
     end

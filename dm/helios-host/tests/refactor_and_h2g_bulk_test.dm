@@ -278,7 +278,7 @@ def test_submodules_direct_coverage
 
   assert(vk_mem.dispatch_bulk_vk_write_raw!(mut ctxs, 0_u64, mut vk_dev, 0_u64, 4_u64).none?)
   assert(vk_mem.dispatch_vk_mem_service_op!(op.OP_CTRL_PING, "vm-sub", mut ctxs, 0_u64, mut vk_dev, "".as_bytes, mut vram, None).none?)
-  assert(vk_mem.dispatch_vk_mem_local_op!(op.OP_CTRL_PING, mut ctxs, 0_u64, mut vk_dev, false, false, "".as_bytes).none?)
+  assert(vk_mem.dispatch_vk_mem_local_op!(op.OP_CTRL_PING, mut ctxs, 0_u64, mut vk_dev, false, false, 0_u64, 0_u64, "".as_bytes).none?)
   sh_bad = vk_objs.dispatch_vk_create_shader!(mut ctxs, 0_u64, mut vk_dev, "".as_bytes, mut cas)
   t.eq!(sh_bad.reply_flags, op.FLAG_ERROR)
   sub_bad = vk_sync.dispatch_vk_queue_submit_inner!(mut ctxs, 0_u64, mut vk_dev, "".as_bytes, 0)

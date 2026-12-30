@@ -240,9 +240,13 @@ pub def submit_cbs_with_semaphores_on_queue_raw!(
   if cnt == 0_u32 && w_cnt == 0_u32 && s_cnt == 0_u32
     return abi.VK_SUCCESS if fence == 0_u64
     if api_version >= gpu.VK_API_VERSION_1_3
-      return trusted(reason: "queue-order 0-CB sentinel vkQueueSubmit2") do vksync.queue_submit2(q_ptr, 0_u32, Ffi.null, fence) end
+      mut si2_empty = Array[UInt8].filled(64_u64, 0_u8)
+      abi.put_u32!(mut si2_empty, abi.VK_OFF_STYPE, abi.VK_STYPE_SUBMIT_INFO_2)
+      return trusted(reason: "queue-order empty VkSubmitInfo2 fence sentinel") do vksync.queue_submit2(q_ptr, 1_u32, si2_empty.as_ptr, fence) end
     else
-      return trusted(reason: "queue-order 0-CB sentinel vkQueueSubmit") do vksync.queue_submit(q_ptr, 0_u32, Ffi.null, fence) end
+      mut si_empty = Array[UInt8].filled(72_u64, 0_u8)
+      abi.put_u32!(mut si_empty, abi.VK_OFF_STYPE, abi.VK_STYPE_SUBMIT_INFO)
+      return trusted(reason: "queue-order empty VkSubmitInfo fence sentinel") do vksync.queue_submit(q_ptr, 1_u32, si_empty.as_ptr, fence) end
     end
   end
   if api_version >= gpu.VK_API_VERSION_1_3
