@@ -225,6 +225,9 @@ for dm_pkg in helios-guest-agent helios-ctl; do
       "${DM_BIN}" build --verified --no-runtime-contracts -O3 --lto full --target x86_64-pc-windows-gnu -o "${TMP_BUILD}/${dm_pkg}.o" src/main.dm
     )
     "${MINGW64_CC}" -O2 "${TMP_BUILD}/${dm_pkg}.o" "${DM_WIN64_RT_LIB}" -lws2_32 -ladvapi32 -lbcrypt -luserenv -o "${OUT_DIR}/bin/${dm_pkg}.exe"
+  elif [[ -f "${HELIOS_ROOT}/target/x86_64-pc-windows-gnu/release/${dm_pkg}.exe" ]]; then
+    echo "[helios-win-bundle] Staging prebuilt ${dm_pkg}.exe from target/x86_64-pc-windows-gnu/release/..."
+    cp -f "${HELIOS_ROOT}/target/x86_64-pc-windows-gnu/release/${dm_pkg}.exe" "${OUT_DIR}/bin/${dm_pkg}.exe"
   elif [[ "${STRICT}" -eq 1 ]]; then
     echo "ERROR: missing ${dm_pkg}.exe (provide ${RUNTIMES_DIR}/bin/${dm_pkg}.exe or set DM_WIN64_RT_LIB)" >&2
     exit 1
@@ -303,11 +306,15 @@ if [[ "${SHOULD_BUILD_WDDM}" -eq 1 ]]; then
   if [[ -f "${WDDM_KMD_DIR}/specs.lock" && -f "${WDDM_KMD_DIR}/src/main.dm" ]]; then
     (cd "${WDDM_KMD_DIR}" && "${DM_BIN}" verify --all-modules --check-lock specs.lock src/main.dm)
   fi
-  DM_BIN="${DM_BIN}" OUT_DIR="${WDDM_STAGE}" "${WDDM_KMD_DIR}/build.sh"
+  KMD_TMP_OUT="${TMP_BUILD}/wddm_kmd"
+  mkdir -p "${KMD_TMP_OUT}"
+  DM_BIN="${DM_BIN}" OUT_DIR="${KMD_TMP_OUT}" "${WDDM_KMD_DIR}/build.sh"
   for kmd_art in helios_kmd.sys helios_kmd.inf; do
-    if [[ ! -f "${WDDM_STAGE}/${kmd_art}" && -f "${WDDM_KMD_DIR}/build/${kmd_art}" ]]; then
+    if [[ -f "${KMD_TMP_OUT}/${kmd_art}" ]]; then
+      cp -f "${KMD_TMP_OUT}/${kmd_art}" "${WDDM_STAGE}/${kmd_art}"
+    elif [[ -f "${WDDM_KMD_DIR}/build/${kmd_art}" ]]; then
       cp -f "${WDDM_KMD_DIR}/build/${kmd_art}" "${WDDM_STAGE}/${kmd_art}"
-    elif [[ ! -f "${WDDM_STAGE}/${kmd_art}" && -f "${WDDM_KMD_DIR}/${kmd_art}" ]]; then
+    elif [[ -f "${WDDM_KMD_DIR}/${kmd_art}" ]]; then
       cp -f "${WDDM_KMD_DIR}/${kmd_art}" "${WDDM_STAGE}/${kmd_art}"
     fi
   done
@@ -329,9 +336,13 @@ if [[ "${SHOULD_BUILD_WDDM}" -eq 1 ]]; then
       if [[ -f "${umd_dir}/specs.lock" && -f "${umd_dir}/src/main.dm" ]]; then
         (cd "${umd_dir}" && "${DM_BIN}" verify --all-modules --check-lock specs.lock src/main.dm)
       fi
-      DM_BIN="${DM_BIN}" OUT_DIR="${WDDM_STAGE}" "${umd_dir}/build.sh"
+      UMD_TMP_OUT="${TMP_BUILD}/wddm_${umd_pkg}"
+      mkdir -p "${UMD_TMP_OUT}"
+      DM_BIN="${DM_BIN}" OUT_DIR="${UMD_TMP_OUT}" "${umd_dir}/build.sh"
       for dll_name in "${dll64}" "${dll32}"; do
-        if [[ ! -f "${WDDM_STAGE}/${dll_name}" && -f "${umd_dir}/build/${dll_name}" ]]; then
+        if [[ -f "${UMD_TMP_OUT}/${dll_name}" ]]; then
+          cp -f "${UMD_TMP_OUT}/${dll_name}" "${WDDM_STAGE}/${dll_name}"
+        elif [[ -f "${umd_dir}/build/${dll_name}" ]]; then
           cp -f "${umd_dir}/build/${dll_name}" "${WDDM_STAGE}/${dll_name}"
         fi
       done
