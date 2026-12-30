@@ -1,0 +1,25 @@
+[package]
+name = "helios-kmd"
+version = "0.1.0"
+edition = "2026"
+description = "Pure-Demantoid Windows 11 Full WDDM 2.0/2.1 Render + Display Kernel-Mode Driver (helios_kmd.sys, no_alloc freestanding, ntoskrnl+hal ONLY)"
+authors = ["Infinibay Contributors"]
+license = "AGPL-3.0-or-later"
+
+[build]
+entry = "src/main.dm"
+
+[verify]
+verify_gate = true
+specs_lock = "specs.lock"
+
+[capabilities]
+# All 6 formal logic / math / wire / ABI modules remain strictly pure (empty capabilities).
+# Only the kernel-mode DDI / NT FFI boundary modules hold explicit Ffi / Unsafe capabilities.
+HeliosKmdNtFfi     = ["Ffi", "Unsafe"]
+HeliosKmdAdapter   = ["Ffi", "Unsafe"]
+HeliosKmdDdiPnp    = ["Ffi", "Unsafe"]
+HeliosKmdDdiQuery  = ["Unsafe"]
+HeliosKmdDdiVidPn  = ["Ffi", "Unsafe"]
+HeliosKmdDdiMemory = ["Unsafe"]
+HeliosKmdDdiSubmit = ["Ffi", "Unsafe"]

@@ -1,0 +1,94 @@
+; SPDX-License-Identifier: MIT OR AGPL-3.0-or-later
+; Infinibay Helios Full WDDM 2.0/2.1 Render + Display Kernel Driver (DCH %13%)
+; Hardware: Hyperion Unified Virtual GPU PCI\VEN_4859&DEV_0201 (BAR0 FB, BAR2 Regs/EDID/MSI-X, BAR4 SHM)
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = helios_kmd.cat
+DriverVer   = 12/30/2026,31.0.1.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+helios_kmd.sys      = 1
+helios_umd11.dll    = 1
+helios_umd11_32.dll = 1
+helios_ogl.dll      = 1
+helios_ogl_32.dll   = 1
+helios_umd12.dll    = 1
+helios_umd12_32.dll = 1
+
+[Manufacturer]
+%ProviderName% = HeliosGpu,NTamd64.10.0
+
+[HeliosGpu.NTamd64.10.0]
+%DeviceDesc% = HeliosGpu_Install, PCI\VEN_4859&DEV_0201&SUBSYS_00014859&REV_01
+%DeviceDesc% = HeliosGpu_Install, PCI\VEN_4859&DEV_0201
+
+[HeliosGpu_Install.NTamd64]
+FeatureScore = D1
+CopyFiles    = HeliosGpu_CopyFiles
+AddReg       = HeliosGpu_SoftwareDeviceSettings
+
+[HeliosGpu_CopyFiles]
+helios_kmd.sys
+helios_umd11.dll
+helios_umd11_32.dll
+helios_ogl.dll
+helios_ogl_32.dll
+helios_umd12.dll
+helios_umd12_32.dll
+
+[HeliosGpu_SoftwareDeviceSettings]
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, helios_umd11, helios_umd11, helios_umd11, helios_umd12
+HKR,, UserModeDriverName,      %REG_MULTI_SZ%, %13%\helios_umd11.dll, %13%\helios_umd11.dll, %13%\helios_umd11.dll, %13%\helios_umd12.dll
+HKR,, UserModeDriverNameWow,   %REG_MULTI_SZ%, %13%\helios_umd11_32.dll, %13%\helios_umd11_32.dll, %13%\helios_umd11_32.dll, %13%\helios_umd12_32.dll
+HKR,, OpenGLDriverName,        %REG_MULTI_SZ%, %13%\helios_ogl.dll
+HKR,, OpenGLDriverNameWow,     %REG_MULTI_SZ%, %13%\helios_ogl_32.dll
+HKR,, OpenGLFlags,             %REG_DWORD%,    0x00000003
+HKR,, OpenGLFlagsWow,          %REG_DWORD%,    0x00000003
+HKR,, OpenGLVersion,           %REG_DWORD%,    0x00000001
+HKR,, OpenGLVersionWow,        %REG_DWORD%,    0x00000001
+HKR,, UserModeDriverGUID,      %REG_SZ%,       "{48590201-484C-4750-8000-494E46494E49}"
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Infinibay Helios Virtual GPU"
+HKR,, HardwareInformation.ChipType,      %REG_SZ%, "Helios WDDM 2.0 Virtual GPU"
+HKR,, HardwareInformation.DacType,       %REG_SZ%, "Integrated RAMDAC"
+HKR,, HardwareInformation.BiosString,    %REG_SZ%, "HeliosGop UEFI GOP 1.0"
+HKR,, VgaCompatible,           %REG_DWORD%,    0x00000000
+HKR,, CapabilityOverride,      %REG_DWORD%,    0x00000000
+
+[HeliosGpu_Install.NTamd64.Services]
+AddService = helios_kmd, 0x00000002, HeliosGpu_Service_Inst
+
+[HeliosGpu_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 0 ; SERVICE_ERROR_IGNORE (safe BasicDisplay fallback during bring-up)
+ServiceBinary  = %13%\helios_kmd.sys
+
+[HeliosGpu_Install.NTamd64.HW]
+AddReg = HeliosGpu_HW_AddReg
+
+[HeliosGpu_HW_AddReg]
+HKR, "Interrupt Management", 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported,       %REG_DWORD%, 1
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, %REG_DWORD%, 4
+
+[Strings]
+REG_SZ       = 0x00000000
+REG_MULTI_SZ = 0x00010000
+REG_DWORD    = 0x00010001
+ProviderName = "Infinibay LLC"
+DiskName     = "Infinibay Helios WDDM 2.0 Virtual GPU Driver Disk"
+DeviceDesc   = "Infinibay Helios Virtual GPU"
+ServiceDesc  = "Infinibay Helios WDDM 2.0 Kernel-Mode Driver"
