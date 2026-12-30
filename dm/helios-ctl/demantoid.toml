@@ -1,6 +1,6 @@
 [package]
 name = "helios-ctl"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2026"
 description = "Formally verified Helios guest DXVK / VKD3D-Proton / Zink app binder, unbinder, and launcher"
 

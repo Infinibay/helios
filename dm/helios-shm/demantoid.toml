@@ -1,6 +1,6 @@
 [package]
 name = "helios-shm"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2026"
 description = "Lock-free cache-line-isolated SPSC SHM rings, Bulk Data Arena, COHERENT_SHM super-slab lease allocator, adaptive Dekker doorbells, and TOCTOU copy-out guards for Helios (pure Demantoid)"
 authors = ["Infinibay Contributors"]

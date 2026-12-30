@@ -1,6 +1,6 @@
 [package]
 name = "helios-proto"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2026"
 description = "Formally verified, zero-copy Helios GPU wire protocol, generational handles, HCMD command streams, HPRS present IPC, events, and HMAC-SHA256 auth in Demantoid"
 authors = ["Infinibay Contributors"]
