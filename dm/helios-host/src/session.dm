@@ -12,6 +12,7 @@ import helios_proto.codec as codec
 import helios_proto.auth as auth
 import helios_proto.events as events
 import helios_proto.debug_trace as dt
+import helios_shm.geometry as shm_geom
 import helios_shm.layout as shm_layout
 import std.os.ffi as ffi
 import slab as slab
@@ -370,12 +371,19 @@ impl VmSession
         dev_entry.icd_wire_mode = true
         @contexts.push!(take dev_entry)
     end
+    coh_active = @has_shm_heap && @vk_dev.supports_external_memory_host?
+    coh_sz = if coh_active && @shm_region_len > @shm_coherent_heap_off then @shm_region_len - @shm_coherent_heap_off else 0_u64 end
+    ss = shm_geom.compute_super_slab_geometry(coh_sz)
     mut w = codec.BinWriter.create
     w.write_i32!(gpu.VK_SUCCESS)
-    w.write_bool!(@has_shm_heap && @vk_dev.supports_external_memory_host?)
-    w.write_u64!(0_u64)
-    w.write_u32!(0_u32)
+    w.write_bool!(coh_active)
+    w.write_u64!(if coh_active then ss.slab_size else 0_u64 end)
+    w.write_u32!(if coh_active then ss.slab_count else 0_u32 end)
     w.write_bool!(@bda_allowed && request_bda)
+    # Trailing BufferMemoryReqTable (required by Windows helios_vk_icd.dll; ignored by Linux prefix decoder).
+    w.write_u64!(256_u64)
+    w.write_u64!(64_u64)
+    w.write_u32!(0_u32)
     sa.DispatchOutcome.ok_reply(w.to_array)
   end
 

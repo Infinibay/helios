@@ -797,20 +797,23 @@ All async events carry `FLAG_ASYNC_EVENT (0x0010)`:
 | `0x0102` | `OP_VK_GET_FORMAT_PROPS` | Sync | `format(u32)` | `linear_tiling(u32)` \| `optimal_tiling(u32)` \| `buffer_features(u32)` |
 | `0x0103` | `OP_VK_GET_IMAGE_FORMAT_PROPS` | Sync | `format(u32)` \| `type(u32)` \| `tiling(u32)` \| `usage(u32)` \| `flags(u32)` | `vk_result(i32)` \| `max_extent(3xu32)` \| `max_mip_levels(u32)` \| `max_array_layers(u32)` \| `sample_counts(u32)` \| `max_resource_size(u64)` |
 | `0x0104` | `OP_VK_GET_DESC_SET_LAYOUT_SUPPORT` | Sync | `binding_count(u32)` \| `bindings[...]` | `supported(u8)` |
-| `0x0105` | `OP_VK_CREATE_DEVICE` | Sync | `device_handle(u64)` \| `phys_dev_idx(u32)` \| `ext_count(u32)` \| `exts[str]` \| `qf_count(u32)` \| `qfs[qf_idx(u32), q_cnt(u32)]` \| `request_bda(u8)` | `vk_result(i32)` \| `coherent_shm_active(u8)` \| `super_slab_size(u64)` \| `super_slab_count(u32)` \| `bda_active(u8)` |
+| `0x0105` | `OP_VK_CREATE_DEVICE` | Sync | `device_handle(u64)` \| `phys_dev_idx(u32)` \| `ext_count(u32)` \| `exts[str]` \| `qf_count(u32)` \| `qfs[qf_idx(u32), q_cnt(u32)]` \| `request_bda(u8)` | `vk_result(i32)` \| `coherent_shm_active(u8)` \| `super_slab_size(u64)` \| `super_slab_count(u32)` \| `bda_active(u8)` \| `BufferMemoryReqTable` (`max_coh_align(u64)` \| `min_map_align(u64)` \| `entries[...]`) |
 | `0x0106` | `OP_VK_DESTROY_DEVICE` | Sync | `device_handle(u64)` | `vk_result(i32)` |
 
 #### `PhysicalDeviceSnapshot` Wire Layout
 
-Returned directly inside `OP_VK_CREATE_INSTANCE` / `OP_CTRL_CREATE_CONTEXT` following `context_id(u64)`, allowing guest ICDs to answer `vkGetPhysicalDeviceProperties*`, `vkGetPhysicalDeviceMemoryProperties`, and `vkGetPhysicalDeviceQueueFamilyProperties` locally with zero subsequent round-trips:
+Returned directly inside `OP_VK_CREATE_INSTANCE` / `OP_CTRL_CREATE_CONTEXT` following `context_id(u64)`, allowing guest ICDs (including DXVK 2.x and VKD3D-Proton) to answer `vkGetPhysicalDeviceProperties*`, `vkGetPhysicalDeviceFeatures*`, `vkGetPhysicalDeviceFormatProperties*`, `vkGetPhysicalDeviceMemoryProperties`, `vkGetPhysicalDeviceQueueFamilyProperties`, and `vkEnumerateDeviceExtensionProperties` locally with zero subsequent round-trips:
 
-- `api_version(u32)` | `driver_version(u32)` | `vendor_id(u32)` | `device_id(u32)` | `device_type(i32)`
-- `device_name(str)` | `pipeline_cache_uuid(bytes[16])` | `device_uuid(bytes[16])` | `driver_id(i32)` | `driver_name(str)` | `driver_info(str)` | `conformance_version(bytes[4])`
-- `subgroup_size(u32)` | `timestamp_period(f32)` | `max_bound_desc_sets(u32)` | `6 x u64` core hardware limits
-- `coherent_shm_enabled(u8)` | `coherent_shm_memory_type_index(u32)` | `bda_supported(u8)` | `robustness2_enabled(u8)`
-- `queue_family_count(u32)` | `queue_families[queue_flags(u32), queue_count(u32), timestamp_valid_bits(u32), min_image_transfer_granularity(3xu32)]`
-- `memory_type_count(u32)` | `memory_types[property_flags(u32), heap_index(u32)]`
-- `memory_heap_count(u32)` | `memory_heaps[size(u64), flags(u32)]`.
+- **Core Identity & Limits**: `api_version(u32)` | `driver_version(u32)` | `vendor_id(u32)` | `device_id(u32)` | `device_type(i32)` | `device_name(str)` | `pipeline_cache_uuid(bytes[16])` | `device_uuid(bytes[16])` | `driver_id(i32)` | `driver_name(str)` | `driver_info(str)` | `conformance_version(bytes[4])` | `subgroup_size(u32)` | `timestamp_period(f32)` | `max_memory_allocation_count(u32)` | `6 x u64` alignment limits (`min_memory_map`, `min_ubo`, `min_ssbo`, `min_imported_host_ptr`, `robust_ubo`, `robust_ssbo`) | `coherent_shm_enabled(u8)` | `coherent_shm_memory_type_index(u32)` | `bda_supported(u8)` | `robustness2_enabled(u8)`.
+- **Queues & Memory**: `queue_families[queue_flags(u32), queue_count(u32), timestamp_valid_bits(u32), min_image_transfer_granularity(3xu32)]` | `memory_types[property_flags(u32), heap_index(u32)]` | `memory_heaps[size(u64), flags(u32)]`.
+- **Formats, Extensions & Raw Limits (REQUIRED for DXVK 2.x)**:
+  - `format_properties[format(i32), linear_tiling_features(u64), optimal_tiling_features(u64), buffer_features(u64)]` (probed across core Vulkan formats `1..=184` plus optional `VK_EXT_4444_formats`, skipping `(0, 0, 0)` entries).
+  - `supported_extensions[name(str), spec_version(u32)]` (host physical extensions intersected with the guest allowlist; MUST include `"VK_KHR_swapchain"` for guest WSI even though the headless host device never enables it).
+  - `raw_limits_bytes(blob)` (`504`-byte verbatim LP64 `VkPhysicalDeviceLimits` slice from `VkPhysicalDeviceProperties + 296..800`).
+- **Optional Trailing Capability Sections** (clients with prefix decoders MAY stop after `memory_heaps`; full DXVK/VKD3D clients decode sequentially while remaining bytes exist):
+  - `descriptor_indexing_limits(16 x u32 = 64 B)` | `ext_features(flags1: u64, eds3_mask: u32, flags2: u64 = 20 B)` | `driver_uuid(bytes[16])`
+  - `has_core_feature_bits(u8)` | `features10_bits(u64, 55 bits)` | `features11_bits(u32, 12 bits)` | `features12_bits(u64, 47 bits)` | `features13_bits(u32, 15 bits)`
+  - `sparse_properties(u8, 5 bits)` | `subgroup_properties(29 B)` | `float_controls_properties(12 B)` | `conservative_rasterization_properties(16 B)` | `fragment_shading_rate_properties(44 B + rates[])` | `mesh_shader_properties(32 x u32 + u8 = 129 B)` | `ray_tracing(84 B)` | `sparse_image_format_properties[]` | `calibrateable_time_domains[i32]` | `dynamic_primitive_topology_unrestricted(u8)`.
 
 ### 4.2 Memory Allocation, `COHERENT_SHM` & `HostShadow` (`0x0120..0x0125`)
 

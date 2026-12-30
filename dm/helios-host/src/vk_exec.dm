@@ -14,6 +14,7 @@ import gpu_backend as gpu
 import vk_abi as abi
 import vk_structs as vs
 import vk_device_init as dev_init
+import vk_snapshot as vk_snap
 import vk_exec_mem as vmem
 import vk_exec_objs as vobjs
 import vk_exec_sync as vsync
@@ -218,6 +219,7 @@ pub struct VkExecDevice
   readback_in_flight: FixedArray[Bool, 2]
   bda_allowed: Bool
   conditional_rendering_enabled: Bool
+  snapshot_data: vk_snap.VkHostSnapshotData
 end
 
 def copy_u64_arr(src: Array[UInt64]) -> Array[UInt64]
@@ -260,7 +262,8 @@ impl VkExecDevice
       submit_in_flight: FixedArray.filled(false), submit_cursor: 0_u64,
       readback_stg_buf: FixedArray.filled(0_u64), readback_stg_mem: FixedArray.filled(0_u64),
       readback_stg_cap: FixedArray.filled(0_u64), readback_fences: FixedArray.filled(0_u64),
-      readback_in_flight: FixedArray.filled(false), bda_allowed: false, conditional_rendering_enabled: false
+      readback_in_flight: FixedArray.filled(false), bda_allowed: false, conditional_rendering_enabled: false,
+      snapshot_data: vk_snap.VkHostSnapshotData.empty
     )
   end
 
@@ -295,7 +298,8 @@ impl VkExecDevice
       submit_in_flight: FixedArray.filled(false), submit_cursor: 0_u64,
       readback_stg_buf: FixedArray.filled(0_u64), readback_stg_mem: FixedArray.filled(0_u64),
       readback_stg_cap: FixedArray.filled(0_u64), readback_fences: FixedArray.filled(0_u64),
-      readback_in_flight: FixedArray.filled(false), bda_allowed: bda_allowed, conditional_rendering_enabled: false
+      readback_in_flight: FixedArray.filled(false), bda_allowed: bda_allowed, conditional_rendering_enabled: false,
+      snapshot_data: init.snapshot_data
     ))
   end
 
@@ -319,15 +323,21 @@ impl VkExecDevice
     else abi.VK_MEM_PROP_HOST_VISIBLE | abi.VK_MEM_PROP_HOST_COHERENT end
   end
 
+  pub def probed_format_count -> UInt64 = @snapshot_data.format_properties.size.to_u64
+  pub def probed_extension_count -> UInt64 = @snapshot_data.supported_extensions.size.to_u64
+  pub def probed_raw_limits_len -> UInt64 = @snapshot_data.raw_limits_bytes.size.to_u64
+
   pub def encode_physical_device_snapshot(mut w: codec.BinWriter, coherent_shm_enabled: Bool)
     dev_init.encode_physical_device_snapshot(
       mut w, @alive, @api_version, @driver_version, @vendor_id, @device_id, @device_type,
       @device_name.as_str, @pipeline_cache_uuid, @device_uuid, @subgroup_size,
+      @min_imported_host_ptr_align,
       coherent_shm_enabled, @ext_memory_host_enabled,
       @coherent_shm_mem_type_index, @bda_allowed, @robustness2_enabled,
       @queue_family_count, @queue_family_flags, @queue_family_counts, @queue_family_ts_bits,
       @mem_type_count, @mem_type_props, @mem_type_heaps,
-      @mem_heap_count, @mem_heap_sizes, @mem_heap_flags
+      @mem_heap_count, @mem_heap_sizes, @mem_heap_flags,
+      @snapshot_data
     )
   end
 
