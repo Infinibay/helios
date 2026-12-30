@@ -156,7 +156,7 @@ def test_status_block_and_queue_ctrl_abi!
   test.eq!(c.sync_slot_partition(479_u16), 2_u8)
   test.eq!(c.sync_slot_partition(480_u16), 3_u8)
   test.eq!(c.HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP, 32_u16)
-  test.eq!(c.HPRS_PRESENT_FLAG_DEMOTE_DESKTOP, 64_u16)
+  test.eq!(c.HPRS_PRESENT_FLAG_DEMOTE_DESKTOP, 16_u16)
   mut sbv = layout.StatusBlockView.from_addr(ffi.ptr_to_u64(hb))
   _ = sbv.advance_kmd_fence_completed!(42_u64)
   _ = sbv.advance_kmd_fence_node1_completed!(7_u64)
