@@ -294,144 +294,163 @@ pub struct ComputedShmGeometry
   queues: FixedArray[QueueRingGeometry, 64]
 end
 
+def validate_layout_config(cfg: ShmLayoutConfig) -> Result[UInt64, GeometryError]
+  if cfg.queue_count == 0_u32 || cfg.queue_count > c.MAX_QUEUES
+    return Err(GeometryError::InvalidQueueCount)
+  end
+  if cfg.total_shm_size == 0_u64 || (cfg.total_shm_size % c.PAGE_SIZE) != 0_u64 || cfg.total_shm_size > c.SHM_MAX_SIZE
+    return Err(GeometryError::InvalidTotalSize)
+  end
+  if !c.valid_ring_capacity?(cfg.cmd_ring_capacity)
+    return Err(GeometryError::InvalidCmdRingCap)
+  end
+  if !c.valid_ring_capacity?(cfg.comp_ring_capacity)
+    return Err(GeometryError::InvalidCompRingCap)
+  end
+  coh_align_raw = cfg.coherent_heap_align.to_u64
+  coh_align = if coh_align_raw < c.PAGE_SIZE then c.PAGE_SIZE else coh_align_raw end
+  if !c.is_pow2_u64?(coh_align)
+    return Err(GeometryError::InvalidCoherentAlign)
+  end
+  Ok(coh_align)
+end
+
+def compute_rings_span(
+  queue_table_offset: UInt64,
+  queue_table_size: UInt64,
+  cfg: ShmLayoutConfig
+) -> Result[(UInt64, UInt64, UInt64), GeometryError]
+  rings_offset = queue_table_offset + queue_table_size
+  q_count_u64 = cfg.queue_count.to_u64
+  if cfg.cmd_ring_capacity > UInt64::MAX - cfg.comp_ring_capacity
+    return Err(GeometryError::Overflow)
+  end
+  per_queue_rings = cfg.cmd_ring_capacity + cfg.comp_ring_capacity
+  if per_queue_rings > UInt64::MAX / q_count_u64
+    return Err(GeometryError::Overflow)
+  end
+  rings_size = per_queue_rings * q_count_u64
+  if rings_offset > UInt64::MAX - rings_size
+    return Err(GeometryError::Overflow)
+  end
+  Ok((rings_offset, rings_size, rings_offset + rings_size))
+end
+
+def compute_bulk_arena_span(
+  cfg: ShmLayoutConfig,
+  rings_end: UInt64
+) -> Result[(UInt64, UInt64, UInt64, UInt64, UInt64), GeometryError]
+  bulk_enabled = (cfg.host_features & c.FEAT_BULK_ARENA) != 0_u64 && cfg.bulk_per_queue_bytes > 0_u64
+  if !bulk_enabled
+    return Ok((0_u64, 0_u64, 0_u64, 0_u64, rings_end))
+  end
+  q_count_u64 = cfg.queue_count.to_u64
+  g2h = c.align_down_4096_u64(cfg.bulk_per_queue_bytes / 2_u64)
+  h2g = c.align_down_4096_u64(cfg.bulk_per_queue_bytes - g2h)
+  if g2h < c.BULK_MIN_SUB_ARENA_SIZE || h2g < c.BULK_MIN_SUB_ARENA_SIZE
+    return Err(GeometryError::BulkPerQueueTooSmall)
+  end
+  per_q_bulk = g2h + h2g
+  if per_q_bulk > UInt64::MAX / q_count_u64
+    return Err(GeometryError::Overflow)
+  end
+  total_data = per_q_bulk * q_count_u64
+  if total_data > UInt64::MAX - c.BULK_ARENA_HEADER_SIZE
+    return Err(GeometryError::Overflow)
+  end
+  arena_size = c.BULK_ARENA_HEADER_SIZE + total_data
+  align = if arena_size >= 4194304_u64 && cfg.total_shm_size >= 16777216_u64
+    c.HUGE_PAGE_SIZE
+  else
+    c.PAGE_SIZE
+  end
+  if rings_end > UInt64::MAX - align
+    return Err(GeometryError::Overflow)
+  end
+  arena_off = c.align_up_u64(rings_end, align)
+  if arena_off > UInt64::MAX - arena_size
+    return Err(GeometryError::Overflow)
+  end
+  Ok((arena_off, arena_size, g2h, h2g, arena_off + arena_size))
+end
+
+def compute_coherent_heap_span(
+  cfg: ShmLayoutConfig,
+  after_bulk: UInt64,
+  coh_align: UInt64
+) -> (UInt64, UInt64)
+  if (cfg.host_features & c.FEAT_COHERENT_SHM) == 0_u64 || after_bulk > UInt64::MAX - coh_align
+    return (0_u64, 0_u64)
+  end
+  off = c.align_up_u64(after_bulk, coh_align)
+  if off >= cfg.total_shm_size
+    return (0_u64, 0_u64)
+  end
+  size = c.align_down_u64(cfg.total_shm_size - off, coh_align)
+  if size >= coh_align then (off, size) else (0_u64, 0_u64) end
+end
+
+def build_queue_ring_geometries(
+  cfg: ShmLayoutConfig,
+  rings_offset: UInt64,
+  bulk_enabled: Bool,
+  bulk_arena_offset: UInt64,
+  g2h_cap: UInt64,
+  h2g_cap: UInt64
+) -> FixedArray[QueueRingGeometry, 64]
+  queues: FixedArray[QueueRingGeometry, 64] = FixedArray.filled(QueueRingGeometry.zero)
+  ring_cursor = rings_offset
+  arena_cursor = if bulk_enabled then bulk_arena_offset + c.BULK_ARENA_HEADER_SIZE else 0_u64 end
+  for qi in 0...cfg.queue_count.to_i64
+    q = qi.to_u32
+    cmd_off = ring_cursor
+    ring_cursor += cfg.cmd_ring_capacity
+    comp_off = ring_cursor
+    ring_cursor += cfg.comp_ring_capacity
+    g2h_off: UInt64 = 0_u64
+    h2g_off: UInt64 = 0_u64
+    if bulk_enabled
+      g2h_off = arena_cursor
+      arena_cursor += g2h_cap
+      h2g_off = arena_cursor
+      arena_cursor += h2g_cap
+    end
+    role = if q == 0_u32 then c.QUEUE_ROLE_CONTROL else c.QUEUE_ROLE_GENERAL end
+    queues[q.to_size] = QueueRingGeometry.new(
+      queue_id: q,
+      queue_role: role,
+      cmd_ring_offset: cmd_off,
+      cmd_ring_capacity: cfg.cmd_ring_capacity,
+      comp_ring_offset: comp_off,
+      comp_ring_capacity: cfg.comp_ring_capacity,
+      g2h_arena_offset: g2h_off,
+      g2h_arena_capacity: g2h_cap,
+      h2g_arena_offset: h2g_off,
+      h2g_arena_capacity: h2g_cap
+    )
+  end
+  queues
+end
+
 impl ComputedShmGeometry
   pub def compute(cfg: ShmLayoutConfig) -> Result[ComputedShmGeometry, GeometryError]
-    if cfg.queue_count == 0_u32 || cfg.queue_count > c.MAX_QUEUES
-      return Err(GeometryError::InvalidQueueCount)
-    end
-    if cfg.total_shm_size == 0_u64 || (cfg.total_shm_size % c.PAGE_SIZE) != 0_u64 || cfg.total_shm_size > c.SHM_MAX_SIZE
-      return Err(GeometryError::InvalidTotalSize)
-    end
-    if !c.valid_ring_capacity?(cfg.cmd_ring_capacity)
-      return Err(GeometryError::InvalidCmdRingCap)
-    end
-    if !c.valid_ring_capacity?(cfg.comp_ring_capacity)
-      return Err(GeometryError::InvalidCompRingCap)
-    end
-
-    coh_align_raw = cfg.coherent_heap_align.to_u64
-    coh_align = if coh_align_raw < c.PAGE_SIZE then c.PAGE_SIZE else coh_align_raw end
-    if !c.is_pow2_u64?(coh_align)
-      return Err(GeometryError::InvalidCoherentAlign)
-    end
+    coh_align = try validate_layout_config(cfg)
 
     status_block_offset = 0x1000_u64
     status_block_size = 0x1000_u64
     queue_table_offset = 0x2000_u64
-    q_count_u64 = cfg.queue_count.to_u64
-    queue_table_size = queue_table_bytes(q_count_u64)
+    queue_table_size = queue_table_bytes(cfg.queue_count.to_u64)
 
-    rings_offset = queue_table_offset + queue_table_size
-    if cfg.cmd_ring_capacity > UInt64::MAX - cfg.comp_ring_capacity
-      return Err(GeometryError::Overflow)
-    end
-    per_queue_rings = cfg.cmd_ring_capacity + cfg.comp_ring_capacity
-    if per_queue_rings > UInt64::MAX / q_count_u64
-      return Err(GeometryError::Overflow)
-    end
-    rings_size = per_queue_rings * q_count_u64
-    if rings_offset > UInt64::MAX - rings_size
-      return Err(GeometryError::Overflow)
-    end
-    rings_end = rings_offset + rings_size
-
-    bulk_enabled = (cfg.host_features & c.FEAT_BULK_ARENA) != 0_u64 && cfg.bulk_per_queue_bytes > 0_u64
-    bulk_arena_offset: UInt64 = 0_u64
-    bulk_arena_size: UInt64 = 0_u64
-    g2h_cap: UInt64 = 0_u64
-    h2g_cap: UInt64 = 0_u64
-    after_bulk: UInt64 = rings_end
-
-    if bulk_enabled
-      g2h = c.align_down_4096_u64(cfg.bulk_per_queue_bytes / 2_u64)
-      h2g = c.align_down_4096_u64(cfg.bulk_per_queue_bytes - g2h)
-      if g2h < c.BULK_MIN_SUB_ARENA_SIZE || h2g < c.BULK_MIN_SUB_ARENA_SIZE
-        return Err(GeometryError::BulkPerQueueTooSmall)
-      end
-      per_q_bulk = g2h + h2g
-      if per_q_bulk > UInt64::MAX / q_count_u64
-        return Err(GeometryError::Overflow)
-      end
-      total_data = per_q_bulk * q_count_u64
-      if total_data > UInt64::MAX - c.BULK_ARENA_HEADER_SIZE
-        return Err(GeometryError::Overflow)
-      end
-      arena_size = c.BULK_ARENA_HEADER_SIZE + total_data
-      align = if arena_size >= 4194304_u64 && cfg.total_shm_size >= 16777216_u64
-        c.HUGE_PAGE_SIZE
-      else
-        c.PAGE_SIZE
-      end
-      if rings_end > UInt64::MAX - align
-        return Err(GeometryError::Overflow)
-      end
-      arena_off = c.align_up_u64(rings_end, align)
-      if arena_off > UInt64::MAX - arena_size
-        return Err(GeometryError::Overflow)
-      end
-      bulk_arena_offset = arena_off
-      bulk_arena_size = arena_size
-      g2h_cap = g2h
-      h2g_cap = h2g
-      after_bulk = arena_off + arena_size
-    end
-
+    (rings_offset, rings_size, rings_end) = try compute_rings_span(queue_table_offset, queue_table_size, cfg)
+    (bulk_arena_offset, bulk_arena_size, g2h_cap, h2g_cap, after_bulk) = try compute_bulk_arena_span(cfg, rings_end)
     if after_bulk > cfg.total_shm_size
       return Err(GeometryError::ShmTooSmall)
     end
 
-    coherent_heap_offset: UInt64 = 0_u64
-    coherent_heap_size: UInt64 = 0_u64
-    if (cfg.host_features & c.FEAT_COHERENT_SHM) != 0_u64
-      if after_bulk <= UInt64::MAX - coh_align
-        off = c.align_up_u64(after_bulk, coh_align)
-        if off < cfg.total_shm_size
-          rem = cfg.total_shm_size - off
-          size = c.align_down_u64(rem, coh_align)
-          if size >= coh_align
-            coherent_heap_offset = off
-            coherent_heap_size = size
-          end
-        end
-      end
-    end
-
+    (coherent_heap_offset, coherent_heap_size) = compute_coherent_heap_span(cfg, after_bulk, coh_align)
     max_inline = max_inline_packet_for_cap(cfg.cmd_ring_capacity).to_u32
-
-    queues: FixedArray[QueueRingGeometry, 64] = FixedArray.filled(QueueRingGeometry.zero)
-    ring_cursor = rings_offset
-    arena_cursor = if bulk_enabled then bulk_arena_offset + c.BULK_ARENA_HEADER_SIZE else 0_u64 end
-
-    for qi in 0...cfg.queue_count.to_i64
-      q = qi.to_u32
-      cmd_off = ring_cursor
-      ring_cursor += cfg.cmd_ring_capacity
-      comp_off = ring_cursor
-      ring_cursor += cfg.comp_ring_capacity
-
-      g2h_off: UInt64 = 0_u64
-      h2g_off: UInt64 = 0_u64
-      if bulk_enabled
-        g2h_off = arena_cursor
-        arena_cursor += g2h_cap
-        h2g_off = arena_cursor
-        arena_cursor += h2g_cap
-      end
-
-      role = if q == 0_u32 then c.QUEUE_ROLE_CONTROL else c.QUEUE_ROLE_GENERAL end
-      queues[q.to_size] = QueueRingGeometry.new(
-        queue_id: q,
-        queue_role: role,
-        cmd_ring_offset: cmd_off,
-        cmd_ring_capacity: cfg.cmd_ring_capacity,
-        comp_ring_offset: comp_off,
-        comp_ring_capacity: cfg.comp_ring_capacity,
-        g2h_arena_offset: g2h_off,
-        g2h_arena_capacity: g2h_cap,
-        h2g_arena_offset: h2g_off,
-        h2g_arena_capacity: h2g_cap
-      )
-    end
+    bulk_enabled = bulk_arena_size > 0_u64
+    queues = build_queue_ring_geometries(cfg, rings_offset, bulk_enabled, bulk_arena_offset, g2h_cap, h2g_cap)
 
     Ok(ComputedShmGeometry.new(
       total_shm_size: cfg.total_shm_size,

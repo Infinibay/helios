@@ -300,10 +300,10 @@ impl CmdStreamHeader
     m[1] = b.byte_at(1_u64)
     m[2] = b.byte_at(2_u64)
     m[3] = b.byte_at(3_u64)
-    ver = endian.read_le_u16(b, 4_u64)
-    flg = endian.read_le_u16(b, 6_u64)
-    cnt = endian.read_le_u32(b, 8_u64)
-    tot = endian.read_le_u32(b, 12_u64)
+    ver = endian.read_le_u16(b, HCMD_HDR_OFF_VERSION)
+    flg = endian.read_le_u16(b, HCMD_HDR_OFF_FLAGS)
+    cnt = endian.read_le_u32(b, HCMD_HDR_OFF_CMD_COUNT)
+    tot = endian.read_le_u32(b, HCMD_HDR_OFF_TOTAL_BYTES)
     Ok(CmdStreamHeader.new(
       magic: m,
       version: ver,
@@ -313,6 +313,22 @@ impl CmdStreamHeader
     ))
   end
 end
+
+const HCMD_HDR_OFF_VERSION: UInt64     = 4_u64
+const HCMD_HDR_OFF_FLAGS: UInt64       = 6_u64
+const HCMD_HDR_OFF_CMD_COUNT: UInt64   = 8_u64
+const HCMD_HDR_OFF_TOTAL_BYTES: UInt64 = 12_u64
+
+const HCMD_REC_OFF_OPCODE: UInt64      = 0_u64
+const HCMD_REC_OFF_FLAGS: UInt64       = 2_u64
+const HCMD_REC_OFF_PAYLOAD_LEN: UInt64 = 4_u64
+
+const HCMD_POD_OFF_0: UInt64           = 0_u64
+const HCMD_POD_OFF_4: UInt64           = 4_u64
+const HCMD_POD_OFF_8: UInt64           = 8_u64
+const HCMD_POD_OFF_12: UInt64          = 12_u64
+const HCMD_POD_OFF_16: UInt64          = 16_u64
+const HCMD_POD_OFF_20: UInt64          = 20_u64
 
 #[repr(C)]
 pub struct CmdRecordHeader
@@ -338,9 +354,9 @@ impl CmdRecordHeader
       return Err(codec.ProtoError::UnexpectedEof(8_u64, b.size))
     end
     Ok(CmdRecordHeader.new(
-      opcode: endian.read_le_u16(b, 0_u64),
-      flags: endian.read_le_u16(b, 2_u64),
-      payload_len: endian.read_le_u32(b, 4_u64)
+      opcode: endian.read_le_u16(b, HCMD_REC_OFF_OPCODE),
+      flags: endian.read_le_u16(b, HCMD_REC_OFF_FLAGS),
+      payload_len: endian.read_le_u32(b, HCMD_REC_OFF_PAYLOAD_LEN)
     ))
   end
 end
@@ -376,10 +392,10 @@ impl CmdDrawArgs
       return Err(codec.ProtoError::UnexpectedEof(16_u64, b.size))
     end
     Ok(CmdDrawArgs.new(
-      vertex_count: endian.read_le_u32(b, 0_u64),
-      instance_count: endian.read_le_u32(b, 4_u64),
-      first_vertex: endian.read_le_u32(b, 8_u64),
-      first_instance: endian.read_le_u32(b, 12_u64)
+      vertex_count: endian.read_le_u32(b, HCMD_POD_OFF_0),
+      instance_count: endian.read_le_u32(b, HCMD_POD_OFF_4),
+      first_vertex: endian.read_le_u32(b, HCMD_POD_OFF_8),
+      first_instance: endian.read_le_u32(b, HCMD_POD_OFF_12)
     ))
   end
 end
@@ -421,12 +437,12 @@ impl CmdDrawIndexedArgs
       return Err(codec.ProtoError::UnexpectedEof(24_u64, b.size))
     end
     Ok(CmdDrawIndexedArgs.new(
-      index_count: endian.read_le_u32(b, 0_u64),
-      instance_count: endian.read_le_u32(b, 4_u64),
-      first_index: endian.read_le_u32(b, 8_u64),
-      vertex_offset: endian.read_le_i32(b, 12_u64),
-      first_instance: endian.read_le_u32(b, 16_u64),
-      _pad: endian.read_le_u32(b, 20_u64)
+      index_count: endian.read_le_u32(b, HCMD_POD_OFF_0),
+      instance_count: endian.read_le_u32(b, HCMD_POD_OFF_4),
+      first_index: endian.read_le_u32(b, HCMD_POD_OFF_8),
+      vertex_offset: endian.read_le_i32(b, HCMD_POD_OFF_12),
+      first_instance: endian.read_le_u32(b, HCMD_POD_OFF_16),
+      _pad: endian.read_le_u32(b, HCMD_POD_OFF_20)
     ))
   end
 end
@@ -462,10 +478,10 @@ impl CmdDispatchArgs
       return Err(codec.ProtoError::UnexpectedEof(16_u64, b.size))
     end
     Ok(CmdDispatchArgs.new(
-      group_count_x: endian.read_le_u32(b, 0_u64),
-      group_count_y: endian.read_le_u32(b, 4_u64),
-      group_count_z: endian.read_le_u32(b, 8_u64),
-      _pad: endian.read_le_u32(b, 12_u64)
+      group_count_x: endian.read_le_u32(b, HCMD_POD_OFF_0),
+      group_count_y: endian.read_le_u32(b, HCMD_POD_OFF_4),
+      group_count_z: endian.read_le_u32(b, HCMD_POD_OFF_8),
+      _pad: endian.read_le_u32(b, HCMD_POD_OFF_12)
     ))
   end
 end
@@ -502,9 +518,9 @@ impl CmdBindPipelineArgs
       return Err(codec.ProtoError::UnexpectedEof(16_u64, b.size))
     end
     Ok(CmdBindPipelineArgs.new(
-      pipeline: handle.HeliosHandle.from_raw(endian.read_le_u64(b, 0_u64)),
-      bind_point: endian.read_le_u32(b, 8_u64),
-      _pad: endian.read_le_u32(b, 12_u64)
+      pipeline: handle.HeliosHandle.from_raw(endian.read_le_u64(b, HCMD_POD_OFF_0)),
+      bind_point: endian.read_le_u32(b, HCMD_POD_OFF_8),
+      _pad: endian.read_le_u32(b, HCMD_POD_OFF_12)
     ))
   end
 end
@@ -546,12 +562,12 @@ impl CmdViewportPod
       return Err(codec.ProtoError::UnexpectedEof(24_u64, b.size))
     end
     Ok(CmdViewportPod.new(
-      x_bits: endian.read_le_u32(b, 0_u64),
-      y_bits: endian.read_le_u32(b, 4_u64),
-      width_bits: endian.read_le_u32(b, 8_u64),
-      height_bits: endian.read_le_u32(b, 12_u64),
-      min_depth_bits: endian.read_le_u32(b, 16_u64),
-      max_depth_bits: endian.read_le_u32(b, 20_u64)
+      x_bits: endian.read_le_u32(b, HCMD_POD_OFF_0),
+      y_bits: endian.read_le_u32(b, HCMD_POD_OFF_4),
+      width_bits: endian.read_le_u32(b, HCMD_POD_OFF_8),
+      height_bits: endian.read_le_u32(b, HCMD_POD_OFF_12),
+      min_depth_bits: endian.read_le_u32(b, HCMD_POD_OFF_16),
+      max_depth_bits: endian.read_le_u32(b, HCMD_POD_OFF_20)
     ))
   end
 end
@@ -918,13 +934,13 @@ impl CmdStreamReader
     if !hcmd_magic_valid?(buf.byte_at(0_u64), buf.byte_at(1_u64), buf.byte_at(2_u64), buf.byte_at(3_u64))
       return Err(codec.ProtoError::InvalidMagic)
     end
-    ver = endian.read_le_u16(buf, 4_u64)
+    ver = endian.read_le_u16(buf, HCMD_HDR_OFF_VERSION)
     if ver != HCMD_VERSION
       return Err(codec.ProtoError::UnsupportedVersion(ver.to_u32))
     end
-    flg = endian.read_le_u16(buf, 6_u64)
-    cnt = endian.read_le_u32(buf, 8_u64)
-    tot = endian.read_le_u32(buf, 12_u64)
+    flg = endian.read_le_u16(buf, HCMD_HDR_OFF_FLAGS)
+    cnt = endian.read_le_u32(buf, HCMD_HDR_OFF_CMD_COUNT)
+    tot = endian.read_le_u32(buf, HCMD_HDR_OFF_TOTAL_BYTES)
     if !hcmd_stream_len_valid?(tot.to_u64, buf.size)
       return Err(codec.ProtoError::UnexpectedEof(tot.to_u64, buf.size))
     end
@@ -957,8 +973,8 @@ impl CmdStreamReader
       return Err(codec.ProtoError::UnexpectedEof(8_u64, codec.reader_remaining(@buf.size, @pos)))
     end
     rec_op = endian.read_le_u16(@buf, @pos)
-    rec_flg = endian.read_le_u16(@buf, @pos + 2_u64)
-    rec_plen = endian.read_le_u32(@buf, @pos + 4_u64)
+    rec_flg = endian.read_le_u16(@buf, @pos + HCMD_REC_OFF_FLAGS)
+    rec_plen = endian.read_le_u32(@buf, @pos + HCMD_REC_OFF_PAYLOAD_LEN)
     plen = rec_plen.to_u64
     if @buf.size > 1_073_741_824_u64 || plen > 1_073_741_824_u64
       return Err(codec.ProtoError::UnexpectedEof(plen, codec.reader_remaining(@buf.size, @pos + 8_u64)))

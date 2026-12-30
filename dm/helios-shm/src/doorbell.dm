@@ -391,6 +391,68 @@ pub def notify_consumer_if_sleeping(
   end
 end
 
+def compute_deadline_ns(start_ns: Int64, has_timeout: Bool, timeout_ns: UInt64) -> Int64
+  return 0 if !has_timeout
+  delta = if timeout_ns > 9223372036854775807_u64 then 9223372036854775807 else timeout_ns.to_i64 end
+  if start_ns <= Int64::MAX - delta then start_ns + delta else Int64::MAX end
+end
+
+def compute_spin_until_ns(
+  start_ns: Int64,
+  spin_budget_ns: UInt64,
+  has_timeout: Bool,
+  overall_deadline: Int64
+) -> Int64
+  spin_delta = if spin_budget_ns > 9223372036854775807_u64 then 9223372036854775807 else spin_budget_ns.to_i64 end
+  spin_end = if start_ns <= Int64::MAX - spin_delta then start_ns + spin_delta else Int64::MAX end
+  if has_timeout && overall_deadline < spin_end then overall_deadline else spin_end end
+end
+
+def clamp_sleep_us(raw_us: UInt64, max_cap_us: UInt64) -> UInt64
+  if raw_us < 1_u64
+    1_u64
+  elsif raw_us > max_cap_us
+    max_cap_us
+  else
+    raw_us
+  end
+end
+
+def remaining_timeout_ns(has_timeout: Bool, overall_deadline: Int64) -> UInt64
+  return 0_u64 if !has_timeout
+  now = Clock.monotonic_ns
+  if now >= overall_deadline then 0_u64 else (overall_deadline - now).to_u64 end
+end
+
+# Returns `1` if data arrived, `-1` if overall deadline expired, or `0` to enter Dekker sleep.
+def wait_data_spin_and_yield(
+  head_addr: UInt64,
+  local_tail: UInt64,
+  cfg: DoorbellConfig,
+  start_ns: Int64,
+  has_timeout: Bool,
+  overall_deadline: Int64
+) -> Int32
+  if cfg.spin_budget_ns > 0_u64
+    spin_until = compute_spin_until_ns(start_ns, cfg.spin_budget_ns, has_timeout, overall_deadline)
+    iter: UInt32 = 0_u32
+    while true
+      return 1_i32 if Atomic.load_u64_acquire(head_addr) != local_tail
+      break if (iter & 15_u32) == 15_u32 && Clock.monotonic_ns >= spin_until
+      iter += 1_u32
+      cpu.spin_hint
+    end
+  end
+  yi: UInt32 = 0_u32
+  while yi < cfg.yield_iters
+    return 1_i32 if Atomic.load_u64_acquire(head_addr) != local_tail
+    return -1_i32 if has_timeout && Clock.monotonic_ns >= overall_deadline
+    thread.yield_now!
+    yi += 1_u32
+  end
+  0_i32
+end
+
 # Consumer-side adaptive spin-then-sleep wait until `head != local_tail` or deadline expires.
 pub def wait_for_data(
   head_addr: UInt64,
@@ -403,52 +465,13 @@ pub def wait_for_data(
   timeout_ns: UInt64
 ) -> Bool
   start_ns = Clock.monotonic_ns
-  overall_deadline: Int64 = if has_timeout
-    delta = if timeout_ns > 9223372036854775807_u64 then 9223372036854775807 else timeout_ns.to_i64 end
-    if start_ns <= Int64::MAX - delta then start_ns + delta else Int64::MAX end
-  else
-    0
-  end
-
-  # Phase 1: Hot spin (< 2 us latency, zero syscalls)
-  if cfg.spin_budget_ns > 0_u64
-    spin_delta = if cfg.spin_budget_ns > 9223372036854775807_u64 then 9223372036854775807 else cfg.spin_budget_ns.to_i64 end
-    spin_end = if start_ns <= Int64::MAX - spin_delta then start_ns + spin_delta else Int64::MAX end
-    spin_until = if has_timeout && overall_deadline < spin_end then overall_deadline else spin_end end
-    iter: UInt32 = 0_u32
-    while true
-      if Atomic.load_u64_acquire(head_addr) != local_tail
-        return true
-      end
-      if (iter & 15_u32) == 15_u32 && Clock.monotonic_ns >= spin_until
-        break
-      end
-      iter += 1_u32
-      cpu.spin_hint
-    end
-  end
-
-  # Phase 2: Short yield burst
-  yi: UInt32 = 0_u32
-  while yi < cfg.yield_iters
-    if Atomic.load_u64_acquire(head_addr) != local_tail
-      return true
-    end
-    if has_timeout && Clock.monotonic_ns >= overall_deadline
-      return false
-    end
-    thread.yield_now!
-    yi += 1_u32
-  end
+  overall_deadline = compute_deadline_ns(start_ns, has_timeout, timeout_ns)
+  fast = wait_data_spin_and_yield(head_addr, local_tail, cfg, start_ns, has_timeout, overall_deadline)
+  return true if fast > 0_i32
+  return false if fast < 0_i32
 
   # Phase 3: Dekker-safe sleep loop (0.0% idle CPU)
-  max_sleep_us = if cfg.max_poll_sleep_us < 1_u64
-    1_u64
-  elsif cfg.max_poll_sleep_us > 1000000_u64
-    1000000_u64
-  else
-    cfg.max_poll_sleep_us
-  end
+  max_sleep_us = clamp_sleep_us(cfg.max_poll_sleep_us, 1000000_u64)
   backoff_us = initial_poll_backoff_us(max_sleep_us, Target.is_windows?)
   is_futex = cfg.mode.as_raw == c.DOORBELL_MODE_FUTEX
 
@@ -467,13 +490,7 @@ pub def wait_for_data(
       return true
     end
 
-    rem_ns: UInt64 = if has_timeout
-      now = Clock.monotonic_ns
-      if now >= overall_deadline then 0_u64 else (overall_deadline - now).to_u64 end
-    else
-      0_u64
-    end
-
+    rem_ns = remaining_timeout_ns(has_timeout, overall_deadline)
     if is_futex
       futex_wait(cons_state_addr, c.CONS_STATE_SLEEPING, has_timeout, rem_ns)
     elsif kicker.enabled
@@ -488,9 +505,7 @@ pub def wait_for_data(
 
     layout.atomic_store_u32_release(cons_state_addr, c.CONS_STATE_POLLING)
     wc_store_fence
-    if Atomic.load_u64_acquire(head_addr) != local_tail
-      return true
-    end
+    return true if Atomic.load_u64_acquire(head_addr) != local_tail
   end
   false
 end
@@ -517,6 +532,40 @@ pub def notify_producer_if_waiting(
   end
 end
 
+# Returns `1` if space became available, `-1` if deadline expired, or `0` to enter Dekker sleep.
+def wait_space_spin_and_yield(
+  tail_addr: UInt64,
+  local_head: UInt64,
+  capacity: UInt64,
+  needed: UInt64,
+  cfg: DoorbellConfig,
+  start_ns: Int64,
+  has_timeout: Bool,
+  overall_deadline: Int64
+) -> Int32
+  if cfg.spin_budget_ns > 0_u64
+    spin_until = compute_spin_until_ns(start_ns, cfg.spin_budget_ns, has_timeout, overall_deadline)
+    Mem.prefetch_read(tail_addr, 3)
+    iter: UInt32 = 0_u32
+    while true
+      used = local_head - Atomic.load_u64_acquire(tail_addr)
+      return 1_i32 if space_available?(used, capacity, needed)
+      break if (iter & 15_u32) == 15_u32 && Clock.monotonic_ns >= spin_until
+      iter += 1_u32
+      cpu.spin_hint
+    end
+  end
+  yi: UInt32 = 0_u32
+  while yi < cfg.yield_iters
+    used = local_head - Atomic.load_u64_acquire(tail_addr)
+    return 1_i32 if space_available?(used, capacity, needed)
+    return -1_i32 if has_timeout && Clock.monotonic_ns >= overall_deadline
+    thread.yield_now!
+    yi += 1_u32
+  end
+  0_i32
+end
+
 # Producer-side symmetric Dekker wait when the ring is temporarily full.
 pub def wait_for_space(
   tail_addr: UInt64,
@@ -531,55 +580,13 @@ pub def wait_for_space(
   timeout_ns: UInt64
 ) -> Bool
   start_ns = Clock.monotonic_ns
-  overall_deadline: Int64 = if has_timeout
-    delta = if timeout_ns > 9223372036854775807_u64 then 9223372036854775807 else timeout_ns.to_i64 end
-    if start_ns <= Int64::MAX - delta then start_ns + delta else Int64::MAX end
-  else
-    0
-  end
-
-  # Phase 1: Hot spin
-  if cfg.spin_budget_ns > 0_u64
-    spin_delta = if cfg.spin_budget_ns > 9223372036854775807_u64 then 9223372036854775807 else cfg.spin_budget_ns.to_i64 end
-    spin_end = if start_ns <= Int64::MAX - spin_delta then start_ns + spin_delta else Int64::MAX end
-    spin_until = if has_timeout && overall_deadline < spin_end then overall_deadline else spin_end end
-    Mem.prefetch_read(tail_addr, 3)
-    iter: UInt32 = 0_u32
-    while true
-      used = local_head - Atomic.load_u64_acquire(tail_addr)
-      if space_available?(used, capacity, needed)
-        return true
-      end
-      if (iter & 15_u32) == 15_u32 && Clock.monotonic_ns >= spin_until
-        break
-      end
-      iter += 1_u32
-      cpu.spin_hint
-    end
-  end
-
-  # Phase 2: Short yield burst
-  yi: UInt32 = 0_u32
-  while yi < cfg.yield_iters
-    used = local_head - Atomic.load_u64_acquire(tail_addr)
-    if space_available?(used, capacity, needed)
-      return true
-    end
-    if has_timeout && Clock.monotonic_ns >= overall_deadline
-      return false
-    end
-    thread.yield_now!
-    yi += 1_u32
-  end
+  overall_deadline = compute_deadline_ns(start_ns, has_timeout, timeout_ns)
+  fast = wait_space_spin_and_yield(tail_addr, local_head, capacity, needed, cfg, start_ns, has_timeout, overall_deadline)
+  return true if fast > 0_i32
+  return false if fast < 0_i32
 
   # Phase 3: Dekker-safe sleep loop
-  max_sleep_us = if cfg.max_poll_sleep_us < 1_u64
-    1_u64
-  elsif cfg.max_poll_sleep_us > 1000_u64
-    1000_u64
-  else
-    cfg.max_poll_sleep_us
-  end
+  max_sleep_us = clamp_sleep_us(cfg.max_poll_sleep_us, 1000_u64)
   backoff_us = initial_poll_backoff_us(max_sleep_us, Target.is_windows?)
   is_futex = cfg.mode.as_raw == c.DOORBELL_MODE_FUTEX
 
@@ -599,14 +606,8 @@ pub def wait_for_space(
       return true
     end
 
-    capped_ns: UInt64 = if has_timeout
-      now = Clock.monotonic_ns
-      rem = if now >= overall_deadline then 0_u64 else (overall_deadline - now).to_u64 end
-      if rem < 1000000_u64 then rem else 1000000_u64 end
-    else
-      1000000_u64
-    end
-
+    rem_ns = remaining_timeout_ns(has_timeout, overall_deadline)
+    capped_ns = if has_timeout && rem_ns < 1000000_u64 then rem_ns else 1000000_u64 end
     if is_futex
       futex_wait(prod_state_addr, c.PROD_STATE_WAITING_FOR_SPACE, true, capped_ns)
     elsif kicker.enabled
@@ -621,9 +622,7 @@ pub def wait_for_space(
     layout.atomic_store_u32_release(prod_state_addr, c.PROD_STATE_ACTIVE)
     wc_store_fence
     used_after = local_head - Atomic.load_u64_acquire(tail_addr)
-    if space_available?(used_after, capacity, needed)
-      return true
-    end
+    return true if space_available?(used_after, capacity, needed)
   end
   false
 end

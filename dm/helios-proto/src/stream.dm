@@ -19,6 +19,19 @@ import codec as codec
 pub const DEFAULT_PRE_AUTH_LIMIT: UInt32 = 16_384_u32
 pub const DEFAULT_POST_AUTH_LIMIT: UInt32 = 67_108_864_u32
 
+const PKT_OFF_OPCODE: Int64       = 4
+const PKT_OFF_FLAGS: Int64        = 6
+const PKT_OFF_SEQ_ID: Int64       = 8
+const PKT_OFF_CONTEXT_ID: Int64   = 16
+const PKT_OFF_PAYLOAD_LEN: Int64  = 24
+const PKT_OFF_CRC32C: Int64       = 28
+const PKT_UOFF_OPCODE: UInt64     = 4_u64
+const PKT_UOFF_FLAGS: UInt64      = 6_u64
+const PKT_UOFF_SEQ_ID: UInt64     = 8_u64
+const PKT_UOFF_CONTEXT_ID: UInt64 = 16_u64
+const PKT_UOFF_PAYLOAD_LEN: UInt64 = 24_u64
+const PKT_UOFF_CRC32C: UInt64     = 28_u64
+
 # ============================================================================
 # Formally Verified Stream Packet Framing Theorems
 # ============================================================================
@@ -130,12 +143,12 @@ pub def encode_stream_packet(
   out.resize!(32_u64)
   dst_ptr = out.as_mut_ptr
   Mem.volatile_write_u32(dst_ptr, total.to_u32)
-  Mem.volatile_write_u16(Ffi.ptr_add(dst_ptr, 4), opcode)
-  Mem.volatile_write_u16(Ffi.ptr_add(dst_ptr, 6), flags)
-  Mem.volatile_write_u64(Ffi.ptr_add(dst_ptr, 8), seq_id)
-  Mem.volatile_write_u64(Ffi.ptr_add(dst_ptr, 16), context_id)
-  Mem.volatile_write_u32(Ffi.ptr_add(dst_ptr, 24), plen.to_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(dst_ptr, 28), crc)
+  Mem.volatile_write_u16(Ffi.ptr_add(dst_ptr, PKT_OFF_OPCODE), opcode)
+  Mem.volatile_write_u16(Ffi.ptr_add(dst_ptr, PKT_OFF_FLAGS), flags)
+  Mem.volatile_write_u64(Ffi.ptr_add(dst_ptr, PKT_OFF_SEQ_ID), seq_id)
+  Mem.volatile_write_u64(Ffi.ptr_add(dst_ptr, PKT_OFF_CONTEXT_ID), context_id)
+  Mem.volatile_write_u32(Ffi.ptr_add(dst_ptr, PKT_OFF_PAYLOAD_LEN), plen.to_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(dst_ptr, PKT_OFF_CRC32C), crc)
   if plen > 0_u64
     out.extend_bytes!(payload)
   end
@@ -157,12 +170,12 @@ pub def decode_stream_packet_at(
   end
 
   total_len = endian.read_le_u32(wire, offset)
-  opcode = endian.read_le_u16(wire, offset + 4_u64)
-  flags = endian.read_le_u16(wire, offset + 6_u64)
-  seq_id = endian.read_le_u64(wire, offset + 8_u64)
-  context_id = endian.read_le_u64(wire, offset + 16_u64)
-  payload_len = endian.read_le_u32(wire, offset + 24_u64)
-  hdr_crc = endian.read_le_u32(wire, offset + 28_u64)
+  opcode = endian.read_le_u16(wire, offset + PKT_UOFF_OPCODE)
+  flags = endian.read_le_u16(wire, offset + PKT_UOFF_FLAGS)
+  seq_id = endian.read_le_u64(wire, offset + PKT_UOFF_SEQ_ID)
+  context_id = endian.read_le_u64(wire, offset + PKT_UOFF_CONTEXT_ID)
+  payload_len = endian.read_le_u32(wire, offset + PKT_UOFF_PAYLOAD_LEN)
+  hdr_crc = endian.read_le_u32(wire, offset + PKT_UOFF_CRC32C)
 
   if opcode == opcodes.OP_NOP_PAD
     return Err(codec.ProtoError::StreamFraming(codec.FRAME_ERR_NOP_PAD))

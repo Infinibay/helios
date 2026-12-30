@@ -212,6 +212,59 @@ pub def register_swapchain_image_to_le_bytes(r: shm_layout.RegisterSwapchainImag
   out
 end
 
+const HPRS_HDR_OFF_MSG_TYPE: UInt64      = 4_u64
+const HPRS_HDR_OFF_FLAGS: UInt64         = 6_u64
+const HPRS_HDR_OFF_VM_ID_HASH: UInt64    = 8_u64
+
+const HPRS_REG_OFF_SURFACE_ID: UInt64    = 80_u64
+const HPRS_REG_OFF_IMAGE_INDEX: UInt64   = 88_u64
+const HPRS_REG_OFF_WIDTH: UInt64         = 92_u64
+const HPRS_REG_OFF_HEIGHT: UInt64        = 96_u64
+const HPRS_REG_OFF_VK_FORMAT: UInt64     = 100_u64
+const HPRS_REG_OFF_DRM_FOURCC: UInt64    = 104_u64
+const HPRS_REG_OFF_PAD_FOURCC: UInt64    = 108_u64
+const HPRS_REG_OFF_DRM_MODIFIER: UInt64  = 112_u64
+const HPRS_REG_OFF_STRIDE: UInt64        = 120_u64
+const HPRS_REG_OFF_PLANE_COUNT: UInt64   = 124_u64
+const HPRS_REG_OFF_OFFSET: UInt64        = 128_u64
+const HPRS_REG_OFF_ALLOC_SIZE: UInt64    = 136_u64
+const HPRS_REG_OFF_MEM_TYPE: UInt64      = 144_u64
+const HPRS_REG_OFF_GPU_INDEX: UInt64     = 148_u64
+
+const HPRS_PLANE_OFF_OFFSET: UInt64      = 0_u64
+const HPRS_PLANE_OFF_STRIDE: UInt64      = 8_u64
+const HPRS_PLANE_OFF_PAD: UInt64         = 12_u64
+
+const HPRS_SLOT_OFF_SURFACE_ID: UInt64   = 16_u64
+const HPRS_SLOT_OFF_IMAGE_INDEX: UInt64  = 24_u64
+const HPRS_SLOT_OFF_RESERVED: UInt64     = 28_u64
+const HPRS_SLOT_OFF_WAIT_TL: UInt64      = 32_u64
+const HPRS_SLOT_OFF_SIGNAL_TL: UInt64    = 40_u64
+const HPRS_SLOT_OFF_PRESENT_ID: UInt64   = 48_u64
+const HPRS_SLOT_OFF_SUBMIT_NS: UInt64    = 56_u64
+
+const HPRS_ACK_OFF_STATUS: UInt64        = 6_u64
+const HPRS_ACK_OFF_SURFACE_ID: UInt64    = 8_u64
+const HPRS_ACK_OFF_IMAGE_INDEX: UInt64   = 16_u64
+const HPRS_ACK_OFF_QUEUE_DEPTH: UInt64   = 20_u64
+const HPRS_ACK_OFF_PRESENT_ID: UInt64    = 24_u64
+const HPRS_ACK_OFF_ENCODE_NS: UInt64     = 32_u64
+const HPRS_ACK_OFF_REFRESH_MHZ: UInt64   = 40_u64
+const HPRS_ACK_OFF_RESERVED: UInt64      = 44_u64
+
+const HPRS_UNREG_OFF_SURFACE_ID: UInt64  = 16_u64
+
+const HPRS_CUR_OFF_SURFACE_ID: UInt64    = 16_u64
+const HPRS_CUR_OFF_WIDTH: UInt64         = 24_u64
+const HPRS_CUR_OFF_HEIGHT: UInt64        = 26_u64
+const HPRS_CUR_OFF_HOTSPOT_X: UInt64     = 28_u64
+const HPRS_CUR_OFF_HOTSPOT_Y: UInt64     = 30_u64
+
+const RLE4_LONG_PIXEL_OFF: Int64         = 3
+const RLE4_UNROLL_LANE_1: UInt64         = 8_u64
+const RLE4_UNROLL_LANE_2: UInt64         = 16_u64
+const RLE4_UNROLL_LANE_3: UInt64         = 24_u64
+
 pub def register_swapchain_image_from_le_bytes(b: Bytes) -> Result[shm_layout.RegisterSwapchainImage, codec.ProtoError]
   if b.size < 152_u64
     return Err(codec.ProtoError::UnexpectedEof(152_u64, b.size))
@@ -220,11 +273,11 @@ pub def register_swapchain_image_from_le_bytes(b: Bytes) -> Result[shm_layout.Re
   if !hprs_magic_valid?(m0, m1, m2, m3)
     return Err(codec.ProtoError::InvalidMagic)
   end
-  mt = endian.read_le_u16(b, 4_u64)
+  mt = endian.read_le_u16(b, HPRS_HDR_OFF_MSG_TYPE)
   if mt != HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE
     return Err(codec.ProtoError::InvalidEnumValue(mt.to_u64))
   end
-  fl = endian.read_le_u16(b, 6_u64)
+  fl = endian.read_le_u16(b, HPRS_HDR_OFF_FLAGS)
   if (fl & REG_FLAG_HAS_DEVICE_UUID) != 0_u16 && b.size < 168_u64
     return Err(codec.ProtoError::UnexpectedEof(168_u64, b.size))
   end
@@ -252,23 +305,23 @@ pub def register_swapchain_image_from_le_bytes(b: Bytes) -> Result[shm_layout.Re
     magic: magic,
     msg_type: mt,
     flags: fl,
-    vm_id_hash: endian.read_le_u64(b, 8_u64),
+    vm_id_hash: endian.read_le_u64(b, HPRS_HDR_OFF_VM_ID_HASH),
     vm_id: vm_id,
-    surface_id: endian.read_le_u64(b, 80_u64),
-    image_index: endian.read_le_u32(b, 88_u64),
-    width: endian.read_le_u32(b, 92_u64),
-    height: endian.read_le_u32(b, 96_u64),
-    vk_format: endian.read_le_i32(b, 100_u64),
-    drm_fourcc: endian.read_le_u32(b, 104_u64),
-    _pad_fourcc: endian.read_le_u32(b, 108_u64),
-    drm_modifier: endian.read_le_u64(b, 112_u64),
-    stride: endian.read_le_u32(b, 120_u64),
-    plane_count: b.byte_at(124_u64),
+    surface_id: endian.read_le_u64(b, HPRS_REG_OFF_SURFACE_ID),
+    image_index: endian.read_le_u32(b, HPRS_REG_OFF_IMAGE_INDEX),
+    width: endian.read_le_u32(b, HPRS_REG_OFF_WIDTH),
+    height: endian.read_le_u32(b, HPRS_REG_OFF_HEIGHT),
+    vk_format: endian.read_le_i32(b, HPRS_REG_OFF_VK_FORMAT),
+    drm_fourcc: endian.read_le_u32(b, HPRS_REG_OFF_DRM_FOURCC),
+    _pad_fourcc: endian.read_le_u32(b, HPRS_REG_OFF_PAD_FOURCC),
+    drm_modifier: endian.read_le_u64(b, HPRS_REG_OFF_DRM_MODIFIER),
+    stride: endian.read_le_u32(b, HPRS_REG_OFF_STRIDE),
+    plane_count: b.byte_at(HPRS_REG_OFF_PLANE_COUNT),
     _pad_stride: pad_stride,
-    offset: endian.read_le_u64(b, 128_u64),
-    allocation_size: endian.read_le_u64(b, 136_u64),
-    memory_type_index: endian.read_le_u32(b, 144_u64),
-    gpu_index: endian.read_le_u32(b, 148_u64),
+    offset: endian.read_le_u64(b, HPRS_REG_OFF_OFFSET),
+    allocation_size: endian.read_le_u64(b, HPRS_REG_OFF_ALLOC_SIZE),
+    memory_type_index: endian.read_le_u32(b, HPRS_REG_OFF_MEM_TYPE),
+    gpu_index: endian.read_le_u32(b, HPRS_REG_OFF_GPU_INDEX),
     device_uuid: uuid
   ))
 end
@@ -293,9 +346,9 @@ pub def extra_plane_layout_from_le_bytes(b: Bytes) -> Result[shm_layout.ExtraPla
     return Err(codec.ProtoError::UnexpectedEof(16_u64, b.size))
   end
   Ok(shm_layout.ExtraPlaneLayout.new(
-    offset: endian.read_le_u64(b, 0_u64),
-    stride: endian.read_le_u32(b, 8_u64),
-    _pad: endian.read_le_u32(b, 12_u64)
+    offset: endian.read_le_u64(b, HPRS_PLANE_OFF_OFFSET),
+    stride: endian.read_le_u32(b, HPRS_PLANE_OFF_STRIDE),
+    _pad: endian.read_le_u32(b, HPRS_PLANE_OFF_PAD)
   ))
 end
 
@@ -364,7 +417,7 @@ pub def present_slot_from_le_bytes(b: Bytes) -> Result[shm_layout.PresentSlot, c
   if !hprs_magic_valid?(b.byte_at(0_u64), b.byte_at(1_u64), b.byte_at(2_u64), b.byte_at(3_u64))
     return Err(codec.ProtoError::InvalidMagic)
   end
-  mt = endian.read_le_u16(b, 4_u64)
+  mt = endian.read_le_u16(b, HPRS_HDR_OFF_MSG_TYPE)
   if mt != HPRS_MSG_PRESENT_SLOT
     return Err(codec.ProtoError::InvalidEnumValue(mt.to_u64))
   end
@@ -374,15 +427,15 @@ pub def present_slot_from_le_bytes(b: Bytes) -> Result[shm_layout.PresentSlot, c
   Ok(shm_layout.PresentSlot.new(
     magic: m,
     msg_type: mt,
-    flags: endian.read_le_u16(b, 6_u64),
-    vm_id_hash: endian.read_le_u64(b, 8_u64),
-    surface_id: endian.read_le_u64(b, 16_u64),
-    image_index: endian.read_le_u32(b, 24_u64),
-    reserved: endian.read_le_u32(b, 28_u64),
-    wait_timeline_value: endian.read_le_u64(b, 32_u64),
-    signal_timeline_value: endian.read_le_u64(b, 40_u64),
-    present_id: endian.read_le_u64(b, 48_u64),
-    guest_submit_ns: endian.read_le_u64(b, 56_u64)
+    flags: endian.read_le_u16(b, HPRS_HDR_OFF_FLAGS),
+    vm_id_hash: endian.read_le_u64(b, HPRS_HDR_OFF_VM_ID_HASH),
+    surface_id: endian.read_le_u64(b, HPRS_SLOT_OFF_SURFACE_ID),
+    image_index: endian.read_le_u32(b, HPRS_SLOT_OFF_IMAGE_INDEX),
+    reserved: endian.read_le_u32(b, HPRS_SLOT_OFF_RESERVED),
+    wait_timeline_value: endian.read_le_u64(b, HPRS_SLOT_OFF_WAIT_TL),
+    signal_timeline_value: endian.read_le_u64(b, HPRS_SLOT_OFF_SIGNAL_TL),
+    present_id: endian.read_le_u64(b, HPRS_SLOT_OFF_PRESENT_ID),
+    guest_submit_ns: endian.read_le_u64(b, HPRS_SLOT_OFF_SUBMIT_NS)
   ))
 end
 
@@ -452,19 +505,19 @@ pub def present_ack_from_le_bytes(b: Bytes) -> Result[shm_layout.PresentAck, cod
   if !hprs_magic_valid?(b.byte_at(0_u64), b.byte_at(1_u64), b.byte_at(2_u64), b.byte_at(3_u64))
     return Err(codec.ProtoError::InvalidMagic)
   end
-  mt = endian.read_le_u16(b, 4_u64)
+  mt = endian.read_le_u16(b, HPRS_HDR_OFF_MSG_TYPE)
   if mt != HPRS_MSG_PRESENT_ACK
     return Err(codec.ProtoError::InvalidEnumValue(mt.to_u64))
   end
   Ok(present_ack_new(
-    endian.read_le_u16(b, 6_u64),
-    endian.read_le_u64(b, 8_u64),
-    endian.read_le_u32(b, 16_u64),
-    endian.read_le_u32(b, 20_u64),
-    endian.read_le_u64(b, 24_u64),
-    endian.read_le_u64(b, 32_u64),
-    endian.read_le_u32(b, 40_u64),
-    endian.read_le_u32(b, 44_u64)
+    endian.read_le_u16(b, HPRS_ACK_OFF_STATUS),
+    endian.read_le_u64(b, HPRS_ACK_OFF_SURFACE_ID),
+    endian.read_le_u32(b, HPRS_ACK_OFF_IMAGE_INDEX),
+    endian.read_le_u32(b, HPRS_ACK_OFF_QUEUE_DEPTH),
+    endian.read_le_u64(b, HPRS_ACK_OFF_PRESENT_ID),
+    endian.read_le_u64(b, HPRS_ACK_OFF_ENCODE_NS),
+    endian.read_le_u32(b, HPRS_ACK_OFF_REFRESH_MHZ),
+    endian.read_le_u32(b, HPRS_ACK_OFF_RESERVED)
   ))
 end
 
@@ -506,14 +559,14 @@ pub def unregister_surface_from_le_bytes(b: Bytes) -> Result[shm_layout.Unregist
   if !hprs_magic_valid?(b.byte_at(0_u64), b.byte_at(1_u64), b.byte_at(2_u64), b.byte_at(3_u64))
     return Err(codec.ProtoError::InvalidMagic)
   end
-  mt = endian.read_le_u16(b, 4_u64)
+  mt = endian.read_le_u16(b, HPRS_HDR_OFF_MSG_TYPE)
   if mt != HPRS_MSG_UNREGISTER_SURFACE
     return Err(codec.ProtoError::InvalidEnumValue(mt.to_u64))
   end
   Ok(unregister_surface_new(
-    endian.read_le_u16(b, 6_u64),
-    endian.read_le_u64(b, 8_u64),
-    endian.read_le_u64(b, 16_u64)
+    endian.read_le_u16(b, HPRS_HDR_OFF_FLAGS),
+    endian.read_le_u64(b, HPRS_HDR_OFF_VM_ID_HASH),
+    endian.read_le_u64(b, HPRS_UNREG_OFF_SURFACE_ID)
   ))
 end
 
@@ -575,24 +628,24 @@ pub def set_cursor_header_from_le_bytes(b: Bytes) -> Result[shm_layout.SetCursor
   if !hprs_magic_valid?(b.byte_at(0_u64), b.byte_at(1_u64), b.byte_at(2_u64), b.byte_at(3_u64))
     return Err(codec.ProtoError::InvalidMagic)
   end
-  mt = endian.read_le_u16(b, 4_u64)
+  mt = endian.read_le_u16(b, HPRS_HDR_OFF_MSG_TYPE)
   if mt != HPRS_MSG_SET_CURSOR
     return Err(codec.ProtoError::InvalidEnumValue(mt.to_u64))
   end
-  w = endian.read_le_u16(b, 24_u64)
-  h = endian.read_le_u16(b, 26_u64)
+  w = endian.read_le_u16(b, HPRS_CUR_OFF_WIDTH)
+  h = endian.read_le_u16(b, HPRS_CUR_OFF_HEIGHT)
   if !cursor_dims_valid?(w, h)
     bad_dim = if w > MAX_HPRS_CURSOR_DIM then w.to_u64 else h.to_u64 end
     return Err(codec.ProtoError::CapExceeded(bad_dim, MAX_HPRS_CURSOR_DIM.to_u64))
   end
   Ok(set_cursor_header_new(
-    endian.read_le_u16(b, 6_u64),
-    endian.read_le_u64(b, 8_u64),
-    endian.read_le_u64(b, 16_u64),
+    endian.read_le_u16(b, HPRS_HDR_OFF_FLAGS),
+    endian.read_le_u64(b, HPRS_HDR_OFF_VM_ID_HASH),
+    endian.read_le_u64(b, HPRS_CUR_OFF_SURFACE_ID),
     w,
     h,
-    endian.read_le_u16(b, 28_u64),
-    endian.read_le_u16(b, 30_u64)
+    endian.read_le_u16(b, HPRS_CUR_OFF_HOTSPOT_X),
+    endian.read_le_u16(b, HPRS_CUR_OFF_HOTSPOT_Y)
   ))
 end
 
@@ -1006,7 +1059,7 @@ pub def compress_pixels_rle4_with_ratio(src: Bytes, max_num: UInt64, max_den: UI
         dst = Ffi.ptr_add(out.as_mut_ptr, old_len.to_i64)
         Mem.volatile_write_u8(dst, 0xFF_u8)
         Mem.volatile_write_u16(Ffi.ptr_add(dst, 1), (run - 2_u64).to_u16)
-        Mem.volatile_write_u32(Ffi.ptr_add(dst, 3), cur)
+        Mem.volatile_write_u32(Ffi.ptr_add(dst, RLE4_LONG_PIXEL_OFF), cur)
       end
       i = j
     else
@@ -1099,9 +1152,9 @@ pub def decompress_pixels_rle4!(encoded: Bytes, mut dst: Array[UInt8], swizzle_r
       mut k: Size = 0_u64
       while k + 32_u64 <= byte_len
         Mem.volatile_write_u64(Ffi.ptr_add(out_p, k.to_i64), px64)
-        Mem.volatile_write_u64(Ffi.ptr_add(out_p, (k + 8_u64).to_i64), px64)
-        Mem.volatile_write_u64(Ffi.ptr_add(out_p, (k + 16_u64).to_i64), px64)
-        Mem.volatile_write_u64(Ffi.ptr_add(out_p, (k + 24_u64).to_i64), px64)
+        Mem.volatile_write_u64(Ffi.ptr_add(out_p, (k + RLE4_UNROLL_LANE_1).to_i64), px64)
+        Mem.volatile_write_u64(Ffi.ptr_add(out_p, (k + RLE4_UNROLL_LANE_2).to_i64), px64)
+        Mem.volatile_write_u64(Ffi.ptr_add(out_p, (k + RLE4_UNROLL_LANE_3).to_i64), px64)
         k += 32_u64
       end
       while k + 8_u64 <= byte_len

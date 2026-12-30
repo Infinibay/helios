@@ -34,6 +34,38 @@ pub const ASYNC_ERROR_EVENT_SIZE: UInt64 = 32_u64
 pub const CACHE_BLOB_HEADER_SIZE: UInt64 = 80_u64
 pub const ERROR_REPLY_MAX_MSG_LEN: UInt64 = 4_096_u64
 
+const VPE_OFF_PRESSURE_SEQ: UInt64      = 0_u64
+const VPE_OFF_VRAM_USED: UInt64         = 8_u64
+const VPE_OFF_VRAM_SOFT_LIMIT: UInt64   = 16_u64
+const VPE_OFF_VRAM_HARD_LIMIT: UInt64   = 24_u64
+const VPE_OFF_TARGET_RECLAIM: UInt64    = 32_u64
+const VPE_OFF_LEVEL: UInt64             = 40_u64
+const VPE_OFF_DEADLINE_MS: UInt64       = 44_u64
+
+const VPA_OFF_PRESSURE_SEQ: UInt64      = 0_u64
+const VPA_OFF_RECLAIMED_BYTES: UInt64   = 8_u64
+
+const PCE_OFF_SURFACE_ID: UInt64        = 0_u64
+const PCE_OFF_PRESENT_ID: UInt64        = 8_u64
+const PCE_OFF_ENCODE_COMPLETE_NS: UInt64 = 16_u64
+const PCE_OFF_PACING_PHASE_NS: UInt64   = 24_u64
+const PCE_OFF_IMAGE_INDEX: UInt64       = 32_u64
+const PCE_OFF_ENC_QUEUE_DEPTH: UInt64   = 36_u64
+const PCE_OFF_TARGET_REFRESH: UInt64    = 40_u64
+const PCE_OFF_LAST_ENCODE_US: UInt64    = 44_u64
+const PCE_OFF_PACING_FLAGS: UInt64      = 48_u64
+const PCE_OFF_PAD: UInt64               = 52_u64
+
+const AEE_OFF_CMD_SEQ: UInt64           = 0_u64
+const AEE_OFF_FAILED_HANDLE: UInt64     = 8_u64
+const AEE_OFF_VK_RESULT: UInt64         = 16_u64
+const AEE_OFF_QUEUE_ID: UInt64          = 20_u64
+const AEE_OFF_OPCODE: UInt64            = 22_u64
+const AEE_OFF_SEVERITY: UInt64          = 24_u64
+
+const CBH_OFF_ABI: UInt64               = 4_u64
+const CBH_OFF_PAYLOAD_LEN: UInt64       = 72_u64
+
 # ============================================================================
 # Formally Verified Event & Cache Header Invariants
 # ============================================================================
@@ -135,18 +167,18 @@ impl VramPressureEvent
     if b.size < 48_u64
       return Err(codec.ProtoError::UnexpectedEof(48_u64, b.size))
     end
-    lvl = endian.read_le_u32(b, 40_u64)
+    lvl = endian.read_le_u32(b, VPE_OFF_LEVEL)
     if !vram_pressure_level_valid?(lvl)
       return Err(codec.ProtoError::InvalidEnumValue(lvl.to_u64))
     end
     Ok(VramPressureEvent.new(
-      pressure_seq: endian.read_le_u64(b, 0_u64),
-      vram_used_bytes: endian.read_le_u64(b, 8_u64),
-      vram_soft_limit_bytes: endian.read_le_u64(b, 16_u64),
-      vram_hard_limit_bytes: endian.read_le_u64(b, 24_u64),
-      target_reclaim_bytes: endian.read_le_u64(b, 32_u64),
+      pressure_seq: endian.read_le_u64(b, VPE_OFF_PRESSURE_SEQ),
+      vram_used_bytes: endian.read_le_u64(b, VPE_OFF_VRAM_USED),
+      vram_soft_limit_bytes: endian.read_le_u64(b, VPE_OFF_VRAM_SOFT_LIMIT),
+      vram_hard_limit_bytes: endian.read_le_u64(b, VPE_OFF_VRAM_HARD_LIMIT),
+      target_reclaim_bytes: endian.read_le_u64(b, VPE_OFF_TARGET_RECLAIM),
       level: lvl,
-      deadline_ms: endian.read_le_u32(b, 44_u64)
+      deadline_ms: endian.read_le_u32(b, VPE_OFF_DEADLINE_MS)
     ))
   end
 end
@@ -180,8 +212,8 @@ impl VramPressureAck
       return Err(codec.ProtoError::UnexpectedEof(16_u64, b.size))
     end
     Ok(VramPressureAck.new(
-      pressure_seq: endian.read_le_u64(b, 0_u64),
-      reclaimed_bytes: endian.read_le_u64(b, 8_u64)
+      pressure_seq: endian.read_le_u64(b, VPA_OFF_PRESSURE_SEQ),
+      reclaimed_bytes: endian.read_le_u64(b, VPA_OFF_RECLAIMED_BYTES)
     ))
   end
 end
@@ -243,16 +275,16 @@ impl PresentCompleteEvent
       return Err(codec.ProtoError::UnexpectedEof(56_u64, b.size))
     end
     Ok(PresentCompleteEvent.new(
-      surface_id: endian.read_le_u64(b, 0_u64),
-      present_id: endian.read_le_u64(b, 8_u64),
-      encode_complete_ns: endian.read_le_u64(b, 16_u64),
-      pacing_phase_offset_ns: endian.read_le_i64(b, 24_u64),
-      image_index: endian.read_le_u32(b, 32_u64),
-      encoder_queue_depth: endian.read_le_u32(b, 36_u64),
-      target_refresh_mhz: endian.read_le_u32(b, 40_u64),
-      last_encode_us: endian.read_le_u32(b, 44_u64),
-      pacing_flags: endian.read_le_u32(b, 48_u64),
-      _pad: endian.read_le_u32(b, 52_u64)
+      surface_id: endian.read_le_u64(b, PCE_OFF_SURFACE_ID),
+      present_id: endian.read_le_u64(b, PCE_OFF_PRESENT_ID),
+      encode_complete_ns: endian.read_le_u64(b, PCE_OFF_ENCODE_COMPLETE_NS),
+      pacing_phase_offset_ns: endian.read_le_i64(b, PCE_OFF_PACING_PHASE_NS),
+      image_index: endian.read_le_u32(b, PCE_OFF_IMAGE_INDEX),
+      encoder_queue_depth: endian.read_le_u32(b, PCE_OFF_ENC_QUEUE_DEPTH),
+      target_refresh_mhz: endian.read_le_u32(b, PCE_OFF_TARGET_REFRESH),
+      last_encode_us: endian.read_le_u32(b, PCE_OFF_LAST_ENCODE_US),
+      pacing_flags: endian.read_le_u32(b, PCE_OFF_PACING_FLAGS),
+      _pad: endian.read_le_u32(b, PCE_OFF_PAD)
     ))
   end
 end
@@ -316,16 +348,16 @@ impl AsyncErrorEventPayload
     if b.size < 32_u64
       return Err(codec.ProtoError::UnexpectedEof(32_u64, b.size))
     end
-    sev = b.byte_at(24_u64)
+    sev = b.byte_at(AEE_OFF_SEVERITY)
     if !async_error_severity_valid?(sev)
       return Err(codec.ProtoError::InvalidEnumValue(sev.to_u64))
     end
     Ok(AsyncErrorEventPayload.create(
-      endian.read_le_u64(b, 0_u64),
-      endian.read_le_u64(b, 8_u64),
-      endian.read_le_i32(b, 16_u64),
-      endian.read_le_u16(b, 20_u64),
-      endian.read_le_u16(b, 22_u64),
+      endian.read_le_u64(b, AEE_OFF_CMD_SEQ),
+      endian.read_le_u64(b, AEE_OFF_FAILED_HANDLE),
+      endian.read_le_i32(b, AEE_OFF_VK_RESULT),
+      endian.read_le_u16(b, AEE_OFF_QUEUE_ID),
+      endian.read_le_u16(b, AEE_OFF_OPCODE),
       sev
     ))
   end
@@ -417,7 +449,7 @@ impl HeliosCacheBlobHeader
     m1 = b.byte_at(1_u64)
     m2 = b.byte_at(2_u64)
     m3 = b.byte_at(3_u64)
-    abi = endian.read_le_u32(b, 4_u64)
+    abi = endian.read_le_u32(b, CBH_OFF_ABI)
     if m0 != HELIOS_CACHE_BLOB_MAGIC_0 || m1 != HELIOS_CACHE_BLOB_MAGIC_1 || m2 != HELIOS_CACHE_BLOB_MAGIC_2 || m3 != HELIOS_CACHE_BLOB_MAGIC_3
       return Err(codec.ProtoError::InvalidMagic)
     end
@@ -432,7 +464,7 @@ impl HeliosCacheBlobHeader
       dig[i] = b.byte_at((40 + i).to_size)
       i += 1
     end
-    plen = endian.read_le_u64(b, 72_u64)
+    plen = endian.read_le_u64(b, CBH_OFF_PAYLOAD_LEN)
     Ok(HeliosCacheBlobHeader.create(fp, dig, plen))
   end
 end

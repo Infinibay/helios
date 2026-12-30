@@ -203,139 +203,131 @@ def scan_one_dynamic_dll!(data: Bytes, start: UInt64, end_pos: UInt64, dll: StrV
   end
 end
 
-# Parses a PE32 / PE32+ binary buffer and extracts architecture, static/delay imports,
-# dynamic `LoadLibrary` graphics DLL references, and D3D12 Agility SDK exports.
-pub def parse_pe_bytes(data: Bytes) -> Option[PeInfo]
-  file_len = data.size
-  return None if file_len < 64_u64 || file_len > pol.MAX_PE_FILE_BYTES
-  return None if data.byte_at(0_u64) != 0x4D_u8 || data.byte_at(1_u64) != 0x5A_u8 # "MZ"
+const PE_DOS_LFANEW_OFF: UInt64     = 0x3C_u64
+const PE_SIGNATURE_SIZE: UInt64     = 4_u64
+const COFF_OFF_NUM_SECTIONS: UInt64 = 2_u64
+const COFF_OFF_OPT_HDR_SIZE: UInt64 = 16_u64
+const COFF_HEADER_SIZE: UInt64      = 20_u64
 
-  pe_off = endian.read_le_u32(data, 0x3C_u64).to_u64
-  return None if pe_off > file_len - 24_u64
-  if data.byte_at(pe_off) != 0x50_u8 || data.byte_at(pe_off + 1_u64) != 0x45_u8 ||
-     data.byte_at(pe_off + 2_u64) != 0_u8 || data.byte_at(pe_off + 3_u64) != 0_u8
-    return None
-  end
+const OPT_DD_OFF_PE32: UInt64       = 96_u64
+const OPT_DD_OFF_PE32PLUS: UInt64   = 112_u64
+const DD_OFF_IMPORT: UInt64         = 8_u64
+const DD_OFF_DELAY: UInt64          = 104_u64
 
-  coff_off = pe_off + 4_u64
-  machine = endian.read_le_u16(data, coff_off)
-  arch = match pol.pe_machine_to_arch_verified(machine)
-    when Some(a) then a
-    when None    then return None
-  end
+const SEC_HDR_SIZE: UInt64          = 40_u64
+const SEC_OFF_VSIZE: UInt64         = 8_u64
+const SEC_OFF_VADDR: UInt64         = 12_u64
+const SEC_OFF_RAW_SIZE: UInt64      = 16_u64
+const SEC_OFF_RAW_PTR: UInt64       = 20_u64
+const SEC_OFF_CHARS: UInt64         = 36_u64
+const SEC_CHAR_CODE: UInt32         = 0x0000_0020_u32
 
-  num_sections = endian.read_le_u16(data, coff_off + 2_u64).to_u64
-  opt_hdr_size = endian.read_le_u16(data, coff_off + 16_u64).to_u64
-  return None if !pol.pe_coff_header_in_bounds?(pe_off, num_sections, opt_hdr_size, file_len)
+const IAT_DESC_SIZE: UInt64         = 20_u64
+const IAT_OFF_NAME_RVA: UInt64      = 12_u64
+const IAT_OFF_FIRST_THUNK: UInt64   = 16_u64
+const DELAY_DESC_SIZE: UInt64       = 32_u64
+const DELAY_OFF_NAME_RVA: UInt64    = 4_u64
+const EXPORT_DIR_SIZE: UInt64       = 40_u64
+const EXPORT_OFF_NUM_NAMES: UInt64  = 24_u64
+const EXPORT_OFF_NAMES_RVA: UInt64  = 32_u64
 
-  opt_off = coff_off + 20_u64
-  mut import_dir_rva: UInt32 = 0_u32
-  mut delay_dir_rva: UInt32 = 0_u32
-  mut export_dir_rva: UInt32 = 0_u32
-
-  if opt_hdr_size >= 2_u64
-    magic = endian.read_le_u16(data, opt_off)
-    dd_rel: UInt64 = if magic == pol.PE32_OPTIONAL_MAGIC
-      96_u64
-    elsif magic == pol.PE32PLUS_OPTIONAL_MAGIC
-      112_u64
-    else
-      0_u64
-    end
-    if dd_rel > 0_u64 && opt_hdr_size >= dd_rel + 16_u64
-      export_dir_rva = endian.read_le_u32(data, opt_off + dd_rel)
-      import_dir_rva = endian.read_le_u32(data, opt_off + dd_rel + 8_u64)
-    end
-    if dd_rel > 0_u64 && opt_hdr_size >= dd_rel + 112_u64
-      delay_dir_rva = endian.read_le_u32(data, opt_off + dd_rel + 104_u64)
-    end
-  end
-
-  sec_table_off = opt_off + opt_hdr_size
-  return None if !pol.pe_section_table_span_verified(sec_table_off, num_sections, file_len)
+def parse_pe_sections(data: Bytes, sec_table_off: UInt64, num_sections: UInt64) -> Array[PeSectionHeader]
   mut sections = Array[PeSectionHeader].with_capacity(num_sections.to_size)
   for s_idx in 0_u64...num_sections
-    so = sec_table_off + s_idx * 40_u64
+    so = sec_table_off + s_idx * SEC_HDR_SIZE
     sections.push!(PeSectionHeader.new(
-      virtual_address: endian.read_le_u32(data, so + 12_u64),
-      virtual_size: endian.read_le_u32(data, so + 8_u64),
-      size_of_raw_data: endian.read_le_u32(data, so + 16_u64),
-      pointer_to_raw_data: endian.read_le_u32(data, so + 20_u64),
-      characteristics: endian.read_le_u32(data, so + 36_u64)
+      virtual_address: endian.read_le_u32(data, so + SEC_OFF_VADDR),
+      virtual_size: endian.read_le_u32(data, so + SEC_OFF_VSIZE),
+      size_of_raw_data: endian.read_le_u32(data, so + SEC_OFF_RAW_SIZE),
+      pointer_to_raw_data: endian.read_le_u32(data, so + SEC_OFF_RAW_PTR),
+      characteristics: endian.read_le_u32(data, so + SEC_OFF_CHARS)
     ))
   end
+  sections
+end
 
-  mut imports = Array[String].new
+def collect_iat_imports!(
+  data: Bytes,
+  sections: Array[PeSectionHeader],
+  import_dir_rva: UInt32,
+  file_len: UInt64,
+  mut imports: Array[String]
+)
+  return if import_dir_rva == 0_u32
+  if imp_off = rva_to_file_offset(sections, import_dir_rva, file_len)
+    d_idx: UInt64 = 0_u64
+    while d_idx < 256_u64 && imp_off + d_idx * IAT_DESC_SIZE + IAT_DESC_SIZE <= file_len
+      desc = imp_off + d_idx * IAT_DESC_SIZE
+      name_rva = endian.read_le_u32(data, desc + IAT_OFF_NAME_RVA)
+      first_thunk = endian.read_le_u32(data, desc + IAT_OFF_FIRST_THUNK)
+      break if name_rva == 0_u32 && first_thunk == 0_u32
+      if name_off = rva_to_file_offset(sections, name_rva, file_len)
+        if name_str = read_cstr_at(data, name_off)
+          push_unique_ci!(mut imports, name_str)
+        end
+      end
+      d_idx += 1_u64
+    end
+  end
+end
 
-  # 1. Static IAT imports (IMAGE_IMPORT_DESCRIPTOR = 20B, Name RVA at +12)
-  if import_dir_rva != 0_u32
-    if imp_off = rva_to_file_offset(sections, import_dir_rva, file_len)
-      d_idx: UInt64 = 0_u64
-      while d_idx < 256_u64 && imp_off + d_idx * 20_u64 + 20_u64 <= file_len
-        desc = imp_off + d_idx * 20_u64
-        name_rva = endian.read_le_u32(data, desc + 12_u64)
-        first_thunk = endian.read_le_u32(data, desc + 16_u64)
-        break if name_rva == 0_u32 && first_thunk == 0_u32
-        if name_off = rva_to_file_offset(sections, name_rva, file_len)
-          if name_str = read_cstr_at(data, name_off)
-            push_unique_ci!(mut imports, name_str)
+def collect_delay_imports!(
+  data: Bytes,
+  sections: Array[PeSectionHeader],
+  delay_dir_rva: UInt32,
+  file_len: UInt64,
+  mut imports: Array[String]
+)
+  return if delay_dir_rva == 0_u32
+  if del_off = rva_to_file_offset(sections, delay_dir_rva, file_len)
+    dl_idx: UInt64 = 0_u64
+    while dl_idx < 256_u64 && del_off + dl_idx * DELAY_DESC_SIZE + DELAY_DESC_SIZE <= file_len
+      desc = del_off + dl_idx * DELAY_DESC_SIZE
+      name_rva = endian.read_le_u32(data, desc + DELAY_OFF_NAME_RVA)
+      break if name_rva == 0_u32
+      if name_off = rva_to_file_offset(sections, name_rva, file_len)
+        if name_str = read_cstr_at(data, name_off)
+          push_unique_ci!(mut imports, name_str)
+        end
+      end
+      dl_idx += 1_u64
+    end
+  end
+end
+
+def detect_d3d12_agility_export(
+  data: Bytes,
+  sections: Array[PeSectionHeader],
+  export_dir_rva: UInt32,
+  file_len: UInt64
+) -> Bool
+  return false if export_dir_rva == 0_u32
+  if exp_off = rva_to_file_offset(sections, export_dir_rva, file_len)
+    return false if exp_off + EXPORT_DIR_SIZE > file_len
+    num_names = endian.read_le_u32(data, exp_off + EXPORT_OFF_NUM_NAMES).to_u64
+    names_rva = endian.read_le_u32(data, exp_off + EXPORT_OFF_NAMES_RVA)
+    if names_off = rva_to_file_offset(sections, names_rva, file_len)
+      limit_names = if num_names < 512_u64 then num_names else 512_u64 end
+      e_i: UInt64 = 0_u64
+      while e_i < limit_names && names_off + e_i * 4_u64 + 4_u64 <= file_len
+        n_rva = endian.read_le_u32(data, names_off + e_i * 4_u64)
+        if n_off = rva_to_file_offset(sections, n_rva, file_len)
+          if sym = read_cstr_at(data, n_off)
+            return true if ascii_eq_ci?(sym, "D3D12SDKVersion") || ascii_eq_ci?(sym, "D3D12SDKPath")
           end
         end
-        d_idx += 1_u64
+        e_i += 1_u64
       end
     end
   end
+  false
+end
 
-  # 2. Delay-load imports (ImgDelayDescr = 32B, szName RVA at +4)
-  if delay_dir_rva != 0_u32
-    if del_off = rva_to_file_offset(sections, delay_dir_rva, file_len)
-      dl_idx: UInt64 = 0_u64
-      while dl_idx < 256_u64 && del_off + dl_idx * 32_u64 + 32_u64 <= file_len
-        desc = del_off + dl_idx * 32_u64
-        name_rva = endian.read_le_u32(data, desc + 4_u64)
-        break if name_rva == 0_u32
-        if name_off = rva_to_file_offset(sections, name_rva, file_len)
-          if name_str = read_cstr_at(data, name_off)
-            push_unique_ci!(mut imports, name_str)
-          end
-        end
-        dl_idx += 1_u64
-      end
-    end
-  end
-
-  # 3. Export table check for D3D12 Agility SDK (`D3D12SDKVersion`)
-  exports_agility = false
-  if export_dir_rva != 0_u32
-    if exp_off = rva_to_file_offset(sections, export_dir_rva, file_len)
-      if exp_off + 40_u64 <= file_len
-        num_names = endian.read_le_u32(data, exp_off + 24_u64).to_u64
-        names_rva = endian.read_le_u32(data, exp_off + 32_u64)
-        if names_off = rva_to_file_offset(sections, names_rva, file_len)
-          limit_names = if num_names < 512_u64 then num_names else 512_u64 end
-          e_i: UInt64 = 0_u64
-          while e_i < limit_names && names_off + e_i * 4_u64 + 4_u64 <= file_len
-            n_rva = endian.read_le_u32(data, names_off + e_i * 4_u64)
-            if n_off = rva_to_file_offset(sections, n_rva, file_len)
-              if sym = read_cstr_at(data, n_off)
-                if ascii_eq_ci?(sym, "D3D12SDKVersion") || ascii_eq_ci?(sym, "D3D12SDKPath")
-                  exports_agility = true
-                  break
-                end
-              end
-            end
-            e_i += 1_u64
-          end
-        end
-      end
-    end
-  end
-
-  # 4. Dynamic `LoadLibrary` scan in non-code data sections
+def scan_dynamic_graphics_refs(data: Bytes, sections: Array[PeSectionHeader], file_len: UInt64) -> Array[String]
   mut dynamic_refs = Array[String].new
   for sc_i in 0...sections.size
     sec = sections[sc_i]
-    is_code = (sec.characteristics & 0x0000_0020_u32) != 0_u32
+    is_code = (sec.characteristics & SEC_CHAR_CODE) != 0_u32
     if !is_code && sec.size_of_raw_data > 0_u32 && sec.size_of_raw_data.to_u64 <= 33554432_u64
       s_start = sec.pointer_to_raw_data.to_u64
       s_end = s_start + sec.size_of_raw_data.to_u64
@@ -348,6 +340,65 @@ pub def parse_pe_bytes(data: Bytes) -> Option[PeInfo]
       end
     end
   end
+  dynamic_refs
+end
+
+# Parses a PE32 / PE32+ binary buffer and extracts architecture, static/delay imports,
+# dynamic `LoadLibrary` graphics DLL references, and D3D12 Agility SDK exports.
+pub def parse_pe_bytes(data: Bytes) -> Option[PeInfo]
+  file_len = data.size
+  return None if file_len < 64_u64 || file_len > pol.MAX_PE_FILE_BYTES
+  return None if data.byte_at(0_u64) != 0x4D_u8 || data.byte_at(1_u64) != 0x5A_u8 # "MZ"
+
+  pe_off = endian.read_le_u32(data, PE_DOS_LFANEW_OFF).to_u64
+  return None if pe_off > file_len - 24_u64
+  if data.byte_at(pe_off) != 0x50_u8 || data.byte_at(pe_off + 1_u64) != 0x45_u8 ||
+     data.byte_at(pe_off + 2_u64) != 0_u8 || data.byte_at(pe_off + 3_u64) != 0_u8
+    return None
+  end
+
+  coff_off = pe_off + PE_SIGNATURE_SIZE
+  machine = endian.read_le_u16(data, coff_off)
+  arch = match pol.pe_machine_to_arch_verified(machine)
+    when Some(a) then a
+    when None    then return None
+  end
+
+  num_sections = endian.read_le_u16(data, coff_off + COFF_OFF_NUM_SECTIONS).to_u64
+  opt_hdr_size = endian.read_le_u16(data, coff_off + COFF_OFF_OPT_HDR_SIZE).to_u64
+  return None if !pol.pe_coff_header_in_bounds?(pe_off, num_sections, opt_hdr_size, file_len)
+
+  opt_off = coff_off + COFF_HEADER_SIZE
+  mut import_dir_rva: UInt32 = 0_u32
+  mut delay_dir_rva: UInt32 = 0_u32
+  mut export_dir_rva: UInt32 = 0_u32
+  if opt_hdr_size >= 2_u64
+    magic = endian.read_le_u16(data, opt_off)
+    dd_rel: UInt64 = if magic == pol.PE32_OPTIONAL_MAGIC
+      OPT_DD_OFF_PE32
+    elsif magic == pol.PE32PLUS_OPTIONAL_MAGIC
+      OPT_DD_OFF_PE32PLUS
+    else
+      0_u64
+    end
+    if dd_rel > 0_u64 && opt_hdr_size >= dd_rel + 16_u64
+      export_dir_rva = endian.read_le_u32(data, opt_off + dd_rel)
+      import_dir_rva = endian.read_le_u32(data, opt_off + dd_rel + DD_OFF_IMPORT)
+    end
+    if dd_rel > 0_u64 && opt_hdr_size >= dd_rel + 112_u64
+      delay_dir_rva = endian.read_le_u32(data, opt_off + dd_rel + DD_OFF_DELAY)
+    end
+  end
+
+  sec_table_off = opt_off + opt_hdr_size
+  return None if !pol.pe_section_table_span_verified(sec_table_off, num_sections, file_len)
+  sections = parse_pe_sections(data, sec_table_off, num_sections)
+
+  mut imports = Array[String].new
+  collect_iat_imports!(data, sections, import_dir_rva, file_len, mut imports)
+  collect_delay_imports!(data, sections, delay_dir_rva, file_len, mut imports)
+  exports_agility = detect_d3d12_agility_export(data, sections, export_dir_rva, file_len)
+  dynamic_refs = scan_dynamic_graphics_refs(data, sections, file_len)
 
   Some(PeInfo.new(
     arch: arch,

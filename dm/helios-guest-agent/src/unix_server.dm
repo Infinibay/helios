@@ -104,6 +104,10 @@ end
 # 3. `SCM_RIGHTS` Lease Reply Send / Receive & Exact 16-Byte Chunk RPC I/O
 # ============================================================================
 
+const CMSG_OFF_LEVEL: UInt64 = 8_u64
+const CMSG_OFF_TYPE: UInt64  = 12_u64
+const CMSG_OFF_DATA: UInt64  = 16_u64
+
 # Sends the 32-byte `BrokerLeaseReply` over a Unix stream FD, optionally attaching an FD via `SCM_RIGHTS`.
 pub def send_lease_reply(
   stream_fd: Int32,
@@ -131,9 +135,9 @@ pub def send_lease_reply(
     base_u64 = ffi.ptr_to_u64(ctrl_ptr)
     # Write PosixCmsghdr { cmsg_len: 20, cmsg_level: SOL_SOCKET, cmsg_type: SCM_RIGHTS } + fd at +16
     Mem.volatile_write_u64(base_u64, cmsg_len)
-    Mem.volatile_write_u32(base_u64 + 8_u64, POSIX_SOL_SOCKET.to_u32)
-    Mem.volatile_write_u32(base_u64 + 12_u64, POSIX_SCM_RIGHTS.to_u32)
-    Mem.volatile_write_u32(base_u64 + 16_u64, fd.to_u32)
+    Mem.volatile_write_u32(base_u64 + CMSG_OFF_LEVEL, POSIX_SOL_SOCKET.to_u32)
+    Mem.volatile_write_u32(base_u64 + CMSG_OFF_TYPE, POSIX_SCM_RIGHTS.to_u32)
+    Mem.volatile_write_u32(base_u64 + CMSG_OFF_DATA, fd.to_u32)
   end
 
   msg = PosixMsghdr.new(
@@ -220,10 +224,10 @@ pub def recv_lease_reply(stream_fd: Int32) -> Result[RecvLeaseResult, String]
   while off + 16_u64 <= clen && off < 64_u64
     hdr_len = Mem.volatile_read_u64(base_u64 + off)
     break if hdr_len < 16_u64 || hdr_len > clen - off
-    lvl = Mem.volatile_read_u32(base_u64 + off + 8_u64).to_i32
-    typ = Mem.volatile_read_u32(base_u64 + off + 12_u64).to_i32
+    lvl = Mem.volatile_read_u32(base_u64 + off + CMSG_OFF_LEVEL).to_i32
+    typ = Mem.volatile_read_u32(base_u64 + off + CMSG_OFF_TYPE).to_i32
     if lvl == POSIX_SOL_SOCKET && typ == POSIX_SCM_RIGHTS && hdr_len >= 20_u64
-      raw_fd = Mem.volatile_read_u32(base_u64 + off + 16_u64).to_i32
+      raw_fd = Mem.volatile_read_u32(base_u64 + off + CMSG_OFF_DATA).to_i32
       if raw_fd >= 0_i32
         got_fd = Some(raw_fd)
       end
@@ -631,6 +635,37 @@ pub def maybe_reattach_on_host_restart!(
   end
 end
 
+# Serves 16-byte on-demand chunk acquire/release RPCs until EOF or host restart.
+# Returns `true` if the loop exited because `broker_gen_addr` changed (host restarted).
+def serve_unix_chunk_loop!(
+  stream_fd: Int32,
+  lease_id: UInt64,
+  my_gen: UInt64,
+  broker_gen_addr: UInt64,
+  mut mgr: mutex.Locked[lease.LeaseManager]
+) -> Bool
+  req_buf: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  while true
+    return true if Atomic.load_u64_acquire(broker_gen_addr) != my_gen
+    rc = read_exact_16(stream_fd, mut req_buf)
+    if rc < 0_i32
+      # 250ms SO_RCVTIMEO / EAGAIN -> loop back to re-check generation
+      next
+    elsif rc == 0_i32
+      return false
+    end
+    return true if Atomic.load_u64_acquire(broker_gen_addr) != my_gen
+    req = proto.BrokerChunkReq.from_le_bytes(req_buf)
+    next if !req.valid_magic?
+    resp = proto.BrokerChunkResp.zero
+    mgr.lock! do |mut m|
+      resp = m.handle_chunk_request!(lease_id, req)
+    end
+    return false if !write_all_16(stream_fd, resp.to_le_bytes)
+  end
+  false
+end
+
 # Serves one accepted Unix broker client connection until EOF, error, or host-restart generation change.
 def handle_client_connection!(
   take stream: net.UnixStream,
@@ -656,16 +691,12 @@ def handle_client_connection!(
         acq_aborted = true
       when Some(acq) then
         reply = acq.reply
-        match acq.lease_id
-          when Some(lid) then
-            has_lease = true
-            lease_id = lid
-          when None then
-            has_lease = false
+        if lid = acq.lease_id
+          has_lease = true
+          lease_id = lid
         end
     end
   end
-
   return if acq_aborted
 
   # Guarantee deterministic release/quarantine on every exit path once a lease is held.
@@ -686,44 +717,10 @@ def handle_client_connection!(
   return if !gen_still_valid
 
   fd_opt: Option[Int32] = if has_lease && bar2_fd >= 0_i32 then Some(bar2_fd) else None end
-  if send_lease_reply(stream.fd, reply, fd_opt).err?
-    return
-  end
-
+  return if send_lease_reply(stream.fd, reply, fd_opt).err?
   return if !has_lease
 
-  # Serve 16-byte on-demand chunk acquire/release RPCs until EOF or host restart.
-  req_buf: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
-  host_restarted = false
-  while true
-    if Atomic.load_u64_acquire(broker_gen_addr) != my_gen
-      host_restarted = true
-      break
-    end
-    rc = read_exact_16(stream.fd, mut req_buf)
-    if rc < 0_i32
-      # 250ms SO_RCVTIMEO / EAGAIN -> loop back to re-check generation
-      next
-    elsif rc == 0_i32
-      break
-    end
-    if Atomic.load_u64_acquire(broker_gen_addr) != my_gen
-      host_restarted = true
-      break
-    end
-    req = proto.BrokerChunkReq.from_le_bytes(req_buf)
-    if !req.valid_magic?
-      next
-    end
-    resp = proto.BrokerChunkResp.zero
-    mgr.lock! do |mut m|
-      resp = m.handle_chunk_request!(lease_id, req)
-    end
-    if !write_all_16(stream.fd, resp.to_le_bytes)
-      break
-    end
-  end
-
+  host_restarted = serve_unix_chunk_loop!(stream.fd, lease_id, my_gen, broker_gen_addr, mut mgr)
   if !host_restarted && Atomic.load_u64_acquire(broker_gen_addr) == my_gen
     failed = reclaim.reclaim_queues_for_epoch(
       region,
@@ -731,9 +728,7 @@ def handle_client_connection!(
       reply.queue_count,
       Some(my_epoch)
     )
-    if !failed.empty?
-      quarantine_flag = true
-    end
+    quarantine_flag = true if !failed.empty?
   end
 end
 

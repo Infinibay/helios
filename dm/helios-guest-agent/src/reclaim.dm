@@ -42,6 +42,76 @@ end
 #
 # When `expected_epoch` is `Some(epoch)`, skips reclaiming if `helios-host` has already restarted
 # under a different `session_epoch` or shut down.
+# Reclaims one queue (`0` = ok, `1` = quarantine, `-1` = host session became stale).
+def reclaim_single_queue!(
+  mut sess: shm_reg.ShmGuestSession,
+  q: UInt32,
+  mut rx_buf: Array[UInt8]
+) -> Int32
+  return -1_i32 if sess.host_session_stale?
+  ch = match sess.take_queue_channel!(q)
+    when Ok(c)  then c
+    when Err(_) then return 1_i32
+  end
+
+  # Drop any unread completions/bulk slices left behind by a crashed client first.
+  ch.comp_rx.resync_drop_pending!
+  if brx = ch.bulk_rx
+    brx.resync_drop_pending!
+  end
+
+  seq = ch.cmd_tx.alloc_seq!
+  empty_payload = "".as_bytes
+  push_res = shm_reg.ring_push_blocking_bytes!(
+    mut ch.cmd_tx,
+    proto_op.OP_CTRL_DESTROY_CONTEXT,
+    shm_c.FLAG_SYNC_REPLY,
+    seq,
+    UInt64::MAX,
+    empty_payload,
+    true,
+    250000000_u64 # 250 ms
+  )
+  if push_res.err?
+    return -1_i32 if sess.host_session_stale?
+    return 1_i32
+  end
+
+  deadline_ns = Clock.monotonic_ns + 500000000 # 500 ms
+  acked = false
+  while true
+    return -1_i32 if sess.host_session_stale?
+    now_ns = Clock.monotonic_ns
+    break if now_ns >= deadline_ns
+    rem_ns = (deadline_ns - now_ns).to_u64
+    slice_ns = if rem_ns < 25000000_u64 then rem_ns else 25000000_u64 end
+    match shm_reg.ring_pop_blocking_array!(mut ch.comp_rx, mut rx_buf, true, slice_ns)
+      when Ok(hdr_opt) then
+        if hdr = hdr_opt
+          if hdr.seq_id == seq
+            acked = true
+            break
+          end
+        else
+          next
+        end
+      when Err(_) then break
+    end
+  end
+
+  if !acked
+    return -1_i32 if sess.host_session_stale?
+    return 1_i32
+  end
+
+  # Ensure `comp_rx` and `bulk_rx` are cleanly resynced before handing the queue to a new client.
+  ch.comp_rx.resync_drop_pending!
+  if brx = ch.bulk_rx
+    brx.resync_drop_pending!
+  end
+  0_i32
+end
+
 pub def reclaim_queues_for_epoch(
   region: shm_reg.ShmRegion,
   queue_start: UInt32,
@@ -50,7 +120,7 @@ pub def reclaim_queues_for_epoch(
 ) -> Array[UInt32]
   quarantined = Array[UInt32].new
   reg_clone = region.clone_region
-  sess = match shm_reg.ShmGuestSession.attach_existing(take reg_clone)
+  mut sess = match shm_reg.ShmGuestSession.attach_existing(take reg_clone)
     when Ok(s)  then s
     when Err(_) then return quarantined
   end
@@ -61,91 +131,16 @@ pub def reclaim_queues_for_epoch(
     end
   end
 
-  rx_buf = Array[UInt8].with_capacity(256_u64)
-  empty_payload = "".as_bytes
+  mut rx_buf = Array[UInt8].with_capacity(256_u64)
   q_start_u64: UInt64 = if queue_start > 64_u32 then 64_u64 else queue_start.to_u64 end
   q_cnt_u64: UInt64 = if queue_count > 64_u32 then 64_u64 else queue_count.to_u64 end
   q_end = reclaim_end_queue(q_start_u64, q_cnt_u64).to_u32
 
   q = queue_start
   while q < q_end
-    if sess.host_session_stale?
-      return quarantined
-    end
-
-    ch = match sess.take_queue_channel!(q)
-      when Ok(c)  then c
-      when Err(_) then
-        quarantined.push!(q)
-        q += 1_u32
-        next
-    end
-
-    # Drop any unread completions/bulk slices left behind by a crashed client first.
-    ch.comp_rx.resync_drop_pending!
-    if brx = ch.bulk_rx
-      brx.resync_drop_pending!
-    end
-
-    seq = ch.cmd_tx.alloc_seq!
-    push_res = shm_reg.ring_push_blocking_bytes!(
-      mut ch.cmd_tx,
-      proto_op.OP_CTRL_DESTROY_CONTEXT,
-      shm_c.FLAG_SYNC_REPLY,
-      seq,
-      UInt64::MAX,
-      empty_payload,
-      true,
-      250000000_u64 # 250 ms
-    )
-    if push_res.err?
-      if !sess.host_session_stale?
-        quarantined.push!(q)
-      end
-      q += 1_u32
-      next
-    end
-
-    deadline_ns = Clock.monotonic_ns + 500000000 # 500 ms
-    acked = false
-    while true
-      if sess.host_session_stale?
-        return quarantined
-      end
-      now_ns = Clock.monotonic_ns
-      break if now_ns >= deadline_ns
-      rem_ns = (deadline_ns - now_ns).to_u64
-      slice_ns = if rem_ns < 25000000_u64 then rem_ns else 25000000_u64 end
-      pop_res = shm_reg.ring_pop_blocking_array!(mut ch.comp_rx, mut rx_buf, true, slice_ns)
-      match pop_res
-        when Ok(hdr_opt) then
-          match hdr_opt
-            when Some(hdr) then
-              if hdr.seq_id == seq
-                acked = true
-                break
-              end
-            when None then
-              next
-          end
-        when Err(_) then
-          break
-      end
-    end
-
-    if !acked
-      if !sess.host_session_stale?
-        quarantined.push!(q)
-      end
-      q += 1_u32
-      next
-    end
-
-    # Ensure `comp_rx` and `bulk_rx` are cleanly resynced before handing the queue to a new client.
-    ch.comp_rx.resync_drop_pending!
-    if brx = ch.bulk_rx
-      brx.resync_drop_pending!
-    end
+    rc = reclaim_single_queue!(mut sess, q, mut rx_buf)
+    return quarantined if rc < 0_i32
+    quarantined.push!(q) if rc > 0_i32
     q += 1_u32
   end
 

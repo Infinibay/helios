@@ -417,6 +417,9 @@ pub struct WaitQueueSeqPayload
   target_seq: UInt64
 end
 
+const WAIT_QUEUE_OFF_TARGET_QUEUE: UInt64 = 0_u64
+const WAIT_QUEUE_OFF_TARGET_SEQ: UInt64   = 8_u64
+
 impl WaitQueueSeqPayload
   pub def create(target_queue: UInt16, target_seq: UInt64) -> WaitQueueSeqPayload
     WaitQueueSeqPayload.new(
@@ -441,8 +444,8 @@ impl WaitQueueSeqPayload
   pub def from_le_bytes(b: Bytes) -> Option[WaitQueueSeqPayload]
     return None if b.size != 16_u64
     Some(WaitQueueSeqPayload.create(
-      endian.read_le_u16(b, 0_u64),
-      endian.read_le_u64(b, 8_u64)
+      endian.read_le_u16(b, WAIT_QUEUE_OFF_TARGET_QUEUE),
+      endian.read_le_u64(b, WAIT_QUEUE_OFF_TARGET_SEQ)
     ))
   end
 end

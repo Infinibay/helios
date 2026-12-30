@@ -306,6 +306,89 @@ def is_binding_healthy?(b: led.DirBinding) -> Bool
   true
 end
 
+struct PriorBindingSnapshot
+  dlls: Array[String]
+  dests: Array[String]
+  baks: Array[Option[String]]
+  kept: Array[Bool]
+end
+
+def snapshot_prior_binding(ledger: led.BindingsLedger, dir_key: StrView) -> PriorBindingSnapshot
+  mut dlls = Array[String].new
+  mut dests = Array[String].new
+  mut baks = Array[Option[String]].new
+  mut kept = Array[Bool].new
+  if prev_idx = ledger.find_dir_index(dir_key)
+    prev_b = ledger.bindings[prev_idx]
+    for pi in 0...prev_b.files.size
+      dlls.push!(prev_b.files[pi].dll_name.to_string)
+      dests.push!(prev_b.files[pi].dest_path.to_string)
+      bak_copy: Option[String] = match prev_b.files[pi].backup_path
+        when Some(s) then Some(s.to_string)
+        when None    then None
+      end
+      baks.push!(bak_copy)
+      kept.push!(false)
+    end
+  end
+  PriorBindingSnapshot.new(dlls: dlls, dests: dests, baks: baks, kept: kept)
+end
+
+# Prepares `target_dir/dll_name` for placement, preserving prior `.helios-bak` pointers or
+# backing up a newly discovered game DLL. Returns `(backup_path_opt, created_new_backup)`.
+def prepare_target_dll_slot!(
+  target_dir: StrView,
+  dll_name: StrView,
+  mut prior: PriorBindingSnapshot
+) -> Result[(Option[String], Bool), String]
+  mut bak_opt: Option[String] = None
+  already_managed = false
+  for pf_i in 0...prior.dlls.size
+    if pe.ascii_eq_ci?(prior.dlls[pf_i], dll_name)
+      already_managed = true
+      prior.kept[pf_i] = true
+      bak_opt = match prior.baks[pf_i]
+        when Some(s) then Some(s.to_string)
+        when None    then None
+      end
+      break
+    end
+  end
+
+  created_backup = false
+  if existing_dst = find_existing_ci(target_dir, dll_name)
+    if already_managed
+      _ = fs.remove_file(existing_dst)
+    else
+      bak = backup_path_for(existing_dst)
+      if !fs.exists?(bak)
+        _ = try fs.rename(existing_dst, bak).map_err { |_e| "failed to backup #{existing_dst}" }
+        created_backup = true
+      else
+        _ = fs.remove_file(existing_dst)
+      end
+      bak_opt = Some(bak)
+    end
+  end
+  Ok((bak_opt, created_backup))
+end
+
+def cleanup_obsolete_bindings!(prior: PriorBindingSnapshot)
+  for ob_i in 0...prior.dlls.size
+    if !prior.kept[ob_i]
+      ob_dst = prior.dests[ob_i]
+      if pol.is_path_traversal_free?(ob_dst) && fs.exists?(ob_dst)
+        _ = fs.remove_file(ob_dst)
+      end
+      if bp = prior.baks[ob_i]
+        if pol.is_path_traversal_free?(bp) && fs.exists?(bp)
+          _ = fs.rename(bp, ob_dst)
+        end
+      end
+    end
+  end
+end
+
 # Binds a single directory to arch-matched Helios DXVK/VKD3D/Zink DLLs and records into `ledger`.
 pub def bind_single_dir!(
   helios_dir: StrView,
@@ -328,17 +411,10 @@ pub def bind_single_dir!(
     if idx = ledger.find_dir_index(dir_key)
       if is_binding_healthy?(ledger.bindings[idx])
         return Ok(BindOutcome.new(
-          target_dir: dir_key,
-          arch: ledger.bindings[idx].arch,
-          api_profile: ledger.bindings[idx].api_profile,
-          placed: 0_u64,
-          hardlinked: 0_u64,
-          copied: 0_u64,
-          backed_up: 0_u64,
-          missing_sources: Array[String].new,
-          skipped_d3d9_for_ui: skipped_d3d9,
-          skipped_already_bound: true,
-          dry_run: opts.dry_run
+          target_dir: dir_key, arch: ledger.bindings[idx].arch, api_profile: ledger.bindings[idx].api_profile,
+          placed: 0_u64, hardlinked: 0_u64, copied: 0_u64, backed_up: 0_u64,
+          missing_sources: Array[String].new, skipped_d3d9_for_ui: skipped_d3d9,
+          skipped_already_bound: true, dry_run: opts.dry_run
         ))
       end
     end
@@ -352,32 +428,11 @@ pub def bind_single_dir!(
   mut backed_up: UInt64 = 0_u64
   mut missing = Array[String].new
   mut bound_files = Array[led.BoundFile].new
-
-  # Snapshot prior managed file metadata so re-binding preserves original `.helios-bak`
-  # pointers and removes any obsolete Helios DLLs when narrowing an API profile.
-  mut prev_dlls = Array[String].new
-  mut prev_dests = Array[String].new
-  mut prev_baks = Array[Option[String]].new
-  mut prev_kept = Array[Bool].new
-  if prev_idx = ledger.find_dir_index(dir_key)
-    prev_b = ledger.bindings[prev_idx]
-    for pi in 0...prev_b.files.size
-      prev_dlls.push!(prev_b.files[pi].dll_name.to_string)
-      prev_dests.push!(prev_b.files[pi].dest_path.to_string)
-      bak_copy: Option[String] = match prev_b.files[pi].backup_path
-        when Some(s) then Some(s.to_string)
-        when None    then None
-      end
-      prev_baks.push!(bak_copy)
-      prev_kept.push!(false)
-    end
-  end
+  mut prior = snapshot_prior_binding(ledger, dir_key)
 
   for i in 0...specs.size
     sp = specs[i]
-    if !pol.path_is_safe_rel_name?(sp.dll_name)
-      return Err("unsafe DLL filename: #{sp.dll_name}")
-    end
+    return Err("unsafe DLL filename: #{sp.dll_name}") if !pol.path_is_safe_rel_name?(sp.dll_name)
     src_dir = path.join(path.join(helios_dir, sp.layer), arch_sub)
     src = match find_existing_ci(src_dir, sp.dll_name)
       when Some(found_src) then found_src
@@ -391,91 +446,32 @@ pub def bind_single_dir!(
     end
 
     dst = path.join(target_dir, sp.dll_name)
-    mut bak_opt: Option[String] = None
-    already_managed = false
-    for pf_i in 0...prev_dlls.size
-      if pe.ascii_eq_ci?(prev_dlls[pf_i], sp.dll_name)
-        already_managed = true
-        prev_kept[pf_i] = true
-        bak_opt = match prev_baks[pf_i]
-          when Some(s) then Some(s.to_string)
-          when None    then None
-        end
-        break
-      end
-    end
-
-    if existing_dst = find_existing_ci(target_dir, sp.dll_name)
-      if already_managed
-        _ = fs.remove_file(existing_dst)
-      else
-        bak = backup_path_for(existing_dst)
-        if !fs.exists?(bak)
-          _ = try fs.rename(existing_dst, bak).map_err { |_e| "failed to backup #{existing_dst}" }
-          backed_up += 1_u64
-        else
-          _ = fs.remove_file(existing_dst)
-        end
-        bak_opt = Some(bak)
-      end
-    end
+    (bak_opt, did_bak) = try prepare_target_dll_slot!(target_dir, sp.dll_name, mut prior)
+    backed_up += 1_u64 if did_bak
 
     mode = try link_or_copy!(src, dst)
     placed += 1_u64
-    if mode == pol.LINK_HARDLINK
-      hardlinked += 1_u64
-    else
-      copied += 1_u64
-    end
+    if mode == pol.LINK_HARDLINK then hardlinked += 1_u64 else copied += 1_u64 end
     bound_files.push!(led.BoundFile.new(
-      dll_name: sp.dll_name,
-      source_path: src,
-      dest_path: dst,
-      backup_path: bak_opt,
-      mode: mode
+      dll_name: sp.dll_name, source_path: src, dest_path: dst, backup_path: bak_opt, mode: mode
     ))
   end
 
   if !opts.dry_run
-    # Remove previously Helios-placed DLLs no longer required by the new profile & restore backups.
-    for ob_i in 0...prev_dlls.size
-      if !prev_kept[ob_i]
-        ob_dst = prev_dests[ob_i]
-        if pol.is_path_traversal_free?(ob_dst) && fs.exists?(ob_dst)
-          _ = fs.remove_file(ob_dst)
-        end
-        if bp = prev_baks[ob_i]
-          if pol.is_path_traversal_free?(bp) && fs.exists?(bp)
-            _ = fs.rename(bp, ob_dst)
-          end
-        end
-      end
-    end
-
+    cleanup_obsolete_bindings!(prior)
     if !bound_files.empty?
       ledger.upsert!(led.DirBinding.new(
-        target_dir: dir_key,
-        arch: arch,
-        api_profile: opts.api,
-        with_d3d9: opts.with_d3d9,
-        skip_d3d9_ui: opts.skip_d3d9_ui,
-        files: bound_files
+        target_dir: dir_key, arch: arch, api_profile: opts.api,
+        with_d3d9: opts.with_d3d9, skip_d3d9_ui: opts.skip_d3d9_ui, files: bound_files
       ))
     end
   end
 
   Ok(BindOutcome.new(
-    target_dir: dir_key,
-    arch: arch,
-    api_profile: opts.api,
-    placed: placed,
-    hardlinked: hardlinked,
-    copied: copied,
-    backed_up: backed_up,
-    missing_sources: missing,
-    skipped_d3d9_for_ui: skipped_d3d9,
-    skipped_already_bound: false,
-    dry_run: opts.dry_run
+    target_dir: dir_key, arch: arch, api_profile: opts.api,
+    placed: placed, hardlinked: hardlinked, copied: copied, backed_up: backed_up,
+    missing_sources: missing, skipped_d3d9_for_ui: skipped_d3d9,
+    skipped_already_bound: false, dry_run: opts.dry_run
   ))
 end
 

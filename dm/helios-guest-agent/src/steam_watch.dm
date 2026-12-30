@@ -192,13 +192,9 @@ def arr_contains_str?(arr: Array[String], s: StrView) -> Bool
   false
 end
 
-# Computes a fast deterministic metadata fingerprint of `steamapps` (`libraryfolders.vdf`,
-# `appmanifest_*.acf` mtime/size, and `common/*` game directory names). Returns `None` if
-# no Steam `steamapps` directories exist yet.
-pub def compute_steam_fingerprint(steam_roots: Array[String]) -> Option[String]
-  parts = Array[String].new
+def discover_steam_libraries(steam_roots: Array[String]) -> Array[String]
   libs = Array[String].new
-
+  subs = ["steamapps", "SteamApps", "config"]
   rn = steam_roots.size.to_i64
   ri = 0
   while ri < rn
@@ -206,11 +202,9 @@ pub def compute_steam_fingerprint(steam_roots: Array[String]) -> Option[String]
     if fs.is_dir?(root) && !arr_contains_str?(libs, root)
       libs.push!(root.to_string)
     end
-    subs = ["steamapps", "SteamApps", "config"]
     si = 0
     while si < 3
-      sub_dir = path.join(root, subs[si])
-      vdf = path.join(sub_dir, "libraryfolders.vdf")
+      vdf = path.join(path.join(root, subs[si]), "libraryfolders.vdf")
       match fs.read_string(vdf)
         when Ok(text) then
           extras = extract_vdf_paths(text)
@@ -229,7 +223,85 @@ pub def compute_steam_fingerprint(steam_roots: Array[String]) -> Option[String]
     end
     ri += 1
   end
+  libs
+end
 
+def collect_steamapps_manifests!(sa: StrView, mut parts: Array[String])
+  match fs.read_dir(sa)
+    when Ok(entries) then
+      manifests = Array[String].new
+      en = entries.size.to_i64
+      ei = 0
+      while ei < en
+        ename = ascii_lower(entries[ei].name)
+        is_manifest = ename == "libraryfolders.vdf" ||
+                      (ename.starts_with?("appmanifest_") && ename.ends_with?(".acf"))
+        if is_manifest
+          secs: Int64 = 0
+          flens: Int64 = 0
+          match fs.stat(entries[ei].path)
+            when Ok(m) then
+              secs = m.modified_ms / 1000
+              flens = m.size
+            when Err(_) then
+          end
+          manifests.push!("#{ename}:#{secs}:#{flens}")
+        end
+        ei += 1
+      end
+      sort_strings!(mut manifests)
+      mn = manifests.size.to_i64
+      mi = 0
+      while mi < mn
+        parts.push!(manifests[mi].clone)
+        mi += 1
+      end
+    when Err(_) then
+  end
+end
+
+def collect_steamapps_common_games!(sa: StrView, mut parts: Array[String])
+  common = path.join(sa, "common")
+  match fs.read_dir(common)
+    when Ok(entries) then
+      games = Array[String].new
+      en = entries.size.to_i64
+      ei = 0
+      while ei < en
+        if entries[ei].is_dir?
+          games.push!("game:#{ascii_lower(entries[ei].name)}")
+        end
+        ei += 1
+      end
+      sort_strings!(mut games)
+      gn = games.size.to_i64
+      gi = 0
+      while gi < gn
+        parts.push!(games[gi].clone)
+        gi += 1
+      end
+    when Err(_) then
+  end
+end
+
+def join_pipe_parts(parts: Array[String]) -> String
+  joined = String.new
+  pn = parts.size.to_i64
+  pi = 0
+  while pi < pn
+    joined.push_byte!(124_u8) if pi > 0 # '|'
+    joined.push_str!(parts[pi])
+    pi += 1
+  end
+  joined
+end
+
+# Computes a fast deterministic metadata fingerprint of `steamapps` (`libraryfolders.vdf`,
+# `appmanifest_*.acf` mtime/size, and `common/*` game directory names). Returns `None` if
+# no Steam `steamapps` directories exist yet.
+pub def compute_steam_fingerprint(steam_roots: Array[String]) -> Option[String]
+  mut parts = Array[String].new
+  libs = discover_steam_libraries(steam_roots)
   ln = libs.size.to_i64
   li = 0
   while li < ln
@@ -245,75 +317,13 @@ pub def compute_steam_fingerprint(steam_roots: Array[String]) -> Option[String]
     end
     if sa = steamapps_opt
       parts.push!("lib:#{ascii_lower(sa)}")
-      match fs.read_dir(sa)
-        when Ok(entries) then
-          manifests = Array[String].new
-          en = entries.size.to_i64
-          ei = 0
-          while ei < en
-            ename = ascii_lower(entries[ei].name)
-            is_manifest = ename == "libraryfolders.vdf" ||
-                          (ename.starts_with?("appmanifest_") && ename.ends_with?(".acf"))
-            if is_manifest
-              secs: Int64 = 0
-              flens: Int64 = 0
-              match fs.stat(entries[ei].path)
-                when Ok(m) then
-                  secs = m.modified_ms / 1000
-                  flens = m.size
-                when Err(_) then
-              end
-              manifests.push!("#{ename}:#{secs}:#{flens}")
-            end
-            ei += 1
-          end
-          sort_strings!(mut manifests)
-          mn = manifests.size.to_i64
-          mi = 0
-          while mi < mn
-            parts.push!(manifests[mi].clone)
-            mi += 1
-          end
-        when Err(_) then
-      end
-
-      common = path.join(sa, "common")
-      match fs.read_dir(common)
-        when Ok(entries) then
-          games = Array[String].new
-          en = entries.size.to_i64
-          ei = 0
-          while ei < en
-            if entries[ei].is_dir?
-              games.push!("game:#{ascii_lower(entries[ei].name)}")
-            end
-            ei += 1
-          end
-          sort_strings!(mut games)
-          gn = games.size.to_i64
-          gi = 0
-          while gi < gn
-            parts.push!(games[gi].clone)
-            gi += 1
-          end
-        when Err(_) then
-      end
+      collect_steamapps_manifests!(sa, mut parts)
+      collect_steamapps_common_games!(sa, mut parts)
     end
     li += 1
   end
-
   return None if parts.empty?
-  joined = String.new
-  pn = parts.size.to_i64
-  pi = 0
-  while pi < pn
-    if pi > 0
-      joined.push_byte!(124_u8) # '|'
-    end
-    joined.push_str!(parts[pi])
-    pi += 1
-  end
-  Some(joined)
+  Some(join_pipe_parts(parts))
 end
 
 # Resolves sibling `helios-ctl.exe` (or `helios-ctl` on Unix) next to the running agent.

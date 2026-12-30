@@ -458,6 +458,72 @@ pub struct ShmHostSession
   queues_taken: FixedArray[Bool, 64]
 end
 
+const BULK_MAX_SLICE_DIVISOR_DEFAULT: UInt32 = 2_u32
+
+def write_queue_table_geometry(base: UInt64, g: geom.ComputedShmGeometry)
+  q: UInt32 = 0_u32
+  while q < g.queue_count
+    qg = g.queues[q.to_size]
+    ctrl = base + g.queue_table_offset + q.to_u64 * c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
+    Mem.volatile_write_u32(ctrl + c.QPC_OFF_QUEUE_ID, qg.queue_id)
+    Mem.volatile_write_u32(ctrl + c.QPC_OFF_QUEUE_ROLE, qg.queue_role)
+    Mem.volatile_write_u64(ctrl + c.QPC_OFF_CMD_RING_OFFSET, qg.cmd_ring_offset)
+    Mem.volatile_write_u64(ctrl + c.QPC_OFF_CMD_RING_CAPACITY, qg.cmd_ring_capacity)
+    Mem.volatile_write_u64(ctrl + c.QPC_OFF_COMP_RING_OFFSET, qg.comp_ring_offset)
+    Mem.volatile_write_u64(ctrl + c.QPC_OFF_COMP_RING_CAPACITY, qg.comp_ring_capacity)
+    Mem.volatile_write_u32(ctrl + c.QPC_OFF_HOST_DOORBELL_VECTOR, qg.queue_id)
+    Mem.volatile_write_u32(ctrl + c.QPC_OFF_GUEST_DOORBELL_VECTOR, qg.queue_id)
+    q += 1_u32
+  end
+end
+
+def write_bulk_arena_header(base: UInt64, g: geom.ComputedShmGeometry)
+  hdr = base + g.bulk_arena_offset
+  Mem.volatile_write_u32(hdr + c.BAH_OFF_MAGIC, c.HELIOS_BULK_ARENA_MAGIC_U32)
+  Mem.volatile_write_u32(hdr + c.BAH_OFF_VERSION, c.HELIOS_PROTO_VERSION)
+  Mem.volatile_write_u32(hdr + c.BAH_OFF_QUEUE_COUNT, g.queue_count)
+  Mem.volatile_write_u32(hdr + c.BAH_OFF_MAX_SLICE_DIVISOR, BULK_MAX_SLICE_DIVISOR_DEFAULT)
+  Mem.volatile_write_u64(hdr + c.BAH_OFF_TOTAL_ARENA_SIZE, g.bulk_arena_size)
+  Mem.volatile_write_u64(hdr + c.BAH_OFF_DATA_OFFSET_REL, c.BULK_ARENA_HEADER_SIZE)
+  bq_idx: UInt32 = 0_u32
+  while bq_idx < g.queue_count
+    qg = g.queues[bq_idx.to_size]
+    slot = hdr + c.BAH_OFF_QUEUES + bq_idx.to_u64 * c.BQC_STRIDE
+    Mem.volatile_write_u64(slot + c.BQC_OFF_G2H + c.BSAC_OFF_OFFSET, qg.g2h_arena_offset)
+    Mem.volatile_write_u64(slot + c.BQC_OFF_G2H + c.BSAC_OFF_CAPACITY, qg.g2h_arena_capacity)
+    Mem.volatile_write_u64(slot + c.BQC_OFF_H2G + c.BSAC_OFF_OFFSET, qg.h2g_arena_offset)
+    Mem.volatile_write_u64(slot + c.BQC_OFF_H2G + c.BSAC_OFF_CAPACITY, qg.h2g_arena_capacity)
+    bq_idx += 1_u32
+  end
+end
+
+def write_superblock_geometry(
+  base: UInt64,
+  g: geom.ComputedShmGeometry,
+  effective_host_features: UInt64,
+  epoch: UInt64
+)
+  Mem.volatile_write_u32(base + c.SB_OFF_MAGIC, c.HELIOS_SHM_MAGIC_U32)
+  Mem.volatile_write_u32(base + c.SB_OFF_VERSION, c.HELIOS_PROTO_VERSION)
+  Mem.volatile_write_u64(base + c.SB_OFF_TOTAL_SHM_SIZE, g.total_shm_size)
+  Mem.volatile_write_u64(base + c.SB_OFF_HOST_FEATURES, effective_host_features)
+  Mem.volatile_write_u32(base + c.SB_OFF_QUEUE_COUNT, g.queue_count)
+  Mem.volatile_write_u32(base + c.SB_OFF_QUEUE_CTRL_STRIDE, c.QUEUE_PAIR_CONTROL_STRIDE)
+  Mem.volatile_write_u64(base + c.SB_OFF_STATUS_BLOCK_OFFSET, g.status_block_offset)
+  Mem.volatile_write_u64(base + c.SB_OFF_STATUS_BLOCK_SIZE, g.status_block_size)
+  Mem.volatile_write_u64(base + c.SB_OFF_QUEUE_TABLE_OFFSET, g.queue_table_offset)
+  Mem.volatile_write_u64(base + c.SB_OFF_QUEUE_TABLE_SIZE, g.queue_table_size)
+  Mem.volatile_write_u64(base + c.SB_OFF_RINGS_OFFSET, g.rings_offset)
+  Mem.volatile_write_u64(base + c.SB_OFF_RINGS_SIZE, g.rings_size)
+  Mem.volatile_write_u64(base + c.SB_OFF_BULK_ARENA_OFFSET, g.bulk_arena_offset)
+  Mem.volatile_write_u64(base + c.SB_OFF_BULK_ARENA_SIZE, g.bulk_arena_size)
+  Mem.volatile_write_u64(base + c.SB_OFF_COHERENT_HEAP_OFFSET, g.coherent_heap_offset)
+  Mem.volatile_write_u64(base + c.SB_OFF_COHERENT_HEAP_SIZE, g.coherent_heap_size)
+  Mem.volatile_write_u32(base + c.SB_OFF_COHERENT_HEAP_ALIGN, g.coherent_heap_align)
+  Mem.volatile_write_u32(base + c.SB_OFF_MAX_INLINE_PACKET_BYTES, g.max_inline_packet_bytes)
+  Mem.volatile_write_u64(base + c.SB_OFF_SESSION_EPOCH, epoch)
+end
+
 impl ShmHostSession
   pub def init(take region: ShmRegion, cfg_in: geom.ShmLayoutConfig) -> Result[ShmHostSession, ShmError]
     cfg = cfg_in with { total_shm_size: region.len }
@@ -467,77 +533,22 @@ impl ShmHostSession
     end
 
     base = region.base_addr
-
-    # Zero control metadata regions (superblock + status + queue table + bulk header).
     meta_end = g.queue_table_offset + g.queue_table_size
     Mem.volatile_zero(base, meta_end)
     if g.bulk_arena_size > 0_u64
       Mem.volatile_zero(base + g.bulk_arena_offset, c.BULK_ARENA_HEADER_SIZE)
     end
 
-    # Write immutable QueuePairControl geometry via volatile writes (C5 aliasing safety).
-    q: UInt32 = 0_u32
-    while q < g.queue_count
-      qg = g.queues[q.to_size]
-      ctrl = base + g.queue_table_offset + q.to_u64 * c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
-      Mem.volatile_write_u32(ctrl + c.QPC_OFF_QUEUE_ID, qg.queue_id)
-      Mem.volatile_write_u32(ctrl + c.QPC_OFF_QUEUE_ROLE, qg.queue_role)
-      Mem.volatile_write_u64(ctrl + c.QPC_OFF_CMD_RING_OFFSET, qg.cmd_ring_offset)
-      Mem.volatile_write_u64(ctrl + c.QPC_OFF_CMD_RING_CAPACITY, qg.cmd_ring_capacity)
-      Mem.volatile_write_u64(ctrl + c.QPC_OFF_COMP_RING_OFFSET, qg.comp_ring_offset)
-      Mem.volatile_write_u64(ctrl + c.QPC_OFF_COMP_RING_CAPACITY, qg.comp_ring_capacity)
-      Mem.volatile_write_u32(ctrl + c.QPC_OFF_HOST_DOORBELL_VECTOR, qg.queue_id)
-      Mem.volatile_write_u32(ctrl + c.QPC_OFF_GUEST_DOORBELL_VECTOR, qg.queue_id)
-      q += 1_u32
-    end
-
-    # Write immutable BulkArenaHeader if enabled.
+    write_queue_table_geometry(base, g)
     if g.bulk_arena_size > 0_u64
-      hdr = base + g.bulk_arena_offset
-      Mem.volatile_write_u32(hdr + c.BAH_OFF_MAGIC, c.HELIOS_BULK_ARENA_MAGIC_U32)
-      Mem.volatile_write_u32(hdr + c.BAH_OFF_VERSION, c.HELIOS_PROTO_VERSION)
-      Mem.volatile_write_u32(hdr + c.BAH_OFF_QUEUE_COUNT, g.queue_count)
-      Mem.volatile_write_u32(hdr + c.BAH_OFF_MAX_SLICE_DIVISOR, 2_u32)
-      Mem.volatile_write_u64(hdr + c.BAH_OFF_TOTAL_ARENA_SIZE, g.bulk_arena_size)
-      Mem.volatile_write_u64(hdr + c.BAH_OFF_DATA_OFFSET_REL, c.BULK_ARENA_HEADER_SIZE)
-      bq_idx: UInt32 = 0_u32
-      while bq_idx < g.queue_count
-        qg = g.queues[bq_idx.to_size]
-        slot = hdr + c.BAH_OFF_QUEUES + bq_idx.to_u64 * c.BQC_STRIDE
-        Mem.volatile_write_u64(slot + c.BQC_OFF_G2H + c.BSAC_OFF_OFFSET, qg.g2h_arena_offset)
-        Mem.volatile_write_u64(slot + c.BQC_OFF_G2H + c.BSAC_OFF_CAPACITY, qg.g2h_arena_capacity)
-        Mem.volatile_write_u64(slot + c.BQC_OFF_H2G + c.BSAC_OFF_OFFSET, qg.h2g_arena_offset)
-        Mem.volatile_write_u64(slot + c.BQC_OFF_H2G + c.BSAC_OFF_CAPACITY, qg.h2g_arena_capacity)
-        bq_idx += 1_u32
-      end
+      write_bulk_arena_header(base, g)
     end
 
     clear_coh = if g.coherent_heap_size == 0_u64 then c.FEAT_COHERENT_SHM else 0_u64 end
     clear_bulk = if g.bulk_arena_size == 0_u64 then c.FEAT_BULK_ARENA else 0_u64 end
     effective_host_features = cfg.host_features & ((clear_coh | clear_bulk) ^ 0xFFFFFFFFFFFFFFFF_u64)
-
     epoch = if cfg.session_epoch == 0_u64 then generate_unique_session_epoch else cfg.session_epoch end
-
-    # Write immutable ShmSuperblock geometry via volatile writes before HOST_STATE_READY.
-    Mem.volatile_write_u32(base + c.SB_OFF_MAGIC, c.HELIOS_SHM_MAGIC_U32)
-    Mem.volatile_write_u32(base + c.SB_OFF_VERSION, c.HELIOS_PROTO_VERSION)
-    Mem.volatile_write_u64(base + c.SB_OFF_TOTAL_SHM_SIZE, g.total_shm_size)
-    Mem.volatile_write_u64(base + c.SB_OFF_HOST_FEATURES, effective_host_features)
-    Mem.volatile_write_u32(base + c.SB_OFF_QUEUE_COUNT, g.queue_count)
-    Mem.volatile_write_u32(base + c.SB_OFF_QUEUE_CTRL_STRIDE, c.QUEUE_PAIR_CONTROL_STRIDE)
-    Mem.volatile_write_u64(base + c.SB_OFF_STATUS_BLOCK_OFFSET, g.status_block_offset)
-    Mem.volatile_write_u64(base + c.SB_OFF_STATUS_BLOCK_SIZE, g.status_block_size)
-    Mem.volatile_write_u64(base + c.SB_OFF_QUEUE_TABLE_OFFSET, g.queue_table_offset)
-    Mem.volatile_write_u64(base + c.SB_OFF_QUEUE_TABLE_SIZE, g.queue_table_size)
-    Mem.volatile_write_u64(base + c.SB_OFF_RINGS_OFFSET, g.rings_offset)
-    Mem.volatile_write_u64(base + c.SB_OFF_RINGS_SIZE, g.rings_size)
-    Mem.volatile_write_u64(base + c.SB_OFF_BULK_ARENA_OFFSET, g.bulk_arena_offset)
-    Mem.volatile_write_u64(base + c.SB_OFF_BULK_ARENA_SIZE, g.bulk_arena_size)
-    Mem.volatile_write_u64(base + c.SB_OFF_COHERENT_HEAP_OFFSET, g.coherent_heap_offset)
-    Mem.volatile_write_u64(base + c.SB_OFF_COHERENT_HEAP_SIZE, g.coherent_heap_size)
-    Mem.volatile_write_u32(base + c.SB_OFF_COHERENT_HEAP_ALIGN, g.coherent_heap_align)
-    Mem.volatile_write_u32(base + c.SB_OFF_MAX_INLINE_PACKET_BYTES, g.max_inline_packet_bytes)
-    Mem.volatile_write_u64(base + c.SB_OFF_SESSION_EPOCH, epoch)
+    write_superblock_geometry(base, g, effective_host_features, epoch)
 
     sb = region.superblock
     sb.store_host_doorbell_mode_relaxed!(cfg.doorbell_mode)

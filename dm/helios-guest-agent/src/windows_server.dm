@@ -180,6 +180,17 @@ end
 # 4. Cross-Platform Codec, UTF-16LE & Policy Helpers (100% Testable on Linux)
 # ============================================================================
 
+const SHM_INFO_OFF_MAGIC: UInt64      = 0_u64
+const SHM_INFO_OFF_VERSION: UInt64    = 4_u64
+const SHM_INFO_OFF_CACHE_MODE: UInt64 = 8_u64
+const SHM_INFO_OFF_RESERVED: UInt64   = 12_u64
+const SHM_INFO_OFF_BAR2_SIZE: UInt64  = 16_u64
+
+const SHM_MAP_OFF_PTR: UInt64         = 0_u64
+const SHM_MAP_OFF_SIZE: UInt64        = 8_u64
+const SHM_MAP_OFF_CACHE_MODE: UInt64  = 16_u64
+const SHM_MAP_OFF_RESERVED: UInt64    = 20_u64
+
 impl HeliosShmInfo
   pub def valid? -> Bool
     helios_shm_info_valid?(@magic, @version, @cache_mode, @bar2_size)
@@ -211,11 +222,11 @@ impl HeliosShmInfo
   pub def from_le_bytes(b: Bytes) -> Option[HeliosShmInfo]
     return None if b.size < 24_u64
     Some(HeliosShmInfo.new(
-      magic: endian.read_le_u32(b, 0_u64),
-      version: endian.read_le_u32(b, 4_u64),
-      cache_mode: endian.read_le_u32(b, 8_u64),
-      reserved: endian.read_le_u32(b, 12_u64),
-      bar2_size: endian.read_le_u64(b, 16_u64)
+      magic: endian.read_le_u32(b, SHM_INFO_OFF_MAGIC),
+      version: endian.read_le_u32(b, SHM_INFO_OFF_VERSION),
+      cache_mode: endian.read_le_u32(b, SHM_INFO_OFF_CACHE_MODE),
+      reserved: endian.read_le_u32(b, SHM_INFO_OFF_RESERVED),
+      bar2_size: endian.read_le_u64(b, SHM_INFO_OFF_BAR2_SIZE)
     ))
   end
 end
@@ -249,10 +260,10 @@ impl HeliosShmMapResp
   pub def from_le_bytes(b: Bytes) -> Option[HeliosShmMapResp]
     return None if b.size < 24_u64
     Some(HeliosShmMapResp.new(
-      ptr: endian.read_le_u64(b, 0_u64),
-      size: endian.read_le_u64(b, 8_u64),
-      cache_mode: endian.read_le_u32(b, 16_u64),
-      reserved: endian.read_le_u32(b, 20_u64)
+      ptr: endian.read_le_u64(b, SHM_MAP_OFF_PTR),
+      size: endian.read_le_u64(b, SHM_MAP_OFF_SIZE),
+      cache_mode: endian.read_le_u32(b, SHM_MAP_OFF_CACHE_MODE),
+      reserved: endian.read_le_u32(b, SHM_MAP_OFF_RESERVED)
     ))
   end
 end
@@ -602,6 +613,76 @@ def win_query_client_exe(h_pipe: Int64) -> Option[String]
   pol.extract_exe_basename(full)
 end
 
+#[cfg(windows)]
+def win_write_fixed_32(h_pipe: Int64, bytes: FixedArray[UInt8, 32]) -> Bool
+  mut arr = Array[UInt8].with_capacity(32_u64)
+  i = 0
+  while i < 32
+    arr.push!(bytes[i])
+    i += 1
+  end
+  win_write_pipe_all(h_pipe, arr.as_bytes)
+end
+
+#[cfg(windows)]
+def win_write_fixed_16(h_pipe: Int64, bytes: FixedArray[UInt8, 16]) -> Bool
+  mut arr = Array[UInt8].with_capacity(16_u64)
+  i = 0
+  while i < 16
+    arr.push!(bytes[i])
+    i += 1
+  end
+  win_write_pipe_all(h_pipe, arr.as_bytes)
+end
+
+#[cfg(windows)]
+def win_build_pipe_security_descriptor -> Ffi.RawPtr
+  sddl_c = to_nul_cstr(PIPE_SDDL_ACL)
+  mut sd_slot = Array[UInt64].with_capacity(1_u64)
+  sd_slot.push!(0_u64)
+  sd_ok = trusted(reason: "convert SDDL string into Win32 SECURITY_DESCRIPTOR") do
+    advapi32.win_convert_sddl_a(sddl_c.as_ptr, SDDL_REVISION_1, sd_slot.as_mut_ptr, Ffi.null)
+  end
+  if sd_ok != 0_i32 && sd_slot[0] != 0_u64
+    Ffi.ptr_add(Ffi.null, sd_slot[0].to_i64)
+  else
+    Ffi.null
+  end
+end
+
+#[cfg(windows)]
+def win_serve_connected_pipe_client!(
+  h_pipe: Int64,
+  shm_len: UInt64,
+  mut mgr: lease.LeaseManager,
+  overflow_pol: pol.OverflowPolicy
+)
+  # Route desktop UI shell processes to AF_VSOCK overflow
+  routed_overflow = match win_query_client_exe(h_pipe)
+    when Some(exe) then overflow_pol.should_overflow?(exe)
+    when None      then false
+  end
+  if routed_overflow
+    ov = proto.BrokerLeaseReply.overflow(shm_len)
+    _ = win_write_fixed_32(h_pipe, ov.to_le_bytes)
+    return
+  end
+
+  grant = mgr.acquire_ondemand!
+  if win_write_fixed_32(h_pipe, grant.reply.to_le_bytes)
+    if lid = grant.lease_id
+      mut req_raw: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+      while win_read_pipe_16(h_pipe, mut req_raw)
+        req = proto.BrokerChunkReq.from_le_bytes(req_raw)
+        next if !req.valid_magic?
+        resp = mgr.handle_chunk_request!(lid, req)
+        break if !win_write_fixed_16(h_pipe, resp.to_le_bytes)
+      end
+      mgr.release!(lid)
+    end
+  end
+end
+
 # Runs the Windows Named Pipe broker (`\\.\pipe\helios-shm-broker`), opening `\\.\HeliosShm`
 # via `IOCTL_HELIOS_SHM_MAP`, serving 32B `BrokerLeaseReply` + 16B `BrokerChunkReq`/`Resp`
 # RPCs, and enforcing `OverflowPolicy`.
@@ -638,17 +719,7 @@ pub def run_windows_pipe_broker(pipe_name: StrView) -> Result[Unit, String]
     end
   end
 
-  sddl_c = to_nul_cstr(PIPE_SDDL_ACL)
-  mut sd_slot = Array[UInt64].with_capacity(1_u64)
-  sd_slot.push!(0_u64)
-  sd_ok = trusted(reason: "convert SDDL string into Win32 SECURITY_DESCRIPTOR") do
-    advapi32.win_convert_sddl_a(sddl_c.as_ptr, SDDL_REVISION_1, sd_slot.as_mut_ptr, Ffi.null)
-  end
-  sd_ptr = if sd_ok != 0_i32 && sd_slot[0] != 0_u64
-    Ffi.ptr_add(Ffi.null, sd_slot[0].to_i64)
-  else
-    Ffi.null
-  end
+  sd_ptr = win_build_pipe_security_descriptor
   defer do
     if !Ffi.null?(sd_ptr)
       trusted(reason: "free SECURITY_DESCRIPTOR allocated by ConvertStringSecurityDescriptorToSecurityDescriptorA") do
@@ -697,43 +768,7 @@ pub def run_windows_pipe_broker(pipe_name: StrView) -> Result[Unit, String]
       next
     end
 
-    # Route desktop UI shell processes to AF_VSOCK overflow
-    routed_overflow = match win_query_client_exe(h_pipe)
-      when Some(exe) then overflow_pol.should_overflow?(exe)
-      when None      then false
-    end
-    if routed_overflow
-      ov = proto.BrokerLeaseReply.overflow(shm_len)
-      ov_b = ov.to_le_bytes
-      mut ov_arr = Array[UInt8].with_capacity(32_u64)
-      oi = 0; while oi < 32; ov_arr.push!(ov_b[oi]); oi += 1; end
-      _ = win_write_pipe_all(h_pipe, ov_arr.as_bytes)
-      trusted(reason: "disconnect and close overflow Named Pipe client") do
-        _ = kernel32.win_disconnect_named_pipe(h_pipe)
-        _ = kernel32.win_close_handle(h_pipe)
-      end
-      next
-    end
-
-    grant = mgr.acquire_ondemand!
-    rep_b = grant.reply.to_le_bytes
-    mut rep_arr = Array[UInt8].with_capacity(32_u64)
-    ri = 0; while ri < 32; rep_arr.push!(rep_b[ri]); ri += 1; end
-    if win_write_pipe_all(h_pipe, rep_arr.as_bytes)
-      if lid = grant.lease_id
-        mut req_raw: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
-        while win_read_pipe_16(h_pipe, mut req_raw)
-          req = proto.BrokerChunkReq.from_le_bytes(req_raw)
-          next if !req.valid_magic?
-          resp = mgr.handle_chunk_request!(lid, req)
-          rb = resp.to_le_bytes
-          mut rarr = Array[UInt8].with_capacity(16_u64)
-          bi = 0; while bi < 16; rarr.push!(rb[bi]); bi += 1; end
-          break if !win_write_pipe_all(h_pipe, rarr.as_bytes)
-        end
-        mgr.release!(lid)
-      end
-    end
+    win_serve_connected_pipe_client!(h_pipe, shm_len, mut mgr, overflow_pol)
     trusted(reason: "disconnect and close Named Pipe client handle") do
       _ = kernel32.win_disconnect_named_pipe(h_pipe)
       _ = kernel32.win_close_handle(h_pipe)

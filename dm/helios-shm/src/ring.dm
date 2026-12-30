@@ -159,6 +159,16 @@ end
 #    into exclusive SPSC producer spans.
 # ============================================================================
 
+const COPY_PREFETCH_LOOKAHEAD: UInt64 = 256_u64
+const COPY_LANE_1_OFF: UInt64 = 8_u64
+const COPY_LANE_2_OFF: UInt64 = 16_u64
+const COPY_LANE_3_OFF: UInt64 = 24_u64
+const COPY_LANE_4_OFF: UInt64 = 32_u64
+const COPY_LANE_5_OFF: UInt64 = 40_u64
+const COPY_LANE_6_OFF: UInt64 = 48_u64
+const COPY_LANE_7_OFF: UInt64 = 56_u64
+const RING_PREFIX_SIZE: UInt64 = 8_u64
+
 pub def volatile_copy_out_addr(src_addr: UInt64, dst_addr: UInt64, len: UInt64)
   src = src_addr
   dst = dst_addr
@@ -181,24 +191,24 @@ pub def volatile_copy_out_addr(src_addr: UInt64, dst_addr: UInt64, len: UInt64)
     chunks64 = rem / 64_u64
     while chunks64 > 0_u64
       if chunks64 > 4_u64
-        Mem.prefetch_read(src + 256_u64, 3)
+        Mem.prefetch_read(src + COPY_PREFETCH_LOOKAHEAD, 3)
       end
       v0 = Mem.volatile_read_u64(src)
-      v1 = Mem.volatile_read_u64(src + 8_u64)
-      v2 = Mem.volatile_read_u64(src + 16_u64)
-      v3 = Mem.volatile_read_u64(src + 24_u64)
-      v4 = Mem.volatile_read_u64(src + 32_u64)
-      v5 = Mem.volatile_read_u64(src + 40_u64)
-      v6 = Mem.volatile_read_u64(src + 48_u64)
-      v7 = Mem.volatile_read_u64(src + 56_u64)
+      v1 = Mem.volatile_read_u64(src + COPY_LANE_1_OFF)
+      v2 = Mem.volatile_read_u64(src + COPY_LANE_2_OFF)
+      v3 = Mem.volatile_read_u64(src + COPY_LANE_3_OFF)
+      v4 = Mem.volatile_read_u64(src + COPY_LANE_4_OFF)
+      v5 = Mem.volatile_read_u64(src + COPY_LANE_5_OFF)
+      v6 = Mem.volatile_read_u64(src + COPY_LANE_6_OFF)
+      v7 = Mem.volatile_read_u64(src + COPY_LANE_7_OFF)
       Mem.volatile_write_u64(dst, v0)
-      Mem.volatile_write_u64(dst + 8_u64, v1)
-      Mem.volatile_write_u64(dst + 16_u64, v2)
-      Mem.volatile_write_u64(dst + 24_u64, v3)
-      Mem.volatile_write_u64(dst + 32_u64, v4)
-      Mem.volatile_write_u64(dst + 40_u64, v5)
-      Mem.volatile_write_u64(dst + 48_u64, v6)
-      Mem.volatile_write_u64(dst + 56_u64, v7)
+      Mem.volatile_write_u64(dst + COPY_LANE_1_OFF, v1)
+      Mem.volatile_write_u64(dst + COPY_LANE_2_OFF, v2)
+      Mem.volatile_write_u64(dst + COPY_LANE_3_OFF, v3)
+      Mem.volatile_write_u64(dst + COPY_LANE_4_OFF, v4)
+      Mem.volatile_write_u64(dst + COPY_LANE_5_OFF, v5)
+      Mem.volatile_write_u64(dst + COPY_LANE_6_OFF, v6)
+      Mem.volatile_write_u64(dst + COPY_LANE_7_OFF, v7)
       src += 64_u64
       dst += 64_u64
       chunks64 -= 1_u64
@@ -235,9 +245,9 @@ pub def volatile_zero_addr(dst_addr: UInt64, count: UInt64)
   if (dst & 7_u64) == 0_u64
     while rem >= 32_u64
       Mem.volatile_write_u64(dst, 0_u64)
-      Mem.volatile_write_u64(dst + 8_u64, 0_u64)
-      Mem.volatile_write_u64(dst + 16_u64, 0_u64)
-      Mem.volatile_write_u64(dst + 24_u64, 0_u64)
+      Mem.volatile_write_u64(dst + COPY_LANE_1_OFF, 0_u64)
+      Mem.volatile_write_u64(dst + COPY_LANE_2_OFF, 0_u64)
+      Mem.volatile_write_u64(dst + COPY_LANE_3_OFF, 0_u64)
       dst += 32_u64
       rem -= 32_u64
     end
@@ -504,14 +514,12 @@ impl RingProducer
     if wraps
       # Write 8-byte OP_NOP_PAD wrap-around sentinel at `off`
       rem_le = endian.write_le_u32(rem.to_u32)
-      Mem.volatile_write_u8(@buf_addr + off, rem_le[0])
-      Mem.volatile_write_u8(@buf_addr + off + 1_u64, rem_le[1])
-      Mem.volatile_write_u8(@buf_addr + off + 2_u64, rem_le[2])
-      Mem.volatile_write_u8(@buf_addr + off + 3_u64, rem_le[3])
-      Mem.volatile_write_u8(@buf_addr + off + 4_u64, 0_u8)
-      Mem.volatile_write_u8(@buf_addr + off + 5_u64, 0_u8)
-      Mem.volatile_write_u8(@buf_addr + off + 6_u64, 0_u8)
-      Mem.volatile_write_u8(@buf_addr + off + 7_u64, 0_u8)
+      for pi in 0...4
+        Mem.volatile_write_u8(@buf_addr + off + pi.to_u64, rem_le[pi])
+      end
+      for zi in 4...8
+        Mem.volatile_write_u8(@buf_addr + off + zi.to_u64, 0_u8)
+      end
 
       write_hdr_volatile(@buf_addr, hdr_bytes)
       if payload_len > 0_u64
@@ -701,6 +709,46 @@ impl RingConsumer
     db.wc_store_fence
   end
 
+  def read_prefix_into_stack(off: UInt64) -> (FixedArray[UInt8, 8], UInt32, UInt16, UInt16)
+    prefix: FixedArray[UInt8, 8] = FixedArray.filled(0_u8)
+    for pi in 0...8
+      prefix[pi] = Mem.volatile_read_u8(@buf_addr + off + pi.to_u64)
+    end
+    total_len = endian.pack_le_u32(
+      prefix[0].to_u64 & 255_u64,
+      prefix[1].to_u64 & 255_u64,
+      prefix[2].to_u64 & 255_u64,
+      prefix[3].to_u64 & 255_u64
+    ).to_u32
+    opcode = endian.pack_le_u16(prefix[4].to_u64 & 255_u64, prefix[5].to_u64 & 255_u64).to_u16
+    flags = endian.pack_le_u16(prefix[6].to_u64 & 255_u64, prefix[7].to_u64 & 255_u64).to_u16
+    (prefix, total_len, opcode, flags)
+  end
+
+  def publish_tail_and_notify!(addrs: RingCtrlAddrs, advance_bytes: UInt64)
+    @local_tail += advance_bytes
+    Atomic.store_u64_release(addrs.tail_addr, @local_tail)
+    db.wc_store_fence
+    db.notify_producer_if_waiting(addrs.prod_state_addr, @doorbell_cfg.mode, @queue_id, @kicker)
+  end
+
+  def parse_and_validate_popped_header(dst_addr: UInt64, total_u64: UInt64) -> Result[layout.HeliosPacketHeader, ShmFault]
+    hdr_arr: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+    for hi in 0...32
+      hdr_arr[hi] = Mem.volatile_read_u8(dst_addr + hi.to_u64)
+    end
+    header = layout.HeliosPacketHeader.from_le_bytes(hdr_arr)
+    return Err(ShmFault::MalformedPacket) if header.payload_len.to_u64 > 262112_u64
+    return Err(ShmFault::MalformedPacket) if layout.shm_packet_total_len(header.payload_len.to_u64) != header.total_len.to_u64
+    return Err(ShmFault::ForbiddenCompressedOnShm) if (header.flags & c.FLAG_COMPRESSED) != 0_u16
+    return Err(ShmFault::MalformedPacket) if c.HELIOS_PACKET_HEADER_SIZE + header.payload_len.to_u64 > total_u64
+    if header.crc32c != 0_u32 || @enforce_crc
+      actual = crc32c_addr(dst_addr + c.HELIOS_PACKET_HEADER_SIZE, header.payload_len.to_u64)
+      return Err(ShmFault::CrcMismatch(header.crc32c, actual)) if actual != header.crc32c
+    end
+    Ok(header)
+  end
+
   # Non-blocking single-packet TOCTOU-safe copy-out into caller-owned private buffer
   # `[dst_addr .. dst_addr + dst_cap)` (requires `dst_cap >= max_inline_packet_bytes`).
   # On `Ok(Some(header))`, `[dst_addr .. dst_addr + 32 + header.payload_len)` holds the
@@ -708,106 +756,38 @@ impl RingConsumer
   pub def try_pop_into!(dst_addr: UInt64, dst_cap: UInt64) -> Result[Option[layout.HeliosPacketHeader], ShmFault]
     addrs = resolve_ctrl_addrs(@ctrl_addr, @direction)
     while true
-      if (@local_tail & 7_u64) != 0_u64
-        return Err(ShmFault::CorruptCursor)
-      end
+      return Err(ShmFault::CorruptCursor) if (@local_tail & 7_u64) != 0_u64
       obs_head = Atomic.load_u64_acquire(addrs.head_addr)
       used = obs_head - @local_tail
-      if used == 0_u64
-        return Ok(None)
-      end
-      if used > @capacity
-        return Err(ShmFault::CorruptCursor)
-      end
+      return Ok(None) if used == 0_u64
+      return Err(ShmFault::CorruptCursor) if used > @capacity
 
       off = @local_tail & @mask
       rem = @capacity - off
-
-      # Step 2: Single volatile copy of 8-byte prefix into private stack FixedArray.
-      prefix: FixedArray[UInt8, 8] = FixedArray.filled(0_u8)
-      for pi in 0...8
-        prefix[pi] = Mem.volatile_read_u8(@buf_addr + off + pi.to_u64)
-      end
-
-      total_len = endian.pack_le_u32(
-        prefix[0].to_u64 & 255_u64,
-        prefix[1].to_u64 & 255_u64,
-        prefix[2].to_u64 & 255_u64,
-        prefix[3].to_u64 & 255_u64
-      ).to_u32
-      opcode = endian.pack_le_u16(prefix[4].to_u64 & 255_u64, prefix[5].to_u64 & 255_u64).to_u16
-      flags = endian.pack_le_u16(prefix[6].to_u64 & 255_u64, prefix[7].to_u64 & 255_u64).to_u16
+      (prefix, total_len, opcode, flags) = read_prefix_into_stack(off)
 
       if opcode == c.OP_NOP_PAD
         if !ring_validate_pad_sentinel?(flags.to_u64, total_len.to_u64, rem, used)
           return Err(ShmFault::InvalidPadSentinel)
         end
-        @local_tail += total_len.to_u64
-        Atomic.store_u64_release(addrs.tail_addr, @local_tail)
-        db.wc_store_fence
-        db.notify_producer_if_waiting(
-          addrs.prod_state_addr,
-          @doorbell_cfg.mode,
-          @queue_id,
-          @kicker
-        )
+        publish_tail_and_notify!(addrs, total_len.to_u64)
         next
       end
 
-      # Step 3: Validate `total_len` strictly from private stack copy.
       total_u64 = total_len.to_u64
       if !ring_validate_packet_prefix?(total_u64, @max_inline_packet_bytes.to_u64, used, off, @capacity)
         return Err(ShmFault::MalformedPacket)
       end
-      if total_u64 > dst_cap
-        return Err(ShmFault::MalformedPacket)
-      end
+      return Err(ShmFault::MalformedPacket) if total_u64 > dst_cap
 
-      # Step 4: Copy prefix (0..8) + remaining bytes (8..total_len) ONCE into private dst.
+      # Copy prefix (0..8) + remaining bytes (8..total_len) ONCE into private dst.
       for ki in 0...8
         Mem.volatile_write_u8(dst_addr + ki.to_u64, prefix[ki])
       end
-      volatile_copy_out_addr(@buf_addr + off + 8_u64, dst_addr + 8_u64, total_u64 - 8_u64)
+      volatile_copy_out_addr(@buf_addr + off + RING_PREFIX_SIZE, dst_addr + RING_PREFIX_SIZE, total_u64 - RING_PREFIX_SIZE)
+      publish_tail_and_notify!(addrs, total_u64)
 
-      # Advance and publish tail BEFORE downstream decoding so producer can reclaim space.
-      @local_tail += total_u64
-      Atomic.store_u64_release(addrs.tail_addr, @local_tail)
-      db.wc_store_fence
-      db.notify_producer_if_waiting(
-        addrs.prod_state_addr,
-        @doorbell_cfg.mode,
-        @queue_id,
-        @kicker
-      )
-
-      # Parse full 32-byte header strictly from private `dst_addr`.
-      hdr_arr: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
-      for hi in 0...32
-        hdr_arr[hi] = Mem.volatile_read_u8(dst_addr + hi.to_u64)
-      end
-      header = layout.HeliosPacketHeader.from_le_bytes(hdr_arr)
-
-      # Checked u64 arithmetic prevents u32 overflow on `32 + payload_len`.
-      if header.payload_len.to_u64 > 262112_u64
-        return Err(ShmFault::MalformedPacket)
-      end
-      expected_total = layout.shm_packet_total_len(header.payload_len.to_u64)
-      if expected_total != header.total_len.to_u64
-        return Err(ShmFault::MalformedPacket)
-      end
-      if (header.flags & c.FLAG_COMPRESSED) != 0_u16
-        return Err(ShmFault::ForbiddenCompressedOnShm)
-      end
-      payload_end = c.HELIOS_PACKET_HEADER_SIZE + header.payload_len.to_u64
-      if payload_end > total_u64
-        return Err(ShmFault::MalformedPacket)
-      end
-      if header.crc32c != 0_u32 || @enforce_crc
-        actual = crc32c_addr(dst_addr + c.HELIOS_PACKET_HEADER_SIZE, header.payload_len.to_u64)
-        if actual != header.crc32c
-          return Err(ShmFault::CrcMismatch(header.crc32c, actual))
-        end
-      end
+      header = try parse_and_validate_popped_header(dst_addr, total_u64)
       return Ok(Some(header))
     end
     Ok(None)
