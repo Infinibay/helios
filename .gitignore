@@ -1,4 +1,6 @@
 /target
+**/.dm-cache/
+dm/*/target/
 *.swp
 .DS_Store
 
