@@ -1,9 +1,14 @@
-# Helios CUDA Driver API Shim — Root Entrypoint & Cross-Module Formal Composition Theorems
+# Helios CUDA ICD — Package Entrypoint & Cross-Module Formal Verification Theorems
+# Owns:    Cross-module CUDA ICD proofs locked in helios-cuda-icd/specs.lock
+# Flow:    dm verify --check-lock specs.lock src/main.dm -> all helios-cuda-icd submodules
+# Failure: self-check exits non-zero on any invariant or probe failure
+# Debug:   `dm verify --audit-specs src/main.dm`
 
 module HeliosCudaIcdMain
 
 import std.core.endian as endian
 import cuda_core as cc
+import cuda_struct_offsets as cso
 import cuda_abi as abi
 import module_parser as mp
 import rpc_codec as rpc

@@ -1,5 +1,8 @@
-# Helios SHM — OS Shared-Memory Mapping (`ShmRegion`), `ShmOwnerLock`,
-# Host/Guest Session Lifecycles (`ShmHostSession`, `ShmGuestSession`) & Array/Bytes Ergonomics.
+# Helios SHM — Shared-Memory Region Mapping, Host/Guest Handshake & Channels
+# Owns:    ShmRegion (memfd/BAR2 mmap), ShmHostSession, ShmGuestSession, queue channels
+# Flow:    helios-host / helios-guest-agent / ICDs -> region -> ring & arena
+# Failure: validates superblock & geometry before exposing channels; unmaps on drop
+# Debug:   HELIOS_DEBUG=shm (invalid superblocks return descriptive ShmError::InvalidSuperblock)
 
 module HeliosShmRegion
 
@@ -704,138 +707,146 @@ pub struct ShmGuestSession
   queues_taken: FixedArray[Bool, 64]
 end
 
+def validate_superblock_header(sb: layout.SuperblockView, mapped_len: UInt64, base: UInt64) -> Result[Unit, ShmError]
+  if sb.magic_u32 != c.HELIOS_SHM_MAGIC_U32
+    return Err(ShmError::InvalidSuperblock("bad SHM magic (expected HLOS)"))
+  end
+  if (sb.version >> 16_u32).to_u16 != c.HELIOS_PROTO_MAJOR
+    return Err(ShmError::InvalidSuperblock("unsupported protocol major version"))
+  end
+  total_shm_size = sb.total_shm_size
+  if total_shm_size == 0_u64 || total_shm_size > mapped_len
+    return Err(ShmError::InvalidSuperblock("superblock total_shm_size exceeds mapped len"))
+  end
+  queue_count = sb.queue_count
+  if queue_count == 0_u32 || queue_count > c.MAX_QUEUES || sb.queue_ctrl_stride != c.QUEUE_PAIR_CONTROL_STRIDE
+    return Err(ShmError::InvalidSuperblock("invalid queue_count or stride"))
+  end
+  max_inline = sb.max_inline_packet_bytes
+  if max_inline < 32_u32 || max_inline > c.MAX_INLINE_PACKET_CAP
+    return Err(ShmError::InvalidSuperblock("invalid max_inline_packet_bytes"))
+  end
+  required_qt_size = queue_count.to_u64 * c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
+  qt_off = sb.queue_table_offset
+  qt_sz = sb.queue_table_size
+  if qt_off != 0x2000_u64 || qt_sz < required_qt_size || qt_sz > mapped_len - qt_off
+    return Err(ShmError::InvalidSuperblock("queue table out of bounds"))
+  end
+  ba_off = sb.bulk_arena_offset
+  ba_sz = sb.bulk_arena_size
+  if ba_sz > 0_u64
+    if (ba_off % c.PAGE_SIZE) != 0_u64 || ba_sz < c.BULK_ARENA_HEADER_SIZE || ba_off > mapped_len || ba_sz > mapped_len - ba_off
+      return Err(ShmError::InvalidSuperblock("bulk arena out of bounds"))
+    end
+    if Mem.volatile_read_u32(base + ba_off + c.BAH_OFF_MAGIC) != c.HELIOS_BULK_ARENA_MAGIC_U32
+      return Err(ShmError::InvalidSuperblock("bad BulkArenaHeader magic (expected HLBA)"))
+    end
+  end
+  coh_off = sb.coherent_heap_offset
+  coh_sz = sb.coherent_heap_size
+  if coh_sz > 0_u64 && (coh_off > mapped_len || coh_sz > mapped_len - coh_off)
+    return Err(ShmError::InvalidSuperblock("coherent_heap out of bounds"))
+  end
+  Ok(Unit)
+end
+
+def parse_queue_ring_and_bulk_entry(
+  base: UInt64,
+  mapped_len: UInt64,
+  qt_off: UInt64,
+  ba_off: UInt64,
+  bulk_enabled: Bool,
+  max_inline: UInt32,
+  q: UInt32
+) -> Result[geom.QueueRingGeometry, ShmError]
+  ctrl = base + qt_off + q.to_u64 * c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
+  q_role = Mem.volatile_read_u32(ctrl + c.QPC_OFF_QUEUE_ROLE)
+  cmd_off = Mem.volatile_read_u64(ctrl + c.QPC_OFF_CMD_RING_OFFSET)
+  cmd_cap = Mem.volatile_read_u64(ctrl + c.QPC_OFF_CMD_RING_CAPACITY)
+  comp_off = Mem.volatile_read_u64(ctrl + c.QPC_OFF_COMP_RING_OFFSET)
+  comp_cap = Mem.volatile_read_u64(ctrl + c.QPC_OFF_COMP_RING_CAPACITY)
+
+  if !c.valid_ring_capacity?(cmd_cap) || !c.valid_ring_capacity?(comp_cap)
+    return Err(ShmError::InvalidSuperblock("invalid ring capacity"))
+  end
+  if max_inline.to_u64 > cmd_cap / 4_u64
+    return Err(ShmError::InvalidSuperblock("max_inline_packet_bytes exceeds cmd_ring_capacity / 4"))
+  end
+  if cmd_off > mapped_len || cmd_cap > mapped_len - cmd_off || comp_off > mapped_len || comp_cap > mapped_len - comp_off
+    return Err(ShmError::InvalidSuperblock("ring buffer out of bounds"))
+  end
+
+  mut g2h_off: UInt64 = 0_u64
+  mut g2h_cap: UInt64 = 0_u64
+  mut h2g_off: UInt64 = 0_u64
+  mut h2g_cap: UInt64 = 0_u64
+  if bulk_enabled
+    bq = base + ba_off + c.BAH_OFF_QUEUES + q.to_u64 * c.BQC_STRIDE
+    go = Mem.volatile_read_u64(bq + c.BQC_OFF_G2H + c.BSAC_OFF_OFFSET)
+    gc = Mem.volatile_read_u64(bq + c.BQC_OFF_G2H + c.BSAC_OFF_CAPACITY)
+    ho = Mem.volatile_read_u64(bq + c.BQC_OFF_H2G + c.BSAC_OFF_OFFSET)
+    hc = Mem.volatile_read_u64(bq + c.BQC_OFF_H2G + c.BSAC_OFF_CAPACITY)
+    if gc < c.BULK_MIN_SUB_ARENA_SIZE || gc > c.SHM_MAX_SIZE || (gc % c.PAGE_SIZE) != 0_u64 ||
+       hc < c.BULK_MIN_SUB_ARENA_SIZE || hc > c.SHM_MAX_SIZE || (hc % c.PAGE_SIZE) != 0_u64 ||
+       go > mapped_len || gc > mapped_len - go || ho > mapped_len || hc > mapped_len - ho
+      return Err(ShmError::InvalidSuperblock("bulk sub-arena out of bounds or invalid capacity"))
+    end
+    g2h_off = go
+    g2h_cap = gc
+    h2g_off = ho
+    h2g_cap = hc
+  end
+
+  Ok(geom.QueueRingGeometry.new(
+    queue_id: q,
+    queue_role: q_role,
+    cmd_ring_offset: cmd_off,
+    cmd_ring_capacity: cmd_cap,
+    comp_ring_offset: comp_off,
+    comp_ring_capacity: comp_cap,
+    g2h_arena_offset: g2h_off,
+    g2h_arena_capacity: g2h_cap,
+    h2g_arena_offset: h2g_off,
+    h2g_arena_capacity: h2g_cap
+  ))
+end
+
 def parse_and_validate_geometry(region: ShmRegion) -> Result[geom.ComputedShmGeometry, ShmError]
   len = region.len
   base = region.base_addr
   sb = region.superblock
+  try validate_superblock_header(sb, len, base)
 
-  magic = sb.magic_u32
-  version = sb.version
-  total_shm_size = sb.total_shm_size
   queue_count = sb.queue_count
-  queue_ctrl_stride = sb.queue_ctrl_stride
-  status_block_offset = sb.status_block_offset
-  status_block_size = sb.status_block_size
   queue_table_offset = sb.queue_table_offset
-  queue_table_size = sb.queue_table_size
-  rings_offset = sb.rings_offset
-  rings_size = sb.rings_size
   bulk_arena_offset = sb.bulk_arena_offset
   bulk_arena_size = sb.bulk_arena_size
-  coherent_heap_offset = sb.coherent_heap_offset
-  coherent_heap_size = sb.coherent_heap_size
-  coherent_heap_align = sb.coherent_heap_align
   max_inline_packet_bytes = sb.max_inline_packet_bytes
-
-  if magic != c.HELIOS_SHM_MAGIC_U32
-    return Err(ShmError::InvalidSuperblock("bad SHM magic (expected HLOS)"))
-  end
-  if (version >> 16_u32).to_u16 != c.HELIOS_PROTO_MAJOR
-    return Err(ShmError::InvalidSuperblock("unsupported protocol major version"))
-  end
-  if total_shm_size == 0_u64 || total_shm_size > len
-    return Err(ShmError::InvalidSuperblock("superblock total_shm_size exceeds mapped len"))
-  end
-  if queue_count == 0_u32 || queue_count > c.MAX_QUEUES || queue_ctrl_stride != c.QUEUE_PAIR_CONTROL_STRIDE
-    return Err(ShmError::InvalidSuperblock("invalid queue_count or stride"))
-  end
-  if max_inline_packet_bytes < 32_u32 || max_inline_packet_bytes > c.MAX_INLINE_PACKET_CAP
-    return Err(ShmError::InvalidSuperblock("invalid max_inline_packet_bytes"))
-  end
-
-  required_qt_size = queue_count.to_u64 * c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
-  if queue_table_offset != 0x2000_u64 || queue_table_size < required_qt_size || queue_table_size > len - queue_table_offset
-    return Err(ShmError::InvalidSuperblock("queue table out of bounds"))
-  end
-
   bulk_enabled = bulk_arena_size > 0_u64
-  if bulk_enabled
-    if (bulk_arena_offset % c.PAGE_SIZE) != 0_u64 ||
-       bulk_arena_size < c.BULK_ARENA_HEADER_SIZE ||
-       bulk_arena_offset > len ||
-       bulk_arena_size > len - bulk_arena_offset
-      return Err(ShmError::InvalidSuperblock("bulk arena out of bounds"))
-    end
-    ba_magic = Mem.volatile_read_u32(base + bulk_arena_offset + c.BAH_OFF_MAGIC)
-    if ba_magic != c.HELIOS_BULK_ARENA_MAGIC_U32
-      return Err(ShmError::InvalidSuperblock("bad BulkArenaHeader magic (expected HLBA)"))
-    end
-  end
 
   queues: FixedArray[geom.QueueRingGeometry, 64] = FixedArray.filled(geom.QueueRingGeometry.zero)
-  q: UInt32 = 0_u32
+  mut q: UInt32 = 0_u32
   while q < queue_count
-    ctrl = base + queue_table_offset + q.to_u64 * c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
-    q_role = Mem.volatile_read_u32(ctrl + c.QPC_OFF_QUEUE_ROLE)
-    cmd_off = Mem.volatile_read_u64(ctrl + c.QPC_OFF_CMD_RING_OFFSET)
-    cmd_cap = Mem.volatile_read_u64(ctrl + c.QPC_OFF_CMD_RING_CAPACITY)
-    comp_off = Mem.volatile_read_u64(ctrl + c.QPC_OFF_COMP_RING_OFFSET)
-    comp_cap = Mem.volatile_read_u64(ctrl + c.QPC_OFF_COMP_RING_CAPACITY)
-
-    if !c.valid_ring_capacity?(cmd_cap) || !c.valid_ring_capacity?(comp_cap)
-      return Err(ShmError::InvalidSuperblock("invalid ring capacity"))
-    end
-    if max_inline_packet_bytes.to_u64 > cmd_cap / 4_u64
-      return Err(ShmError::InvalidSuperblock("max_inline_packet_bytes exceeds cmd_ring_capacity / 4"))
-    end
-    if cmd_off > len || cmd_cap > len - cmd_off || comp_off > len || comp_cap > len - comp_off
-      return Err(ShmError::InvalidSuperblock("ring buffer out of bounds"))
-    end
-
-    g2h_off: UInt64 = 0_u64
-    g2h_cap: UInt64 = 0_u64
-    h2g_off: UInt64 = 0_u64
-    h2g_cap: UInt64 = 0_u64
-    if bulk_enabled
-      bq = base + bulk_arena_offset + c.BAH_OFF_QUEUES + q.to_u64 * c.BQC_STRIDE
-      go = Mem.volatile_read_u64(bq + c.BQC_OFF_G2H + c.BSAC_OFF_OFFSET)
-      gc = Mem.volatile_read_u64(bq + c.BQC_OFF_G2H + c.BSAC_OFF_CAPACITY)
-      ho = Mem.volatile_read_u64(bq + c.BQC_OFF_H2G + c.BSAC_OFF_OFFSET)
-      hc = Mem.volatile_read_u64(bq + c.BQC_OFF_H2G + c.BSAC_OFF_CAPACITY)
-      if gc < c.BULK_MIN_SUB_ARENA_SIZE || gc > c.SHM_MAX_SIZE || (gc % c.PAGE_SIZE) != 0_u64 ||
-         hc < c.BULK_MIN_SUB_ARENA_SIZE || hc > c.SHM_MAX_SIZE || (hc % c.PAGE_SIZE) != 0_u64 ||
-         go > len || gc > len - go || ho > len || hc > len - ho
-        return Err(ShmError::InvalidSuperblock("bulk sub-arena out of bounds or invalid capacity"))
-      end
-      g2h_off = go
-      g2h_cap = gc
-      h2g_off = ho
-      h2g_cap = hc
-    end
-
-    queues[q.to_size] = geom.QueueRingGeometry.new(
-      queue_id: q,
-      queue_role: q_role,
-      cmd_ring_offset: cmd_off,
-      cmd_ring_capacity: cmd_cap,
-      comp_ring_offset: comp_off,
-      comp_ring_capacity: comp_cap,
-      g2h_arena_offset: g2h_off,
-      g2h_arena_capacity: g2h_cap,
-      h2g_arena_offset: h2g_off,
-      h2g_arena_capacity: h2g_cap
+    queues[q.to_size] = try parse_queue_ring_and_bulk_entry(
+      base, len, queue_table_offset, bulk_arena_offset, bulk_enabled, max_inline_packet_bytes, q
     )
     q += 1_u32
   end
 
-  if coherent_heap_size > 0_u64 && (coherent_heap_offset > len || coherent_heap_size > len - coherent_heap_offset)
-    return Err(ShmError::InvalidSuperblock("coherent_heap out of bounds"))
-  end
-
   Ok(geom.ComputedShmGeometry.new(
-    total_shm_size: total_shm_size,
+    total_shm_size: sb.total_shm_size,
     queue_count: queue_count,
-    status_block_offset: status_block_offset,
-    status_block_size: status_block_size,
+    status_block_offset: sb.status_block_offset,
+    status_block_size: sb.status_block_size,
     queue_table_offset: queue_table_offset,
-    queue_table_size: queue_table_size,
-    rings_offset: rings_offset,
-    rings_size: rings_size,
+    queue_table_size: sb.queue_table_size,
+    rings_offset: sb.rings_offset,
+    rings_size: sb.rings_size,
     bulk_arena_offset: bulk_arena_offset,
     bulk_arena_size: bulk_arena_size,
-    coherent_heap_offset: coherent_heap_offset,
-    coherent_heap_size: coherent_heap_size,
-    coherent_heap_align: coherent_heap_align,
+    coherent_heap_offset: sb.coherent_heap_offset,
+    coherent_heap_size: sb.coherent_heap_size,
+    coherent_heap_align: sb.coherent_heap_align,
     max_inline_packet_bytes: max_inline_packet_bytes,
     queues: queues
   ))

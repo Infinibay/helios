@@ -1,8 +1,8 @@
-# Helios Guest Agent — Orphaned Host Context & SPSC Queue Reclaim on Client Disconnect/Crash
-#
-# Faithfully ports `reclaim_queues_for_epoch` & `reclaim_queues_on_disconnect` from
-# `helios/crates/helios-guest-agent/src/broker/mod.rs`, reusing `helios_shm.region`
-# and `helios_proto.opcodes.OP_CTRL_DESTROY_CONTEXT`.
+# Helios Guest Agent — Dead-Client Queue & BulkArena Epoch Reclamation
+# Owns:    reclaim_queues_for_epoch, ring/arena cursor resync for crashed guest processes
+# Flow:    lease / unix_server disconnect handler -> reclaim -> helios-shm cursors
+# Failure: safely resets abandoned queues without disrupting active sibling queues
+# Debug:   HELIOS_DEBUG=shm (verified by tests/lease_reclaim_test.dm)
 
 module HeliosGuestAgentReclaim
 

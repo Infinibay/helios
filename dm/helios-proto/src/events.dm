@@ -1,6 +1,8 @@
-# Helios Protocol — Async Events, VRAM Pressure, Error Replies & Pipeline Cache Header
-#
-# Wire-compatible with `helios/crates/helios-proto/src/events.rs`.
+# Helios Protocol — Host-to-Guest Async Events & SPIR-V Cache Blob Framing
+# Owns:    VramPressureEvent/Ack, PresentCompleteEvent, AsyncErrorEvent, CacheBlobHeader
+# Flow:    helios-host -> CompRing/TCP async frames -> guest ICDs
+# Failure: validates exact wire sizes and magic numbers before decoding
+# Debug:   HELIOS_DEBUG=rpc,gpu (verified by tests/present_events_auth_test.dm)
 
 module HeliosProtoEvents
 

@@ -1,7 +1,8 @@
-# Helios Protocol — Zero-Copy Little-Endian Binary Reader & Writer (`BinReader` / `BinWriter`)
-#
-# Wire-compatible with `helios/crates/helios-proto/src/codec.rs`.
-# `BinReader` is a 2nd-class `view struct` over `Bytes` (zero copies, zero `<'a>` lifetimes).
+# Helios Protocol — Bounded Binary Reader & Writer (Anti-Zip-Bomb Safe)
+# Owns:    BinWriter, BinReader, capped allocation hints, LE primitive & byte-slice codecs
+# Flow:    all helios-proto, helios-host, and guest ICD wire codecs -> codec
+# Failure: returns Err on truncated input or capped length violations; never panics
+# Debug:   HELIOS_DEBUG=rpc (verified by tests/codec_stream_test.dm)
 
 module HeliosProtoCodec
 

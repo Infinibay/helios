@@ -1,9 +1,8 @@
-# Helios Protocol — Zero-Allocation 8-Byte-Aligned `HCMD` Vulkan Command Stream
-#
-# Wire-compatible with `helios/crates/helios-proto/src/cmd_stream/`.
-# - 16-byte `CmdStreamHeader` (`"HCMD"`, version 1, flags, cmd_count, total_bytes)
-# - 8-byte `CmdRecordHeader` (opcode, flags, payload_len), 8-byte-aligned records
-# - Zero-copy `view struct CmdStreamReader` & `view struct CmdRecordReader`
+# Helios Protocol — HCMD Binary Command Stream Encoder & Zero-Copy Reader
+# Owns:    CmdStreamHeader, CmdRecordHeader, CMD_OP_* opcodes, 8B-aligned record codecs
+# Flow:    helios-vk-icd CmdRecorder -> cmd_stream -> helios-host vk_exec replay
+# Failure: rejects truncated, misaligned, or unknown HCMD records cleanly
+# Debug:   HELIOS_DEBUG=gpu (verified by tests/cmd_stream_test.dm)
 
 module HeliosProtoCmdStream
 

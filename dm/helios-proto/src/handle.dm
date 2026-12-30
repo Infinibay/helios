@@ -1,11 +1,8 @@
-# Helios Protocol — Generational 64-Bit Vulkan Object Handles (`no_alloc`)
-#
-# Wire-compatible with `helios/crates/helios-proto/src/handle.rs`.
-# Bit layout of `HeliosHandle(raw: UInt64)`:
-#   - [63:56] HandleType  (0x01..=0x20; 0x00 reserved for VK_NULL_HANDLE)
-#   - [55:48] device_slot (0..=255)
-#   - [47:32] generation  (1..=65535, never 0 for valid non-null handles)
-#   - [31:0]  slot_index  (0..=0xFFFF_FFFF)
+# Helios Protocol — Generational 64-Bit Handle Packing & Validation (`no_alloc`)
+# Owns:    HandleType, HeliosHandle (type + device + generation + slot), wrap-safe generation
+# Flow:    helios-vk-icd & helios-host handle tables -> handle
+# Failure: generation never wraps to 0 (VK_NULL_HANDLE); invalid raw handles fail validation
+# Debug:   HELIOS_DEBUG=gpu (verified by tests/handle_opcodes_test.dm)
 
 module HeliosProtoHandle
 no_alloc

@@ -19,6 +19,7 @@ import helios_proto.opcodes as op
 import helios_proto.codec as pcodec
 import helios_guest_agent.unix_server as ga_unix
 import src.cuda_core as cc
+import src.cuda_struct_offsets as cso
 import src.rpc_codec as rcodec
 import src.rpc_transport as tr
 import src.cdylib_cuda as ccu
@@ -391,8 +392,12 @@ def test_cdylib_cuda_live_shm_broker_and_bulk_arena!
   assert(tr.raw_shm_call_cuda_rpc_into_scratch!(empty_raw, rcodec.encode_init_req(0_u32), 1_u64, 0_u64, 0_u64).err?)
   test.eq!(tr.cuda_shm_max_chunk_bytes(empty_raw), tr.DEFAULT_SHM_MAX_CHUNK_BYTES)
   test.eq!(tr.raw_shm_send_cuda_async!(empty_raw, rcodec.encode_init_req(0_u32), 1_u64), cc.CUDA_ERROR_NOT_INITIALIZED)
+  test.eq!(tr.raw_shm_send_cuda_raw_ptr!(empty_raw, op.OP_CUDA_LAUNCH_KERNEL, 1_u64, 0_u64, 60_u64), cc.CUDA_ERROR_NOT_INITIALIZED)
   mut dummy_seq: UInt64 = 1_u64
   assert(tr.raw_shm_send_cuda_htod_raw!(empty_raw, 1_u64, 0x1000_u64, None, Ffi.null, 64_u64, mut dummy_seq).err?)
+  assert(tr.raw_shm_recv_cuda_dtoh_raw!(empty_raw, 1_u64, 0x1000_u64, None, Ffi.null, 64_u64, mut dummy_seq, 0_u64, 0_u64).err?)
+  assert(cso.cuda_resp_data_slice_ok?(73_u64, 64_u64))
+  assert(!cso.cuda_resp_data_slice_ok?(72_u64, 64_u64))
   mut borrowed = tr.CudaTransportClient.from_raw_shm(empty_raw, 1_u64)
   test.eq!(borrowed.kind, tr.TRANSPORT_SHM)
   _ = borrowed.into_raw_tcp_fd!

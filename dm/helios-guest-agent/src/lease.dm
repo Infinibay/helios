@@ -1,9 +1,8 @@
-# Helios Guest Agent — Multi-Process SHM Queue & COHERENT_SHM Super-Slab Lease Manager
-#
-# Faithfully ports `helios/crates/helios-guest-agent/src/broker/lease.rs` and
-# `handle_chunk_request` from `broker/mod.rs` with formally verified conservation,
-# power-of-2 sub-slab chunk alignment, queue quota accounting, and client lifecycle
-# state-machine invariants (`pure` — zero FFI/Unsafe).
+# Helios Guest Agent — Queue & COHERENT_SHM Super-Slab Lease Manager
+# Owns:    LeaseManager, queue leasing, 8 MiB sub-slab chunk acquire/release, PID reclamation
+# Flow:    unix_server / windows_server -> lease -> helios-shm superblock & queue table
+# Failure: returns BROKER_CHUNK_STATUS_EXHAUSTED cleanly; preserves lease conservation
+# Debug:   HELIOS_DEBUG=shm (verified by tests/lease_reclaim_test.dm)
 
 module HeliosGuestAgentLease
 

@@ -1,10 +1,8 @@
-# Helios CUDA Driver API Shim — ELF64 Cubin, CUDA Fatbin & PTX Module Image Parser (`pure`)
-#
-# Faithfully ports `helios/crates/helios-cuda-icd/src/module_parse.rs`:
-# - Exact little-endian ELF64 cubin byte-length calculation (PHDR + SHDR skipping `SHT_NOBITS=8`)
-# - Raw CUDA fatbin header length calculation (`0xBA55ED50` modern / `0x1EE55A01` legacy)
-# - `__fatBinC_Wrapper_t` detection (`0x466243B1`) and NUL-terminated PTX extraction
-# - Every offset/size guarded by verified `cuda_core` overflow & `MAX_MODULE_IMAGE_BYTES` bounds!
+# Helios CUDA ICD — PTX, Cubin ELF64 & Fatbin Binary Header Parser
+# Owns:    ModuleFormat classification, fatbin/PTX bounds validation, kernel name scanning
+# Flow:    cdylib_cuda cuModuleLoadData -> module_parser -> cuda_core
+# Failure: rejects truncated or invalid images with CUDA_ERROR_INVALID_IMAGE
+# Debug:   Verified by tests/core_session_parser_test.dm
 
 module HeliosCudaIcdModuleParser
 

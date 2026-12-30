@@ -1,6 +1,8 @@
-# Helios Guest Agent — Verified Entry Point, Composition Theorems & CLI
-#
-# Multi-process SHM queue and `COHERENT_SHM` super-slab lease broker for Helios guests.
+# Helios Guest Agent — Daemon Entrypoint, CLI & Formal Verification Theorems
+# Owns:    CLI parsing (`--self-check`, Unix/Windows broker startup), composition proofs
+# Flow:    systemd / Win32 SCM -> main -> unix_server / windows_server & steam_watch
+# Failure: exits non-zero with descriptive error on invalid SHM device or socket bind
+# Debug:   `helios-guest-agent --self-check` & HELIOS_DEBUG=shm
 
 module HeliosGuestAgentMain
 

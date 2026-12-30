@@ -1,9 +1,8 @@
-# Helios Vulkan 1.3 ICD — Unified Live Session, Wire Codec & 5-Phase HostShadow Dispatcher
-#
-# Bridges the formally verified guest ICD subsystems (`handles`, `memory` 256B `HostShadow` +
-# Xid-109 non-clobber readback, `cmd_recorder` HCMD batches, `helios_proto.present` WSI) with
-# live `infinibay-helios-host` RPC execution over `VkTcpTransport` (`HELIOS_HOST_ADDR` +
-# HMAC-SHA256 + CRC32C) and `BrokerClientSession` (SHM).
+# Helios Vulkan ICD — Vulkan Wire Codecs, Snapshot Decoder & VkLiveSession
+# Owns:    PhysicalDeviceSnapshot decoder, multi-vendor driverId resolution, OP_VK_* encoders
+# Flow:    cdylib_vk* -> vk_session -> helios_proto.codec & transport
+# Failure: returns Err(String) on truncated/malformed replies; never panics
+# Debug:   HELIOS_DEBUG=rpc,gpu (verified by tests/vk_dispatch_session_test.dm)
 
 module HeliosVkIcdSession
 
@@ -587,6 +586,95 @@ pub def encode_wsi_destroy_swapchain(swapchain_handle_raw: UInt64) -> Array[UInt
   req = pp.WsiDestroySwapchainReq.new(swapchain_handle: ph.HeliosHandle.from_raw(swapchain_handle_raw))
   req.encode(mut bw)
   bw.buf
+end
+
+# Compute shader, descriptor set, and pipeline wire encoders (byte-exact with `helios-host/src/session.dm`)
+pub def encode_create_shader_module_req(spirv: Bytes) -> Result[Array[UInt8], String]
+  mut bw = pcodec.BinWriter.with_capacity(8_u64 + spirv.size.to_u64)
+  match bw.write_bytes!(spirv)
+    when Ok(_)  then Ok(bw.buf)
+    when Err(_) then Err("encode CreateShaderModuleReq failed")
+  end
+end
+
+pub def encode_create_desc_set_layout_req(bindings_flat: Array[UInt32]) -> Array[UInt8]
+  cnt = (bindings_flat.size / 4_u64).to_u32
+  mut bw = pcodec.BinWriter.with_capacity(4_u64 + cnt.to_u64 * 16_u64)
+  bw.write_u32!(cnt)
+  for i in 0...(cnt.to_i64 * 4)
+    bw.write_u32!(bindings_flat[i])
+  end
+  bw.buf
+end
+
+pub def encode_create_desc_pool_req(max_sets: UInt32, desc_type: UInt32, desc_count: UInt32) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(12_u64)
+  bw.write_u32!(max_sets)
+  bw.write_u32!(desc_type)
+  bw.write_u32!(desc_count)
+  bw.buf
+end
+
+pub def encode_allocate_desc_sets_req(pool_h: UInt64, dsl_h: UInt64) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(16_u64)
+  bw.write_u64!(pool_h)
+  bw.write_u64!(dsl_h)
+  bw.buf
+end
+
+pub def encode_update_desc_sets_req(
+  ds_h: UInt64,
+  binding: UInt32,
+  desc_type: UInt32,
+  buf_h: UInt64,
+  offset: UInt64,
+  range: UInt64
+) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(40_u64)
+  bw.write_u64!(ds_h)
+  bw.write_u32!(binding)
+  bw.write_u32!(desc_type)
+  bw.write_u64!(buf_h)
+  bw.write_u64!(offset)
+  bw.write_u64!(range)
+  bw.buf
+end
+
+pub def encode_create_pipeline_layout_req(
+  set_layouts: Array[UInt64],
+  push_stages: UInt32,
+  push_size: UInt32
+) -> Array[UInt8]
+  mut bw = pcodec.BinWriter.with_capacity(12_u64 + set_layouts.size.to_u64 * 8_u64)
+  bw.write_u32!(set_layouts.size.to_u32)
+  for i in 0...set_layouts.size.to_i64
+    bw.write_u64!(set_layouts[i])
+  end
+  bw.write_u32!(push_stages)
+  bw.write_u32!(push_size)
+  bw.buf
+end
+
+pub def encode_create_compute_pipeline_req(
+  shader_h: UInt64,
+  layout_h: UInt64,
+  entry_name: StrView
+) -> Result[Array[UInt8], String]
+  mut bw = pcodec.BinWriter.with_capacity(24_u64 + entry_name.size.to_u64)
+  bw.write_u64!(shader_h)
+  bw.write_u64!(layout_h)
+  match bw.write_str!(entry_name)
+    when Ok(_)  then Ok(bw.buf)
+    when Err(_) then Err("encode CreateComputePipelineReq failed")
+  end
+end
+
+pub def decode_u64_handle_resp(payload: Bytes) -> Result[UInt64, String]
+  mut r = pcodec.BinReader.from_bytes(payload)
+  match r.read_u64!
+    when Ok(h)  then Ok(h)
+    when Err(_) then Err("truncated u64 handle reply")
+  end
 end
 
 # ============================================================================

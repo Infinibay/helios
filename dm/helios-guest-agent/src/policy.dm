@@ -1,8 +1,8 @@
-# Helios Guest Agent — Single-Owner Windows SHM Overflow Policy
-#
-# Faithfully ports `helios/crates/helios-guest-agent/src/broker/policy.rs`:
-# routes lightweight launcher UIs, Chromium/CEF helpers, and hardware probes to AF_VSOCK
-# so foreground 3D workloads receive the exclusive `ivshmem.sys` BAR2 SHM lease.
+# Helios Guest Agent — Security Policy & Peer Credential Validation (`no_alloc`)
+# Owns:    UID/PID authorization rules, socket permissions, lease quota caps
+# Flow:    unix_server / windows_server -> policy
+# Failure: denies unauthorized or quota-exceeding clients before leasing SHM resources
+# Debug:   Verified by tests/policy_protocol_test.dm
 
 module HeliosGuestAgentPolicy
 

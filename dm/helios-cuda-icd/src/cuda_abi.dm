@@ -1,11 +1,8 @@
-# Helios CUDA Driver API Shim — Full 85-Export Freestanding C-ABI (`no_alloc`, 0 undefined symbols)
-#
-# Exports ALL 85 canonical CUDA Driver API (`libcuda.so.1` / `nvcuda.dll`) C-ABI entrypoints
-# matching `helios/crates/helios-cuda-icd/src/{lib,device,context,memory,execution,proc_addr}.rs`
-# plus 2 freestanding shim config/reset helpers (`helios_cuda_configure_shim`, `helios_cuda_reset_shim`),
-# compiling cleanly with ZERO libc or runtime dependencies to:
-#   - Linux ELF64 shared library (`libhelios_cuda_icd_dm.so`, 0 undefined symbols)
-#   - Windows PE32+ x86-64 DLL (`helios_cuda_icd_dm_x64.dll`, 0 strong undefined symbols)
+# Helios CUDA ICD — Freestanding `no_alloc` Win64 C-ABI Export Surface
+# Owns:    Zero-dependency Windows DLL (`nvcuda.dll` shim) 85 `cu*` entrypoints
+# Flow:    Windows CUDA apps -> cuda_abi (no_alloc) -> cuda_core
+# Failure: returns canonical CUresult error codes; never allocates heap memory
+# Debug:   Cross-checked for x86_64-pc-windows-gnu via tests/cuda_abi_test.dm
 
 module HeliosCudaIcdAbi
 no_alloc

@@ -1,18 +1,8 @@
-# Helios CUDA Driver API Shim — Byte-Exact Wire-Compatible `OP_CUDA_*` (`0x0A01..=0x0A28`) RPC Codec
-#
-# Wire-identical to `helios/crates/helios-proto/src/cuda.rs`:
-#   - `CudaRpcResp` tags `0..=8`:
-#       0 = Status   { cu_result: u32 }
-#       1 = I32      { cu_result: u32, value: i32 }
-#       2 = U64      { cu_result: u32, value: u64 }
-#       3 = MemInfo  { cu_result: u32, free_bytes: u64, total_bytes: u64 }
-#       4 = Name     { cu_result: u32, name: u32 len + UTF-8 bytes }
-#       5 = Data     { cu_result: u32, data: u32 len + bytes }
-#       6 = F32      { cu_result: u32, value_bits: u32 }
-#       7 = I32Pair  { cu_result: u32, a: i32, b: i32 }
-#       8 = ParamInfo { cu_result: u32, offsets: u32 len + u32[], sizes: u32 len + u32[] }
-#   - `OP_CUDA_LAUNCH_KERNEL` encodes `params: Vec<Vec<u8>>` (`u32 count` + `u32 len + bytes`)
-#     BEFORE `extra_buffer` (`u32 len + bytes`).
+# Helios CUDA ICD — Wire Encoders & Decoders for All 40 `OP_CUDA_*` RPCs
+# Owns:    CudaWirePacket, CudaRpcRespDecoded, zero-intermediate kernel launch & HtoD headers
+# Flow:    cdylib_cuda & rpc_transport -> rpc_codec -> helios_proto.opcodes
+# Failure: returns Err(CUDA_ERROR_INVALID_VALUE) on truncated/malformed wire replies
+# Debug:   HELIOS_DEBUG=rpc (verified by tests/rpc_transport_test.dm)
 
 module HeliosCudaIcdRpcCodec
 

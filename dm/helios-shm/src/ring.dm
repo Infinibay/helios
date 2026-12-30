@@ -1,6 +1,8 @@
-# Helios SHM — Lock-Free Cache-Line-Isolated SPSC Ring with TOCTOU Copy-Before-Validate
-# 100% `no_alloc`: zero heap allocations, 4x-unrolled volatile copy-in/copy-out, OP_NOP_PAD
-# wrap-around, hardware-accelerated CRC32C, and formally verified ring cursor/wrap invariants.
+# Helios SHM — Lock-Free SPSC Packet Ring Producer & Consumer (`no_alloc`)
+# Owns:    RingProducer, RingConsumer, Castagnoli CRC32C, dst-aligned 64B burst copies
+# Flow:    region.dm & ICD/host transports -> ring -> SHM CmdRing / CompRing
+# Failure: rejects corrupt cursors, CRC mismatches & malformed headers via ShmFault
+# Debug:   HELIOS_DEBUG=shm (verified wrap-around & alignment contracts in specs.lock)
 
 module HeliosShmRing
 no_alloc

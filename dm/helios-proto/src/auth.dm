@@ -1,7 +1,8 @@
-# Helios Protocol — Authentication, HMAC-SHA256 Single-Use `jti` Tickets & Control Payloads
-#
-# Wire-compatible with `helios/crates/helios-proto/src/vulkan/control.rs` and `lib.rs` (`sha256_bytes`).
-# Uses `std.crypto` (SHA-256, HMAC-SHA256, constant-time `ct_eq_fixed32?`) and `std.crypto.encoding`.
+# Helios Protocol — HMAC-SHA256 Auth Tickets, Feature Negotiation & Version Packing
+# Owns:    AuthHelloReq, AuthAckResp, HMAC-SHA256 ticket signing & constant-time verification
+# Flow:    guest ICDs / helios-host -> helios_proto.auth -> OP_CTRL_AUTH_HELLO
+# Failure: rejects expired, replayed, or invalid HMAC tickets cleanly
+# Debug:   HELIOS_DEBUG=rpc (verified by tests/present_events_auth_test.dm)
 
 module HeliosProtoAuth
 

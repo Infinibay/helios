@@ -1,14 +1,8 @@
-# Helios Vulkan 1.3 ICD — Guest-Agent Broker `SCM_RIGHTS` SHM & Live TCP Stream Transport
-#
-# Provides both production guest transports in 100% pure Demantoid:
-# 1. `BrokerClientSession`: Connects to `helios-guest-agent`'s Unix socket
-#    (`/run/helios/guest-broker.sock`), receives the 32-byte `BrokerLeaseReply` + `SCM_RIGHTS`
-#    BAR2 FD, attaches `ShmGuestSession.attach_existing`, takes the leased `GuestQueueChannel`,
-#    and performs 16-byte on-demand sub-slab chunk ACQUIRE/RELEASE RPCs (with `OverflowVsock` fallback).
-# 2. `VkTcpTransport`: Connects directly to `helios-host` over TCP (`HELIOS_HOST_ADDR`, default
-#    `127.0.0.1:9456`), completes HMAC-SHA256 `OP_CTRL_AUTH_HELLO` handshake (accepting both
-#    `OP_CTRL_AUTH_ACK` and echoed `OP_CTRL_AUTH_HELLO` replies), and exchanges Castagnoli CRC32C
-#    framed Vulkan 1.3 + WSI RPC packets (`helios_proto.stream`).
+# Helios Vulkan ICD — Live SHM Broker (BulkArena + BSS Scratch) & TCP Stream Transport
+# Owns:    ShmRawTransport, VkTcpTransport, adaptive 3-phase spin-wait, single-copy async flush
+# Flow:    cdylib_vk_state & VkLiveSession -> transport -> helios-shm / TCP -> helios-host
+# Failure: returns descriptive Err(String) on timeout, CRC mismatch, or disconnect
+# Debug:   HELIOS_DEBUG=rpc,shm (verified by tests/cdylib_vk_test.dm & tests/transport_abi_test.dm)
 
 module HeliosVkIcdTransport
 

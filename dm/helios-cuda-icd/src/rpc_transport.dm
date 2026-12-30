@@ -1,9 +1,8 @@
-# Helios CUDA Driver API Shim — Live TCP (`HELIOS_HOST_ADDR` + HMAC-SHA256 `OP_CTRL_AUTH_HELLO`)
-# & `helios-guest-agent` SHM (`SCM_RIGHTS` + `GuestQueueChannel`) RPC Transport Client
-#
-# Executes real `OP_CUDA_*` (`0x0A01..=0x0A28`) RPC calls against live `infinibay-helios-host`
-# over Castagnoli CRC32C framed TCP streams (`helios_proto.stream`) or shared-memory rings
-# (`helios_shm.region`), including verified chunked HtoD/DtoH transfers.
+# Helios CUDA ICD — Live Transport Client (SHM Broker + BulkArena Zero-Copy + TCP HMAC-SHA256)
+# Owns:    SHM broker handshake, zero-alloc async launch push, single-copy BulkArena HtoD/DtoH, TCP fallback
+# Flow:    cdylib_cuda -> rpc_transport -> helios-shm (Ring + BulkArena) / TCP -> helios-host
+# Failure: maps transport/protocol faults to canonical CUresult codes with `helios_proto.debug_trace` diagnostics
+# Debug:   HELIOS_DEBUG=rpc,shm,gpu (0 ns hot-path cost when disabled)
 
 module HeliosCudaIcdTransport
 
@@ -24,9 +23,11 @@ import helios_proto.opcodes as op
 import helios_proto.codec as pcodec
 import helios_proto.auth as pauth
 import helios_proto.stream as pstream
+import helios_proto.debug_trace as dt
 import helios_guest_agent.protocol as ga_proto
 import helios_guest_agent.unix_server as ga_unix
 import cuda_core as cc
+import cuda_struct_offsets as cso
 import rpc_codec as rpc
 
 const CU_SHM_PROT_RW: Int32 = 3_i32
@@ -383,12 +384,196 @@ def cuda_shm_adaptive_wait_step(
 end
 
 pub def cuda_shm_max_chunk_bytes(raw: CudaShmRawTransport) -> UInt64
-  if raw.ba_sz >= shm_c.BULK_ARENA_HEADER_SIZE && raw.g2h_cap >= 131072_u64
-    half = (raw.g2h_cap / 2_u64) - 64_u64
+  min_cap = if raw.g2h_cap < raw.h2g_cap then raw.g2h_cap else raw.h2g_cap end
+  if raw.ba_sz >= shm_c.BULK_ARENA_HEADER_SIZE && min_cap >= 131072_u64
+    half = (min_cap / 2_u64) - 256_u64
     if half > DEFAULT_TCP_MAX_CHUNK_BYTES then DEFAULT_TCP_MAX_CHUNK_BYTES else half end
   else
     DEFAULT_SHM_MAX_CHUNK_BYTES
   end
+end
+
+# Zero-alloc fire-and-forget inline SHM push directly from caller raw pointer (used by fast cuLaunchKernel!).
+pub def raw_shm_send_cuda_raw_ptr!(
+  raw: CudaShmRawTransport,
+  opcode: UInt16,
+  seq: UInt64,
+  payload_addr: UInt64,
+  payload_len: UInt64
+) -> UInt32
+  return cc.CUDA_ERROR_NOT_INITIALIZED if raw.shm_base == 0_u64 || raw.shm_len == 0_u64
+  inline_max = if raw.max_inline > 32_u32 then raw.max_inline.to_u64 - 32_u64 else 0_u64 end
+  return cc.CUDA_ERROR_INVALID_VALUE if payload_len > inline_max
+  ctrl = raw.shm_base + raw.qt_off + raw.queue_id.to_u64 * shm_c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
+  db_cfg = shm_db.DoorbellConfig.for_guest_session(shm_db.DoorbellMode.from_raw(0_u32), 200000_u64)
+  mut cmd_tx = match shm_ring.RingProducer.create(
+    ctrl, raw.shm_base + raw.cmd_off, raw.cmd_cap, raw.max_inline, raw.queue_id,
+    shm_ring.RingDirection::Cmd, db_cfg, shm_db.DoorbellKicker.disabled
+  )
+    when Ok(p)  then p
+    when Err(_) then return cc.CUDA_ERROR_NOT_INITIALIZED
+  end
+  match cmd_tx.try_push_raw!(opcode, 0_u16, seq, 0_u64, payload_addr, payload_len)
+    when Ok(pushed) then
+      if pushed
+        cc.CUDA_SUCCESS
+      else
+        match cmd_tx.push_blocking_raw!(opcode, 0_u16, seq, 0_u64, payload_addr, payload_len, true, 15000000000_u64)
+          when Ok(_)  then cc.CUDA_SUCCESS
+          when Err(_) then cc.CUDA_ERROR_NOT_READY
+        end
+      end
+    when Err(_) then cc.CUDA_ERROR_NOT_READY
+  end
+end
+
+# Single-copy zero-alloc DtoH transfer directly from SHM inline/H2G BulkArena into caller `dst_host: RawPtr`!
+pub def raw_shm_recv_cuda_dtoh_raw!(
+  raw: CudaShmRawTransport,
+  ctx_id: UInt64,
+  src_dptr: UInt64,
+  stream_opt: Option[UInt64],
+  dst_host: RawPtr,
+  byte_count: UInt64,
+  mut seq: UInt64,
+  scratch_addr: UInt64,
+  scratch_cap: UInt64
+) -> Result[UInt64, UInt32]
+  return Ok(seq) if byte_count == 0_u64
+  return Err(cc.CUDA_ERROR_NOT_INITIALIZED) if raw.shm_base == 0_u64 || raw.shm_len == 0_u64
+  ctrl = raw.shm_base + raw.qt_off + raw.queue_id.to_u64 * shm_c.QUEUE_PAIR_CONTROL_STRIDE.to_u64
+  db_cfg = shm_db.DoorbellConfig.for_guest_session(shm_db.DoorbellMode.from_raw(0_u32), 200000_u64)
+  mut cmd_tx = match shm_ring.RingProducer.create(
+    ctrl, raw.shm_base + raw.cmd_off, raw.cmd_cap, raw.max_inline, raw.queue_id,
+    shm_ring.RingDirection::Cmd, db_cfg, shm_db.DoorbellKicker.disabled
+  )
+    when Ok(p)  then p
+    when Err(_) then return Err(cc.CUDA_ERROR_NOT_INITIALIZED)
+  end
+  comp_max = shm_geom.max_inline_packet_for_cap(raw.comp_cap).to_u32
+  mut comp_rx = match shm_ring.RingConsumer.create(
+    ctrl, raw.shm_base + raw.comp_off, raw.comp_cap, comp_max, raw.queue_id,
+    shm_ring.RingDirection::Comp, db_cfg, shm_db.DoorbellKicker.disabled
+  )
+    when Ok(c)  then c
+    when Err(_) then return Err(cc.CUDA_ERROR_NOT_INITIALIZED)
+  end
+
+  use_scratch = scratch_addr != 0_u64 && scratch_cap >= comp_max.to_u64
+  mut fallback_rx = if use_scratch then Array[UInt8].new else Array[UInt8].with_capacity(comp_max.to_size) end
+  if !use_scratch
+    fallback_rx.resize!(comp_max.to_size)
+  end
+  rx_addr = if use_scratch then scratch_addr else ffi.ptr_to_u64(fallback_rx.as_mut_ptr) end
+  rx_cap = if use_scratch then scratch_cap else fallback_rx.size.to_u64 end
+
+  opcode = if stream_opt.some? then op.OP_CUDA_MEMCPY_DTOH_ASYNC else op.OP_CUDA_MEMCPY_DTOH end
+  max_chunk = cc.cuda_transfer_chunk_size(cuda_shm_max_chunk_bytes(raw))
+  mut req_fixed: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  req_addr = trusted(reason: "stack 32B request buffer for zero-alloc DtoH command") do ffi.ptr_to_u64(Mem.addr_of(req_fixed)) end
+
+  mut off: UInt64 = 0_u64
+  while off < byte_count
+    step = cc.cuda_chunk_step(byte_count - off, max_chunk)
+    dptr = match cc.cuda_devptr_add_safe(src_dptr, off, byte_count)
+      when Some(p) then p
+      when None    then return Err(cc.CUDA_ERROR_INVALID_VALUE)
+    end
+    req_len: UInt64 = trusted(reason: "encode DtoH request into 32B stack buffer") do
+      p = Mem.addr_of(req_fixed)
+      Mem.volatile_write_u64(p, ctx_id)
+      Mem.volatile_write_u64(Ffi.ptr_add(p, 8), dptr)
+      if sid = stream_opt
+        Mem.volatile_write_u64(Ffi.ptr_add(p, 16), sid)
+        Mem.volatile_write_u64(Ffi.ptr_add(p, 24), step)
+        32_u64
+      else
+        Mem.volatile_write_u64(Ffi.ptr_add(p, 16), step)
+        24_u64
+      end
+    end
+    cur_seq = seq
+    seq += 1_u64
+    match cmd_tx.push_blocking_raw!(opcode, op.FLAG_SYNC_REPLY, cur_seq, 0_u64, req_addr, req_len, true, 15000000000_u64)
+      when Ok(_)  then
+      when Err(_) then return Err(cc.CUDA_ERROR_NOT_READY)
+    end
+
+    start_ns = ostime.monotonic_ns
+    deadline = start_ns + 15000000000
+    mut spins: UInt32 = 0_u32
+    mut yields: UInt32 = 0_u32
+    mut slp: UInt64 = 50000_u64
+    mut got_reply = false
+    while true
+      match comp_rx.try_pop_into!(rx_addr, rx_cap)
+        when Ok(pkt_opt) then
+          match pkt_opt
+            when Some(hdr) then
+              if (hdr.flags & op.FLAG_ASYNC_EVENT) == 0_u16 && hdr.seq_id == cur_seq
+                plen = hdr.payload_len.to_u64
+                return Err(cc.CUDA_ERROR_INVALID_VALUE) if 32_u64 + plen > rx_cap
+                return Err(cc.CUDA_ERROR_NOT_SUPPORTED) if (hdr.flags & op.FLAG_ERROR) != 0_u16
+                dst_p = Ffi.ptr_add(dst_host, off.to_i64)
+                if (hdr.flags & op.FLAG_BULK_REF) != 0_u16
+                  return Err(cc.CUDA_ERROR_INVALID_VALUE) if raw.ba_sz == 0_u64 || raw.h2g_cap == 0_u64 || plen != 16_u64
+                  mut bref_raw: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+                  trusted(reason: "copy 16B BulkArenaRef from rx scratch for zero-copy DtoH") do
+                    ffi.memmove!(Mem.addr_of(bref_raw), ffi.u64_to_ptr(rx_addr + 32_u64), 16_u64)
+                  end
+                  bref = shm_layout.BulkArenaRef.from_le_bytes(bref_raw)
+                  q_ctrl = raw.shm_base + raw.ba_off + shm_c.BAH_OFF_QUEUES + raw.queue_id.to_u64 * shm_c.BQC_STRIDE
+                  mut brx = match shm_arena.BulkArenaConsumer.create(q_ctrl + shm_c.BQC_OFF_H2G, raw.shm_base + raw.h2g_off, raw.h2g_cap)
+                    when Ok(c)  then c
+                    when Err(_) then return Err(cc.CUDA_ERROR_INVALID_VALUE)
+                  end
+                  sl = match brx.peek_slice_ptr(bref)
+                    when Ok(s)  then s
+                    when Err(_) then return Err(cc.CUDA_ERROR_INVALID_VALUE)
+                  end
+                  if !cso.cuda_resp_data_slice_ok?(sl.len, step)
+                    _ = brx.commit_tail!(sl)
+                    return Err(cc.CUDA_ERROR_INVALID_VALUE)
+                  end
+                  tag = Mem.volatile_read_u8(sl.addr + cso.CUDA_RESP_DATA_OFF_TAG)
+                  rc_u32 = Mem.volatile_read_u32(sl.addr + cso.CUDA_RESP_DATA_OFF_RESULT)
+                  dlen = Mem.volatile_read_u32(sl.addr + cso.CUDA_RESP_DATA_OFF_LEN).to_u64
+                  if tag != rpc.RESP_TAG_DATA || rc_u32 != cc.CUDA_SUCCESS || dlen != step
+                    _ = brx.commit_tail!(sl)
+                    return Err(if rc_u32 != cc.CUDA_SUCCESS then rc_u32 else cc.CUDA_ERROR_INVALID_VALUE end)
+                  end
+                  trusted(reason: "single-copy H2G BulkArena DtoH directly into caller host pointer") do
+                    ffi.memmove!(dst_p, ffi.u64_to_ptr(sl.addr + cso.CUDA_RESP_DATA_HDR_SIZE), step)
+                  end
+                  _ = brx.commit_tail!(sl)
+                else
+                  if !cso.cuda_resp_data_slice_ok?(plen, step)
+                    return Err(cc.CUDA_ERROR_INVALID_VALUE)
+                  end
+                  p_base = rx_addr + 32_u64
+                  tag = Mem.volatile_read_u8(p_base + cso.CUDA_RESP_DATA_OFF_TAG)
+                  rc_u32 = Mem.volatile_read_u32(p_base + cso.CUDA_RESP_DATA_OFF_RESULT)
+                  dlen = Mem.volatile_read_u32(p_base + cso.CUDA_RESP_DATA_OFF_LEN).to_u64
+                  if tag != rpc.RESP_TAG_DATA || rc_u32 != cc.CUDA_SUCCESS || dlen != step
+                    return Err(if rc_u32 != cc.CUDA_SUCCESS then rc_u32 else cc.CUDA_ERROR_INVALID_VALUE end)
+                  end
+                  trusted(reason: "single-copy inline SHM DtoH directly into caller host pointer") do
+                    ffi.memmove!(dst_p, ffi.u64_to_ptr(p_base + cso.CUDA_RESP_DATA_HDR_SIZE), step)
+                  end
+                end
+                got_reply = true
+                break
+              end
+            when None then
+              break if !cuda_shm_adaptive_wait_step(start_ns, deadline, mut spins, mut yields, mut slp)
+          end
+        when Err(_) then return Err(cc.CUDA_ERROR_INVALID_VALUE)
+      end
+    end
+    return Err(cc.CUDA_ERROR_NOT_READY) if !got_reply
+    off += step
+  end
+  Ok(seq)
 end
 
 # Fire-and-forget async SHM push (NO `FLAG_SYNC_REPLY`, zero completion wait).

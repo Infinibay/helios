@@ -1,5 +1,8 @@
-# Helios SHM — Byte-Exact #[repr(C, align(N))] ABI Structs, Wire Codecs & Aliasing-Safe Views
-# 100% `no_alloc`: zero heap allocations, exact ABI parity with Rust `helios-shm`.
+# Helios SHM — C-ABI Superblock, StatusBlock, PacketHeader & BulkArenaRef (`no_alloc`)
+# Owns:    #[repr(C)] SHM header structs, little-endian codecs, atomic superblock views
+# Flow:    region.dm, ring.dm, arena.dm, helios-proto -> layout views & codecs
+# Failure: bounds-checked decoders return Err on truncated or malformed headers
+# Debug:   Byte-exact C-ABI sizes & offsets verified by tests/abi_layout_test.dm
 
 module HeliosShmLayout
 no_alloc

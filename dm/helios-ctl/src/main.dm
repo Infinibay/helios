@@ -1,4 +1,8 @@
-# Helios Control (`helios-ctl`) — Full CLI Parity & Cross-Module Formal Composition Theorems
+# Helios Control CLI — Entrypoint, CLI Dispatcher & Formal Composition Proofs
+# Owns:    CLI subcommands (bind, unbind, rebind, status, launch, --self-test), proofs
+# Flow:    CLI args -> main -> binder, steam_vdf, discover, ledger, policy, pe
+# Failure: prints actionable error to stderr and exits non-zero
+# Debug:   `helios-ctl --self-test`
 
 module HeliosCtlMain
 

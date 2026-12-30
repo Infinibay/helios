@@ -1,8 +1,8 @@
-# Helios Protocol — Demantoid Package Entry Point, Cross-Layer Proofs & Self-Check
-#
-# Imports all `helios-proto` Demantoid modules and proves cross-layer protocol invariants
-# so `dm check`, `dm verify --check-lock specs.lock`, `dm audit`, and `dm build --verified -O3`
-# verify and lock the end-to-end protocol contracts cleanly.
+# Helios Protocol — Package Entrypoint & Cross-Layer Protocol Verification Theorems
+# Owns:    Cross-module protocol proofs locked in helios-proto/specs.lock
+# Flow:    dm verify --check-lock specs.lock src/main.dm -> all helios-proto submodules
+# Failure: self-check exits non-zero on any C-ABI size or wire round-trip mismatch
+# Debug:   `dm verify --audit-specs src/main.dm` audits all verified contracts
 
 module HeliosProtoMain
 
@@ -15,6 +15,7 @@ import cmd_stream as cmd_stream
 import present as present
 import events as events
 import auth as auth
+import debug_trace as debug_trace
 
 # ============================================================================
 # Cross-Layer Formally Verified Protocol Invariant Theorems

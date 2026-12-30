@@ -1,8 +1,8 @@
-# Helios Guest Agent — Windows Named Pipe Broker (`\\.\pipe\helios-shm-broker`),
-# Win32 SCM Service Entry & Native `helios_shm.sys` (`\\.\HeliosShm`) IOCTL ABI
-#
-# 100% pure Demantoid (0 `.c` files), cross-compiles cleanly on both Linux and
-# `x86_64-pc-windows-gnu` via `#[cfg(windows)] extern_spec("kernel32" / "advapi32")`.
+# Helios Guest Agent — Windows Named Pipe & `helios_shm.sys` IOCTL Broker Server
+# Owns:    Win32 Named Pipe server, SCM service hooks, BAR2 IOCTL mapping helpers
+# Flow:    Windows guest ICDs -> windows_server -> lease.dm & helios_shm.sys
+# Failure: cleans up pipe handles and reclaims leases on client disconnect
+# Debug:   HELIOS_DEBUG=shm (verified by tests/server_e2e_test.dm)
 
 module HeliosGuestAgentWindowsServer
 

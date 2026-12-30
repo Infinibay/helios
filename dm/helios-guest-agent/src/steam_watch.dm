@@ -1,9 +1,8 @@
-# Helios Guest Agent — Steam Library Auto-Bind Metadata Fingerprinter
-#
-# Faithfully ports `helios/crates/helios-guest-agent/src/broker/steam_watch.rs`:
-# parses `libraryfolders.vdf` (modern `"path"` and legacy numeric keys with `//` comments),
-# fingerprints `appmanifest_*.acf` metadata & `common/*` game folders, and resolves
-# sibling `helios-ctl.exe`.
+# Helios Guest Agent — Steam Library Auto-Watch & Fingerprint Change Detector
+# Owns:    Periodic Steam library scan & change fingerprinting to trigger helios-ctl rebind
+# Flow:    guest-agent background watcher -> steam_watch -> helios-ctl
+# Failure: missing/unreadable Steam directories are skipped safely without crashing
+# Debug:   Verified by tests/steam_watch_test.dm
 
 module HeliosGuestAgentSteamWatch
 

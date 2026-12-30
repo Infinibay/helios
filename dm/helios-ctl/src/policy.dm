@@ -1,11 +1,8 @@
-# Helios Control (`helios-ctl`) — Formally Verified PE Bounds, Path-Safety & Manifest Policy (`no_alloc`, `pure`)
-#
-# Encodes and proves critical invariants of `helios/crates/helios-ctl/`:
-#   1. Overflow-free PE32/PE32+ header & RVA-to-file-offset bounds.
-#   2. Strict API profile DLL manifest counts & UI-directory D3D9 suppression (prevents DWM
-#      shared-surface corruption in CEF/Electron/WPF apps).
-#   3. Strict path-safety & path-traversal rejection (`..`, NUL, unsafe relative DLL names).
-#   4. Bindings ledger version & depth bounds.
+# Helios Control CLI — Verified Path Traversal Guard & D3D9/Vulkan Binding Policy
+# Owns:    is_path_traversal_free?, D3D9 UI-shell skip guard, Vulkan narrowing policy
+# Flow:    binder, steam_vdf, discover -> policy
+# Failure: pure verified predicates; rejects `..`, NUL, and unsafe system paths
+# Debug:   Verified by helios-ctl/tests/ctl_pe_policy_test.dm & helios-ctl/specs.lock
 
 module HeliosCtlPolicy
 no_alloc

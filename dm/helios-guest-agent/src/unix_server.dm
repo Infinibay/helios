@@ -1,12 +1,8 @@
-# Helios Guest Agent — Linux Unix Domain Socket Broker & POSIX `SCM_RIGHTS` FD Passing
-#
-# Faithfully ports `helios/crates/helios-guest-agent/src/broker/unix_server.rs`:
-# - Discovers `/dev/helios-shm0` or PCI `1af4:1110` `resource2_wc`/`resource2`
-# - Disables 64-bit uncachable OVMF MTRR covering ivshmem BAR2 for Write-Back speed
-# - Listens on `/run/helios/guest-broker.sock` (`0666`) with `ShmOwnerLock` exclusivity
-# - Passes the BAR2 FD via minimal audited POSIX `sendmsg`/`SCM_RIGHTS` alongside the
-#   32-byte `BrokerLeaseReply`, serves 16-byte `BrokerChunkReq`/`BrokerChunkResp` RPCs,
-#   auto-reattaches across `helios-host` restarts, and reclaims/quarantines queues on EOF.
+# Helios Guest Agent — Linux Unix Domain Socket (`SCM_RIGHTS`) SHM Broker Server
+# Owns:    `/run/helios/guest-broker.sock` listener, BAR2/memfd FD passing, chunk RPC loop
+# Flow:    guest ICDs -> unix_server -> lease.dm & helios-shm
+# Failure: closes client FDs cleanly on disconnect and reclaims leased queues/slabs
+# Debug:   HELIOS_DEBUG=shm (verified by tests/server_e2e_test.dm)
 
 module HeliosGuestAgentUnixServer
 

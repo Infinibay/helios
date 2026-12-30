@@ -1,13 +1,8 @@
-# Helios Vulkan 1.3 ICD — Root Entrypoint, Live RTX Probe & Formal Composition Theorems
-#
-# Ties together all 7 `helios-vk-icd` modules:
-#   - `shadow_core`  (`no_alloc`, formally verified 256B `HostShadow` coherency & Xid-109 proofs)
-#   - `icd_abi`      (`no_alloc`, full 396-symbol Vulkan 1.3 + WSI + DXVK/VKD3D C-ABI dispatch)
-#   - `handles`      (generational handle table, C1 1..=255 device slots, H3 fence epoch, 0..384 sync slots)
-#   - `memory`       (256B `ShadowAllocation`, `SuperSlabBuddy`, `SubPageBin`, `SharedShmPool`, `GuestMemoryManager`)
-#   - `cmd_recorder` (local HCMD batch recording via `helios_proto.cmd_stream`, exact GPU write ranges, timestamp gating)
-#   - `transport`    (`helios-guest-agent` Unix broker `SCM_RIGHTS` SHM + live TCP HMAC-SHA256/CRC32C transport)
-#   - `vk_session`   (unified live Vulkan 1.3 + WSI RPC dispatcher enforcing 5-phase HostShadow submit order)
+# Helios Vulkan ICD — Package Entrypoint & Formal Verification Composition Theorems
+# Owns:    Cross-module Vulkan ICD proofs locked in helios-vk-icd/specs.lock
+# Flow:    dm verify --check-lock specs.lock src/main.dm -> all helios-vk-icd submodules
+# Failure: self-check exits non-zero on any invariant or codec failure
+# Debug:   `dm verify --audit-specs src/main.dm`
 
 module HeliosVkIcdMain
 
@@ -19,6 +14,7 @@ import memory as mem
 import cmd_recorder as cmd
 import transport as tr
 import vk_session as vks
+import vk_struct_offsets as vko
 
 # ============================================================================
 # Cross-Module Formally Verified Composition Theorems (locked in `specs.lock`)

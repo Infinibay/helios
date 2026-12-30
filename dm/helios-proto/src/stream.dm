@@ -1,8 +1,8 @@
-# Helios Protocol — Wire-Compatible Stream Framing (`AF_VSOCK` / `TCP + TLS 1.3`)
-#
-# Wire-compatible with `helios/crates/helios-proto/src/stream.rs`.
-# Uses the unified 32-byte `HeliosPacketHeader` and hardware-accelerated Castagnoli CRC32C.
-# Decoding (`decode_stream_packet_view`) is 100% zero-copy via `view struct StreamFrameView`.
+# Helios Protocol — Framed TCP/Vsock Stream Packet Codec (32B Header + CRC32C)
+# Owns:    encode_stream_packet, decode_stream_packet_view, pre-auth/post-auth caps
+# Flow:    guest ICD TCP fallback <-> helios-host stream runner
+# Failure: rejects oversized packets, OP_NOP_PAD, FLAG_BULK_REF, and CRC32C mismatches
+# Debug:   HELIOS_DEBUG=rpc (verified by tests/codec_stream_test.dm)
 
 module HeliosProtoStream
 

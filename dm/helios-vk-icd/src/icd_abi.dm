@@ -1,17 +1,14 @@
-# Helios Vulkan 1.3 ICD — Full Vulkan 1.3 + WSI + DXVK/VKD3D C-ABI Dispatch (`no_alloc`, cross-target safe)
-#
-# Exports the canonical Khronos Loader-ICD C ABI entrypoints using `#[export("...")]` +
-# `#[extern_c(no_unwind)]` with ZERO libc or runtime allocator imports, resolving the full
-# 396-entrypoint Vulkan 1.3 + WSI + DXVK/VKD3D dispatch table (`lib.rs` 120 + `wsi/mod.rs` 29
-# + `vk13/mod.rs` 247) so this module compiles freestanding with 0 undefined symbols to:
-#   - Linux ELF64 shared library (`libhelios_vk_icd.so`)
-#   - Windows x86_64 PE32+ (`x86_64-pc-windows-gnu` `.dll`)
-#   - Windows i686 PE32 (`i686-pc-windows-gnu` `.dll`)
+# Helios Vulkan 1.3 ICD — Freestanding `no_alloc` Win64/Win32 C-ABI Export Surface
+# Owns:    Zero-dependency Windows DLL (`helios_vk_icd.dll`) C-ABI entrypoints & 396-symbol dispatch table
+# Flow:    Windows vulkan-1.dll -> icd_abi (no_alloc) -> vk_struct_offsets & shadow_core
+# Failure: returns standard VkResult error codes; never allocates heap memory or panics
+# Debug:   Cross-checked for x86_64-pc-windows-gnu & i686-pc-windows-gnu via tests/transport_abi_test.dm
 
 module HeliosVkIcdAbi
 no_alloc
 
 import shadow_core as sc
+import vk_struct_offsets as vko
 
 # ============================================================================
 # 1. Vulkan 1.3 API Version, Loader Magic & Proc-Table Dispatch Kinds
@@ -468,57 +465,49 @@ end
 #[extern_c(no_unwind)]
 def vk_get_physical_device_properties(_phys: RawPtr, p_props: RawPtr)
   return if Ffi.null?(p_props)
-  Mem.volatile_write_u32(p_props, HELIOS_VK_API_VERSION_1_3)           # apiVersion
-  Mem.volatile_write_u32(Ffi.ptr_add(p_props, 4), 1_u32)               # driverVersion
-  Mem.volatile_write_u32(Ffi.ptr_add(p_props, 8), 0x10DE_u32)          # vendorID
-  Mem.volatile_write_u32(Ffi.ptr_add(p_props, 12), 0x2230_u32)         # deviceID
-  Mem.volatile_write_u32(Ffi.ptr_add(p_props, 16), 2_u32)              # VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
-  write_cstr_fixed(Ffi.ptr_add(p_props, 20), 256, "Helios Virtual GPU")
+  Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_PHYS_PROPS_OFF_API_VERSION), HELIOS_VK_API_VERSION_1_3)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_PHYS_PROPS_OFF_DRIVER_VERSION), 1_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_PHYS_PROPS_OFF_VENDOR_ID), 0x10DE_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_PHYS_PROPS_OFF_DEVICE_ID), 0x2230_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_PHYS_PROPS_OFF_DEVICE_TYPE), 2_u32)
+  write_cstr_fixed(Ffi.ptr_add(p_props, vko.VK_PHYS_PROPS_OFF_DEVICE_NAME), vko.VK_EXT_PROP_NAME_LEN, "Helios Virtual GPU")
 end
 
 #[extern_c(no_unwind)]
 def vk_get_physical_device_properties2(_phys: RawPtr, p_props2: RawPtr)
   return if Ffi.null?(p_props2)
-  # VkPhysicalDeviceProperties2: sType(4) + pad + pNext(ptr) -> offset 16 on 64-bit, 8 on 32-bit
-  off = if Mem.size_of[RawPtr]() == 4_u64 then 8 else 16 end
-  vk_get_physical_device_properties(_phys, Ffi.ptr_add(p_props2, off))
+  vk_get_physical_device_properties(_phys, Ffi.ptr_add(p_props2, vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())))
 end
 
 #[extern_c(no_unwind)]
 def vk_get_physical_device_features(_phys: RawPtr, p_features: RawPtr)
   return if Ffi.null?(p_features)
-  # Enable core Vulkan 1.0 features (robustBufferAccess, fullDrawIndexUint32, samplerAnisotropy, etc.)
   Mem.volatile_write_u32(p_features, 1_u32)
 end
 
 #[extern_c(no_unwind)]
 def vk_get_physical_device_features2(_phys: RawPtr, p_features2: RawPtr)
   return if Ffi.null?(p_features2)
-  off = if Mem.size_of[RawPtr]() == 4_u64 then 8 else 16 end
-  vk_get_physical_device_features(_phys, Ffi.ptr_add(p_features2, off))
+  vk_get_physical_device_features(_phys, Ffi.ptr_add(p_features2, vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())))
 end
 
 #[extern_c(no_unwind)]
 def vk_get_physical_device_memory_properties(_phys: RawPtr, p_mem: RawPtr)
   return if Ffi.null?(p_mem)
-  # memoryTypeCount = 2: [0] DEVICE_LOCAL(1), heap 0; [1] HOST_VISIBLE|HOST_COHERENT(6), heap 0
-  Mem.volatile_write_u32(p_mem, 2_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p_mem, 4), 1_u32)   # type[0].propertyFlags = DEVICE_LOCAL
-  Mem.volatile_write_u32(Ffi.ptr_add(p_mem, 8), 0_u32)   # type[0].heapIndex = 0
-  Mem.volatile_write_u32(Ffi.ptr_add(p_mem, 12), 6_u32)  # type[1].propertyFlags = HOST_VISIBLE | HOST_COHERENT
-  Mem.volatile_write_u32(Ffi.ptr_add(p_mem, 16), 0_u32)  # type[1].heapIndex = 0
-  # memoryHeapCount at offset 4 + 32*8 = 260
-  Mem.volatile_write_u32(Ffi.ptr_add(p_mem, 260), 1_u32)
-  # memoryHeaps[0].size at offset 264 (8 GiB), flags at 272 (DEVICE_LOCAL = 1)
-  Mem.volatile_write_u64(Ffi.ptr_add(p_mem, 264), 8589934592_u64)
-  Mem.volatile_write_u32(Ffi.ptr_add(p_mem, 272), 1_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_mem, vko.VK_PHYS_MEM_OFF_TYPE_COUNT), 2_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_mem, vko.VK_PHYS_MEM_OFF_TYPES + vko.VK_PHYS_MEM_TYPE_OFF_FLAGS), 1_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_mem, vko.VK_PHYS_MEM_OFF_TYPES + vko.VK_PHYS_MEM_TYPE_OFF_HEAP_IDX), 0_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_mem, vko.VK_PHYS_MEM_OFF_TYPES + vko.VK_PHYS_MEM_TYPE_STRIDE + vko.VK_PHYS_MEM_TYPE_OFF_FLAGS), 6_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_mem, vko.VK_PHYS_MEM_OFF_TYPES + vko.VK_PHYS_MEM_TYPE_STRIDE + vko.VK_PHYS_MEM_TYPE_OFF_HEAP_IDX), 0_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_mem, vko.VK_PHYS_MEM_OFF_HEAP_COUNT), 1_u32)
+  Mem.volatile_write_u64(Ffi.ptr_add(p_mem, vko.VK_PHYS_MEM_OFF_HEAPS + vko.VK_PHYS_MEM_HEAP_OFF_SIZE), 8589934592_u64)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_mem, vko.VK_PHYS_MEM_OFF_HEAPS + vko.VK_PHYS_MEM_HEAP_OFF_FLAGS), 1_u32)
 end
 
 #[extern_c(no_unwind)]
 def vk_get_physical_device_memory_properties2(_phys: RawPtr, p_mem2: RawPtr)
   return if Ffi.null?(p_mem2)
-  off = if Mem.size_of[RawPtr]() == 4_u64 then 8 else 16 end
-  vk_get_physical_device_memory_properties(_phys, Ffi.ptr_add(p_mem2, off))
+  vk_get_physical_device_memory_properties(_phys, Ffi.ptr_add(p_mem2, vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())))
 end
 
 #[extern_c(no_unwind)]
@@ -528,15 +517,13 @@ def vk_get_physical_device_queue_family_properties(_phys: RawPtr, p_count: RawPt
     Mem.volatile_write_u32(p_count, 1_u32)
     return
   end
-  cap = Mem.volatile_read_u32(p_count)
-  return if cap == 0_u32
-  # VkQueueFamilyProperties (24 bytes): flags=7(G|C|T), count=1, tsBits=64, granularity=(1,1,1)
-  Mem.volatile_write_u32(p_props, 7_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p_props, 4), 1_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p_props, 8), 64_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p_props, 12), 1_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p_props, 16), 1_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p_props, 20), 1_u32)
+  return if Mem.volatile_read_u32(p_count) == 0_u32
+  Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_QF_OFF_FLAGS), 7_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_QF_OFF_COUNT), 1_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_QF_OFF_TIMESTAMP_BITS), 64_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_QF_OFF_GRAN_X), 1_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_QF_OFF_GRAN_Y), 1_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_QF_OFF_GRAN_Z), 1_u32)
   Mem.volatile_write_u32(p_count, 1_u32)
 end
 
@@ -547,16 +534,14 @@ def vk_get_physical_device_queue_family_properties2(_phys: RawPtr, p_count: RawP
     Mem.volatile_write_u32(p_count, 1_u32)
     return
   end
-  cap = Mem.volatile_read_u32(p_count)
-  return if cap == 0_u32
-  off = if Mem.size_of[RawPtr]() == 4_u64 then 8 else 16 end
-  q = Ffi.ptr_add(p_props2, off)
-  Mem.volatile_write_u32(q, 7_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(q, 4), 1_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(q, 8), 64_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(q, 12), 1_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(q, 16), 1_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(q, 20), 1_u32)
+  return if Mem.volatile_read_u32(p_count) == 0_u32
+  q = Ffi.ptr_add(p_props2, vko.vk_chain_payload_offset(Mem.size_of[RawPtr]()))
+  Mem.volatile_write_u32(Ffi.ptr_add(q, vko.VK_QF_OFF_FLAGS), 7_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(q, vko.VK_QF_OFF_COUNT), 1_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(q, vko.VK_QF_OFF_TIMESTAMP_BITS), 64_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(q, vko.VK_QF_OFF_GRAN_X), 1_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(q, vko.VK_QF_OFF_GRAN_Y), 1_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(q, vko.VK_QF_OFF_GRAN_Z), 1_u32)
   Mem.volatile_write_u32(p_count, 1_u32)
 end
 
@@ -689,16 +674,15 @@ end
 #[extern_c(no_unwind)]
 def vk_get_mem_reqs(_dev: RawPtr, _obj: UInt64, p_reqs: RawPtr)
   return if Ffi.null?(p_reqs)
-  Mem.volatile_write_u64(p_reqs, 4096_u64)                      # size
-  Mem.volatile_write_u64(Ffi.ptr_add(p_reqs, 8), 256_u64)       # alignment
-  Mem.volatile_write_u32(Ffi.ptr_add(p_reqs, 16), 3_u32)        # memoryTypeBits = 0b11
+  Mem.volatile_write_u64(Ffi.ptr_add(p_reqs, vko.VK_MEM_REQS_OFF_SIZE), 4096_u64)
+  Mem.volatile_write_u64(Ffi.ptr_add(p_reqs, vko.VK_MEM_REQS_OFF_ALIGN), 256_u64)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_reqs, vko.VK_MEM_REQS_OFF_TYPE_BITS), 3_u32)
 end
 
 #[extern_c(no_unwind)]
 def vk_get_mem_reqs2(_dev: RawPtr, _p_info: RawPtr, p_reqs2: RawPtr)
   return if Ffi.null?(p_reqs2)
-  off = if Mem.size_of[RawPtr]() == 4_u64 then 8 else 16 end
-  vk_get_mem_reqs(_dev, 0_u64, Ffi.ptr_add(p_reqs2, off))
+  vk_get_mem_reqs(_dev, 0_u64, Ffi.ptr_add(p_reqs2, vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())))
 end
 
 #[extern_c(no_unwind)]
@@ -728,19 +712,19 @@ end
 #[extern_c(no_unwind)]
 def vk_get_surface_caps(_phys: RawPtr, _surf: UInt64, p_caps: RawPtr) -> Int32
   return sc.VK_ERROR_INITIALIZATION_FAILED if Ffi.null?(p_caps)
-  Mem.volatile_write_u32(p_caps, 2_u32)                         # minImageCount
-  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, 4), 4_u32)         # maxImageCount
-  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, 8), 1920_u32)      # currentExtent.width
-  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, 12), 1080_u32)     # currentExtent.height
-  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, 16), 1_u32)        # minImageExtent.width
-  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, 20), 1_u32)        # minImageExtent.height
-  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, 24), 7680_u32)     # maxImageExtent.width
-  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, 28), 4320_u32)     # maxImageExtent.height
-  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, 32), 1_u32)        # maxImageArrayLayers
-  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, 36), 1_u32)        # IDENTITY transform
-  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, 40), 1_u32)        # IDENTITY currentTransform
-  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, 44), 1_u32)        # OPAQUE compositeAlpha
-  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, 48), 0x1F_u32)     # COLOR_ATTACHMENT | TRANSFER_*
+  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, vko.VK_SURF_CAPS_OFF_MIN_IMG_COUNT), 2_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, vko.VK_SURF_CAPS_OFF_MAX_IMG_COUNT), 4_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, vko.VK_SURF_CAPS_OFF_CUR_EXT_W), 1920_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, vko.VK_SURF_CAPS_OFF_CUR_EXT_H), 1080_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, vko.VK_SURF_CAPS_OFF_MIN_EXT_W), 1_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, vko.VK_SURF_CAPS_OFF_MIN_EXT_H), 1_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, vko.VK_SURF_CAPS_OFF_MAX_EXT_W), 7680_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, vko.VK_SURF_CAPS_OFF_MAX_EXT_H), 4320_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, vko.VK_SURF_CAPS_OFF_MAX_LAYERS), 1_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, vko.VK_SURF_CAPS_OFF_TRANSFORMS), 1_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, vko.VK_SURF_CAPS_OFF_CUR_TRANSFORM), 1_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, vko.VK_SURF_CAPS_OFF_COMPOSITE_ALPHA), 1_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p_caps, vko.VK_SURF_CAPS_OFF_USAGE_FLAGS), 0x1F_u32)
   sc.VK_SUCCESS
 end
 
@@ -754,12 +738,12 @@ def vk_get_surface_formats(_phys: RawPtr, _surf: UInt64, p_count: RawPtr, p_fmts
   cap = Mem.volatile_read_u32(p_count)
   to_w = if cap < 2_u32 then cap else 2_u32 end
   if to_w > 0_u32
-    Mem.volatile_write_u32(p_fmts, 44_u32)                      # VK_FORMAT_B8G8R8A8_UNORM
-    Mem.volatile_write_u32(Ffi.ptr_add(p_fmts, 4), 0_u32)       # SRGB_NONLINEAR
+    Mem.volatile_write_u32(Ffi.ptr_add(p_fmts, vko.VK_SURF_FMT_OFF_FORMAT), vko.VK_FORMAT_B8G8R8A8_UNORM)
+    Mem.volatile_write_u32(Ffi.ptr_add(p_fmts, vko.VK_SURF_FMT_OFF_COLOR_SPACE), 0_u32)
   end
   if to_w > 1_u32
-    Mem.volatile_write_u32(Ffi.ptr_add(p_fmts, 8), 50_u32)      # VK_FORMAT_B8G8R8A8_SRGB
-    Mem.volatile_write_u32(Ffi.ptr_add(p_fmts, 12), 0_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(p_fmts, vko.VK_SURF_FMT_STRIDE + vko.VK_SURF_FMT_OFF_FORMAT), vko.VK_FORMAT_B8G8R8A8_SRGB)
+    Mem.volatile_write_u32(Ffi.ptr_add(p_fmts, vko.VK_SURF_FMT_STRIDE + vko.VK_SURF_FMT_OFF_COLOR_SPACE), 0_u32)
   end
   Mem.volatile_write_u32(p_count, to_w)
   if to_w < 2_u32 then 5_i32 else sc.VK_SUCCESS end
@@ -774,9 +758,9 @@ def vk_get_surface_present_modes(_phys: RawPtr, _surf: UInt64, p_count: RawPtr, 
   end
   cap = Mem.volatile_read_u32(p_count)
   to_w = if cap < 3_u32 then cap else 3_u32 end
-  if to_w > 0_u32 then Mem.volatile_write_u32(p_modes, 2_u32) end                    # FIFO
-  if to_w > 1_u32 then Mem.volatile_write_u32(Ffi.ptr_add(p_modes, 4), 1_u32) end    # MAILBOX
-  if to_w > 2_u32 then Mem.volatile_write_u32(Ffi.ptr_add(p_modes, 8), 0_u32) end    # IMMEDIATE
+  if to_w > 0_u32 then Mem.volatile_write_u32(p_modes, vko.VK_PRESENT_MODE_FIFO) end
+  if to_w > 1_u32 then Mem.volatile_write_u32(Ffi.ptr_add(p_modes, 4), vko.VK_PRESENT_MODE_MAILBOX) end
+  if to_w > 2_u32 then Mem.volatile_write_u32(Ffi.ptr_add(p_modes, 8), vko.VK_PRESENT_MODE_IMMEDIATE) end
   Mem.volatile_write_u32(p_count, to_w)
   if to_w < 3_u32 then 5_i32 else sc.VK_SUCCESS end
 end

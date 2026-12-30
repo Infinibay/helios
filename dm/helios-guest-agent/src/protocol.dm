@@ -1,7 +1,8 @@
-# Helios Guest Agent — Wire Protocol Constants, Byte-Exact ABI Structs & Verified Bit-Packing (`no_alloc`)
-#
-# Wire-compatible with `helios/crates/helios-guest-agent/src/broker/{mod.rs, protocol.rs}`
-# and `helios/crates/helios-vk-icd/src/transport.rs`.
+# Helios Guest Agent — 16-Byte Broker Handshake & Chunk Lease Wire Protocol (`no_alloc`)
+# Owns:    BrokerHello, BrokerGrant, BrokerChunkReq/Resp (16B LE), SUB_SLAB_CHUNK_SIZE (8 MiB)
+# Flow:    guest ICDs <-> Unix/NamedPipe broker <-> helios-guest-agent
+# Failure: validates magic bytes, req_id matching, and bounded chunk counts
+# Debug:   HELIOS_DEBUG=shm (verified by tests/policy_protocol_test.dm)
 
 module HeliosGuestAgentProtocol
 no_alloc

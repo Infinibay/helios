@@ -1,6 +1,8 @@
-# Helios SHM — Adaptive Spin-Then-Sleep Dekker Doorbells, WC Store Fence & Linux Futex
-# 100% `no_alloc`: zero heap allocations, single-variable FUTEX_WAIT / FUTEX_WAKE closing the
-# two-variable lost-wakeup race (Spec 02 §6.1–§6.2).
+# Helios SHM — Adaptive Spin-Poll & Cross-Process Futex Doorbell (`no_alloc`)
+# Owns:    DoorbellMode, DoorbellConfig, WC store fences, Linux futex wait/wake primitives
+# Flow:    ring.dm & region.dm -> doorbell -> CPU pause / futex syscall
+# Failure: bounded spin budgets fall back safely to futex/sleep without spinning forever
+# Debug:   HELIOS_DEBUG=shm (verified by tests/session_doorbell_test.dm)
 
 module HeliosShmDoorbell
 no_alloc

@@ -1,8 +1,8 @@
-# Helios SHM — Umbrella Entry Point, Cross-Module Formal Composition Theorems & CLI Self-Check
-#
-# Imports all `helios-shm` modules (`constants`, `layout`, `geometry`, `doorbell`, `ring`,
-# `arena`, `region`), proves end-to-end cross-module invariants locked via `specs.lock`,
-# and provides a native self-check binary for `dm build --verified -O3`.
+# Helios SHM — Package Entrypoint & Cross-Module Formal Verification Theorems
+# Owns:    Cross-module composition proofs locked in helios-shm/specs.lock
+# Flow:    dm verify --check-lock specs.lock src/main.dm -> all helios-shm submodules
+# Failure: self-check returns non-zero on any ABI or invariant mismatch
+# Debug:   `dm verify --audit-specs src/main.dm` audits all verified contracts
 
 module HeliosShmMain
 

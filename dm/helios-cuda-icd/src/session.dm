@@ -1,5 +1,8 @@
-# Helios CUDA Driver API Shim — Client Session State, Device Allocation Tracker,
-# Module/Function Param Cache & Chunked Transfer Planner (`pure`, zero struct `.clone`)
+# Helios CUDA ICD — Context Stack & Handle Table State Machine
+# Owns:    In-memory CUDA context stack, primary context refcounts, stream/event handles
+# Flow:    tests & session logic -> session -> cuda_core
+# Failure: enforces context binding and handle validity without panicking
+# Debug:   Verified by tests/core_session_parser_test.dm
 
 module HeliosCudaIcdSession
 

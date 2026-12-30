@@ -1,12 +1,8 @@
-# Helios Vulkan 1.3 ICD — HostShadow 256B Coherency Engine & COHERENT_SHM Buddy/Tier-2 Allocator
-#
-# Faithfully ports:
-# - `helios/crates/helios-vk-icd/src/memory/shadow_sync.rs` (256B `HostShadow` hashing,
-#   `write_shadow_range_preserving_cpu_dirty` [prevents `NVRM: Xid 109`], gap=0 when pending
-#   readbacks exist, partial boundary OS page dirty-bit preservation)
-# - `helios/crates/helios-vk-icd/src/memory/buddy.rs` (Tier-1 power-of-2 buddy allocator)
-# - `helios/crates/helios-vk-icd/src/memory/manager.rs` (Tier-2 sub-page bins, per-queue
-#   quarantine, warm-2 dynamic chunk retention, strict submit-order state machine)
+# Helios Vulkan ICD — Guest Buddy Sub-Allocator & HostShadow Dirty-Block Manager
+# Owns:    GuestMemoryManager, buddy allocator, 256B dirty-block flush/invalidate ranges
+# Flow:    VkLiveSession -> memory -> shadow_core
+# Failure: returns Err on OOM or invalid memory offsets without leaking blocks
+# Debug:   HELIOS_DEBUG=gpu (verified by tests/shadow_memory_test.dm)
 
 module HeliosVkIcdMemory
 

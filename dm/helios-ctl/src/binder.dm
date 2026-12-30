@@ -1,5 +1,8 @@
-# Helios Control (`helios-ctl`) — Manifest Binder, Unbinder, Rebinder, Status,
-# Hardlink Placement, Steam Auto-Discovery & Ephemeral Process Launcher
+# Helios Control CLI — Manifest Binder, Unbinder, Rebinder, Status & Ephemeral Launcher
+# Owns:    DLL hardlink/copy placement, ledger updates, runtime layer health checks, Steam binding orchestration
+# Flow:    helios-ctl main -> binder -> steam_vdf, discover, pe, policy, ledger -> std.io.fs
+# Failure: returns Err(String) without leaving partial/corrupted DLL bindings; backs up original DLLs
+# Debug:   `helios-ctl --self-test` verifies PE scan, path guard, VDF parser & D3D9 UI guard
 
 module HeliosCtlBinder
 
@@ -11,6 +14,7 @@ import policy as pol
 import pe as pe
 import ledger as led
 import discover as disc
+import steam_vdf as svdf
 
 #[cfg(not(windows))]
 extern_spec("libc", allocator: :none)
@@ -20,26 +24,6 @@ end
 #[cfg(windows)]
 extern_spec("kernel32", link: "kernel32", allocator: :none)
   def win_create_hard_link_a(borrows dst: RawPtr, borrows src: RawPtr, sec: RawPtr) -> Int32 as "CreateHardLinkA"
-end
-
-#[cfg(windows)]
-extern_spec("advapi32", link: "advapi32", allocator: :none)
-  def win_reg_open_key_ex_a(
-    hkey: UInt64,
-    borrows subkey: RawPtr,
-    opts: UInt32,
-    sam: UInt32,
-    borrows_mut out_hkey: RawPtr
-  ) -> Int32 as "RegOpenKeyExA"
-  def win_reg_query_value_ex_a(
-    hkey: UInt64,
-    borrows val_name: RawPtr,
-    reserved: RawPtr,
-    borrows_mut out_type: RawPtr,
-    borrows_mut out_data: RawPtr,
-    borrows_mut out_len: RawPtr
-  ) -> Int32 as "RegQueryValueExA"
-  def win_reg_close_key(hkey: UInt64) -> Int32 as "RegCloseKey"
 end
 
 pub struct DllSpec
@@ -844,381 +828,27 @@ end
 
 # ============================================================================
 # Valve Steam Discovery, Windows Registry Helper & `libraryfolders.vdf` Parser
+# (Delegated to `steam_vdf.dm` for clean single-responsibility modularity)
 # ============================================================================
 
-def is_all_ascii_digits?(s: StrView) -> Bool
-  return false if s.empty?
-  i = 0
-  while i < s.size
-    b = s.byte_at(i)
-    return false if b < 48_u8 || b > 57_u8
-    i += 1
-  end
-  true
-end
-
-def trim_ascii_ws(s: StrView) -> StrView
-  lo = 0
-  hi = s.size
-  while lo < hi
-    b = s.byte_at(lo)
-    break if b != 32_u8 && b != 9_u8 && b != 10_u8 && b != 13_u8 && b != 0_u8
-    lo += 1
-  end
-  while hi > lo
-    b = s.byte_at(hi - 1)
-    break if b != 32_u8 && b != 9_u8 && b != 10_u8 && b != 13_u8 && b != 0_u8
-    hi -= 1
-  end
-  s.slice(lo, hi)
-end
-
-# Parses and normalizes a Windows Registry Steam path value (`SteamPath` / `InstallPath`),
-# converting forward slashes to backslashes for Windows drive paths and rejecting traversal.
 pub def parse_win_reg_steam_value(raw: StrView) -> Option[String]
-  trimmed = trim_ascii_ws(raw)
-  return None if trimmed.empty? || !pol.is_path_traversal_free?(trimmed)
-  has_drive = trimmed.size >= 2 && trimmed.byte_at(1) == 58_u8 # ':'
-  mut out = String.with_capacity(trimmed.size)
-  i = 0
-  while i < trimmed.size
-    b = trimmed.byte_at(i)
-    if has_drive && b == 47_u8
-      out.push_byte!(92_u8)
-    else
-      out.push_byte!(b)
-    end
-    i += 1
-  end
-  Some(out)
+  svdf.parse_win_reg_steam_value(raw)
 end
 
-def push_unique_path!(mut list: Array[String], p: StrView)
-  return if p.empty?
-  i: Size = 0_u64
-  while i < list.size
-    return if led.paths_equal?(list[i], p)
-    i += 1_u64
-  end
-  list.push!(p.to_string)
-end
-
-#[cfg(windows)]
-def read_win_reg_string(hive: UInt64, subkey: StrView, value_name: StrView) -> Option[String]
-  sub_c = to_nul_bytes(subkey)
-  val_c = to_nul_bytes(value_name)
-  mut hkey_slot = Array[UInt64].with_capacity(1_u64)
-  hkey_slot.push!(0_u64)
-  rc = trusted(reason: "sub_c is NUL-terminated and hkey_slot has 1 UInt64 slot for Win32 RegOpenKeyExA") do
-    advapi32.win_reg_open_key_ex_a(hive, sub_c.as_ptr, 0_u32, 0x0002_0019_u32, hkey_slot.as_mut_ptr)
-  end
-  hkey = hkey_slot[0]
-  return None if rc != 0_i32 || hkey == 0_u64
-
-  defer do
-    trusted(reason: "closing opened Win32 registry key handle once via RegCloseKey") do
-      _ = advapi32.win_reg_close_key(hkey)
-    end
-  end
-
-  mut reg_type = Array[UInt32].with_capacity(1_u64)
-  reg_type.push!(0_u32)
-  mut byte_len = Array[UInt32].with_capacity(1_u64)
-  byte_len.push!(1024_u32)
-  mut buf = Array[UInt8].with_capacity(1024_u64)
-  bi = 0
-  while bi < 1024
-    buf.push!(0_u8)
-    bi += 1
-  end
-  rc_q = trusted(reason: "buf has 1024B capacity matching byte_len for synchronous Win32 RegQueryValueExA") do
-    advapi32.win_reg_query_value_ex_a(
-      hkey,
-      val_c.as_ptr,
-      Ffi.null,
-      reg_type.as_mut_ptr,
-      buf.as_mut_ptr,
-      byte_len.as_mut_ptr
-    )
-  end
-  return None if rc_q != 0_i32
-  rt = reg_type[0]
-  return None if rt != 1_u32 && rt != 2_u32 # REG_SZ / REG_EXPAND_SZ
-
-  blen = byte_len[0].to_u64
-  limit = if blen < 1024_u64 then blen else 1024_u64 end
-  mut raw_s = String.new
-  k: UInt64 = 0_u64
-  while k < limit
-    b = buf[k.to_size]
-    break if b == 0_u8
-    raw_s.push_byte!(b)
-    k += 1_u64
-  end
-  parse_win_reg_steam_value(raw_s)
-end
-
-#[cfg(windows)]
-def platform_steam_roots -> Array[String]
-  mut roots = Array[String].new
-  hkcu: UInt64 = 0xFFFF_FFFF_8000_0001_u64
-  hklm: UInt64 = 0xFFFF_FFFF_8000_0002_u64
-  if p1 = read_win_reg_string(hkcu, "Software\\Valve\\Steam", "SteamPath")
-    push_unique_path!(mut roots, p1) if fs.is_dir?(p1)
-  end
-  if p2 = read_win_reg_string(hklm, "SOFTWARE\\WOW6432Node\\Valve\\Steam", "InstallPath")
-    push_unique_path!(mut roots, p2) if fs.is_dir?(p2)
-  end
-  if p3 = read_win_reg_string(hklm, "SOFTWARE\\Valve\\Steam", "InstallPath")
-    push_unique_path!(mut roots, p3) if fs.is_dir?(p3)
-  end
-  if fs.is_dir?("C:\\Program Files (x86)\\Steam")
-    push_unique_path!(mut roots, "C:\\Program Files (x86)\\Steam")
-  end
-  if fs.is_dir?("C:\\Program Files\\Steam")
-    push_unique_path!(mut roots, "C:\\Program Files\\Steam")
-  end
-  roots
-end
-
-#[cfg(not(windows))]
-def platform_steam_roots -> Array[String]
-  Array[String].new
-end
-
-# Discovers Steam installation roots (explicit `--steam-root`, `HELIOS_STEAM_ROOT`, or Windows Registry).
 pub def discover_steam_roots(explicit_root: Option[StrView]) -> Array[String]
-  mut roots = Array[String].new
-  if root = explicit_root
-    if pol.is_path_traversal_free?(root) && fs.is_dir?(root)
-      push_unique_path!(mut roots, root)
-    end
-    return roots
-  end
-  if env_root = os.env("HELIOS_STEAM_ROOT")
-    trimmed = trim_ascii_ws(env_root)
-    if !trimmed.empty? && pol.is_path_traversal_free?(trimmed) && fs.is_dir?(trimmed)
-      push_unique_path!(mut roots, trimmed)
-    end
-  end
-  plat = platform_steam_roots
-  i: Size = 0_u64
-  while i < plat.size
-    push_unique_path!(mut roots, plat[i])
-    i += 1_u64
-  end
-  roots
+  svdf.discover_steam_roots(explicit_root)
 end
 
-def tokenize_vdf(input: StrView) -> Array[String]
-  mut tokens = Array[String].new
-  n = input.size
-  i = 0
-  while i < n
-    b = input.byte_at(i)
-    if b == 32_u8 || b == 9_u8 || b == 10_u8 || b == 13_u8
-      i += 1
-      next
-    end
-    # Skip `//` line comments
-    if b == 47_u8 && i + 1 < n && input.byte_at(i + 1) == 47_u8
-      while i < n && input.byte_at(i) != 10_u8
-        i += 1
-      end
-      next
-    end
-    if b == 123_u8
-      tokens.push!("{".to_string)
-      i += 1
-      next
-    elsif b == 125_u8
-      tokens.push!("}".to_string)
-      i += 1
-      next
-    elsif b == 34_u8
-      i += 1
-      mut s = String.new
-      while i < n
-        c = input.byte_at(i)
-        if c == 92_u8 && i + 1 < n
-          nxt = input.byte_at(i + 1)
-          if nxt == 92_u8
-            s.push_byte!(92_u8)
-          elsif nxt == 34_u8
-            s.push_byte!(34_u8)
-          elsif nxt == 110_u8
-            s.push_byte!(10_u8)
-          elsif nxt == 116_u8
-            s.push_byte!(9_u8)
-          else
-            s.push_byte!(92_u8)
-            s.push_byte!(nxt)
-          end
-          i += 2
-          next
-        elsif c == 34_u8
-          i += 1
-          break
-        end
-        s.push_byte!(c)
-        i += 1
-      end
-      tokens.push!(s)
-      next
-    end
-    mut u = String.new
-    while i < n
-      c = input.byte_at(i)
-      break if c == 32_u8 || c == 9_u8 || c == 10_u8 || c == 13_u8 || c == 123_u8 || c == 125_u8 || c == 34_u8
-      u.push_byte!(c)
-      i += 1
-    end
-    if !u.empty?
-      tokens.push!(u)
-    end
-  end
-  tokens
-end
-
-# Parses Valve's `libraryfolders.vdf` (modern nested & legacy flat formats) and returns unique library paths.
 pub def parse_library_folders_vdf(vdf_text: StrView) -> Array[String]
-  tokens = tokenize_vdf(vdf_text)
-  mut paths = Array[String].new
-  depth: UInt64 = 0_u64
-  i: Size = 0_u64
-  while i < tokens.size
-    tok = tokens[i]
-    if tok == "{"
-      depth += 1_u64
-      i += 1_u64
-    elsif tok == "}"
-      if depth > 0_u64
-        depth -= 1_u64
-      end
-      i += 1_u64
-    else
-      if i + 1_u64 < tokens.size
-        val = tokens[i + 1_u64]
-        if val != "{" && val != "}"
-          trimmed = trim_ascii_ws(val)
-          is_modern = depth >= 2_u64 && pe.ascii_eq_ci?(tok, "path")
-          is_legacy = depth == 1_u64 && is_all_ascii_digits?(tok)
-          if (is_modern || is_legacy) && !trimmed.empty? && pol.is_path_traversal_free?(trimmed)
-            push_unique_path!(mut paths, trimmed)
-          end
-          i += 2_u64
-          next
-        end
-      end
-      i += 1_u64
-    end
-  end
-  paths
+  svdf.parse_library_folders_vdf(vdf_text)
 end
 
-def find_steamapps_dir(library_root: StrView) -> Option[String]
-  c1 = path.join(library_root, "steamapps")
-  return Some(c1) if fs.is_dir?(c1)
-  c2 = path.join(library_root, "SteamApps")
-  return Some(c2) if fs.is_dir?(c2)
-  None
-end
-
-# Expands Steam install roots into all library roots via `libraryfolders.vdf`.
 pub def discover_steam_libraries(steam_roots: Array[String]) -> Array[String]
-  mut libs = Array[String].new
-  i: Size = 0_u64
-  while i < steam_roots.size
-    root = steam_roots[i]
-    if fs.is_dir?(root)
-      push_unique_path!(mut libs, root)
-    end
-    mut cands = Array[String].new
-    cands.push!(path.join(path.join(root, "steamapps"), "libraryfolders.vdf"))
-    cands.push!(path.join(path.join(root, "SteamApps"), "libraryfolders.vdf"))
-    cands.push!(path.join(path.join(root, "config"), "libraryfolders.vdf"))
-    ci: Size = 0_u64
-    while ci < cands.size
-      match fs.read_string(cands[ci])
-        when Ok(vdf_text) then
-          parsed = parse_library_folders_vdf(vdf_text)
-          pi: Size = 0_u64
-          while pi < parsed.size
-            if fs.is_dir?(parsed[pi])
-              push_unique_path!(mut libs, parsed[pi])
-            end
-            pi += 1_u64
-          end
-        when Err(_) then
-      end
-      ci += 1_u64
-    end
-    i += 1_u64
-  end
-  libs
+  svdf.discover_steam_libraries(steam_roots)
 end
 
-def str_lt_local?(a: StrView, b: StrView) -> Bool
-  na = a.size
-  nb = b.size
-  lim = if na < nb then na else nb end
-  i = 0
-  while i < lim
-    ba = a.byte_at(i)
-    bb = b.byte_at(i)
-    return ba < bb if ba != bb
-    i += 1
-  end
-  na < nb
-end
-
-def sort_strings_local!(mut arr: Array[String])
-  n = arr.size
-  return if n <= 1_u64
-  i: Size = 1_u64
-  while i < n
-    j = i
-    while j > 0_u64 && str_lt_local?(arr[j], arr[j - 1_u64])
-      tmp = arr[j]
-      arr[j] = arr[j - 1_u64]
-      arr[j - 1_u64] = tmp
-      j -= 1_u64
-    end
-    i += 1_u64
-  end
-end
-
-# Enumerates all installed game directories (`<library>/steamapps/common/<Game>`),
-# skipping non-game Steam runtime/Proton folders.
 pub def discover_steam_game_dirs(library_roots: Array[String]) -> Array[String]
-  mut games = Array[String].new
-  i: Size = 0_u64
-  while i < library_roots.size
-    if sa = find_steamapps_dir(library_roots[i])
-      common = path.join(sa, "common")
-      match fs.read_dir(common)
-        when Ok(entries) then
-          mut local_games = Array[String].new
-          ei: Size = 0_u64
-          while ei < entries.size
-            e = entries[ei]
-            if e.is_dir? && !should_skip_steam_common?(e.name)
-              local_games.push!(e.path)
-            end
-            ei += 1_u64
-          end
-          sort_strings_local!(mut local_games)
-          gi: Size = 0_u64
-          while gi < local_games.size
-            push_unique_path!(mut games, local_games[gi])
-            gi += 1_u64
-          end
-        when Err(_) then
-      end
-    end
-    i += 1_u64
-  end
-  games
+  svdf.discover_steam_game_dirs(library_roots)
 end
 
 # Discovers all Steam libraries and recursively binds every DirectX/Vulkan game directory.

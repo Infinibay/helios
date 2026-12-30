@@ -1,8 +1,8 @@
-# Helios CUDA Driver API Shim — Formally Verified Core Kernels, Handle/Context/PrimaryCtx
-# State Machines & Transfer/Launch Bounds (`no_alloc`, `pure`, cross-target safe)
-#
-# Ports the core invariants of `helios/crates/helios-cuda-icd/src/{lib.rs, context.rs,
-# device.rs, memory.rs, execution.rs, module_parse.rs, proc_addr.rs}`.
+# Helios CUDA ICD — Pure Verified CUDA Constants, Chunking & Launch Guards (`no_alloc`)
+# Owns:    CUDA_SUCCESS/ERROR_* codes, verified chunk sizing, grid/block/fatbin guards
+# Flow:    all helios-cuda-icd modules -> cuda_core
+# Failure: pure/total verified functions; never allocates or panics
+# Debug:   Verified by tests/core_session_parser_test.dm & helios-cuda-icd/specs.lock
 
 module HeliosCudaIcdCore
 no_alloc

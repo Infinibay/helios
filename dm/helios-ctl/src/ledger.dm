@@ -1,9 +1,8 @@
-# Helios Control (`helios-ctl`) — Persistent Bindings Ledger (`bindings.json`)
-#
-# Faithfully ports `helios/crates/helios-ctl/src/ledger.rs` with zero struct `.clone`:
-# - Deterministic JSON serialization and parsing for `BindingsLedger` / `DirBinding` / `BoundFile`
-# - Atomic save (`<ledger>.tmp` -> rename)
-# - Canonical path comparison & subpath matching
+# Helios Control CLI — JSON Binding Ledger Persistence & Integrity Checks
+# Owns:    DirBinding ledger serialization, path normalization, atomic save/load
+# Flow:    binder & main -> ledger -> std.io.fs
+# Failure: returns Err(String) on corrupt JSON or unwritable ledger paths
+# Debug:   Verified by helios-ctl/tests/ctl_binder_test.dm
 
 module HeliosCtlLedger
 

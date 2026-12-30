@@ -1,10 +1,8 @@
-# Helios Control (`helios-ctl`) — Safe PE32 / PE32+ Parser (`pure`, 0 TCB)
-#
-# Faithfully ports `helios/crates/helios-ctl/src/pe.rs`:
-# - Architecture detection (`x64` / `x32`)
-# - Static IAT imports + Delay-Load imports
-# - D3D12 Agility SDK export detection (`D3D12SDKVersion`)
-# - Dynamic ASCII & UTF-16LE `LoadLibrary` graphics DLL reference scanning
+# Helios Control CLI — PE32 / PE32+ Header & Import Table Parser
+# Owns:    PE architecture detection (x86/x64), DLL import scan (d3d9/d3d11/dxgi/vulkan)
+# Flow:    discover & binder -> pe
+# Failure: rejects truncated or non-PE binaries cleanly without panics
+# Debug:   Verified by helios-ctl/tests/ctl_pe_policy_test.dm
 
 module HeliosCtlPe
 

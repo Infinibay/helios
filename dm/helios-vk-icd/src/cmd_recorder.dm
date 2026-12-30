@@ -1,3 +1,8 @@
+# Owns: Local HCMD command buffer recording, lifecycle state machine, and exact GPU write-range tracking.
+# Flow: vkCmd* calls -> CmdRecorder validates state -> appends HCMD opcodes + tracks GpuWriteRange -> Submit flushes.
+# Failure: Invalid lifecycle transitions or unsupported timestamp queues return Err without corrupting command stream.
+# Debug: Inspect HCMD byte count and GpuWriteRange list via HELIOS_DEBUG=rpc,gpu or cmd_recorder_test.dm.
+#
 # Helios Vulkan 1.3 ICD — Local HCMD Command Recorder & Exact GPU Write-Range Tracker
 #
 # Faithfully ports `helios/crates/helios-vk-icd/src/cmd_recorder/{mod.rs, transfer.rs}`:
@@ -224,6 +229,44 @@ impl CmdRecorder
       _pad: 0_u32
     )
     @writer.push_bind_pipeline!(0_u16, args)
+    true
+  end
+
+  # Layout matches `helios-host/src/vk_exec.dm`: u32 bind_point, u32 first_set, u64 layout_h, u32 set_count, u32 pad, u64[set_count]
+  pub def bind_descriptor_sets!(
+    bind_point: UInt32,
+    first_set: UInt32,
+    layout_h: UInt64,
+    set_handle: UInt64
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING || layout_h == 0_u64 || set_handle == 0_u64
+    mut payload = Array[UInt8].with_capacity(32_u64)
+    push_u32_le!(mut payload, bind_point)
+    push_u32_le!(mut payload, first_set)
+    push_u64_le!(mut payload, layout_h)
+    push_u32_le!(mut payload, 1_u32)
+    push_u32_le!(mut payload, 0_u32)
+    push_u64_le!(mut payload, set_handle)
+    @writer.push_raw_record!(cs.CMD_OP_BIND_DESCRIPTOR_SETS, 0_u16, payload.as_bytes)
+    true
+  end
+
+  # Layout matches `helios-host/src/vk_exec.dm`: u64 layout_h, u32 stage_flags, u32 offset, u32 size, u32 pad, bytes[size]
+  pub def push_constants!(
+    layout_h: UInt64,
+    stage_flags: UInt32,
+    offset: UInt32,
+    data: Bytes
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING || layout_h == 0_u64 || data.size == 0_u64
+    mut payload = Array[UInt8].with_capacity(24_u64 + data.size)
+    push_u64_le!(mut payload, layout_h)
+    push_u32_le!(mut payload, stage_flags)
+    push_u32_le!(mut payload, offset)
+    push_u32_le!(mut payload, data.size.to_u32)
+    push_u32_le!(mut payload, 0_u32)
+    payload.extend_bytes!(data)
+    @writer.push_raw_record!(cs.CMD_OP_PUSH_CONSTANTS, 0_u16, payload.as_bytes)
     true
   end
 

@@ -1,6 +1,8 @@
-# Helios SHM — Per-Queue Lock-Free SPSC Circular Bulk Data Arena (G2H & H2G)
-# 100% `no_alloc`: mandatory `obs_head` cursor-underflow guard, strict FIFO wrap-to-0,
-# L2 arena_epoch validation, and single volatile copy-out TOCTOU protection (Spec 02 §5 & §9.1).
+# Helios SHM — Lock-Free Bulk Data Arena Producer & Consumer (`no_alloc`)
+# Owns:    BulkArena FIFO sub-arena cursors, zero-copy peek/commit, single-copy 2-part writes
+# Flow:    helios-{vk-icd,cuda-icd,host} -> helios_shm.arena -> BAR2 / memfd SHM
+# Failure: rejects corrupt/unaligned cursors, epoch mismatch, and oversized slices cleanly
+# Debug:   HELIOS_DEBUG=shm (verified contracts locked in helios-shm/specs.lock)
 
 module HeliosShmArena
 no_alloc

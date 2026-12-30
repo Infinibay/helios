@@ -1,5 +1,8 @@
-# Helios SHM — Host-Private Cached Geometry, Adaptive COHERENT_SHM Super-Slab & Verified Lease Pool
-# 100% `no_alloc`: FixedArray-backed `ComputedShmGeometry` + formally verified `SuperSlabLeasePool`.
+# Helios SHM — Layout Geometry Calculator & Disjoint Bounds Proofs (`no_alloc`)
+# Owns:    ShmLayoutConfig, QueueRingGeometry, ComputedShmGeometry & super-slab tiling
+# Flow:    ShmHostSession.init & ShmGuestSession.attach -> geometry.compute
+# Failure: rejects misaligned, overlapping, or oversized SHM configs via ShmGeometryErr
+# Debug:   HELIOS_DEBUG=shm (verified by tests/geometry_slab_test.dm)
 
 module HeliosShmGeometry
 no_alloc

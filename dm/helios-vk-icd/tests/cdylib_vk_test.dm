@@ -19,8 +19,13 @@ import helios_proto.opcodes as op
 import helios_proto.codec as pcodec
 import helios_guest_agent.unix_server as ga_unix
 import src.shadow_core as sc
+import src.cmd_recorder as cmd
 import src.transport as tr
 import src.vk_session as vks
+import src.vk_struct_offsets as vko
+import src.cdylib_vk_state as vkst
+import src.cdylib_vk_memory as vkmem
+import src.cdylib_vk_commands as vkcmd
 import src.cdylib_vk as cvk
 
 const MIB: UInt64 = 1048576_u64
@@ -611,9 +616,194 @@ def test_amd_intel_nvidia_driver_id_resolution!
   test.eq!(vks.resolve_driver_id_for_vendor(12_i32, 0x10DE_u32), 12_u32)
 end
 
+def test_bug_b_4mib_buffer_compute_pipelines_and_helpers!
+  # 1. Verified C-ABI offset helpers (`vk_struct_offsets.dm`)
+  test.eq!(vko.vk_pnext_offset(4_u64), 4)
+  test.eq!(vko.vk_pnext_offset(8_u64), 8)
+  test.eq!(vko.vk_chain_payload_offset(4_u64), 8)
+  test.eq!(vko.vk_chain_payload_offset(8_u64), 16)
+
+  # 2. Compute pipeline & CmdRecorder HCMD encoders (`vk_session.dm` + `cmd_recorder.dm`)
+  mut spirv = Array[UInt8].filled(16, 0x03_u8)
+  match vks.encode_create_shader_module_req(spirv.as_bytes)
+    when Ok(b)  then assert(b.size >= 20_u64)
+    when Err(_) then assert(false)
+  end
+  mut binds = Array[UInt32].with_capacity(4_u64)
+  binds.push!(0_u32); binds.push!(7_u32); binds.push!(1_u32); binds.push!(0x20_u32)
+  test.eq!(vks.encode_create_desc_set_layout_req(binds).size, 20_u64)
+  test.eq!(vks.encode_create_desc_pool_req(4_u32, 7_u32, 4_u32).size, 12_u64)
+  test.eq!(vks.encode_allocate_desc_sets_req(1_u64, 2_u64).size, 16_u64)
+  test.eq!(vks.encode_update_desc_sets_req(1_u64, 0_u32, 7_u32, 2_u64, 0_u64, 4096_u64).size, 40_u64)
+  mut dsls = Array[UInt64].with_capacity(1_u64)
+  dsls.push!(2_u64)
+  test.eq!(vks.encode_create_pipeline_layout_req(dsls, 0x20_u32, 16_u32).size, 20_u64)
+  match vks.encode_create_compute_pipeline_req(1_u64, 2_u64, "main")
+    when Ok(b)  then assert(b.size >= 24_u64)
+    when Err(_) then assert(false)
+  end
+  mut hbw = pcodec.BinWriter.with_capacity(8_u64)
+  hbw.write_u64!(0x5555_u64)
+  match vks.decode_u64_handle_resp(hbw.as_bytes)
+    when Ok(hv) then test.eq!(hv, 0x5555_u64)
+    when Err(_) then assert(false)
+  end
+  mut rec = cmd.CmdRecorder.create(false, sc.VK_QUEUE_GRAPHICS_BIT)
+  assert(rec.begin!(0_u16))
+  assert(rec.bind_descriptor_sets!(1_u32, 0_u32, 0x10_u64, 0x20_u64))
+  mut pc_data = Array[UInt8].filled(16, 0x42_u8)
+  assert(rec.push_constants!(0x10_u64, 0x20_u32, 0_u32, pc_data.as_bytes))
+  assert(rec.end_recording!.ok?)
+
+  # 3. Direct Bug B Regression Test: 4 MiB VkBuffer -> vkGetBufferMemoryRequirements == 4 MiB -> vkAllocateMemory -> vkMapMemory -> write 4 MiB!
+  os.set_env!("HELIOS_TRANSPORT", "tcp")
+  os.set_env!("HELIOS_HOST_ADDR", "127.0.0.1:1")
+  n_ci = cstr_buf("vkCreateInstance")
+  p_ci = cvk.cdylib_vk_icd_get_instance_proc_addr(Ffi.null, n_ci.as_ptr)
+  mut inst: RawPtr = Ffi.null
+  test.eq!(trusted(reason: "BugB vkCreateInstance") do Ffi.call[Int32](p_ci, Ffi.null, Ffi.null, Mem.addr_of(inst)) end, sc.VK_SUCCESS)
+  n_ep = cstr_buf("vkEnumeratePhysicalDevices")
+  p_ep = cvk.cdylib_vk_icd_get_instance_proc_addr(inst, n_ep.as_ptr)
+  mut pcnt: UInt32 = 1_u32
+  mut phys: RawPtr = Ffi.null
+  test.eq!(trusted(reason: "BugB enum phys") do Ffi.call[Int32](p_ep, inst, Mem.addr_of(pcnt), Mem.addr_of(phys)) end, sc.VK_SUCCESS)
+  n_cd = cstr_buf("vkCreateDevice")
+  p_cd = cvk.cdylib_vk_icd_get_physical_device_proc_addr(inst, n_cd.as_ptr)
+  mut dev: RawPtr = Ffi.null
+  test.eq!(trusted(reason: "BugB vkCreateDevice") do Ffi.call[Int32](p_cd, phys, Ffi.null, Ffi.null, Mem.addr_of(dev)) end, sc.VK_SUCCESS)
+
+  n_cbuf = cstr_buf("vkCreateBuffer")
+  n_mr = cstr_buf("vkGetBufferMemoryRequirements")
+  n_am = cstr_buf("vkAllocateMemory")
+  n_bb = cstr_buf("vkBindBufferMemory")
+  n_mm = cstr_buf("vkMapMemory")
+  n_fm = cstr_buf("vkFreeMemory")
+  n_db = cstr_buf("vkDestroyBuffer")
+  n_ccp = cstr_buf("vkCreateComputePipelines")
+  n_dd = cstr_buf("vkDestroyDevice")
+  n_di = cstr_buf("vkDestroyInstance")
+  p_cbuf = vkmem.resolve_mem_proc(n_cbuf.as_ptr)
+  p_mr = vkmem.resolve_mem_proc(n_mr.as_ptr)
+  p_am = vkmem.resolve_mem_proc(n_am.as_ptr)
+  p_bb = vkmem.resolve_mem_proc(n_bb.as_ptr)
+  p_mm = vkmem.resolve_mem_proc(n_mm.as_ptr)
+  p_fm = vkmem.resolve_mem_proc(n_fm.as_ptr)
+  p_db = vkmem.resolve_mem_proc(n_db.as_ptr)
+  p_ccp = vkcmd.resolve_cmd_proc(n_ccp.as_ptr)
+  assert(!Ffi.null?(vkcmd.resolve_compat_phys_proc(cstr_buf("vkGetPhysicalDeviceSurfaceSupportKHR").as_ptr)))
+  assert(!Ffi.null?(vkcmd.resolve_compat_dev_proc(cstr_buf("vkGetSwapchainImagesKHR").as_ptr)))
+
+  mut bci = Array[UInt8].filled(48, 0_u8)
+  Mem.volatile_write_u64(Ffi.ptr_add(bci.as_ptr, 24), 4194304_u64) # 4 MiB VkBufferCreateInfo.size
+  mut buf4: UInt64 = 0_u64
+  test.eq!(trusted(reason: "BugB 4MiB vkCreateBuffer") do Ffi.call[Int32](p_cbuf, dev, bci.as_ptr, Ffi.null, Mem.addr_of(buf4)) end, sc.VK_SUCCESS)
+  mut mr = Array[UInt8].filled(24, 0_u8)
+  trusted(reason: "BugB vkGetBufferMemoryRequirements") do Ffi.call[Int64](p_mr, dev, buf4, mr.as_ptr) end
+  test.eq!(Mem.volatile_read_u64(mr.as_ptr), 4194304_u64) # MUST be 4 MiB, NOT hardcoded 4096!
+
+  mut mai = Array[UInt8].filled(32, 0_u8)
+  Mem.volatile_write_u64(Ffi.ptr_add(mai.as_ptr, 16), 4194304_u64)
+  mut mem4: UInt64 = 0_u64
+  test.eq!(trusted(reason: "BugB 4MiB vkAllocateMemory") do Ffi.call[Int32](p_am, dev, mai.as_ptr, Ffi.null, Mem.addr_of(mem4)) end, sc.VK_SUCCESS)
+  test.eq!(trusted(reason: "BugB vkBindBufferMemory") do Ffi.call[Int32](p_bb, dev, buf4, mem4, 0_u64) end, sc.VK_SUCCESS)
+  mut mapped4: RawPtr = Ffi.null
+  test.eq!(trusted(reason: "BugB 4MiB vkMapMemory") do Ffi.call[Int32](p_mm, dev, mem4, 0_u64, 4194304_u64, 0_u32, Mem.addr_of(mapped4)) end, sc.VK_SUCCESS)
+  Mem.volatile_write_u8(mapped4, 0xA5_u8)
+  Mem.volatile_write_u8(Ffi.ptr_add(mapped4, 4194303), 0x5A_u8)
+  test.eq!(Mem.volatile_read_u8(Ffi.ptr_add(mapped4, 4194303)), 0x5A_u8)
+
+  # 6-arg vkCreateComputePipelines must NOT overwrite pCreateInfos & must write non-zero pipeline handle!
+  mut dummy_ci = Array[UInt8].filled(96, 0_u8)
+  mut pipe_h: UInt64 = 0_u64
+  test.eq!(trusted(reason: "BugB 6-arg vkCreateComputePipelines") do Ffi.call[Int32](p_ccp, dev, 0_u64, 1_u32, dummy_ci.as_ptr, Ffi.null, Mem.addr_of(pipe_h)) end, sc.VK_SUCCESS)
+  assert(pipe_h != 0_u64)
+  test.eq!(Mem.volatile_read_u64(dummy_ci.as_ptr), 0_u64)
+
+  # Direct coverage of cdylib_vk_state helpers
+  assert(vkst.cstr_eq?(n_cbuf.as_ptr, "vkCreateBuffer"))
+  assert(vkst.cstr_starts_with?(n_cbuf.as_ptr, "vkCreate"))
+  vkst.acquire_lock!
+  vkst.init_debug_mask!
+  _ = vkst.debug_mask
+  vkst.init_default_snapshot_if_needed!
+  _ = vkst.snapshot_qf_count
+  _ = vkst.next_obj_handle
+  _ = vkst.alloc_seq_id!
+  _ = vkst.inst_ctx_id
+  _ = vkst.dev_ctx_id
+  _ = vkst.dev_slot_u8
+  _ = vkst.next_mem_slot!
+  _ = vkst.next_buf_slot!
+  _ = vkst.next_fence_slot!
+  _ = vkst.next_swapchain_idx!
+  _ = vkst.transport_kind
+  _ = vkst.hv_mem_type
+  _ = vkst.coherent_shm_enabled?
+  _ = vkst.coherent_shm_mt
+  _ = vkst.load_raw_shm
+  _ = vkst.init_inst_handle
+  _ = vkst.init_phys_handle
+  _ = vkst.init_queue_handle
+  _ = vkst.alloc_cmd_handle
+  vkst.reset_cmd_ring!(true)
+  vkst.push_recorded_cmd!(vkst.REC_OP_DISPATCH, 1_u64, 1_u64, 1_u64, 0_u64, 0_u64)
+  test.eq!(vkst.cmd_ring_count, 1_u32)
+  _ = vkst.read_cmd_ring_entry(0)
+  off_pc = vkst.stash_push_constants!(pc_data.as_ptr, 16_u32)
+  test.eq!(vkst.read_push_constants_slice(off_pc, 16_u32).size, 16_u64)
+  vkst.reset_cmd_ring!(false)
+  _ = vkst.lease_or_bump_shm_slab!(4096_u64)
+  vkst.advance_shm_slab_cursor!(0_u64)
+  vkst.set_inst_ctx_id!(0_u64)
+  vkst.store_tcp_transport!(-1_i32, 2_u64, 0_u64, 0_u64)
+  vkst.store_raw_shm!(vkst.load_raw_shm)
+  vkst.close_live_transport_and_shadows!
+  vkst.clear_dev_ctx!
+  _ = vkst.live_call_rpc!(op.OP_CTRL_PING, 0_u64, pc_data.as_bytes)
+  _ = vkst.live_send_async!(op.OP_CTRL_PING, 0_u64, pc_data.as_bytes)
+  vkst.write_ptr_out(Ffi.null, Ffi.null)
+  vkst.write_cstr_to_ptr(Ffi.null, 0, "")
+  vkst.copy_fixed256_to_ptr(Ffi.null, Ffi.null)
+  mut ext_b = Array[UInt8].filled(260, 0_u8)
+  vkst.write_ext_entry(ext_b.as_ptr, 0_u32, "VK_TEST", 1_u32)
+  mut props_b = Array[UInt8].filled(824, 0_u8)
+  vkst.fill_snapshot_props(props_b.as_ptr)
+  vkst.fill_snapshot_pnext_node(props_b.as_ptr, 0_u32, 16)
+  mut mp_b = Array[UInt8].filled(520, 0_u8)
+  vkst.fill_snapshot_mem_props(mp_b.as_ptr)
+  mut qf_b = Array[UInt8].filled(24, 0_u8)
+  vkst.copy_snapshot_queue_families(qf_b.as_ptr, 1_u32, 24, 0)
+  vkst.record_mem_slot!(0x999_u64, 0_u64, 4096_u64, true)
+  mslot = vkst.find_mem_slot(0x999_u64)
+  assert(mslot >= 0)
+  _ = vkst.mem_slot_info(mslot)
+  vkst.free_mem_slot!(mslot)
+  vkst.record_buf_slot!(0x888_u64, 8192_u64)
+  bslot = vkst.find_buf_slot(0x888_u64)
+  test.eq!(vkst.buf_slot_size(bslot), 8192_u64)
+  vkst.bind_buf_slot!(bslot, 0x777_u64, 0_u64)
+  test.eq!(vkst.buf_slot_mem(bslot), 0x777_u64)
+  vkst.clear_buf_slot!(bslot)
+  _ = vkst.init_dev_handle(1_u8, 0_u64)
+  if sum_ok = vks.decode_create_context_resp_summary(build_mock_vk_create_ctx_resp(1_u64, "Mock").as_bytes)
+    vkst.store_live_snapshot!(sum_ok)
+  end
+  vkst.release_lock!
+
+  p_dd = cvk.cdylib_vk_get_device_proc_addr(dev, n_dd.as_ptr)
+  p_di = cvk.cdylib_vk_icd_get_instance_proc_addr(inst, n_di.as_ptr)
+  trusted(reason: "BugB teardown") do
+    Ffi.call[Int64](p_db, dev, buf4, Ffi.null)
+    Ffi.call[Int64](p_fm, dev, mem4, Ffi.null)
+    Ffi.call[Int64](p_dd, dev, Ffi.null)
+    Ffi.call[Int64](p_di, inst, Ffi.null)
+  end
+end
+
 def main -> Int32
   test_amd_intel_nvidia_driver_id_resolution!
   test_cdylib_vk_exports_and_lifecycle!
   test_cdylib_vk_live_shm_broker_and_bulk_arena!
+  test_bug_b_4mib_buffer_compute_pipelines_and_helpers!
   0_i32
 end

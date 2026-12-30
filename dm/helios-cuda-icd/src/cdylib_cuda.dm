@@ -1,18 +1,17 @@
 # Helios CUDA Driver API Shim — Live Shared-Library (`libhelios_cuda_icd.so`) C-ABI Entrypoint
-#
-# Compiled via `dm build --shared --verified -O3 -o libhelios_cuda_icd.so src/cdylib_cuda.dm`
-# (pure Demantoid, ZERO `.c` files). Exports ALL 85 canonical CUDA Driver API (`cu*`)
-# C-ABI symbols matching Rust `helios-cuda-icd` byte-for-byte, wired directly to the live
-# `CudaTransportClient` (`HELIOS_HOST_ADDR` TCP HMAC-SHA256+CRC32C or SHM broker) against
-# live `helios-host` (real NVIDIA RTX A5000).
-#
-# Keeps `src/cuda_abi.dm` (`no_alloc`, freestanding) untouched for zero-dep Win64 DLL builds.
+# Owns:    All 85 exported CUDA Driver API (`cu*`) symbols, context stack, ParamInfo cache, zero-alloc SHM launch/DtoH
+# Flow:    libcuda.so.1 callers -> cdylib_cuda -> rpc_transport (SHM BulkArena / TCP) -> helios-host
+# Failure: returns canonical CUresult error codes; logs structured `helios_proto.debug_trace` diagnostics when enabled
+# Debug:   HELIOS_DEBUG=rpc,shm,gpu (parsed once at cuInit -> 0 ns hot-path cost when 0)
 
 module HeliosCudaIcdCdylib
 
 import std.os.ffi as ffi
 import std.core.endian as endian
+import helios_proto.opcodes as op
+import helios_proto.debug_trace as dt
 import cuda_core as cc
+import cuda_struct_offsets as cso
 import module_parser as mp
 import rpc_codec as rpc
 import rpc_transport as transport
@@ -74,14 +73,27 @@ static mut G_PRIMARY_FLAGS: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
 static mut G_HOST_PTRS: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
 static mut G_HOST_SIZES: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
 
-# Reusable 64 KiB BSS scratch for zero-alloc SHM completion ring pops (under `G_CUDA_LOCK`)
+# Reusable 64 KiB BSS scratch for zero-alloc SHM completion ring pops & 4 KiB BSS launch packer (under `G_CUDA_LOCK`)
 static mut G_CUDA_SHM_RX_SCRATCH: FixedArray[UInt8, 65536] = FixedArray.filled(0_u8)
+static mut G_CUDA_LAUNCH_SCRATCH: FixedArray[UInt8, 4096] = FixedArray.filled(0_u8)
+static mut G_CUDA_DEBUG_MASK: UInt32 = 0_u32
 
 # Per-function `CudaParamInfo` cache (up to 64 functions x 32 params -> 0 repeated ParamInfo RTTs)
 static mut G_PINFO_FIDS: FixedArray[UInt64, 64] = FixedArray.filled(0_u64)
 static mut G_PINFO_COUNTS: FixedArray[UInt32, 64] = FixedArray.filled(0_u32)
 static mut G_PINFO_SIZES: FixedArray[UInt32, 2048] = FixedArray.filled(0_u32)
 static mut G_PINFO_NEXT_SLOT: UInt32 = 0_u32
+
+def find_cached_param_slot(fid: UInt64) -> Int64
+  trusted(reason: "find cached CUDA function parameter slot without heap allocation") do
+    for slot in 0...cso.CUDA_PINFO_CACHE_SLOTS
+      if Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_PINFO_FIDS), slot * 8)) == fid
+        return slot
+      end
+    end
+    -1
+  end
+end
 
 def lookup_cached_param_sizes(fid: UInt64) -> Option[Array[UInt32]]
   trusted(reason: "lookup cached CUDA function parameter sizes table") do
@@ -276,6 +288,10 @@ end
 
 def ensure_connected_and_init!(flags: UInt32) -> UInt32
   return cc.CUDA_ERROR_INVALID_VALUE if !cc.cuda_init_flags_valid?(flags)
+  mask = dt.debug_mask_from_env
+  trusted(reason: "cache HELIOS_DEBUG bitmask once at cuInit") do
+    Mem.volatile_write_u32(Mem.addr_of(G_CUDA_DEBUG_MASK), mask)
+  end
   kind = trusted(reason: "check existing CUDA transport kind") do
     Mem.volatile_read_u32(Mem.addr_of(G_CUDA_TRANSPORT_KIND))
   end
@@ -1115,6 +1131,35 @@ def do_memcpy_dtoh!(dst_host: RawPtr, src_dptr: UInt64, byte_count: UInt64, stre
   cid = current_ctx_id
   return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
   lock_cuda!
+  kind = trusted(reason: "check active CUDA transport kind for zero-copy single-copy SHM DtoH") do
+    Mem.volatile_read_u32(Mem.addr_of(G_CUDA_TRANSPORT_KIND))
+  end
+  if kind == transport.TRANSPORT_SHM
+    seq = trusted(reason: "read CUDA RPC seq for single-copy SHM DtoH") do
+      Mem.volatile_read_u64(Mem.addr_of(G_CUDA_NEXT_SEQ))
+    end
+    scratch_addr = trusted(reason: "address of static 64 KiB BSS CUDA rx scratch") do
+      ffi.ptr_to_u64(Mem.addr_of(G_CUDA_SHM_RX_SCRATCH))
+    end
+    res = transport.raw_shm_recv_cuda_dtoh_raw!(
+      load_cuda_raw_shm, cid, src_dptr, stream_opt, dst_host, byte_count, seq, scratch_addr, cso.CUDA_SHM_RX_SCRATCH_BYTES
+    )
+    match res
+      when Ok(next_seq) then
+        trusted(reason: "update CUDA RPC seq after SHM DtoH") do
+          Mem.volatile_write_u64(Mem.addr_of(G_CUDA_NEXT_SEQ), next_seq)
+        end
+        unlock_cuda!
+        return cc.CUDA_SUCCESS
+      when Err(e) then
+        dmask = trusted(reason: "read cached CUDA debug mask") do Mem.volatile_read_u32(Mem.addr_of(G_CUDA_DEBUG_MASK)) end
+        if dt.trace_enabled?(dmask, dt.TRACE_GPU)
+          dt.log_error_line(dt.format_cuda_error("helios-cuda-icd", cid, "cuMemcpyDtoH", e, "bytes=#{byte_count}"))
+        end
+        unlock_cuda!
+        return e
+    end
+  end
   mut cli = match borrow_live_client
     when Some(c) then c
     when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
@@ -1254,9 +1299,9 @@ def read_module_image_bytes(image: RawPtr) -> Option[Array[UInt8]]
   m3 = Mem.volatile_read_u8(Ffi.ptr_add(image, 3))
   magic = m0.to_u32 | (m1.to_u32 << 8_u32) | (m2.to_u32 << 16_u32) | (m3.to_u32 << 24_u32)
   mut img_len: UInt64 = 0_u64
-  if magic == 0xBA55ED50_u32
-    hdr_sz = Mem.volatile_read_u16(Ffi.ptr_add(image, 6)).to_u64
-    fat_sz = Mem.volatile_read_u64(Ffi.ptr_add(image, 8))
+  if magic == cso.CUDA_FATBIN_MAGIC
+    hdr_sz = Mem.volatile_read_u16(Ffi.ptr_add(image, cso.CUDA_FATBIN_OFF_HDR_SIZE)).to_u64
+    fat_sz = Mem.volatile_read_u64(Ffi.ptr_add(image, cso.CUDA_FATBIN_OFF_PAYLOAD_SIZE))
     match cc.cuda_fatbin_total_len_verified(magic, hdr_sz, fat_sz)
       when Some(t) then img_len = t
       when None    then return None
@@ -1264,7 +1309,7 @@ def read_module_image_bytes(image: RawPtr) -> Option[Array[UInt8]]
   else
     # NUL-terminated PTX text (capped at 16 MiB)
     mut len: Int64 = 0
-    while len < 16777216
+    while len < cso.CUDA_MAX_PTX_SCAN_BYTES
       b = Mem.volatile_read_u8(Ffi.ptr_add(image, len))
       len += 1
       break if b == 0_u8
@@ -1372,6 +1417,72 @@ pub def live_cu_module_get_function(p_func: RawPtr, hmod: RawPtr, p_name: RawPtr
   end
 end
 
+# Zero-allocation fast-path SHM kernel launch packer (packs directly into 4 KiB BSS G_CUDA_LAUNCH_SCRATCH).
+def try_fast_shm_launch_kernel!(
+  cid: UInt64,
+  fid: UInt64,
+  gx: UInt32, gy: UInt32, gz: UInt32,
+  bx: UInt32, by: UInt32, bz: UInt32,
+  shared_mem: UInt32,
+  stream_id: UInt64,
+  kernel_params: RawPtr,
+  cache_slot: Int64
+) -> Option[UInt32]
+  cnt: UInt32 = if Ffi.null?(kernel_params)
+    0_u32
+  elsif cache_slot >= 0
+    trusted(reason: "read cached param count for zero-alloc launch") do
+      Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_PINFO_COUNTS), cache_slot * 4))
+    end
+  else
+    return None
+  end
+  mut pos: Int64 = cso.CUDA_LAUNCH_HDR_SIZE
+  base = trusted(reason: "pack OP_CUDA_LAUNCH_KERNEL header into static 4 KiB BSS scratch") do
+    p = Mem.addr_of(G_CUDA_LAUNCH_SCRATCH)
+    Mem.volatile_write_u64(Ffi.ptr_add(p, cso.CUDA_LAUNCH_OFF_CTX_ID), cid)
+    Mem.volatile_write_u64(Ffi.ptr_add(p, cso.CUDA_LAUNCH_OFF_FUNC_ID), fid)
+    Mem.volatile_write_u32(Ffi.ptr_add(p, cso.CUDA_LAUNCH_OFF_GX), gx)
+    Mem.volatile_write_u32(Ffi.ptr_add(p, cso.CUDA_LAUNCH_OFF_GY), gy)
+    Mem.volatile_write_u32(Ffi.ptr_add(p, cso.CUDA_LAUNCH_OFF_GZ), gz)
+    Mem.volatile_write_u32(Ffi.ptr_add(p, cso.CUDA_LAUNCH_OFF_BX), bx)
+    Mem.volatile_write_u32(Ffi.ptr_add(p, cso.CUDA_LAUNCH_OFF_BY), by)
+    Mem.volatile_write_u32(Ffi.ptr_add(p, cso.CUDA_LAUNCH_OFF_BZ), bz)
+    Mem.volatile_write_u32(Ffi.ptr_add(p, cso.CUDA_LAUNCH_OFF_SHARED_MEM), shared_mem)
+    Mem.volatile_write_u64(Ffi.ptr_add(p, cso.CUDA_LAUNCH_OFF_STREAM_ID), stream_id)
+    Mem.volatile_write_u32(Ffi.ptr_add(p, cso.CUDA_LAUNCH_OFF_PARAM_COUNT), cnt)
+    p
+  end
+  if cnt > 0_u32
+    base_idx = cache_slot * cso.CUDA_PINFO_MAX_PARAMS
+    for pi in 0...cnt.to_i64
+      arg_sz = trusted(reason: "read cached param size for zero-alloc launch") do
+        Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_PINFO_SIZES), (base_idx + pi) * 4)).to_u64
+      end
+      return None if pos.to_u64 + 8_u64 + arg_sz > cso.CUDA_LAUNCH_SCRATCH_BYTES
+      arg_ptr_u64 = Mem.volatile_read_u64(Ffi.ptr_add(kernel_params, pi * 8))
+      return Some(cc.CUDA_ERROR_INVALID_VALUE) if arg_ptr_u64 == 0_u64
+      Mem.volatile_write_u32(Ffi.ptr_add(base, pos), arg_sz.to_u32)
+      pos += 4
+      if arg_sz > 0_u64
+        trusted(reason: "copy kernelParams[i] directly into BSS launch scratch") do
+          ffi.memmove!(Ffi.ptr_add(base, pos), ffi.u64_to_ptr(arg_ptr_u64), arg_sz)
+        end
+        pos += arg_sz.to_i64
+      end
+    end
+  end
+  Mem.volatile_write_u32(Ffi.ptr_add(base, pos), 0_u32) # extra_buffer len = 0
+  pos += 4
+  seq = trusted(reason: "allocate next CUDA seq for zero-alloc SHM launch") do
+    s = Mem.volatile_read_u64(Mem.addr_of(G_CUDA_NEXT_SEQ))
+    Mem.volatile_write_u64(Mem.addr_of(G_CUDA_NEXT_SEQ), s + 1_u64)
+    s
+  end
+  scratch_addr = trusted(reason: "address of BSS launch scratch") do ffi.ptr_to_u64(base) end
+  Some(transport.raw_shm_send_cuda_raw_ptr!(load_cuda_raw_shm, op.OP_CUDA_LAUNCH_KERNEL, seq, scratch_addr, pos.to_u64))
+end
+
 #[export("cuLaunchKernel")]
 #[extern_c(no_unwind)]
 pub def live_cu_launch_kernel(
@@ -1392,6 +1503,19 @@ pub def live_cu_launch_kernel(
     gx.to_u64, gy.to_u64, gz.to_u64, bx.to_u64, by.to_u64, bz.to_u64, shared_mem.to_u64
   )
   lock_cuda!
+  kind = trusted(reason: "check SHM transport for zero-alloc launch fast path") do
+    Mem.volatile_read_u32(Mem.addr_of(G_CUDA_TRANSPORT_KIND))
+  end
+  stream_id = ptr_to_id(hstream)
+  if kind == transport.TRANSPORT_SHM
+    cslot = if Ffi.null?(kernel_params) then -1 else find_cached_param_slot(fid) end
+    if Ffi.null?(kernel_params) || cslot >= 0
+      if fast_rc = try_fast_shm_launch_kernel!(cid, fid, gx, gy, gz, bx, by, bz, shared_mem, stream_id, kernel_params, cslot)
+        unlock_cuda!
+        return fast_rc
+      end
+    end
+  end
   mut cli = match borrow_live_client
     when Some(c) then c
     when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
@@ -1411,7 +1535,7 @@ pub def live_cu_launch_kernel(
     end
   end
   pkt = match rpc.encode_launch_kernel_raw_ptrs(
-    cid, fid, gx, gy, gz, bx, by, bz, shared_mem, ptr_to_id(hstream), p_sizes.size.to_u32, p_sizes, kernel_params
+    cid, fid, gx, gy, gz, bx, by, bz, shared_mem, stream_id, p_sizes.size.to_u32, p_sizes, kernel_params
   )
     when Ok(w)  then w
     when Err(e) then return_live_client!(mut cli); unlock_cuda!; return e

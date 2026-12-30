@@ -1,14 +1,8 @@
-# Helios Vulkan 1.3 ICD — Formally Verified 256B `HostShadow` Coherency Engine,
-# Buddy/Tier-2 Sub-Allocator Math & ICD ABI Invariants (`no_alloc`, `pure`, cross-target safe)
-#
-# Encodes and proves the critical invariants documented in `helios-ops/SKILL.md`:
-#   1. `SHADOW_PAGE_SIZE = 256` (matching `minUniformBufferOffsetAlignment = 256`) prevents
-#      4 KiB false-sharing between adjacent UBO/GPU-written slices in 16 MiB HostShadow rings.
-#   2. `write_shadow_range_preserving_cpu_dirty` NEVER overwrites any 256-byte block with
-#      newer unflushed CPU writes (root-cause prevention of `NVRM: Xid 109` shader hangs).
-#   3. Coalescing merge gap is forced to `0` whenever `pending_readback_ranges` is non-empty.
-#   4. Strict submit ordering: `FlushingShadows -> EnqueuedSubmit -> MarkedGpuWrites`.
-#   5. Partially overlapped boundary OS write-watch pages keep their dirty bit.
+# Helios Vulkan ICD — Pure Verified HostShadow & ICD Version Core (`no_alloc`)
+# Owns:    VK_* result constants, verified dirty-block math, ICD version negotiation
+# Flow:    icd_abi, cdylib_vk*, memory, vk_session -> shadow_core
+# Failure: pure/total verified functions; never allocates or panics
+# Debug:   Verified by tests/shadow_memory_test.dm & helios-vk-icd/specs.lock
 
 module HeliosVkIcdShadowCore
 no_alloc

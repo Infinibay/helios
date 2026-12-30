@@ -1,8 +1,8 @@
-# Helios Vulkan 1.3 ICD — Generational Handle Allocator, Quarantined Sync Slots & Device Slots
-#
-# Faithfully ports `helios/crates/helios-vk-icd/src/handles.rs` and `lib.rs` device-slot
-# occupancy bitmap (C1 fix), reusing `helios_proto.handle` & `helios_shm.constants.SYNC_SLOT_COUNT`
-# (`pure` — zero FFI/Unsafe).
+# Helios Vulkan ICD — Generational Handle Tables & Submit Order Tracking
+# Owns:    DeviceSlotAllocator, DeviceHandleTable, SubmitOrderTracker, fence epochs
+# Flow:    VkLiveSession & cdylib_vk -> handles -> helios_proto.handle
+# Failure: rejects stale generations or out-of-range slots cleanly
+# Debug:   HELIOS_DEBUG=gpu (verified by tests/handles_cmd_test.dm)
 
 module HeliosVkIcdHandles
 

@@ -1,12 +1,8 @@
-# Helios Control (`helios-ctl`) — Recursive PE Discovery & Graphics-API Classification (`pure`, 0 TCB)
-#
-# Faithfully ports `helios/crates/helios-ctl/src/discover.rs`:
-# - Inspects `.exe` PEs and sibling engine `.dll`s (e.g., Unity `UnityPlayer.dll`), ignoring
-#   Helios's own managed translation DLLs and UI shell markers so prior bindings never bias classification.
-# - Distinguishes `DIR_GFX_DIRECTX` vs `DIR_GFX_VULKAN_ONLY` (e.g., native Vulkan apps that
-#   dynamically load `dxgi.dll` for adapter LUID / monitor matching).
-# - Walks subdirectories deterministically up to `policy.MAX_SCAN_DEPTH`, skipping `d3d12/`,
-#   `.git/`, `node_modules/`, and `__pycache__/`.
+# Helios Control CLI — Game Directory & DirectX/Vulkan Executable Discovery
+# Owns:    Recursive PE directory scan, UI-shell filtering, API requirement inference
+# Flow:    binder -> discover -> pe & policy -> std.io.fs
+# Failure: skips unreadable/traversal directories cleanly without aborting scans
+# Debug:   `helios-ctl --self-test`
 
 module HeliosCtlDiscover
 

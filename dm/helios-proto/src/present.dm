@@ -1,7 +1,8 @@
-# Helios Protocol — Zero-Copy Present IPC (`HPRS`), WSI Wire Payloads & `PIXEL_ENCODING_RLE4`
-#
-# Wire-compatible with `helios/crates/helios-proto/src/present.rs` and
-# `helios/crates/helios-shm/src/layout/wire.rs` (HPRS structs).
+# Helios Protocol — HPRS Present IPC Wire Structs & WSI Swapchain Codecs
+# Owns:    RegisterSwapchainImage (168B), PresentSlot (64B), PresentAck (48B), SetCursor
+# Flow:    helios-host <-> HPRS Unix socket <-> infinigpu-host
+# Failure: enforces exact HPRS wire sizes and bounded RGBA cursor dimensions
+# Debug:   HELIOS_DEBUG=wsi (verified by tests/present_events_auth_test.dm)
 
 module HeliosProtoPresent
 

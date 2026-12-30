@@ -1,7 +1,8 @@
-# Helios Protocol — Canonical Packet Opcodes, Unified 32B Header, BulkArenaRef & Error Codes (`no_alloc`)
-#
-# Wire-compatible with `helios/crates/helios-proto/src/opcodes.rs` and
-# `helios/crates/helios-shm/src/layout/{constants.rs, wire.rs}`.
+# Helios Protocol — Canonical Wire Opcodes, Packet Flags & 32B Header Helpers (`no_alloc`)
+# Owns:    OP_CTRL_*, OP_VK_*, OP_WSI_*, OP_EVT_*, OP_CUDA_*, FLAG_*, domain classifiers
+# Flow:    all Helios transports & dispatchers -> opcodes & debug_trace.opcode_name
+# Failure: pure constants & total verified framing/domain invariants
+# Debug:   Use `helios_proto.debug_trace.opcode_name(op)` for human-readable logging
 
 module HeliosProtoOpcodes
 no_alloc

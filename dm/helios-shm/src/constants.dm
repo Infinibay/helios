@@ -1,5 +1,8 @@
-# Helios SHM — Protocol Constants, Feature Bits, Wire Offsets & Verified Alignment Kernels
-# 100% `no_alloc`: zero heap allocations, byte-exact parity with Rust `helios-shm`.
+# Helios SHM — Canonical Wire Constants, Offsets & Power-of-2 Helpers (`no_alloc`)
+# Owns:    SHM magic numbers, page/cache-line alignment constants, superblock & ring offsets
+# Flow:    all helios-shm, helios-proto, helios-host, and guest ICD modules -> constants
+# Failure: pure constants & total verified arithmetic helpers; never allocates or fails
+# Debug:   ABI parity verified by helios-shm/tests/abi_layout_test.dm
 
 module HeliosShmConstants
 no_alloc
