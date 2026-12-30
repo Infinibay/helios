@@ -505,6 +505,7 @@ def create_worker_vm_session!(
   vm_id: StrView,
   gpu_index: UInt32,
   has_heap: Bool,
+  coherent_heap_off: UInt64,
   region: shm_region.ShmRegion,
   mut locked_reg: sync_mu.Locked[api.VmRegistry]
 ) -> sess.VmSession
@@ -524,7 +525,8 @@ def create_worker_vm_session!(
       when Err(_) then _ = vm_sess.enable_real_vulkan!(None)
     end
   end
-  if cuda_ok && region.len > 0_u64
+  if region.len > 0_u64
+    vm_sess.set_shm_coherent_heap_offset!(coherent_heap_off)
     _ = vm_sess.register_pinned_shm!(region.base_ptr, region.len)
   end
   vm_sess
@@ -574,7 +576,9 @@ pub def serve_vm_shm_session_locked!(
     return Ok(ShmPumpStats.new(packets_processed: 0_u64, replies_sent: 0_u64, events_sent: 0_u64, bulk_rx_packets: 0_u64, bulk_tx_packets: 0_u64))
   end
 
-  mut vm_sess = create_worker_vm_session!(vm_id, gpu_index, host_sess.coherent_heap_raw.some?, region, mut locked_reg)
+  has_coh = host_sess.coherent_heap_raw.some?
+  coh_min_off = if has_coh then host_sess.geometry.coherent_heap_offset else region.len end
+  mut vm_sess = create_worker_vm_session!(vm_id, gpu_index, has_coh, coh_min_off, region, mut locked_reg)
   mut channels = Array[shm_region.HostQueueChannel].with_capacity(q_cnt.to_u64)
   for qi in 0_u32...q_cnt
     match host_sess.take_queue_channel!(qi)

@@ -94,12 +94,13 @@ def test_vk_structs_and_cuda_ops_unit
   t.eq!(endian.read_le_i32(blt.as_bytes, 60_u64), 64_i32)
   t.eq!(endian.read_le_i32(blt.as_bytes, 72_u64), 0_i32)
 
-  # Direct coverage of `vk_resolve_shm_host_ptr`
-  t.eq!(vk_abi.vk_resolve_shm_host_ptr(0x7000_0000_u64, 0x0100_0000_u64, 0x0040_0000_u64, 0x0040_0000_u64), 0x7040_0000_u64)
-  t.eq!(vk_exec.vk_resolve_shm_host_ptr(0x7000_0000_u64, 0x0100_0000_u64, 0x00F0_0000_u64, 0x0040_0000_u64), 0_u64)
-  t.eq!(vk_exec.vk_resolve_shm_host_ptr(0x7000_0000_u64, 0x0100_0000_u64, 0x0100_0000_u64, 4096_u64), 0_u64)
-  t.eq!(vk_exec.vk_resolve_shm_host_ptr(0_u64, 0_u64, 0x1000_0000_u64, 4096_u64), 0x1000_0000_u64)
-  t.eq!(vk_exec.vk_resolve_shm_host_ptr(0_u64, 0_u64, 0x1000_0000_u64, 0_u64), 0_u64)
+  # Direct coverage of `vk_resolve_shm_host_ptr` (including coherent_heap_offset lower-bound guard!)
+  t.eq!(vk_abi.vk_resolve_shm_host_ptr(0x7000_0000_u64, 0x0040_0000_u64, 0x0100_0000_u64, 0x0040_0000_u64, 0x0040_0000_u64), 0x7040_0000_u64)
+  t.eq!(vk_abi.vk_resolve_shm_host_ptr(0x7000_0000_u64, 0x0040_0000_u64, 0x0100_0000_u64, 0_u64, 0x0040_0000_u64), 0_u64)
+  t.eq!(vk_exec.vk_resolve_shm_host_ptr(0x7000_0000_u64, 0x0040_0000_u64, 0x0100_0000_u64, 0x00F0_0000_u64, 0x0040_0000_u64), 0_u64)
+  t.eq!(vk_exec.vk_resolve_shm_host_ptr(0x7000_0000_u64, 0x0040_0000_u64, 0x0100_0000_u64, 0x0100_0000_u64, 4096_u64), 0_u64)
+  t.eq!(vk_exec.vk_resolve_shm_host_ptr(0_u64, 0_u64, 0_u64, 0x1000_0000_u64, 4096_u64), 0x1000_0000_u64)
+  t.eq!(vk_exec.vk_resolve_shm_host_ptr(0_u64, 0_u64, 0_u64, 0x1000_0000_u64, 0_u64), 0_u64)
 
   # Direct coverage of `cuda_exec_ops` helpers
   _ = cops.cu_ptr_from_u64(0_u64)
@@ -340,6 +341,7 @@ def test_live_rapid_submit_burst_200_and_coherent_shm_4m
     when Ok(r)  then r
     when Err(_) then assert(false); return ()
   end
+  vm.set_shm_coherent_heap_offset!(4_194_304_u64)
   _ = vm.register_pinned_shm!(region.base_ptr, region.len)
 
   mut auth_mgr = sa.AuthManager.create("")
@@ -369,6 +371,11 @@ def test_live_rapid_submit_burst_200_and_coherent_shm_4m
   shm_mem_h = endian.read_le_u64(r_reg.reply_payload.as_bytes, 0_u64)
   assert(shm_mem_h != 0_u64)
   t.eq!(r_reg.reply_payload[8], 0_u8)
+
+  # Control-ring / superblock offset (0 < coherent_heap_offset) MUST be rejected cleanly!
+  mut w_sb_rej = codec.BinWriter.create
+  w_sb_rej.write_u64!(shm_sz); w_sb_rej.write_u64!(0_u64); w_sb_rej.write_u32!(0xFFFF_FFFF_u32)
+  t.eq!(call_pkt!(mut vm, op.OP_VK_REGISTER_SHM_MEMORY, dev_cid, w_sb_rej.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_flags, op.FLAG_ERROR)
 
   # Out-of-bounds SHM offset MUST be rejected cleanly
   mut w_oob = codec.BinWriter.create

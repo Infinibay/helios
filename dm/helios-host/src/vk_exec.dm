@@ -131,7 +131,7 @@ pub def vk_driver_id_for_vendor(vendor_id: UInt32) -> Int32 = abi.vk_driver_id_f
 pub def vk_submit_ring_next(cursor: UInt64) -> UInt64 = abi.vk_submit_ring_next(cursor)
 pub def vk_clamp_wait_slice_ns(timeout_ns: UInt64) -> UInt64 = abi.vk_clamp_wait_slice_ns(timeout_ns)
 pub def vk_clamp_host_queue_count(avail: UInt32) -> UInt32 = abi.vk_clamp_host_queue_count(avail)
-pub def vk_resolve_shm_host_ptr(shm_base: UInt64, shm_len: UInt64, raw_ptr_or_off: UInt64, size: UInt64) -> UInt64 = abi.vk_resolve_shm_host_ptr(shm_base, shm_len, raw_ptr_or_off, size)
+pub def vk_resolve_shm_host_ptr(shm_base: UInt64, shm_min_off: UInt64, shm_len: UInt64, raw_ptr_or_off: UInt64, size: UInt64) -> UInt64 = abi.vk_resolve_shm_host_ptr(shm_base, shm_min_off, shm_len, raw_ptr_or_off, size)
 
 # ============================================================================
 # 2. Core Device, Buffer, Memory & Command-Pool FFI (`libvulkan.so.1`)

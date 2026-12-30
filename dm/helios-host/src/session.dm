@@ -87,6 +87,7 @@ pub struct VmSession
   conditional_rendering_enabled: Bool
   has_shm_heap: Bool
   shm_base_addr: UInt64
+  shm_coherent_heap_off: UInt64
   shm_region_len: UInt64
   cuda_available: Bool
   debug_mask: UInt32
@@ -112,6 +113,7 @@ impl VmSession
       conditional_rendering_enabled: false,
       has_shm_heap: has_shm_heap,
       shm_base_addr: 0_u64,
+      shm_coherent_heap_off: 0_u64,
       shm_region_len: 0_u64,
       cuda_available: cuda_available,
       debug_mask: dt.debug_mask_from_env,
@@ -149,8 +151,13 @@ impl VmSession
     @cuda_engine.register_pinned_shm!(base_ptr, byte_len)
   end
 
+  pub def set_shm_coherent_heap_offset!(min_off: UInt64)
+    @shm_coherent_heap_off = min_off
+  end
+
   pub def unregister_pinned_shm!
     @shm_base_addr = 0_u64
+    @shm_coherent_heap_off = 0_u64
     @shm_region_len = 0_u64
     @cuda_engine.unregister_pinned_shm!
   end
@@ -549,7 +556,7 @@ impl VmSession
   end
 
   def dispatch_context_vk_local_op!(ctx_idx: UInt64, opcode: UInt16, payload: Bytes) -> sa.DispatchOutcome
-    match vk_mem.dispatch_vk_mem_local_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, @conditional_rendering_enabled, @bda_allowed, @shm_base_addr, @shm_region_len, payload)
+    match vk_mem.dispatch_vk_mem_local_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, @conditional_rendering_enabled, @bda_allowed, @shm_base_addr, @shm_coherent_heap_off, @shm_region_len, payload)
       when Some(out) then return out
       when None      then ()
     end
