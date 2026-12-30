@@ -1047,6 +1047,47 @@ def test_wave4_extended_wire_wsi_secondary_cb_and_coverage!
   assert(!Ffi.null?(vkcmd.resolve_cmd_proc(cstr_buf("vkCmdExecuteCommands").as_ptr)))
   assert(!Ffi.null?(vkcmd.resolve_cmd_proc(cstr_buf("vkCmdBeginQuery").as_ptr)))
   assert(!Ffi.null?(vkcmd.resolve_cmd_proc(cstr_buf("vkCmdSetEvent2").as_ptr)))
+  assert(!Ffi.null?(vkso.resolve_sync_obj_proc(cstr_buf("vkGetPipelineCacheData").as_ptr)))
+
+  # 5. Wave 4b regression: 300-command CB (> 64), > 4096B push constants (no wrap clobber), and vkGetPipelineCacheData
+  test.eq!(vkst.MAX_TRACKED_OBJS, 1024)
+  test.eq!(vkst.MAX_CB_SLOTS, 256)
+  test.eq!(vkst.CMDS_PER_CB, 1024)
+  test.eq!(vkst.PUSH_CONST_STAGE_CAP, 65536_u64)
+  vkst.reset_cb_ring!(5)
+  mut pc_first_off: UInt32 = 0_u32
+  mut pc_last_off: UInt32 = 0_u32
+  for ci in 0...300
+    mut pc16 = Array[UInt8].filled(16, (ci % 251).to_u8)
+    po = vkst.stash_push_constants!(pc16.as_ptr, 16_u32)
+    if ci == 0 then pc_first_off = po end
+    if ci == 299 then pc_last_off = po end
+    vkst.push_recorded_cmd_for!(5, vkst.REC_OP_DISPATCH, (ci + 1).to_u64, 1_u64, 1_u64, 0_u64, 0_u64)
+  end
+  test.eq!(vkst.cmd_ring_count_for(5), 300_u32)
+  test.eq!(vkst.read_cmd_ring_entry_for(5, 299).a0, 300_u64)
+  assert(pc_first_off != pc_last_off)
+  sl0 = vkst.read_push_constants_slice(pc_first_off, 16_u32)
+  sl1 = vkst.read_push_constants_slice(pc_last_off, 16_u32)
+  test.eq!(sl0[0], 0_u8)
+  test.eq!(sl1[0], (299 % 251).to_u8)
+  vkst.reset_cb_ring!(5)
+
+  mut pcd_hdr = Array[UInt8].filled(32, 0_u8)
+  vkst.fill_pipeline_cache_header(pcd_hdr.as_ptr)
+  test.eq!(Mem.volatile_read_u32(pcd_hdr.as_ptr), 32_u32)
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(pcd_hdr.as_ptr, 4)), 1_u32)
+  p_gpcd = vkso.resolve_sync_obj_proc(cstr_buf("vkGetPipelineCacheData").as_ptr)
+  mut pc_sz: UInt64 = 0_u64
+  test.eq!(trusted(reason: "vkGetPipelineCacheData size query") do Ffi.call[Int32](p_gpcd, Ffi.null, 1_u64, Mem.addr_of(pc_sz), Ffi.null) end, sc.VK_SUCCESS)
+  test.eq!(pc_sz, 32_u64)
+  mut pc_small: UInt64 = 8_u64
+  mut pc_out = Array[UInt8].filled(32, 0_u8)
+  test.eq!(trusted(reason: "vkGetPipelineCacheData small cap") do Ffi.call[Int32](p_gpcd, Ffi.null, 1_u64, Mem.addr_of(pc_small), pc_out.as_ptr) end, sc.VK_INCOMPLETE)
+  test.eq!(pc_small, 0_u64)
+  test.eq!(trusted(reason: "vkGetPipelineCacheData full read") do Ffi.call[Int32](p_gpcd, Ffi.null, 1_u64, Mem.addr_of(pc_sz), pc_out.as_ptr) end, sc.VK_SUCCESS)
+  test.eq!(Mem.volatile_read_u32(pc_out.as_ptr), 32_u32)
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(pc_out.as_ptr, 4)), 1_u32)
 end
 
 def main -> Int32

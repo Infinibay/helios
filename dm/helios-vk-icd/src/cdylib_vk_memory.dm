@@ -54,6 +54,7 @@ def try_alloc_coherent_shm!(dev_ctx: UInt64, req_mt: UInt32, mt_props: UInt32, s
   eff_mt = if is_sys_hc && st.coherent_shm_mt < 32_u32 then st.coherent_shm_mt else req_mt end
   type_bits: UInt32 = if eff_mt < 32_u32 then (1_u32 << eff_mt) else 0xFFFFFFFF_u32 end
   reg_req = vks.encode_register_shm_memory_req(aligned_sz, shm_off, type_bits)
+  mask = st.debug_mask
   match st.live_call_rpc!(op.OP_VK_REGISTER_SHM_MEMORY, dev_ctx, reg_req.as_bytes)
     when Ok(rep) then
       match vks.decode_register_shm_memory_resp(rep.as_bytes)
@@ -61,12 +62,17 @@ def try_alloc_coherent_shm!(dev_ctx: UInt64, req_mt: UInt32, mt_props: UInt32, s
           if reg_h != 0_u64
             st.advance_shm_slab_cursor!(aligned_sz)
             raw_shm = st.load_raw_shm
+            dt.trace_rpc_line(mask, "helios-vk-icd", dev_ctx, op.OP_VK_REGISTER_SHM_MEMORY, 0_u64, "COHERENT_SHM ok size=#{aligned_sz} shm_off=#{shm_off} eff_mt=#{eff_mt}")
             return Some(CoherentAllocResult.new(mem_handle: reg_h, bar2_ptr: raw_shm.shm_base + shm_off))
           end
           None
-        when Err(_) then None
+        when Err(e) then
+          dt.trace_rpc_line(mask, "helios-vk-icd", dev_ctx, op.OP_VK_REGISTER_SHM_MEMORY, 0_u64, "COHERENT_SHM decode fallback: #{e}")
+          None
       end
-    when Err(_) then None
+    when Err(e) then
+      dt.trace_rpc_line(mask, "helios-vk-icd", dev_ctx, op.OP_VK_REGISTER_SHM_MEMORY, 0_u64, "COHERENT_SHM rpc fallback size=#{aligned_sz} shm_off=#{shm_off} eff_mt=#{eff_mt}: #{e}")
+      None
   end
 end
 

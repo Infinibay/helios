@@ -521,6 +521,25 @@ def live_vk_destroy_pipeline(_dev: RawPtr, h_val: UInt64, _p_alloc: RawPtr)
   send_destroy_rpc!(op.OP_VK_DESTROY_PIPELINE, h_val)
 end
 
+#[extern_c(no_unwind)]
+def live_vk_get_pipeline_cache_data(_dev: RawPtr, _cache: UInt64, p_sz: RawPtr, p_data: RawPtr) -> Int32
+  return sc.VK_ERROR_INITIALIZATION_FAILED if Ffi.null?(p_sz)
+  if Ffi.null?(p_data)
+    Mem.volatile_write_u64(p_sz, 32_u64)
+    return sc.VK_SUCCESS
+  end
+  cap = Mem.volatile_read_u64(p_sz)
+  if cap < 32_u64
+    Mem.volatile_write_u64(p_sz, 0_u64)
+    return sc.VK_INCOMPLETE
+  end
+  st.acquire_lock!
+  st.fill_pipeline_cache_header(p_data)
+  st.release_lock!
+  Mem.volatile_write_u64(p_sz, 32_u64)
+  sc.VK_SUCCESS
+end
+
 # ============================================================================
 # 3. Fences (Multi-Fence Wait + Real vkGetFenceStatus), Semaphores, Events & Queries
 # ============================================================================
@@ -859,6 +878,7 @@ pub def resolve_sync_obj_proc(p_name: RawPtr) -> RawPtr
   elsif st.cstr_eq?(p_name, "vkCreateComputePipelines") then return Ffi.ptr_add(live_vk_create_compute_pipelines, 0)
   elsif st.cstr_eq?(p_name, "vkCreateGraphicsPipelines") then return Ffi.ptr_add(live_vk_create_graphics_pipelines, 0)
   elsif st.cstr_eq?(p_name, "vkDestroyPipeline") then return Ffi.ptr_add(live_vk_destroy_pipeline, 0)
+  elsif st.cstr_eq?(p_name, "vkGetPipelineCacheData") then return Ffi.ptr_add(live_vk_get_pipeline_cache_data, 0)
   elsif st.cstr_eq?(p_name, "vkCreateFence") then return Ffi.ptr_add(live_vk_create_fence, 0)
   elsif st.cstr_eq?(p_name, "vkDestroyFence") then return Ffi.ptr_add(live_vk_destroy_fence, 0)
   elsif st.cstr_eq?(p_name, "vkResetFences") then return Ffi.ptr_add(live_vk_reset_fences, 0)

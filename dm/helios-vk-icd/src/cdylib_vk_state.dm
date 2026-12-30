@@ -58,10 +58,11 @@ pub const MEM_FLAG_SHM: UInt32 = 1_u32
 pub const MEM_FLAG_HOST_COHERENT: UInt32 = 2_u32
 pub const MEM_FLAG_MAPPED: UInt32 = 4_u32
 pub const MEM_FLAG_HOST_VISIBLE: UInt32 = 8_u32
-pub const MAX_TRACKED_OBJS: Int64 = 256
-pub const MAX_CB_SLOTS: Int64 = 32
-pub const CMDS_PER_CB: Int64 = 64
-pub const EXT_CMD_STAGE_CAP: UInt64 = 65536_u64
+pub const MAX_TRACKED_OBJS: Int64 = 1024
+pub const MAX_CB_SLOTS: Int64 = 256
+pub const CMDS_PER_CB: Int64 = 1024
+pub const PUSH_CONST_STAGE_CAP: UInt64 = 65536_u64
+pub const EXT_CMD_STAGE_CAP: UInt64 = 262144_u64
 
 # ============================================================================
 # 1. Static BSS Runtime State (Zero Heap Boxing, Protected by G_LIVE_VK_LOCK)
@@ -73,7 +74,7 @@ static mut G_LIVE_VK_INST_HANDLE: FixedArray[UInt64, 2] = FixedArray.filled(0x01
 static mut G_LIVE_VK_PHYS_HANDLE: FixedArray[UInt64, 2] = FixedArray.filled(0x01CDC0DE_u64)
 static mut G_LIVE_VK_DEV_HANDLE: FixedArray[UInt64, 2] = FixedArray.filled(0x01CDC0DE_u64)
 static mut G_LIVE_VK_QUEUE_HANDLE: FixedArray[UInt64, 32] = FixedArray.filled(0x01CDC0DE_u64)
-static mut G_LIVE_VK_CMD_HANDLES: FixedArray[UInt64, 64] = FixedArray.filled(0x01CDC0DE_u64)
+static mut G_LIVE_VK_CMD_HANDLES: FixedArray[UInt64, 512] = FixedArray.filled(0x01CDC0DE_u64)
 static mut G_LIVE_VK_NEXT_CMD_SLOT: UInt32 = 0_u32
 
 # Live transport state (`G_TRANSPORT_KIND`: 0=none, 1=SHM broker, 3=TCP stream)
@@ -133,11 +134,11 @@ static mut G_SNAP_SUBGROUP_SIZE: UInt32 = 32_u32
 static mut G_SNAP_BDA_SUPPORTED: UInt32 = 1_u32
 static mut G_GPU_PENDING_READBACK: UInt32 = 0_u32
 
-# Shadow / COHERENT_SHM memory allocation table (up to 256 live VkDeviceMemory handles)
-static mut G_MEM_HANDLES: FixedArray[UInt64, 256] = FixedArray.filled(0_u64)
-static mut G_MEM_PTRS: FixedArray[UInt64, 256] = FixedArray.filled(0_u64)
-static mut G_MEM_SIZES: FixedArray[UInt64, 256] = FixedArray.filled(0_u64)
-static mut G_MEM_FLAGS: FixedArray[UInt32, 256] = FixedArray.filled(0_u32)
+# Shadow / COHERENT_SHM memory allocation table (up to 1024 live VkDeviceMemory handles)
+static mut G_MEM_HANDLES: FixedArray[UInt64, 1024] = FixedArray.filled(0_u64)
+static mut G_MEM_PTRS: FixedArray[UInt64, 1024] = FixedArray.filled(0_u64)
+static mut G_MEM_SIZES: FixedArray[UInt64, 1024] = FixedArray.filled(0_u64)
+static mut G_MEM_FLAGS: FixedArray[UInt32, 1024] = FixedArray.filled(0_u32)
 
 # COHERENT_SHM direct Write-Back BAR2 sub-slab lease cache
 static mut G_COHERENT_SHM_ENABLED: UInt32 = 0_u32
@@ -152,35 +153,35 @@ static mut G_BROKER_REQ_ID: UInt32 = 1_u32
 # Reusable 64 KiB BSS scratch for zero-alloc SHM completion ring pops (under `G_LIVE_VK_LOCK`)
 static mut G_VK_SHM_RX_SCRATCH: FixedArray[UInt8, 65536] = FixedArray.filled(0_u8)
 
-# Buffer -> size & bound memory table (up to 256 buffers)
-static mut G_BUF_HANDLES: FixedArray[UInt64, 256] = FixedArray.filled(0_u64)
-static mut G_BUF_SIZES: FixedArray[UInt64, 256] = FixedArray.filled(0_u64)
-static mut G_BUF_MEM_HANDLES: FixedArray[UInt64, 256] = FixedArray.filled(0_u64)
-static mut G_BUF_MEM_OFFS: FixedArray[UInt64, 256] = FixedArray.filled(0_u64)
+# Buffer -> size & bound memory table (up to 1024 buffers)
+static mut G_BUF_HANDLES: FixedArray[UInt64, 1024] = FixedArray.filled(0_u64)
+static mut G_BUF_SIZES: FixedArray[UInt64, 1024] = FixedArray.filled(0_u64)
+static mut G_BUF_MEM_HANDLES: FixedArray[UInt64, 1024] = FixedArray.filled(0_u64)
+static mut G_BUF_MEM_OFFS: FixedArray[UInt64, 1024] = FixedArray.filled(0_u64)
 
-# Image -> exact geometry & memory requirements cache (up to 256 images; fixes Xid 31!)
-static mut G_IMG_HANDLES: FixedArray[UInt64, 256] = FixedArray.filled(0_u64)
-static mut G_IMG_MEM_SIZES: FixedArray[UInt64, 256] = FixedArray.filled(0_u64)
-static mut G_IMG_ALIGNS: FixedArray[UInt64, 256] = FixedArray.filled(0_u64)
-static mut G_IMG_TYPE_BITS: FixedArray[UInt32, 256] = FixedArray.filled(0_u32)
-static mut G_IMG_WIDTHS: FixedArray[UInt32, 256] = FixedArray.filled(0_u32)
-static mut G_IMG_HEIGHTS: FixedArray[UInt32, 256] = FixedArray.filled(0_u32)
-static mut G_IMG_FORMATS: FixedArray[UInt32, 256] = FixedArray.filled(0_u32)
+# Image -> exact geometry & memory requirements cache (up to 1024 images; fixes Xid 31!)
+static mut G_IMG_HANDLES: FixedArray[UInt64, 1024] = FixedArray.filled(0_u64)
+static mut G_IMG_MEM_SIZES: FixedArray[UInt64, 1024] = FixedArray.filled(0_u64)
+static mut G_IMG_ALIGNS: FixedArray[UInt64, 1024] = FixedArray.filled(0_u64)
+static mut G_IMG_TYPE_BITS: FixedArray[UInt32, 1024] = FixedArray.filled(0_u32)
+static mut G_IMG_WIDTHS: FixedArray[UInt32, 1024] = FixedArray.filled(0_u32)
+static mut G_IMG_HEIGHTS: FixedArray[UInt32, 1024] = FixedArray.filled(0_u32)
+static mut G_IMG_FORMATS: FixedArray[UInt32, 1024] = FixedArray.filled(0_u32)
 
-# Per-CB CmdRecorder staging rings: 32 CB slots x 64 commands = 2048 entries (0 RPCs during vkCmd*)
-static mut G_CMD_COUNTS: FixedArray[UInt32, 32] = FixedArray.filled(0_u32)
+# Per-CB CmdRecorder staging rings: 256 CB slots x 1024 commands = 262144 entries (0 RPCs during vkCmd*)
+static mut G_CMD_COUNTS: FixedArray[UInt32, 256] = FixedArray.filled(0_u32)
 static mut G_CMD_LAST_CB_SLOT: UInt32 = 0_u32
-static mut G_CMD_OPS: FixedArray[UInt32, 2048] = FixedArray.filled(0_u32)
-static mut G_CMD_A0: FixedArray[UInt64, 2048] = FixedArray.filled(0_u64)
-static mut G_CMD_A1: FixedArray[UInt64, 2048] = FixedArray.filled(0_u64)
-static mut G_CMD_A2: FixedArray[UInt64, 2048] = FixedArray.filled(0_u64)
-static mut G_CMD_A3: FixedArray[UInt64, 2048] = FixedArray.filled(0_u64)
-static mut G_CMD_A4: FixedArray[UInt64, 2048] = FixedArray.filled(0_u64)
-static mut G_PUSH_CONST_BUF: FixedArray[UInt8, 2048] = FixedArray.filled(0_u8)
+static mut G_CMD_OPS: FixedArray[UInt32, 262144] = FixedArray.filled(0_u32)
+static mut G_CMD_A0: FixedArray[UInt64, 262144] = FixedArray.filled(0_u64)
+static mut G_CMD_A1: FixedArray[UInt64, 262144] = FixedArray.filled(0_u64)
+static mut G_CMD_A2: FixedArray[UInt64, 262144] = FixedArray.filled(0_u64)
+static mut G_CMD_A3: FixedArray[UInt64, 262144] = FixedArray.filled(0_u64)
+static mut G_CMD_A4: FixedArray[UInt64, 262144] = FixedArray.filled(0_u64)
+static mut G_PUSH_CONST_BUF: FixedArray[UInt8, 65536] = FixedArray.filled(0_u8)
 static mut G_PUSH_CONST_LEN: UInt32 = 0_u32
 static mut G_UPDATE_BUF_DATA: FixedArray[UInt8, 131072] = FixedArray.filled(0_u8)
 static mut G_UPDATE_BUF_LEN: UInt32 = 0_u32
-static mut G_EXT_CMD_STAGE: FixedArray[UInt8, 65536] = FixedArray.filled(0_u8)
+static mut G_EXT_CMD_STAGE: FixedArray[UInt8, 262144] = FixedArray.filled(0_u8)
 static mut G_EXT_CMD_STAGE_LEN: UInt32 = 0_u32
 
 # ============================================================================
@@ -358,10 +359,10 @@ pub def gpu_pending_readback? -> Bool
 end
 
 pub def alloc_cmd_handle -> RawPtr
-  trusted(reason: "allocate dispatchable VkCommandBuffer handle slot (0..31)") do
+  trusted(reason: "allocate dispatchable VkCommandBuffer handle slot (0..255)") do
     s = Mem.volatile_read_u32(Mem.addr_of(G_LIVE_VK_NEXT_CMD_SLOT))
-    slot = s & 31_u32
-    Mem.volatile_write_u32(Mem.addr_of(G_LIVE_VK_NEXT_CMD_SLOT), (slot + 1_u32) & 31_u32)
+    slot = s & 255_u32
+    Mem.volatile_write_u32(Mem.addr_of(G_LIVE_VK_NEXT_CMD_SLOT), (slot + 1_u32) & 255_u32)
     p = Ffi.ptr_add(Mem.addr_of(G_LIVE_VK_CMD_HANDLES), slot.to_i64 * 16)
     Mem.volatile_write_u64(p, vko.VK_ICD_LOADER_MAGIC)
     Mem.volatile_write_u64(Ffi.ptr_add(p, vko.VK_DISPATCH_HANDLE_ID_OFF), (slot + 1_u32).to_u64)
@@ -373,7 +374,7 @@ pub def cb_slot_from_ptr(cb: RawPtr) -> Int64
   return 0 if Ffi.null?(cb)
   trusted(reason: "decode command buffer slot index from dispatchable handle") do
     id = Mem.volatile_read_u64(Ffi.ptr_add(cb, vko.VK_DISPATCH_HANDLE_ID_OFF))
-    if id >= 1_u64 && id <= 32_u64 then (id - 1_u64).to_i64 else 0 end
+    if id >= 1_u64 && id <= 256_u64 then (id - 1_u64).to_i64 else 0 end
   end
 end
 
@@ -593,6 +594,20 @@ pub def fill_snapshot_props(p_props: RawPtr)
     Mem.volatile_write_u64(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MIN_SSBO_ALIGN), 256_u64)
     Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_TIMESTAMP_PERIOD), vko.VK_F32_ONE_BITS)
     Mem.volatile_write_u64(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_NON_COHERENT_ATOM_SIZE), 256_u64)
+  end
+end
+
+pub def fill_pipeline_cache_header(dst: RawPtr)
+  return if Ffi.null?(dst)
+  trusted(reason: "populate spec-exact 32-byte VkPipelineCacheHeaderVersionOne from cached GPU snapshot") do
+    Mem.volatile_write_u32(dst, 32_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(dst, 4), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(dst, 8), Mem.volatile_read_u32(Mem.addr_of(G_SNAP_VENDOR_ID)))
+    Mem.volatile_write_u32(Ffi.ptr_add(dst, 12), Mem.volatile_read_u32(Mem.addr_of(G_SNAP_DEVICE_ID)))
+    for ui in 0...16
+      b = Mem.volatile_read_u8(Ffi.ptr_add(Mem.addr_of(G_SNAP_PC_UUID), ui))
+      Mem.volatile_write_u8(Ffi.ptr_add(dst, 16 + ui), b)
+    end
   end
 end
 
@@ -1155,13 +1170,13 @@ pub def push_recorded_cmd_for!(cb_slot: Int64, op_kind: UInt32, a0: UInt64, a1: 
 end
 
 pub def stash_push_constants!(p_values: RawPtr, size: UInt32) -> UInt32
-  return 2048_u32 if Ffi.null?(p_values) || size == 0_u32
-  trusted(reason: "append push constants into static 2048B staging buffer") do
+  return PUSH_CONST_STAGE_CAP.to_u32 if Ffi.null?(p_values) || size == 0_u32
+  trusted(reason: "append push constants into static 64 KiB staging buffer") do
     mut cur = Mem.volatile_read_u32(Mem.addr_of(G_PUSH_CONST_LEN))
-    if cur.to_u64 + size.to_u64 > 2048_u64
+    if cur.to_u64 + size.to_u64 > PUSH_CONST_STAGE_CAP
       cur = 0_u32
     end
-    return 2048_u32 if size.to_u64 > 2048_u64
+    return PUSH_CONST_STAGE_CAP.to_u32 if size.to_u64 > PUSH_CONST_STAGE_CAP
     ffi.memmove!(Ffi.ptr_add(Mem.addr_of(G_PUSH_CONST_BUF), cur.to_i64), p_values, size.to_u64)
     Mem.volatile_write_u32(Mem.addr_of(G_PUSH_CONST_LEN), cur + size)
     cur
@@ -1170,7 +1185,7 @@ end
 
 pub def read_push_constants_slice(off: UInt32, size: UInt32) -> Array[UInt8]
   mut out = Array[UInt8].with_capacity(size.to_size)
-  return out if size == 0_u32 || off.to_u64 + size.to_u64 > 2048_u64
+  return out if size == 0_u32 || off.to_u64 + size.to_u64 > PUSH_CONST_STAGE_CAP
   out.resize!(size.to_size)
   trusted(reason: "copy staged push constants bytes into HCMD payload") do
     ffi.memmove!(out.as_mut_ptr, Ffi.ptr_add(Mem.addr_of(G_PUSH_CONST_BUF), off.to_i64), size.to_u64)

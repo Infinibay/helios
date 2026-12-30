@@ -634,7 +634,7 @@ def live_vk_cmd_bind_descriptor_sets(
   if dyn_cnt > 0_u32 && !Ffi.null?(p_dyns)
     safe_dc = if dyn_cnt > 32_u32 then 32_u32 else dyn_cnt end
     dyn_off = st.stash_push_constants!(p_dyns, safe_dc * 4_u32)
-    if dyn_off < 2048_u32
+    if dyn_off < st.PUSH_CONST_STAGE_CAP.to_u32
       dyn_packed = safe_dc.to_u64 | (dyn_off.to_u64 << 32_u64)
     end
   end
@@ -651,7 +651,7 @@ def live_vk_cmd_push_constants(cb: RawPtr, layout: UInt64, stages: UInt32, offse
   return if size == 0_u32 || Ffi.null?(p_vals)
   st.acquire_lock!
   buf_off = st.stash_push_constants!(p_vals, size)
-  if buf_off < 2048_u32
+  if buf_off < st.PUSH_CONST_STAGE_CAP.to_u32
     st.push_recorded_cmd_for!(st.cb_slot_from_ptr(cb), st.REC_OP_PUSH_CONSTANTS, layout, stages.to_u64, offset.to_u64, size.to_u64, buf_off.to_u64)
   end
   st.release_lock!
@@ -760,7 +760,7 @@ def live_vk_cmd_execute_commands(cb: RawPtr, sec_cnt: UInt32, p_sec_cbs: RawPtr)
   return if sec_cnt == 0_u32 || Ffi.null?(p_sec_cbs)
   st.acquire_lock!
   pri_slot = st.cb_slot_from_ptr(cb)
-  safe_cnt = if sec_cnt > 32_u32 then 32_u32 else sec_cnt end
+  safe_cnt = if sec_cnt > 64_u32 then 64_u32 else sec_cnt end
   for i in 0...safe_cnt.to_i64
     sec_u64 = Mem.volatile_read_u64(Ffi.ptr_add(p_sec_cbs, i * 8))
     if sec_u64 != 0_u64
