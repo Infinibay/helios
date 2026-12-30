@@ -6,7 +6,7 @@
 module HeliosUmd12SyncDxgi
 no_alloc
 
-import abi_types as abi
+import abi_types as uabi
 import device_funcs as devf
 import cmd_list as cl
 
@@ -50,9 +50,9 @@ end
 
 # Verified KMD/UMD sync slot range check (0..319 UMD, 320..383 KMD monitored fences; never >= 384 WSI).
 pub verified total def monitored_fence_slot_valid?(sync_slot: UInt32) -> ok: Bool
-  ensures ok == (sync_slot <= abi.SYNC_SLOT_KMD_MAX)
+  ensures ok == (sync_slot <= uabi.SYNC_SLOT_KMD_MAX)
 
-  sync_slot <= abi.SYNC_SLOT_KMD_MAX
+  sync_slot <= uabi.SYNC_SLOT_KMD_MAX
 end
 
 # Verified O(1) fence completion check & monotonic advance predicate.
@@ -74,7 +74,7 @@ pub def fence_get_completed_value(f: MonitoredFenceState) -> UInt64
 end
 
 pub def fence_signal_cpu!(mut f: MonitoredFenceState, value: UInt64) -> Int32
-  return abi.E_INVALIDARG if !fence_signal_monotonic?(f.shm_completed_value, value)
+  return uabi.E_INVALIDARG if !fence_signal_monotonic?(f.shm_completed_value, value)
   f.shm_completed_value = value
   if value > f.pending_signal_value
     f.pending_signal_value = value
@@ -82,23 +82,23 @@ pub def fence_signal_cpu!(mut f: MonitoredFenceState, value: UInt64) -> Int32
   if f.event_armed && fence_value_reached?(f.shm_completed_value, f.pending_event_value)
     f.event_armed = false
   end
-  abi.S_OK
+  uabi.S_OK
 end
 
-pub def fence_signal_gpu!(mut f: MonitoredFenceState, value: UInt64) -> abi.HeliosDmaPrivateData
+pub def fence_signal_gpu!(mut f: MonitoredFenceState, value: UInt64) -> uabi.HeliosDmaPrivateData
   if value > f.pending_signal_value
     f.pending_signal_value = value
   end
-  slot = if f.sync_slot >= abi.SYNC_SLOT_KMD_MIN && f.sync_slot <= abi.SYNC_SLOT_KMD_MAX
+  slot = if f.sync_slot >= uabi.SYNC_SLOT_KMD_MIN && f.sync_slot <= uabi.SYNC_SLOT_KMD_MAX
     f.sync_slot
   else
-    abi.SYNC_SLOT_INVALID
+    uabi.SYNC_SLOT_INVALID
   end
-  abi.HeliosDmaPrivateData.new(
-    magic: abi.HELIOS_DMA_PRIVATE_DATA_MAGIC,
-    version: abi.HELIOS_DMA_PRIVATE_DATA_VERSION,
-    opcode: abi.DMA_OP_SIGNAL_FENCE,
-    flags: abi.DMA_FLAG_WAIT_SEM | (if slot != abi.SYNC_SLOT_INVALID then abi.DMA_FLAG_SIGNAL_SLOT else 0_u32 end),
+  uabi.HeliosDmaPrivateData.new(
+    magic: uabi.HELIOS_DMA_PRIVATE_DATA_MAGIC,
+    version: uabi.HELIOS_DMA_PRIVATE_DATA_VERSION,
+    opcode: uabi.DMA_OP_SIGNAL_FENCE,
+    flags: uabi.DMA_FLAG_WAIT_SEM | (if slot != uabi.SYNC_SLOT_INVALID then uabi.DMA_FLAG_SIGNAL_SLOT else 0_u32 end),
     host_sem_id: f.host_sem_id,
     target_val: value,
     global_surf_id: 0_u64,
@@ -122,16 +122,16 @@ end
 pub def fence_export_shared_sync!(mut f: MonitoredFenceState, global_sync_id: UInt64) -> UInt16
   return 0_u16 if !f.shared || global_sync_id == 0_u64
   f.global_sync_id = global_sync_id
-  f.last_wire_opcode = abi.OP_VK_EXPORT_SHARED_SYNC
-  abi.OP_VK_EXPORT_SHARED_SYNC
+  f.last_wire_opcode = uabi.OP_VK_EXPORT_SHARED_SYNC
+  uabi.OP_VK_EXPORT_SHARED_SYNC
 end
 
 pub def fence_import_shared_sync!(mut f: MonitoredFenceState, global_sync_id: UInt64) -> UInt16
   return 0_u16 if global_sync_id == 0_u64
   f.shared = true
   f.global_sync_id = global_sync_id
-  f.last_wire_opcode = abi.OP_VK_IMPORT_SHARED_SYNC
-  abi.OP_VK_IMPORT_SHARED_SYNC
+  f.last_wire_opcode = uabi.OP_VK_IMPORT_SHARED_SYNC
+  uabi.OP_VK_IMPORT_SHARED_SYNC
 end
 
 # ============================================================================
@@ -148,10 +148,10 @@ end
 # Opens a cross-process NT-handle shared resource using the frozen 64B HeliosUmdPrivateDriverData.
 pub def open_shared_heap_and_resource!(
   mut dev: devf.DeviceState,
-  priv: abi.HeliosUmdPrivateDriverData
+  priv: uabi.HeliosUmdPrivateDriverData
 ) -> SharedOpenResult
-  fail = SharedOpenResult.new(hr: abi.E_INVALIDARG, resource_id: 0_u32, wire_opcode: 0_u16, global_surf_id: 0_u64)
-  if !abi.umd_private_data_valid?(priv.magic, priv.version, priv.width, priv.height, priv.sample_count, priv.allocation_size)
+  fail = SharedOpenResult.new(hr: uabi.E_INVALIDARG, resource_id: 0_u32, wire_opcode: 0_u16, global_surf_id: 0_u64)
+  if !uabi.umd_private_data_valid?(priv.magic, priv.version, priv.width, priv.height, priv.sample_count, priv.allocation_size)
     return fail
   end
   return fail if priv.global_surf_id == 0_u64
@@ -168,11 +168,11 @@ pub def open_shared_heap_and_resource!(
     0_u32,
     priv.global_surf_id
   )
-  return SharedOpenResult.new(hr: abi.E_OUTOFMEMORY, resource_id: 0_u32, wire_opcode: 0_u16, global_surf_id: 0_u64) if rid == 0_u32
+  return SharedOpenResult.new(hr: uabi.E_OUTOFMEMORY, resource_id: 0_u32, wire_opcode: 0_u16, global_surf_id: 0_u64) if rid == 0_u32
   SharedOpenResult.new(
-    hr: abi.S_OK,
+    hr: uabi.S_OK,
     resource_id: rid,
-    wire_opcode: abi.OP_VK_IMPORT_SHARED_SURFACE,
+    wire_opcode: uabi.OP_VK_IMPORT_SHARED_SURFACE,
     global_surf_id: priv.global_surf_id
   )
 end
@@ -212,20 +212,20 @@ end
 pub struct DxgiPresentOutcome
   hr: Int32
   wire_opcode: UInt16
-  dma_token: abi.HeliosDmaPrivateData
+  dma_token: uabi.HeliosDmaPrivateData
 end
 
 # Formally proves WDDM UMD present path NEVER emits OP_WSI_PRESENT (0x0804);
 # KMD is the sole owner of HPRS scanout (0xFFFF_0001) via HeliosDmaPrivateData!
 pub verified total def dxgi_present_wire_opcode(has_shared_sync: Bool) -> op: UInt16
-  ensures op != abi.OP_WSI_PRESENT_FORBIDDEN
-  ensures (has_shared_sync ==> op == abi.OP_VK_SYNC_SHARED_SURFACE)
-  ensures (!has_shared_sync ==> op == abi.OP_VK_QUEUE_SUBMIT2)
+  ensures op != uabi.OP_WSI_PRESENT_FORBIDDEN
+  ensures (has_shared_sync ==> op == uabi.OP_VK_SYNC_SHARED_SURFACE)
+  ensures (!has_shared_sync ==> op == uabi.OP_VK_QUEUE_SUBMIT2)
 
   if has_shared_sync
-    abi.OP_VK_SYNC_SHARED_SURFACE
+    uabi.OP_VK_SYNC_SHARED_SURFACE
   else
-    abi.OP_VK_QUEUE_SUBMIT2
+    uabi.OP_VK_QUEUE_SUBMIT2
   end
 end
 
@@ -238,13 +238,13 @@ pub def dxgi_present1!(
   is_mpo: Bool
 ) -> DxgiPresentOutcome
   if global_surf_id == 0_u64 || q.timeline_value == UInt64::MAX
-    bad_tok = abi.HeliosDmaPrivateData.new(
-      magic: abi.HELIOS_DMA_PRIVATE_DATA_MAGIC, version: abi.HELIOS_DMA_PRIVATE_DATA_VERSION,
-      opcode: abi.DMA_OP_PRESENT_PRIMARY, flags: 0_u32,
+    bad_tok = uabi.HeliosDmaPrivateData.new(
+      magic: uabi.HELIOS_DMA_PRIVATE_DATA_MAGIC, version: uabi.HELIOS_DMA_PRIVATE_DATA_VERSION,
+      opcode: uabi.DMA_OP_PRESENT_PRIMARY, flags: 0_u32,
       host_sem_id: 0_u64, target_val: 0_u64, global_surf_id: 0_u64,
-      sync_slot: abi.SYNC_SLOT_INVALID, context_id: q.context_id
+      sync_slot: uabi.SYNC_SLOT_INVALID, context_id: q.context_id
     )
-    return DxgiPresentOutcome.new(hr: abi.E_INVALIDARG, wire_opcode: 0_u16, dma_token: bad_tok)
+    return DxgiPresentOutcome.new(hr: uabi.E_INVALIDARG, wire_opcode: 0_u16, dma_token: bad_tok)
   end
 
   milestone = cl.next_timeline_milestone(q.timeline_value)
@@ -256,26 +256,26 @@ pub def dxgi_present1!(
   wire_op = dxgi_present_wire_opcode(true)
   dxgi.last_sync_opcode = wire_op
 
-  pflags = abi.DMA_FLAG_WAIT_SEM |
-           (if flip_interval == 0_u32 || allow_tearing then abi.DMA_FLAG_FLIP_IMMEDIATE else abi.DMA_FLAG_VSYNC end)
-  tok = abi.HeliosDmaPrivateData.new(
-    magic: abi.HELIOS_DMA_PRIVATE_DATA_MAGIC,
-    version: abi.HELIOS_DMA_PRIVATE_DATA_VERSION,
-    opcode: abi.DMA_OP_PRESENT_PRIMARY,
+  pflags = uabi.DMA_FLAG_WAIT_SEM |
+           (if flip_interval == 0_u32 || allow_tearing then uabi.DMA_FLAG_FLIP_IMMEDIATE else uabi.DMA_FLAG_VSYNC end)
+  tok = uabi.HeliosDmaPrivateData.new(
+    magic: uabi.HELIOS_DMA_PRIVATE_DATA_MAGIC,
+    version: uabi.HELIOS_DMA_PRIVATE_DATA_VERSION,
+    opcode: uabi.DMA_OP_PRESENT_PRIMARY,
     flags: pflags,
     host_sem_id: q.host_sem_id,
     target_val: milestone,
     global_surf_id: global_surf_id,
-    sync_slot: abi.SYNC_SLOT_INVALID,
+    sync_slot: uabi.SYNC_SLOT_INVALID,
     context_id: q.context_id
   )
-  DxgiPresentOutcome.new(hr: abi.S_OK, wire_opcode: wire_op, dma_token: tok)
+  DxgiPresentOutcome.new(hr: uabi.S_OK, wire_opcode: wire_op, dma_token: tok)
 end
 
 pub def dxgi_blt!(mut dxgi: Dxgi161State, src_res: UInt32, dst_res: UInt32) -> Int32
-  return abi.E_INVALIDARG if src_res == 0_u32 || dst_res == 0_u32
+  return uabi.E_INVALIDARG if src_res == 0_u32 || dst_res == 0_u32
   dxgi.blt_count += 1_u64
-  abi.S_OK
+  uabi.S_OK
 end
 
 # Atomically rotates swapchain backbuffer backing IDs in place (2..16 buffers).
@@ -284,7 +284,7 @@ pub def dxgi_rotate_resource_identities!(
   mut handles: FixedArray[UInt64, 16],
   count: UInt32
 ) -> Int32
-  return abi.E_INVALIDARG if count < 2_u32 || count > 16_u32
+  return uabi.E_INVALIDARG if count < 2_u32 || count > 16_u32
   first = handles[0]
   i: UInt32 = 0_u32
   while i < count - 1_u32
@@ -293,20 +293,20 @@ pub def dxgi_rotate_resource_identities!(
   end
   handles[(count - 1_u32).to_i64] = first
   dxgi.rotate_count += 1_u64
-  abi.S_OK
+  uabi.S_OK
 end
 
 pub def dxgi_resolve_shared_resource!(mut dxgi: Dxgi161State, global_surf_id: UInt64) -> UInt16
   return 0_u16 if global_surf_id == 0_u64
   dxgi.resolve_shared_count += 1_u64
-  dxgi.last_sync_opcode = abi.OP_VK_SYNC_SHARED_SURFACE
-  abi.OP_VK_SYNC_SHARED_SURFACE
+  dxgi.last_sync_opcode = uabi.OP_VK_SYNC_SHARED_SURFACE
+  uabi.OP_VK_SYNC_SHARED_SURFACE
 end
 
 pub def dxgi_offer_resources1!(mut dxgi: Dxgi161State, count: UInt32) -> Int32
-  return abi.E_INVALIDARG if count == 0_u32
+  return uabi.E_INVALIDARG if count == 0_u32
   dxgi.offered_resources += count
-  abi.S_OK
+  uabi.S_OK
 end
 
 pub def dxgi_reclaim_resources1!(mut dxgi: Dxgi161State, count: UInt32) -> UInt32
@@ -320,5 +320,5 @@ end
 
 pub def dxgi_trim_residency_set!(mut dxgi: Dxgi161State) -> Int32
   dxgi.residency_trim_count += 1_u32
-  abi.S_OK
+  uabi.S_OK
 end

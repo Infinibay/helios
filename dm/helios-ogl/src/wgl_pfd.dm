@@ -6,7 +6,7 @@
 module HeliosWglPfd
 no_alloc
 
-import ogl_abi as abi
+import ogl_abi as oabi
 import gl_enums as gl
 
 pub const WGL_EXTENSIONS_STR: StrView = "WGL_ARB_extensions_string WGL_EXT_extensions_string WGL_ARB_pixel_format WGL_ARB_pixel_format_float WGL_ARB_create_context WGL_ARB_create_context_profile WGL_ARB_create_context_robustness WGL_ARB_create_context_no_error WGL_EXT_swap_control WGL_EXT_swap_control_tear WGL_ARB_multisample WGL_ARB_framebuffer_sRGB WGL_EXT_framebuffer_sRGB WGL_ARB_pbuffer WGL_ARB_make_current_read WGL_NV_DX_interop WGL_NV_DX_interop2"
@@ -84,16 +84,16 @@ pub def get_pixel_format_spec(i_pixel_format: Int32) -> WglPixelFormatSpec
   end
 end
 
-pub def fill_pfd(i_pixel_format: Int32) -> abi.PixelFormatDescriptor
+pub def fill_pfd(i_pixel_format: Int32) -> oabi.PixelFormatDescriptor
   spec = get_pixel_format_spec(i_pixel_format)
-  flags: UInt32 = abi.PFD_DRAW_TO_WINDOW | abi.PFD_SUPPORT_OPENGL | abi.PFD_SUPPORT_COMPOSITION | abi.PFD_SWAP_EXCHANGE |
-    if spec.double_buffer then abi.PFD_DOUBLEBUFFER else 0_u32 end
+  flags: UInt32 = oabi.PFD_DRAW_TO_WINDOW | oabi.PFD_SUPPORT_OPENGL | oabi.PFD_SUPPORT_COMPOSITION | oabi.PFD_SWAP_EXCHANGE |
+    if spec.double_buffer then oabi.PFD_DOUBLEBUFFER else 0_u32 end
   chan_bits: UInt8 = if spec.is_float then 16_u8 else 8_u8 end
-  abi.PixelFormatDescriptor.new(
+  oabi.PixelFormatDescriptor.new(
     n_size: 40_u16,
     n_version: 1_u16,
     dw_flags: flags,
-    i_pixel_type: abi.PFD_TYPE_RGBA,
+    i_pixel_type: oabi.PFD_TYPE_RGBA,
     c_color_bits: spec.color_bits,
     c_red_bits: chan_bits,
     c_red_shift: 0_u8,
@@ -111,7 +111,7 @@ pub def fill_pfd(i_pixel_format: Int32) -> abi.PixelFormatDescriptor
     c_depth_bits: spec.depth_bits,
     c_stencil_bits: spec.stencil_bits,
     c_aux_buffers: 0_u8,
-    i_layer_type: abi.PFD_MAIN_PLANE,
+    i_layer_type: oabi.PFD_MAIN_PLANE,
     b_reserved: 0_u8,
     dw_layer_mask: 0_u32,
     dw_visible_mask: 0_u32,
@@ -121,7 +121,7 @@ end
 
 pub def query_pixel_format_attrib(i_pixel_format: Int32, attrib: Int32) -> Int32
   return TOTAL_PIXEL_FORMATS if attrib == gl.WGL_NUMBER_PIXEL_FORMATS_ARB
-  return 0_i32 if !abi.wgl_pfd_index_valid?(i_pixel_format, TOTAL_PIXEL_FORMATS)
+  return 0_i32 if !oabi.wgl_pfd_index_valid?(i_pixel_format, TOTAL_PIXEL_FORMATS)
   spec = get_pixel_format_spec(i_pixel_format)
   chan: Int32 = if spec.is_float then 16_i32 else 8_i32 end
   if attrib == gl.WGL_DRAW_TO_WINDOW_ARB || attrib == gl.WGL_SUPPORT_OPENGL_ARB || attrib == gl.WGL_DRAW_TO_PBUFFER_ARB

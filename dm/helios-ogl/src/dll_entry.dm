@@ -7,10 +7,11 @@
 module HeliosOglDll
 freestanding
 
-import ogl_abi as abi
+import ogl_abi as oabi
 import gl_enums as gl
 import wgl_pfd as wgl
 import dll_wgl_ext as ext
+import shm_bridge as shmb
 
 #[panic_handler]
 def ogl_dll_panic(msg: StrView, file: StrView, line: Int32) -> Never
@@ -29,6 +30,8 @@ extern_spec("kernel32", cc: :system)
   def tls_free(idx: UInt32) -> Int32 as "TlsFree"
   def tls_get_value(idx: UInt32) -> RawPtr as "TlsGetValue"
   def tls_set_value(idx: UInt32, val: RawPtr) -> Int32 as "TlsSetValue"
+  def get_module_handle_a(name: RawPtr) -> RawPtr as "GetModuleHandleA"
+  def get_proc_address(hmod: RawPtr, proc: RawPtr) -> RawPtr as "GetProcAddress"
 end
 
 extern_spec("gdi32", cc: :system)
@@ -50,9 +53,9 @@ const TLS_OUT_OF_INDEXES: UInt32 = 0xFFFFFFFF_u32
 
 static mut G_TLS_CTX_SLOT: UInt32 = 0xFFFFFFFF_u32
 static mut G_PROC_TABLE_READY: UInt32 = 0_u32
-static mut G_PROC_TABLE: abi.GlCltProcTable = abi.GlCltProcTable.new(
+static mut G_PROC_TABLE: oabi.GlCltProcTable = oabi.GlCltProcTable.new(
   c_entries: 336_u32,
-  gl_dispatch_table: abi.GlDispatchTable.new(entries: FixedArray.filled(Ffi.null))
+  gl_dispatch_table: oabi.GlDispatchTable.new(entries: FixedArray.filled(Ffi.null))
 )
 
 static mut G_ACTIVE_CTX_COUNT: UInt32 = 0_u32
@@ -60,6 +63,12 @@ static mut G_CURRENT_PF: Int32 = 1_i32
 static mut G_CALLBACK_PROCS: Int32 = 0_i32
 static mut G_GL_LAST_ERROR: UInt32 = 0_u32
 static mut G_PRESENT_SEQ: UInt64 = 0_u64
+static mut G_SHM_SESSION_PTR: RawPtr = Ffi.null
+static mut G_GDI32_NAME: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+static mut G_KMT_OPEN_NAME: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+static mut G_KMT_CLOSE_NAME: FixedArray[UInt8, 24] = FixedArray.filled(0_u8)
+static mut G_KMT_ESC_NAME: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+static mut G_KMT_PRES_NAME: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
 
 # Context flags: bit0=alive, bit1=current, bit2=delete_pending (accessed strictly via Mem.volatile_*)
 static mut G_CTX_FLAGS: FixedArray[UInt32, 64] = FixedArray.filled(0_u32)
@@ -136,13 +145,33 @@ def ctx_vp_h_write(idx: Int64, val: Int32)
 end
 
 def ensure_gl_cstrings!
-  trusted(reason: "initialize static ASCII GL string tables once") do
+  trusted(reason: "initialize static ASCII GL & D3DKMT lookup string tables once") do
     return if Mem.volatile_read_u32(Mem.addr_of(G_STRINGS_READY)) != 0_u32
     ext.copy_sv_cstr(Mem.addr_of(G_GL_VENDOR_CSTR), 64, wgl.GL_VENDOR_STR)
     ext.copy_sv_cstr(Mem.addr_of(G_GL_RENDERER_CSTR), 96, wgl.GL_RENDERER_STR)
     ext.copy_sv_cstr(Mem.addr_of(G_GL_VERSION_CSTR), 96, wgl.GL_VERSION_STR)
     ext.copy_sv_cstr(Mem.addr_of(G_GL_SL_CSTR), 64, wgl.GL_SL_VERSION_STR)
+    ext.copy_sv_cstr(Mem.addr_of(G_GDI32_NAME), 16, "gdi32.dll")
+    ext.copy_sv_cstr(Mem.addr_of(G_KMT_OPEN_NAME), 32, "D3DKMTOpenAdapterFromHdc")
+    ext.copy_sv_cstr(Mem.addr_of(G_KMT_CLOSE_NAME), 24, "D3DKMTCloseAdapter")
+    ext.copy_sv_cstr(Mem.addr_of(G_KMT_ESC_NAME), 16, "D3DKMTEscape")
+    ext.copy_sv_cstr(Mem.addr_of(G_KMT_PRES_NAME), 16, "D3DKMTPresent")
     Mem.volatile_write_u32(Mem.addr_of(G_STRINGS_READY), 1_u32)
+  end
+end
+
+def ensure_shm_session!(hdc: RawPtr)
+  ensure_gl_cstrings!
+  trusted(reason: "lazily attach live helios-client-core SHM session via gdi32!D3DKMTEscape") do
+    return if !Ffi.null?(G_SHM_SESSION_PTR)
+    h_gdi = kernel32.get_module_handle_a(Mem.addr_of(G_GDI32_NAME))
+    return if Ffi.null?(h_gdi)
+    p_open = kernel32.get_proc_address(h_gdi, Mem.addr_of(G_KMT_OPEN_NAME))
+    p_close = kernel32.get_proc_address(h_gdi, Mem.addr_of(G_KMT_CLOSE_NAME))
+    p_esc = kernel32.get_proc_address(h_gdi, Mem.addr_of(G_KMT_ESC_NAME))
+    p_pres = kernel32.get_proc_address(h_gdi, Mem.addr_of(G_KMT_PRES_NAME))
+    return if Ffi.null?(p_esc)
+    G_SHM_SESSION_PTR = shmb.attach_ogl_shm_session!(hdc, p_open, p_close, p_esc, p_pres)
   end
 end
 
@@ -237,7 +266,10 @@ end
 
 #[extern_c(no_unwind, system)]
 def gl_flush_finish_thunk
-  trusted(reason: "flush GDI/WDDM stream") do
+  trusted(reason: "flush live SHM HCMD stream and GDI") do
+    if !Ffi.null?(G_SHM_SESSION_PTR)
+      _ = shmb.session_flush_and_build_present_token!(G_SHM_SESSION_PTR, 0_u64, ext.wgl_get_swap_interval_ext)
+    end
     _ = gdi32.gdi_flush
   end
 end
@@ -249,10 +281,19 @@ end
 
 #[extern_c(no_unwind, system)]
 def gl_draw_arrays_thunk(mode: UInt32, first: Int32, count: Int32)
-  _ = (mode, first)
+  _ = mode
   if count < 0_i32
     trusted(reason: "latch GL_INVALID_VALUE on negative draw count") do
       Mem.volatile_write_u32(Mem.addr_of(G_GL_LAST_ERROR), gl.GL_INVALID_VALUE)
+    end
+    return
+  end
+  if count > 0_i32
+    trusted(reason: "record draw into live helios-client-core HcmdRecorder") do
+      if !Ffi.null?(G_SHM_SESSION_PTR)
+        f = if first >= 0_i32 then first.to_u32 else 0_u32 end
+        _ = shmb.session_record_draw!(G_SHM_SESSION_PTR, count.to_u32, 1_u32, f)
+      end
     end
   end
 end
@@ -289,7 +330,7 @@ def wgl_make_context_current_arb(draw_hdc: RawPtr, read_hdc: RawPtr, hglrc: RawP
 end
 
 def set_proc_table_slot(tbl_base: RawPtr, slot: Int64, fp: RawPtr)
-  disp_off = Mem.offset_of[abi.GlCltProcTable, :gl_dispatch_table]().to_i64
+  disp_off = Mem.offset_of[oabi.GlCltProcTable, :gl_dispatch_table]().to_i64
   ptr_sz = Mem.size_of[RawPtr]().to_i64
   write_raw_ptr_at(Ffi.ptr_add(tbl_base, disp_off + slot * ptr_sz), fp)
 end
@@ -298,7 +339,7 @@ def ensure_proc_table!
   trusted(reason: "populate all 336 entries of GLCLTPROCTABLE in static memory") do
     return if Mem.volatile_read_u32(Mem.addr_of(G_PROC_TABLE_READY)) != 0_u32
     tbl_base = Mem.addr_of(G_PROC_TABLE)
-    Mem.volatile_write_u32(tbl_base, abi.OPENGL_VERSION_110_ENTRIES)
+    Mem.volatile_write_u32(tbl_base, oabi.OPENGL_VERSION_110_ENTRIES)
     noop_fp = Ffi.fn_addr(gl_noop_0)
     i: Int64 = 0
     while i < 336
@@ -331,7 +372,11 @@ pub def dll_main(hinst: RawPtr, reason: UInt32, reserved: RawPtr) -> Int32
       Mem.volatile_write_u32(Mem.addr_of(G_TLS_CTX_SLOT), slot)
     end
   elsif reason == DLL_PROCESS_DETACH
-    trusted(reason: "DllMain detach: release TLS slot") do
+    trusted(reason: "DllMain detach: detach live SHM session and release TLS slot") do
+      if !Ffi.null?(G_SHM_SESSION_PTR)
+        shmb.detach_ogl_shm_session!(G_SHM_SESSION_PTR)
+        G_SHM_SESSION_PTR = Ffi.null
+      end
       slot = Mem.volatile_read_u32(Mem.addr_of(G_TLS_CTX_SLOT))
       if slot != TLS_OUT_OF_INDEXES
         _ = kernel32.tls_free(slot)
@@ -344,7 +389,7 @@ end
 
 #[export("DrvValidateVersion", cc: "system")]
 pub def drv_validate_version(ul_version: UInt32) -> Int32
-  if abi.drv_version_supported?(ul_version) then 1_i32 else 0_i32 end
+  if oabi.drv_version_supported?(ul_version) then 1_i32 else 0_i32 end
 end
 
 #[export("DrvSetCallbackProcs", cc: "system")]
@@ -360,7 +405,7 @@ end
 #[export("DrvDescribePixelFormat", cc: "system")]
 pub def drv_describe_pixel_format(hdc: RawPtr, i_pixel_format: Int32, n_bytes: UInt32, ppfd: RawPtr) -> Int32
   _ = hdc
-  if !Ffi.null?(ppfd) && n_bytes >= 40_u32 && abi.wgl_pfd_index_valid?(i_pixel_format, wgl.TOTAL_PIXEL_FORMATS)
+  if !Ffi.null?(ppfd) && n_bytes >= 40_u32 && oabi.wgl_pfd_index_valid?(i_pixel_format, wgl.TOTAL_PIXEL_FORMATS)
     pfd = wgl.fill_pfd(i_pixel_format)
     src = Mem.addr_of(pfd)
     i: Int64 = 0
@@ -376,7 +421,7 @@ end
 
 #[export("DrvSetPixelFormat", cc: "system")]
 pub def drv_set_pixel_format(hdc: RawPtr, i_pixel_format: Int32) -> Int32
-  return 0_i32 if Ffi.null?(hdc) || !abi.wgl_pfd_index_valid?(i_pixel_format, wgl.TOTAL_PIXEL_FORMATS)
+  return 0_i32 if Ffi.null?(hdc) || !oabi.wgl_pfd_index_valid?(i_pixel_format, wgl.TOTAL_PIXEL_FORMATS)
   trusted(reason: "record active pixel format") do
     Mem.volatile_write_u32(Mem.addr_of(G_CURRENT_PF), i_pixel_format.to_u32)
   end
@@ -389,6 +434,7 @@ pub def drv_create_context(hdc: RawPtr) -> RawPtr = drv_create_layer_context(hdc
 #[export("DrvCreateLayerContext", cc: "system")]
 pub def drv_create_layer_context(hdc: RawPtr, i_layer_plane: Int32) -> RawPtr
   return Ffi.null if Ffi.null?(hdc) || i_layer_plane != 0_i32
+  ensure_shm_session!(hdc)
   trusted(reason: "allocate OpenGL ICD context slot in static table") do
     i: Int64 = 0
     while i < 64
@@ -435,7 +481,7 @@ pub def drv_set_context(hdc: RawPtr, dhglrc: RawPtr, pfn_set_proc_table: RawPtr)
     if !Ffi.null?(hdc)
       hwnd = user32.window_from_dc(hdc)
       if !Ffi.null?(hwnd)
-        mut rc = abi.WinRect.new(left: 0_i32, top: 0_i32, right: 0_i32, bottom: 0_i32)
+        mut rc = oabi.WinRect.new(left: 0_i32, top: 0_i32, right: 0_i32, bottom: 0_i32)
         rc_ptr = Mem.addr_of(rc)
         if user32.get_client_rect(hwnd, rc_ptr) != 0_i32
           left = Mem.volatile_read_u32(rc_ptr).to_i32
@@ -536,9 +582,12 @@ end
 #[export("DrvSwapBuffers", cc: "system")]
 pub def drv_swap_buffers(hdc: RawPtr) -> Int32
   return 0_i32 if Ffi.null?(hdc)
-  trusted(reason: "advance WDDM present sequence and flush GDI") do
+  trusted(reason: "flush HCMD on live SHM CmdRing, emit 48B WDDM sync token, and flush GDI") do
     seq = Mem.volatile_read_u64(Mem.addr_of(G_PRESENT_SEQ))
     Mem.volatile_write_u64(Mem.addr_of(G_PRESENT_SEQ), seq + 1_u64)
+    if !Ffi.null?(G_SHM_SESSION_PTR)
+      _ = shmb.session_flush_and_build_present_token!(G_SHM_SESSION_PTR, 0x2_0001_u64, ext.wgl_get_swap_interval_ext)
+    end
     _ = gdi32.gdi_flush
   end
   1_i32

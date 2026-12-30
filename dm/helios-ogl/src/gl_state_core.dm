@@ -6,7 +6,7 @@
 module HeliosGlStateCore
 no_alloc
 
-import ogl_abi as abi
+import ogl_abi as oabi
 import gl_enums as gl
 import gl_wire as wire
 import gl_objects as objs
@@ -524,7 +524,7 @@ impl GlContextState
   end
 
   # Advances timeline milestone, flushes HCMD buffer, and builds WDDM present info (NEVER OP_WSI_PRESENT).
-  pub def prepare_wddm_present!(sync_slot: UInt32) -> abi.DrvPresentBuffersInfo
+  pub def prepare_wddm_present!(sync_slot: UInt32) -> oabi.DrvPresentBuffersInfo
     @timeline_seq += 1_u64
     @present_count += 1_u64
     @hcmd.mark_flushed!

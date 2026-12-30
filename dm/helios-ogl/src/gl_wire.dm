@@ -6,7 +6,7 @@
 module HeliosGlWire
 no_alloc
 
-import ogl_abi as abi
+import ogl_abi as oabi
 
 # ============================================================================
 # 1. Canonical Helios Wire & HCMD Constants (Matching helios-proto)
@@ -296,15 +296,15 @@ pub def build_wddm_present_info(
   global_surf_id: UInt64,
   sync_slot: UInt32,
   context_id: UInt32
-) -> abi.DrvPresentBuffersInfo
-  dma_flags: UInt32 = abi.DMA_FLAG_WAIT_SEM | abi.DMA_FLAG_SIGNAL_SLOT |
+) -> oabi.DrvPresentBuffersInfo
+  dma_flags: UInt32 = oabi.DMA_FLAG_WAIT_SEM | oabi.DMA_FLAG_SIGNAL_SLOT |
     if swap_interval == 0_i32 || (swap_interval < 0_i32 && allow_tearing)
-      abi.DMA_FLAG_FLIP_IMMEDIATE
+      oabi.DMA_FLAG_FLIP_IMMEDIATE
     else
-      abi.DMA_FLAG_VSYNC
+      oabi.DMA_FLAG_VSYNC
     end
-  tok = abi.make_wddm_dma_token(
-    abi.DMA_OP_PRESENT_PRIMARY,
+  tok = oabi.make_wddm_dma_token(
+    oabi.DMA_OP_PRESENT_PRIMARY,
     dma_flags,
     host_sem_id,
     target_val,
@@ -312,12 +312,12 @@ pub def build_wddm_present_info(
     sync_slot,
     context_id
   )
-  abi.DrvPresentBuffersInfo.new(
+  oabi.DrvPresentBuffersInfo.new(
     cb_size: 80_u32,
     h_surface: surface_handle,
     h_sync: sync_handle,
     present_flags: dma_flags,
-    rect: abi.WinRect.new(left: 0_i32, top: 0_i32, right: width, bottom: height),
+    rect: oabi.WinRect.new(left: 0_i32, top: 0_i32, right: width, bottom: height),
     dma_token: tok
   )
 end

@@ -5,7 +5,7 @@
 module HeliosOglMain
 no_alloc
 
-import ogl_abi as abi
+import ogl_abi as oabi
 import gl_enums as gl
 import gl_wire as wire
 import gl_objects as objs
@@ -30,16 +30,16 @@ pub verified total def verify_ogl_abi_and_wgl_invariants?(
   requires (pfd_flags & 0x00000040_u32) == 0_u32
   ensures  res == true
 
-  abi.gl_dispatch_slot_valid?(slot) &&
-  abi.gl_proc_table_dispatch_offset(8_u64) == 8_u64 &&
-  abi.gl_proc_table_dispatch_offset(4_u64) == 4_u64 &&
-  abi.gl_proc_table_total_bytes(8_u64) == 2696_u64 &&
-  abi.gl_proc_table_total_bytes(4_u64) == 1348_u64 &&
-  abi.wgl_pfd_index_valid?(pfd_idx, 12_i32) &&
-  abi.wgl_pfd_zero_based_index(pfd_idx, 12_i32) >= 0_i32 &&
-  abi.pfd_hardware_icd_valid?(pfd_flags) &&
-  abi.verify_fixed_cross_abi_sizes?(64_u64, 48_u64, 24_u64, 64_u64, 40_u64) &&
-  abi.drv_version_supported?(1_u32)
+  oabi.gl_dispatch_slot_valid?(slot) &&
+  oabi.gl_proc_table_dispatch_offset(8_u64) == 8_u64 &&
+  oabi.gl_proc_table_dispatch_offset(4_u64) == 4_u64 &&
+  oabi.gl_proc_table_total_bytes(8_u64) == 2696_u64 &&
+  oabi.gl_proc_table_total_bytes(4_u64) == 1348_u64 &&
+  oabi.wgl_pfd_index_valid?(pfd_idx, 12_i32) &&
+  oabi.wgl_pfd_zero_based_index(pfd_idx, 12_i32) >= 0_i32 &&
+  oabi.pfd_hardware_icd_valid?(pfd_flags) &&
+  oabi.verify_fixed_cross_abi_sizes?(64_u64, 48_u64, 24_u64, 64_u64, 40_u64) &&
+  oabi.drv_version_supported?(1_u32)
 end
 
 # Proves GL unpack stride and buffer sub-range overflow-free bounds.
@@ -118,7 +118,7 @@ end
 # Smoke entrypoint for host verification & CLI self-check
 #[cfg(not(test))]
 def main -> Int32
-  ok1 = verify_ogl_abi_and_wgl_invariants?(0_u32, 1_i32, abi.PFD_DRAW_TO_WINDOW | abi.PFD_SUPPORT_OPENGL | abi.PFD_DOUBLEBUFFER)
+  ok1 = verify_ogl_abi_and_wgl_invariants?(0_u32, 1_i32, oabi.PFD_DRAW_TO_WINDOW | oabi.PFD_SUPPORT_OPENGL | oabi.PFD_DOUBLEBUFFER)
   ok2 = verify_ogl_stride_and_range_invariants?(1920_u64, 4_u64, 4_u64, 65536_u64, 256_u64, 1024_u64) &&
         verify_ogl_yflip_and_barrier_invariants?(1080, 0, 1080, gl.GL_SHADER_STORAGE_BARRIER_BIT)
   ok3 = verify_ogl_wire_and_ffp_invariants?(0_u64, 256_u64, 8_u32, 4_u32)

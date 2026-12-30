@@ -6,7 +6,7 @@
 module HeliosWglIcd
 no_alloc
 
-import ogl_abi as abi
+import ogl_abi as oabi
 import gl_enums as gl
 import gl_wire as wire
 import gl_objects as objs
@@ -103,7 +103,7 @@ impl WglIcdState
   end
 
   pub def set_pixel_format!(hdc_key: UInt64, i_pixel_format: Int32) -> Bool
-    return false if hdc_key == 0_u64 || !abi.wgl_pfd_index_valid?(i_pixel_format, pfd.TOTAL_PIXEL_FORMATS)
+    return false if hdc_key == 0_u64 || !oabi.wgl_pfd_index_valid?(i_pixel_format, pfd.TOTAL_PIXEL_FORMATS)
     i: Int64 = 0
     free_slot: Int64 = -1
     while i < MAX_WGL_DC_SLOTS
@@ -240,7 +240,7 @@ impl WglIcdState
   end
 
   pub def create_pbuffer!(pf: Int32, width: Int32, height: Int32) -> UInt32
-    return 0_u32 if !abi.wgl_pfd_index_valid?(pf, pfd.TOTAL_PIXEL_FORMATS) || width <= 0_i32 || height <= 0_i32
+    return 0_u32 if !oabi.wgl_pfd_index_valid?(pf, pfd.TOTAL_PIXEL_FORMATS) || width <= 0_i32 || height <= 0_i32
     i: Int64 = 0
     while i < MAX_WGL_PBUFFERS
       if !@pbuffers[i].in_use
@@ -277,7 +277,7 @@ impl WglIcdState
     end
   end
 
-  pub def swap_buffers_for_hdc!(hdc_key: UInt64, sync_slot: UInt32) -> abi.DrvPresentBuffersInfo
+  pub def swap_buffers_for_hdc!(hdc_key: UInt64, sync_slot: UInt32) -> oabi.DrvPresentBuffersInfo
     i: Int64 = 0
     while i < MAX_WGL_CONTEXTS
       if @contexts[i].in_use && @contexts[i].bound_hdc == hdc_key

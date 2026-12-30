@@ -6,7 +6,7 @@
 module HeliosUmd12CapsFormats
 no_alloc
 
-import abi_types as abi
+import abi_types as uabi
 
 # ============================================================================
 # 1. D3D12 Feature Level, Shader Model & Caps Constants
@@ -547,12 +547,12 @@ pub def compute_resource_allocation_info(
   depth_or_layers: UInt64,
   dxgi_fmt: UInt32,
   sample_count: UInt32
-) -> abi.D3D12DDI_RESOURCE_ALLOCATION_INFO
+) -> uabi.D3D12DDI_RESOURCE_ALLOCATION_INFO
   fp = compute_copyable_footprint(0_u64, width, height, depth_or_layers, dxgi_fmt)
   align = if sample_count > 1_u32 then D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT else D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT end
   raw_clamped = if fp.total_bytes > 1_073_741_824_u64 then 1_073_741_824_u64 else fp.total_bytes end
   aligned_sz = compute_resource_alloc_aligned_size(raw_clamped, sample_count)
-  abi.D3D12DDI_RESOURCE_ALLOCATION_INFO.new(size_in_bytes: aligned_sz, alignment: align)
+  uabi.D3D12DDI_RESOURCE_ALLOCATION_INFO.new(size_in_bytes: aligned_sz, alignment: align)
 end
 
 # WebGPU / D3D12 security contract: new non-opened committed/placed resources MUST be zero-initialized.

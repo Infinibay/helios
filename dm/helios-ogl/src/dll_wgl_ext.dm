@@ -5,7 +5,7 @@
 module HeliosOglDllWglExt
 no_alloc
 
-import ogl_abi as abi
+import ogl_abi as oabi
 import gl_enums as gl
 import wgl_pfd as wgl
 
@@ -151,7 +151,7 @@ end
 #[extern_c(no_unwind, system)]
 pub def wgl_create_pbuffer_arb(hdc: RawPtr, pf: Int32, width: Int32, height: Int32, attribs: RawPtr) -> RawPtr
   _ = (hdc, attribs)
-  return Ffi.null if !abi.wgl_pfd_index_valid?(pf, wgl.TOTAL_PIXEL_FORMATS) || width <= 0_i32 || height <= 0_i32
+  return Ffi.null if !oabi.wgl_pfd_index_valid?(pf, wgl.TOTAL_PIXEL_FORMATS) || width <= 0_i32 || height <= 0_i32
   trusted(reason: "allocate pbuffer handle") do
     id = Mem.volatile_read_u32(Mem.addr_of(G_PBUF_SEQ))
     Mem.volatile_write_u32(Mem.addr_of(G_PBUF_SEQ), id + 1_u32)

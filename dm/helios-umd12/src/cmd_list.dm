@@ -6,7 +6,7 @@
 module HeliosUmd12CmdList
 no_alloc
 
-import abi_types as abi
+import abi_types as uabi
 import gpuva_tree as gva
 import descriptors as desc
 import barriers_render as br
@@ -165,10 +165,10 @@ pub def cmd_list_reset!(mut cl: CommandListState, allocator_id: UInt32, initial_
 end
 
 pub def cmd_list_close!(mut cl: CommandListState) -> Int32
-  return abi.E_INVALIDARG if cl.state != CMD_STATE_RECORDING
-  return abi.E_INVALIDARG if cl.render_pass.active
+  return uabi.E_INVALIDARG if cl.state != CMD_STATE_RECORDING
+  return uabi.E_INVALIDARG if cl.render_pass.active
   cl.state = CMD_STATE_CLOSED
-  abi.S_OK
+  uabi.S_OK
 end
 
 # ============================================================================
@@ -349,7 +349,7 @@ pub struct QueueSubmitPacket
   wire_opcode: UInt16
   flushed_shm_bytes: UInt64
   submitted_cmds: UInt32
-  dma_token: abi.HeliosDmaPrivateData
+  dma_token: uabi.HeliosDmaPrivateData
 end
 
 pub def command_queue_new(
@@ -375,15 +375,15 @@ end
 # Executes a closed command list: flushes dirty COHERENT_SHM ranges, records OP_VK_QUEUE_SUBMIT2 (0x0200),
 # advances timeline milestone, and emits the 48-byte HeliosDmaPrivateData token for KMD submission!
 pub def queue_execute_command_list!(mut q: CommandQueueState, cl: CommandListState) -> QueueSubmitPacket
-  empty_tok = abi.HeliosDmaPrivateData.new(
-    magic: abi.HELIOS_DMA_PRIVATE_DATA_MAGIC,
-    version: abi.HELIOS_DMA_PRIVATE_DATA_VERSION,
-    opcode: abi.DMA_OP_SUBMIT_DMA_BATCH,
+  empty_tok = uabi.HeliosDmaPrivateData.new(
+    magic: uabi.HELIOS_DMA_PRIVATE_DATA_MAGIC,
+    version: uabi.HELIOS_DMA_PRIVATE_DATA_VERSION,
+    opcode: uabi.DMA_OP_SUBMIT_DMA_BATCH,
     flags: 0_u32,
     host_sem_id: 0_u64,
     target_val: 0_u64,
     global_surf_id: 0_u64,
-    sync_slot: abi.SYNC_SLOT_INVALID,
+    sync_slot: uabi.SYNC_SLOT_INVALID,
     context_id: q.context_id
   )
   if cl.state != CMD_STATE_CLOSED || q.timeline_value == UInt64::MAX
@@ -397,18 +397,18 @@ pub def queue_execute_command_list!(mut q: CommandQueueState, cl: CommandListSta
   q.timeline_value = milestone
   q.total_submissions += 1_u64
   q.total_shm_flushed_bytes += cl.coherent_shm_dirty_bytes
-  q.last_wire_opcode = abi.OP_VK_QUEUE_SUBMIT2
+  q.last_wire_opcode = uabi.OP_VK_QUEUE_SUBMIT2
 
-  slot = if q.kmd_sync_slot >= abi.SYNC_SLOT_KMD_MIN && q.kmd_sync_slot <= abi.SYNC_SLOT_KMD_MAX
+  slot = if q.kmd_sync_slot >= uabi.SYNC_SLOT_KMD_MIN && q.kmd_sync_slot <= uabi.SYNC_SLOT_KMD_MAX
     q.kmd_sync_slot
   else
-    abi.SYNC_SLOT_INVALID
+    uabi.SYNC_SLOT_INVALID
   end
-  tok_flags = abi.DMA_FLAG_WAIT_SEM | (if slot != abi.SYNC_SLOT_INVALID then abi.DMA_FLAG_SIGNAL_SLOT else 0_u32 end)
-  tok = abi.HeliosDmaPrivateData.new(
-    magic: abi.HELIOS_DMA_PRIVATE_DATA_MAGIC,
-    version: abi.HELIOS_DMA_PRIVATE_DATA_VERSION,
-    opcode: abi.DMA_OP_SUBMIT_DMA_BATCH,
+  tok_flags = uabi.DMA_FLAG_WAIT_SEM | (if slot != uabi.SYNC_SLOT_INVALID then uabi.DMA_FLAG_SIGNAL_SLOT else 0_u32 end)
+  tok = uabi.HeliosDmaPrivateData.new(
+    magic: uabi.HELIOS_DMA_PRIVATE_DATA_MAGIC,
+    version: uabi.HELIOS_DMA_PRIVATE_DATA_VERSION,
+    opcode: uabi.DMA_OP_SUBMIT_DMA_BATCH,
     flags: tok_flags,
     host_sem_id: q.host_sem_id,
     target_val: milestone,
@@ -418,7 +418,7 @@ pub def queue_execute_command_list!(mut q: CommandQueueState, cl: CommandListSta
   )
   QueueSubmitPacket.new(
     ok: true,
-    wire_opcode: abi.OP_VK_QUEUE_SUBMIT2,
+    wire_opcode: uabi.OP_VK_QUEUE_SUBMIT2,
     flushed_shm_bytes: cl.coherent_shm_dirty_bytes,
     submitted_cmds: cl.cmd_count,
     dma_token: tok

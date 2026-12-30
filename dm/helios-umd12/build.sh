@@ -39,10 +39,14 @@ echo "=== [4/5] Cross-Compile & Link helios_umd12.dll (x64) + helios_umd12_32.dl
 "${DM}" build --target x86_64-pc-windows-gnu -O2 --lto none \
   --emit-llvm "${BUILD_DIR}/helios_umd12_x64.ll" \
   src/dll_entry.dm -o "${BUILD_DIR}/helios_umd12_x64.o"
+"${DM}" build --freestanding --no-runtime-contracts --target x86_64-pc-windows-gnu -O2 --lto none \
+  src/fs_rt_shim.dm -o "${BUILD_DIR}/fs_rt_shim_x64.o"
 
 "${DM}" build --target i686-pc-windows-gnu -O2 --lto none \
   --emit-llvm "${BUILD_DIR}/helios_umd12_x86.ll" \
   src/dll_entry.dm -o "${BUILD_DIR}/helios_umd12_x86.o"
+"${DM}" build --freestanding --no-runtime-contracts --target i686-pc-windows-gnu -O2 --lto none \
+  src/fs_rt_shim.dm -o "${BUILD_DIR}/fs_rt_shim_x86.o"
 
 # Verify 16B & 20B sret lowering on BOTH x64 & x86 LLVM IR
 for arch in x64 x86; do
@@ -60,16 +64,18 @@ echo "  [PASS] Verified ptr sret(...) lowering for 16B D3D12DDI_RESOURCE_ALLOCAT
 
 "${CC64}" -shared -nostdlib -Wl,--entry,DllMain \
   -Wl,--dynamicbase,--nxcompat,--high-entropy-va \
+  -Wl,--defsym=dm_rt_str_slice=helios_fs_str_slice \
   -o "${BUILD_DIR}/helios_umd12.dll" \
-  "${BUILD_DIR}/helios_umd12_x64.o" "${SCRIPT_DIR}/helios_umd12.def" \
+  "${BUILD_DIR}/helios_umd12_x64.o" "${BUILD_DIR}/fs_rt_shim_x64.o" "${SCRIPT_DIR}/helios_umd12.def" \
   -lkernel32 -lntdll
 
 "${CC32}" -shared -nostdlib -Wl,--entry,_DllMain@12 \
   -Wl,--enable-stdcall-fixup -Wl,--kill-at \
   -Wl,--dynamicbase,--nxcompat \
+  -Wl,--defsym=_dm_rt_str_slice=_helios_fs_str_slice \
   -o "${BUILD_DIR}/helios_umd12_32.dll" \
-  "${BUILD_DIR}/helios_umd12_x86.o" "${SCRIPT_DIR}/helios_umd12.def" \
-  -lkernel32 -lntdll
+  "${BUILD_DIR}/helios_umd12_x86.o" "${BUILD_DIR}/fs_rt_shim_x86.o" "${SCRIPT_DIR}/helios_umd12.def" \
+  -lgcc -lkernel32 -lntdll
 
 echo "=== [5/5] Layer B2 PE Gate & Layer B1 Cross-ABI 0-Byte Parity Gate ==="
 python3 "${VERIFY_PE}" --kind umd-d3d --arch x64 \

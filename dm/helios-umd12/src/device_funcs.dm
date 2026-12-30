@@ -6,7 +6,7 @@
 module HeliosUmd12DeviceFuncs
 no_alloc
 
-import abi_types as abi
+import abi_types as uabi
 import caps_formats as caps
 import gpuva_tree as gva
 import descriptors as desc
@@ -101,9 +101,9 @@ end
 pub def compute_custom_heap_properties(
   node_mask: UInt32,
   heap_type: UInt32
-) -> abi.D3D12DDI_HEAP_PROPERTIES
+) -> uabi.D3D12DDI_HEAP_PROPERTIES
   eff_mask = if node_mask == 0_u32 then 1_u32 else node_mask end
-  abi.D3D12DDI_HEAP_PROPERTIES.new(
+  uabi.D3D12DDI_HEAP_PROPERTIES.new(
     heap_type: D3D12_HEAP_TYPE_CUSTOM,
     cpu_page_property: custom_heap_cpu_page_property(heap_type),
     memory_pool: custom_heap_memory_pool(heap_type),

@@ -5,7 +5,7 @@
 module HeliosOglTest
 
 import std.test
-import ogl_abi as abi
+import ogl_abi as oabi
 import gl_enums as gl
 import gl_wire as wire
 import gl_objects as objs
@@ -13,25 +13,91 @@ import gl_state_core as core
 import gl_compat_ffp as ffp
 import wgl_pfd as pfd
 import wgl_icd as wgl
+import shm_bridge as shmb
+import helios_client_core.win_heap as wheap
+import helios_client_core.wddm_abi as wabi
+import helios_client_core.win_shm_transport as tr
+import helios_client_core.vk_wire_client as vkw
 import main as ogl_main
+
+static mut G_TEST_SHM_VA: UInt64 = 0_u64
+static mut G_TEST_SHM_LEN: UInt64 = 262144_u64
+static mut G_TEST_ESC_COUNT: UInt32 = 0_u32
+static mut G_TEST_FREE_SLOT_SEEN: UInt32 = 0_u32
+static mut G_TEST_UNMAP_SEEN: UInt32 = 0_u32
+static mut G_TEST_RELEASE_SEEN: UInt32 = 0_u32
+
+def init_ogl_synthetic_shm(base_u64: UInt64)
+  trusted(reason: "init synthetic BAR4 SHM superblock, QPC, and BulkArena for OGL bridge test") do
+    b = wheap.fs_u64_to_ptr(base_u64)
+    Mem.volatile_write_u32(Ffi.ptr_add(b, tr.SB_OFF_MAGIC.to_i64), tr.HELIOS_SHM_MAGIC_U32)
+    Mem.volatile_write_u32(Ffi.ptr_add(b, tr.SB_OFF_QUEUE_COUNT.to_i64), 2_u32)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, tr.SB_OFF_STATUS_BLOCK_OFFSET.to_i64), 0x1000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, tr.SB_OFF_QUEUE_TABLE_OFFSET.to_i64), 0x2000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, tr.SB_OFF_BULK_ARENA_OFFSET.to_i64), 0x24000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, tr.SB_OFF_BULK_ARENA_SIZE.to_i64), 0xD000_u64)
+    Mem.volatile_write_u32(Ffi.ptr_add(b, tr.SB_OFF_MAX_INLINE_PACKET_BYTES.to_i64), 4096_u32)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, tr.SB_OFF_ACTIVE_FEATURES.to_i64), 0xFF_u64)
+    q1 = 0x2000_u64 + tr.SHM_QUEUE_PAIR_STRIDE
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (q1 + tr.QPC_OFF_CMD_RING_OFFSET).to_i64), 0x4000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (q1 + tr.QPC_OFF_CMD_RING_CAPACITY).to_i64), 65536_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (q1 + tr.QPC_OFF_COMP_RING_OFFSET).to_i64), 0x14000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (q1 + tr.QPC_OFF_COMP_RING_CAPACITY).to_i64), 65536_u64)
+    bq1 = 0x24000_u64 + tr.BAH_OFF_QUEUES + tr.BQC_STRIDE
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (bq1 + tr.BQC_OFF_G2H + tr.BSAC_OFF_OFFSET).to_i64), 0x29000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (bq1 + tr.BQC_OFF_G2H + tr.BSAC_OFF_CAPACITY).to_i64), 16384_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (bq1 + tr.BQC_OFF_H2G + tr.BSAC_OFF_OFFSET).to_i64), 0x2D000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (bq1 + tr.BQC_OFF_H2G + tr.BSAC_OFF_CAPACITY).to_i64), 16384_u64)
+  end
+end
+
+#[extern_c(no_unwind, system)]
+def mock_ogl_kmt_escape(p_esc: RawPtr) -> Int32
+  trusted(reason: "mock gdi32!D3DKMTEscape handler for OGL SHM bridge test") do
+    c = Mem.volatile_read_u32(Mem.addr_of(G_TEST_ESC_COUNT))
+    Mem.volatile_write_u32(Mem.addr_of(G_TEST_ESC_COUNT), c + 1_u32)
+    dp_u64 = Mem.volatile_read_u64(Ffi.ptr_add(p_esc, Mem.offset_of[shmb.D3dKmtEscape, :p_private_driver_data]().to_i64))
+    dp = wheap.fs_u64_to_ptr(dp_u64)
+    opcode = Mem.volatile_read_u32(Ffi.ptr_add(dp, 8))
+    if opcode == wabi.ESC_QUERY_SHM_INFO
+      Mem.volatile_write_u64(Ffi.ptr_add(dp, 24), Mem.volatile_read_u64(Mem.addr_of(G_TEST_SHM_LEN)))
+      Mem.volatile_write_u32(Ffi.ptr_add(dp, 32), 2_u32)
+    elsif opcode == wabi.ESC_LEASE_SHM_QUEUE
+      Mem.volatile_write_u32(Ffi.ptr_add(dp, 24), 1_u32)
+    elsif opcode == wabi.ESC_MAP_SHM_USER
+      Mem.volatile_write_u64(Ffi.ptr_add(dp, 40), Mem.volatile_read_u64(Mem.addr_of(G_TEST_SHM_VA)))
+      Mem.volatile_write_u64(Ffi.ptr_add(dp, 48), Mem.volatile_read_u64(Mem.addr_of(G_TEST_SHM_LEN)))
+    elsif opcode == wabi.ESC_ALLOC_SYNC_SLOT
+      Mem.volatile_write_u32(Ffi.ptr_add(dp, 24), 322_u32)
+    elsif opcode == wabi.ESC_FREE_SYNC_SLOT
+      Mem.volatile_write_u32(Mem.addr_of(G_TEST_FREE_SLOT_SEEN), 1_u32)
+    elsif opcode == wabi.ESC_UNMAP_SHM_USER
+      Mem.volatile_write_u32(Mem.addr_of(G_TEST_UNMAP_SEEN), 1_u32)
+    elsif opcode == wabi.ESC_RELEASE_SHM_QUEUE
+      Mem.volatile_write_u32(Mem.addr_of(G_TEST_RELEASE_SEEN), 1_u32)
+    end
+    Mem.volatile_write_u32(Ffi.ptr_add(dp, 16), 0_u32)
+  end
+  0_i32
+end
 
 describe "OGL-01: WGL ABI, GLCLTPROCTABLE & Pixel Format Catalog" do
   it "verifies exact GLCLTPROCTABLE x64/x86 offsets and 336-slot bounds" do
-    expect(abi.gl_proc_table_dispatch_offset(8_u64)).to_eq(8_u64)
-    expect(abi.gl_proc_table_dispatch_offset(4_u64)).to_eq(4_u64)
-    expect(abi.gl_proc_table_total_bytes(8_u64)).to_eq(2696_u64)
-    expect(abi.gl_proc_table_total_bytes(4_u64)).to_eq(1348_u64)
-    expect(abi.gl_dispatch_slot_valid?(0_u32)).to_eq(true)
-    expect(abi.gl_dispatch_slot_valid?(335_u32)).to_eq(true)
-    expect(abi.gl_dispatch_slot_valid?(336_u32)).to_eq(false)
-    expect(abi.drv_version_supported?(1_u32)).to_eq(true)
-    expect(abi.drv_version_supported?(0_u32)).to_eq(false)
-    expect(Mem.size_of[abi.HeliosUmdPrivateDriverData]()).to_eq(64_u64)
-    expect(Mem.size_of[abi.HeliosDmaPrivateData]()).to_eq(48_u64)
-    expect(Mem.size_of[abi.HeliosKmdEscapeHeader]()).to_eq(24_u64)
-    expect(Mem.size_of[abi.HeliosKmdEscapeMapShm]()).to_eq(64_u64)
-    expect(Mem.size_of[abi.PixelFormatDescriptor]()).to_eq(40_u64)
-    expect(Mem.size_of[abi.LayerPlaneDescriptor]()).to_eq(32_u64)
+    expect(oabi.gl_proc_table_dispatch_offset(8_u64)).to_eq(8_u64)
+    expect(oabi.gl_proc_table_dispatch_offset(4_u64)).to_eq(4_u64)
+    expect(oabi.gl_proc_table_total_bytes(8_u64)).to_eq(2696_u64)
+    expect(oabi.gl_proc_table_total_bytes(4_u64)).to_eq(1348_u64)
+    expect(oabi.gl_dispatch_slot_valid?(0_u32)).to_eq(true)
+    expect(oabi.gl_dispatch_slot_valid?(335_u32)).to_eq(true)
+    expect(oabi.gl_dispatch_slot_valid?(336_u32)).to_eq(false)
+    expect(oabi.drv_version_supported?(1_u32)).to_eq(true)
+    expect(oabi.drv_version_supported?(0_u32)).to_eq(false)
+    expect(Mem.size_of[oabi.HeliosUmdPrivateDriverData]()).to_eq(64_u64)
+    expect(Mem.size_of[oabi.HeliosDmaPrivateData]()).to_eq(48_u64)
+    expect(Mem.size_of[oabi.HeliosKmdEscapeHeader]()).to_eq(24_u64)
+    expect(Mem.size_of[oabi.HeliosKmdEscapeMapShm]()).to_eq(64_u64)
+    expect(Mem.size_of[oabi.PixelFormatDescriptor]()).to_eq(40_u64)
+    expect(Mem.size_of[oabi.LayerPlaneDescriptor]()).to_eq(32_u64)
   end
 
   it "never sets PFD_GENERIC_FORMAT across all 12 hardware ICD pixel formats" do
@@ -39,8 +105,8 @@ describe "OGL-01: WGL ABI, GLCLTPROCTABLE & Pixel Format Catalog" do
     while i <= pfd.TOTAL_PIXEL_FORMATS
       desc = pfd.fill_pfd(i)
       expect(desc.n_size).to_eq(40_u16)
-      expect(abi.pfd_hardware_icd_valid?(desc.dw_flags)).to_eq(true)
-      expect((desc.dw_flags & abi.PFD_GENERIC_FORMAT)).to_eq(0_u32)
+      expect(oabi.pfd_hardware_icd_valid?(desc.dw_flags)).to_eq(true)
+      expect((desc.dw_flags & oabi.PFD_GENERIC_FORMAT)).to_eq(0_u32)
       expect(pfd.query_pixel_format_attrib(i, gl.WGL_ACCELERATION_ARB)).to_eq(gl.WGL_FULL_ACCELERATION_ARB)
       i += 1_i32
     end
@@ -140,8 +206,8 @@ describe "OGL-03 & OGL-04: GL 1.1-4.6 Core, Barriers, ClipControl, DSA, Sync & W
 
     # Present MUST produce 48B HeliosDmaPrivateData token for WDDM D3DKMTPresent (NEVER OP_WSI_PRESENT!)
     pres = ctx.prepare_wddm_present!(320_u32)
-    expect(pres.dma_token.magic).to_eq(abi.HELIOS_DMA_PRIVATE_DATA_MAGIC)
-    expect(pres.dma_token.opcode).to_eq(abi.DMA_OP_PRESENT_PRIMARY)
+    expect(pres.dma_token.magic).to_eq(oabi.HELIOS_DMA_PRIVATE_DATA_MAGIC)
+    expect(pres.dma_token.opcode).to_eq(oabi.DMA_OP_PRESENT_PRIMARY)
     expect(pres.dma_token.target_val).to_eq(1_u64)
     expect(pres.rect.right).to_eq(1920_i32)
     expect(pres.rect.bottom).to_eq(1080_i32)
@@ -235,6 +301,73 @@ describe "OGL-05: Compatibility Profile Immediate Mode, Matrix Stacks, Display L
       _ = ctx.upload_uniform_bytes!(((rng & 0xFF_u64) + 1_u64) * 16_u64)
       i += 1
     end
-    expect(ogl_main.verify_ogl_abi_and_wgl_invariants?(335_u32, 12_i32, abi.PFD_SUPPORT_OPENGL)).to_eq(true)
+    expect(ogl_main.verify_ogl_abi_and_wgl_invariants?(335_u32, 12_i32, oabi.PFD_SUPPORT_OPENGL)).to_eq(true)
+  end
+end
+
+describe "OGL-SHM: Live helios-client-core KMD Escape & SPSC CmdRing Transport" do
+  it "attaches via D3DKMTEscape, submits HCMD+SyncSharedSurface, builds 48B present token, and detaches cleanly" do
+    shm_len: UInt64 = 262144_u64
+    shm_ptr = trusted(reason: "allocate synthetic 256 KiB BAR4 SHM buffer") do
+      wheap.win_heap_alloc_zeroed(shm_len, 4096_u64)
+    end
+    expect(Ffi.null?(shm_ptr)).to_eq(false)
+    shm_va = trusted(reason: "convert SHM buffer ptr to u64") do wheap.fs_ptr_to_u64(shm_ptr) end
+    init_ogl_synthetic_shm(shm_va)
+    trusted(reason: "publish mock SHM globals") do
+      Mem.volatile_write_u64(Mem.addr_of(G_TEST_SHM_VA), shm_va)
+      Mem.volatile_write_u64(Mem.addr_of(G_TEST_SHM_LEN), shm_len)
+      Mem.volatile_write_u32(Mem.addr_of(G_TEST_ESC_COUNT), 0_u32)
+      Mem.volatile_write_u32(Mem.addr_of(G_TEST_FREE_SLOT_SEEN), 0_u32)
+      Mem.volatile_write_u32(Mem.addr_of(G_TEST_UNMAP_SEEN), 0_u32)
+      Mem.volatile_write_u32(Mem.addr_of(G_TEST_RELEASE_SEEN), 0_u32)
+    end
+
+    pfn_esc = Ffi.fn_addr(mock_ogl_kmt_escape)
+    sess_ptr = trusted(reason: "attach OGL SHM session over mock D3DKMTEscape") do
+      shmb.attach_ogl_shm_session!(Ffi.null, Ffi.null, Ffi.null, pfn_esc, Ffi.null)
+    end
+    expect(Ffi.null?(sess_ptr)).to_eq(false)
+
+    # First CmdRing packet MUST be OP_CTRL_CREATE_CONTEXT (0x0004)
+    op0 = trusted(reason: "read first CmdRing packet opcode") do
+      Mem.volatile_read_u16(Ffi.ptr_add(shm_ptr, (0x4000_u64 + 4_u64).to_i64))
+    end
+    expect(op0).to_eq(shmb.OP_CTRL_CREATE_CONTEXT)
+
+    drew = trusted(reason: "record draw into OGL HcmdRecorder") do
+      shmb.session_record_draw!(sess_ptr, 36_u32, 1_u32, 0_u32)
+    end
+    expect(drew).to_eq(true)
+
+    tok = trusted(reason: "flush OGL HCMD batch and build 48B WDDM present token") do
+      shmb.session_flush_and_build_present_token!(sess_ptr, 0x20001_u64, 1_i32)
+    end
+    expect(tok.valid?).to_eq(true)
+    expect(tok.opcode).to_eq(wabi.DMA_OP_PRESENT_PRIMARY)
+    expect(tok.global_surf_id).to_eq(0x20001_u64)
+    expect(tok.sync_slot).to_eq(322_u32)
+    expect(tok.target_val).to_eq(1_u64)
+
+    # Verify CmdRing head advanced past CREATE_CONTEXT + QUEUE_SUBMIT2 + SYNC_SHARED_SURFACE
+    q1 = 0x2000_u64 + tr.SHM_QUEUE_PAIR_STRIDE
+    cmd_head = trusted(reason: "read CmdRing head") do
+      Mem.volatile_read_u64(Ffi.ptr_add(shm_ptr, (q1 + tr.QPC_OFF_CMD_HEAD).to_i64))
+    end
+    expect(cmd_head > 64_u64).to_eq(true)
+
+    trusted(reason: "detach OGL SHM session cleanly") do
+      shmb.detach_ogl_shm_session!(sess_ptr)
+    end
+    free_seen = trusted(reason: "check ESC_FREE_SYNC_SLOT") do Mem.volatile_read_u32(Mem.addr_of(G_TEST_FREE_SLOT_SEEN)) end
+    unmap_seen = trusted(reason: "check ESC_UNMAP_SHM_USER") do Mem.volatile_read_u32(Mem.addr_of(G_TEST_UNMAP_SEEN)) end
+    rel_seen = trusted(reason: "check ESC_RELEASE_SHM_QUEUE") do Mem.volatile_read_u32(Mem.addr_of(G_TEST_RELEASE_SEEN)) end
+    expect(free_seen).to_eq(1_u32)
+    expect(unmap_seen).to_eq(1_u32)
+    expect(rel_seen).to_eq(1_u32)
+
+    trusted(reason: "free synthetic SHM buffer") do
+      wheap.win_heap_free(shm_ptr, shm_len, 4096_u64)
+    end
   end
 end

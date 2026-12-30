@@ -4,7 +4,7 @@
 module HeliosUmd12Test
 
 import std.test as t
-import abi_types as abi
+import abi_types as uabi
 import caps_formats as caps
 import gpuva_tree as gva
 import descriptors as desc
@@ -13,6 +13,70 @@ import adapter as adp
 import device_funcs as devf
 import cmd_list as cl
 import sync_dxgi as sdx
+import shm_bridge as shmb
+import helios_client_core.win_heap as wheap
+import helios_client_core.wddm_abi as wabi
+import helios_client_core.win_shm_transport as tr
+
+static mut G_U12_SHM_VA: UInt64 = 0_u64
+static mut G_U12_SHM_LEN: UInt64 = 262144_u64
+static mut G_U12_FREE_SLOT_SEEN: UInt32 = 0_u32
+static mut G_U12_UNMAP_SEEN: UInt32 = 0_u32
+static mut G_U12_RELEASE_SEEN: UInt32 = 0_u32
+
+def init_umd12_synthetic_shm(base_u64: UInt64)
+  trusted(reason: "init synthetic BAR4 SHM superblock, QPC, HSB, and BulkArena for UMD12 bridge test") do
+    b = wheap.fs_u64_to_ptr(base_u64)
+    Mem.volatile_write_u32(Ffi.ptr_add(b, tr.SB_OFF_MAGIC.to_i64), tr.HELIOS_SHM_MAGIC_U32)
+    Mem.volatile_write_u32(Ffi.ptr_add(b, tr.SB_OFF_QUEUE_COUNT.to_i64), 2_u32)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, tr.SB_OFF_STATUS_BLOCK_OFFSET.to_i64), 0x1000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, tr.SB_OFF_QUEUE_TABLE_OFFSET.to_i64), 0x2000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, tr.SB_OFF_BULK_ARENA_OFFSET.to_i64), 0x24000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, tr.SB_OFF_BULK_ARENA_SIZE.to_i64), 0xD000_u64)
+    Mem.volatile_write_u32(Ffi.ptr_add(b, tr.SB_OFF_MAX_INLINE_PACKET_BYTES.to_i64), 4096_u32)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, tr.SB_OFF_ACTIVE_FEATURES.to_i64), 0xFF_u64)
+    q1 = 0x2000_u64 + tr.SHM_QUEUE_PAIR_STRIDE
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (q1 + tr.QPC_OFF_CMD_RING_OFFSET).to_i64), 0x4000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (q1 + tr.QPC_OFF_CMD_RING_CAPACITY).to_i64), 65536_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (q1 + tr.QPC_OFF_COMP_RING_OFFSET).to_i64), 0x14000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (q1 + tr.QPC_OFF_COMP_RING_CAPACITY).to_i64), 65536_u64)
+    bq1 = 0x24000_u64 + tr.BAH_OFF_QUEUES + tr.BQC_STRIDE
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (bq1 + tr.BQC_OFF_G2H + tr.BSAC_OFF_OFFSET).to_i64), 0x29000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (bq1 + tr.BQC_OFF_G2H + tr.BSAC_OFF_CAPACITY).to_i64), 16384_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (bq1 + tr.BQC_OFF_H2G + tr.BSAC_OFF_OFFSET).to_i64), 0x2D000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (bq1 + tr.BQC_OFF_H2G + tr.BSAC_OFF_CAPACITY).to_i64), 16384_u64)
+    # Pre-populate HostStatusBlock sync_slot[333] = 777 for O(1) monitored fence test
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (0x1000_u64 + tr.HSB_OFF_SYNC_SLOTS + 333_u64 * 8_u64).to_i64), 777_u64)
+  end
+end
+
+#[extern_c(no_unwind, system)]
+def mock_umd12_escape_cb(_h_adapter: RawPtr, p_esc: RawPtr) -> Int32
+  trusted(reason: "mock D3D12 pfnEscapeCb handler for UMD12 SHM bridge test") do
+    dp_u64 = Mem.volatile_read_u64(Ffi.ptr_add(p_esc, Mem.offset_of[tr.D3dDdiCbEscape, :p_private_driver_data]().to_i64))
+    dp = wheap.fs_u64_to_ptr(dp_u64)
+    opcode = Mem.volatile_read_u32(Ffi.ptr_add(dp, 8))
+    if opcode == wabi.ESC_QUERY_SHM_INFO
+      Mem.volatile_write_u64(Ffi.ptr_add(dp, 24), Mem.volatile_read_u64(Mem.addr_of(G_U12_SHM_LEN)))
+      Mem.volatile_write_u32(Ffi.ptr_add(dp, 32), 2_u32)
+    elsif opcode == wabi.ESC_LEASE_SHM_QUEUE
+      Mem.volatile_write_u32(Ffi.ptr_add(dp, 24), 1_u32)
+    elsif opcode == wabi.ESC_MAP_SHM_USER
+      Mem.volatile_write_u64(Ffi.ptr_add(dp, 40), Mem.volatile_read_u64(Mem.addr_of(G_U12_SHM_VA)))
+      Mem.volatile_write_u64(Ffi.ptr_add(dp, 48), Mem.volatile_read_u64(Mem.addr_of(G_U12_SHM_LEN)))
+    elsif opcode == wabi.ESC_ALLOC_SYNC_SLOT
+      Mem.volatile_write_u32(Ffi.ptr_add(dp, 24), 333_u32)
+    elsif opcode == wabi.ESC_FREE_SYNC_SLOT
+      Mem.volatile_write_u32(Mem.addr_of(G_U12_FREE_SLOT_SEEN), 1_u32)
+    elsif opcode == wabi.ESC_UNMAP_SHM_USER
+      Mem.volatile_write_u32(Mem.addr_of(G_U12_UNMAP_SEEN), 1_u32)
+    elsif opcode == wabi.ESC_RELEASE_SHM_QUEUE
+      Mem.volatile_write_u32(Mem.addr_of(G_U12_RELEASE_SEEN), 1_u32)
+    end
+    Mem.volatile_write_u32(Ffi.ptr_add(dp, 16), 0_u32)
+  end
+  0_i32
+end
 
 def xorshift64(s: UInt64) -> UInt64
   x = s ^ (s << 13_u64)
@@ -22,43 +86,43 @@ end
 
 def test_umd12_01_adapter_and_strict_table_size
   st = adp.adapter_state_new
-  t.eq!(adp.adapter_supported_version_at(0_u32), abi.D3D12DDI_BUILD_0050)
-  t.eq!(adp.adapter_supported_version_at(1_u32), abi.D3D12DDI_BUILD_0062)
-  t.eq!(adp.adapter_supported_version_at(2_u32), abi.D3D12DDI_BUILD_0073)
-  t.eq!(adp.adapter_supported_version_at(3_u32), abi.D3D12DDI_BUILD_0080)
-  t.eq!(adp.adapter_supported_version_at(4_u32), abi.D3D12DDI_BUILD_0084)
+  t.eq!(adp.adapter_supported_version_at(0_u32), uabi.D3D12DDI_BUILD_0050)
+  t.eq!(adp.adapter_supported_version_at(1_u32), uabi.D3D12DDI_BUILD_0062)
+  t.eq!(adp.adapter_supported_version_at(2_u32), uabi.D3D12DDI_BUILD_0073)
+  t.eq!(adp.adapter_supported_version_at(3_u32), uabi.D3D12DDI_BUILD_0080)
+  t.eq!(adp.adapter_supported_version_at(4_u32), uabi.D3D12DDI_BUILD_0084)
   assert(!adp.ddi_version_supported?(0x1234_u64))
 
-  t.eq!(adp.adapter_create_device!(mut st, abi.D3D12DDI_BUILD_0084), abi.S_OK)
+  t.eq!(adp.adapter_create_device!(mut st, uabi.D3D12DDI_BUILD_0084), uabi.S_OK)
   t.eq!(st.active_devices, 1_u32)
-  t.eq!(adp.adapter_create_device!(mut st, 0_u64), abi.E_INVALIDARG)
-  t.eq!(adp.adapter_calc_private_device_size(abi.D3D12DDI_BUILD_0080), adp.PRIVATE_DEVICE_STATE_BYTES)
+  t.eq!(adp.adapter_create_device!(mut st, 0_u64), uabi.E_INVALIDARG)
+  t.eq!(adp.adapter_calc_private_device_size(uabi.D3D12DDI_BUILD_0080), adp.PRIVATE_DEVICE_STATE_BYTES)
   t.eq!(adp.adapter_calc_private_device_size(999_u64), 0_u64)
 
   # Strict TableSize validation on BOTH x64 (8B) and x86 (4B) across all 7 DDI table types
   tt: UInt32 = 0_u32
-  while tt <= abi.D3D12DDI_TABLE_TYPE_DEVICE_EXT_0075
-    req64 = adp.expected_ddi_table_bytes(tt, abi.D3D12DDI_BUILD_0084, 8_u64)
-    req32 = adp.expected_ddi_table_bytes(tt, abi.D3D12DDI_BUILD_0084, 4_u64)
+  while tt <= uabi.D3D12DDI_TABLE_TYPE_DEVICE_EXT_0075
+    req64 = adp.expected_ddi_table_bytes(tt, uabi.D3D12DDI_BUILD_0084, 8_u64)
+    req32 = adp.expected_ddi_table_bytes(tt, uabi.D3D12DDI_BUILD_0084, 4_u64)
     assert(req64 > 0_u64 && req32 * 2_u64 == req64)
-    t.eq!(adp.adapter_record_table_fill!(mut st, tt, abi.D3D12DDI_BUILD_0084, 8_u64, req64), abi.S_OK)
-    t.eq!(adp.adapter_record_table_fill!(mut st, tt, abi.D3D12DDI_BUILD_0084, 8_u64, req64 - 1_u64), abi.E_INVALIDARG)
-    t.eq!(adp.adapter_record_table_fill!(mut st, tt, abi.D3D12DDI_BUILD_0084, 4_u64, req32), abi.S_OK)
-    t.eq!(adp.adapter_record_table_fill!(mut st, tt, abi.D3D12DDI_BUILD_0084, 4_u64, req32 - 1_u64), abi.E_INVALIDARG)
+    t.eq!(adp.adapter_record_table_fill!(mut st, tt, uabi.D3D12DDI_BUILD_0084, 8_u64, req64), uabi.S_OK)
+    t.eq!(adp.adapter_record_table_fill!(mut st, tt, uabi.D3D12DDI_BUILD_0084, 8_u64, req64 - 1_u64), uabi.E_INVALIDARG)
+    t.eq!(adp.adapter_record_table_fill!(mut st, tt, uabi.D3D12DDI_BUILD_0084, 4_u64, req32), uabi.S_OK)
+    t.eq!(adp.adapter_record_table_fill!(mut st, tt, uabi.D3D12DDI_BUILD_0084, 4_u64, req32 - 1_u64), uabi.E_INVALIDARG)
     tt += 1_u32
   end
 
   # Verify fixed-width & sret ABI sizes
-  t.eq!(Mem.size_of[abi.HeliosUmdPrivateDriverData](), 64_u64)
-  t.eq!(Mem.size_of[abi.HeliosDmaPrivateData](), 48_u64)
-  t.eq!(Mem.size_of[abi.HeliosKmdEscapeHeader](), 24_u64)
-  t.eq!(Mem.size_of[abi.HeliosKmdEscapeMapShm](), 64_u64)
-  t.eq!(Mem.size_of[abi.D3D12DDI_RESOURCE_ALLOCATION_INFO](), 16_u64)
-  t.eq!(Mem.size_of[abi.D3D12DDI_HEAP_PROPERTIES](), 20_u64)
-  assert(abi.kmd_escape_header_valid?(abi.HELIOS_KMD_ESCAPE_MAGIC, abi.HELIOS_KMD_ESCAPE_VERSION, abi.ESC_MAP_SHM_USER, 64_u32))
-  assert(!abi.kmd_escape_header_valid?(0_u32, 1_u32, abi.ESC_MAP_SHM_USER, 64_u32))
-  t.eq!(adp.adapter_destroy_device!(mut st), abi.S_OK)
-  t.eq!(adp.adapter_close!(mut st), abi.S_OK)
+  t.eq!(Mem.size_of[uabi.HeliosUmdPrivateDriverData](), 64_u64)
+  t.eq!(Mem.size_of[uabi.HeliosDmaPrivateData](), 48_u64)
+  t.eq!(Mem.size_of[uabi.HeliosKmdEscapeHeader](), 24_u64)
+  t.eq!(Mem.size_of[uabi.HeliosKmdEscapeMapShm](), 64_u64)
+  t.eq!(Mem.size_of[uabi.D3D12DDI_RESOURCE_ALLOCATION_INFO](), 16_u64)
+  t.eq!(Mem.size_of[uabi.D3D12DDI_HEAP_PROPERTIES](), 20_u64)
+  assert(uabi.kmd_escape_header_valid?(uabi.HELIOS_KMD_ESCAPE_MAGIC, uabi.HELIOS_KMD_ESCAPE_VERSION, uabi.ESC_MAP_SHM_USER, 64_u32))
+  assert(!uabi.kmd_escape_header_valid?(0_u32, 1_u32, uabi.ESC_MAP_SHM_USER, 64_u32))
+  t.eq!(adp.adapter_destroy_device!(mut st), uabi.S_OK)
+  t.eq!(adp.adapter_close!(mut st), uabi.S_OK)
 end
 
 def test_umd12_02_caps_formats_and_copyable_footprints
@@ -243,7 +307,7 @@ def test_umd12_04_device_cmdlist_barriers_and_queue
   assert(cl.cmd_copy_buffer_region!(mut cl3d, buf_id, buf_id, 4096_u64))
   assert(cl.cmd_copy_texture_region!(mut cl3d, buf_id, buf_id, 1024_u64))
   assert(cl.cmd_resolve_subresource!(mut cl3d, buf_id, buf_id, 28_u32))
-  t.eq!(cl.cmd_list_close!(mut cl3d), abi.S_OK)
+  t.eq!(cl.cmd_list_close!(mut cl3d), uabi.S_OK)
 
   cl_copy = cl.command_list_new(2_u32, cl.CMD_LIST_TYPE_COPY, 10_u32)
   assert(!cl.cmd_draw_instanced!(mut cl_copy, 3_u32, 1_u32, 0_u32))
@@ -253,9 +317,9 @@ def test_umd12_04_device_cmdlist_barriers_and_queue
   q = cl.command_queue_new(1_u32, cl.CMD_LIST_TYPE_DIRECT, 7_u32, 0x9001_u64, 325_u32)
   pkt = cl.queue_execute_command_list!(mut q, cl3d)
   assert(pkt.ok)
-  t.eq!(pkt.wire_opcode, abi.OP_VK_QUEUE_SUBMIT2)
+  t.eq!(pkt.wire_opcode, uabi.OP_VK_QUEUE_SUBMIT2)
   t.eq!(pkt.flushed_shm_bytes, 5120_u64)
-  assert(abi.dma_private_data_valid?(pkt.dma_token.magic, pkt.dma_token.version, pkt.dma_token.opcode, pkt.dma_token.sync_slot))
+  assert(uabi.dma_private_data_valid?(pkt.dma_token.magic, pkt.dma_token.version, pkt.dma_token.opcode, pkt.dma_token.sync_slot))
   t.eq!(cl.queue_get_timestamp_frequency(q), cl.HELIOS_TIMESTAMP_FREQ_HZ)
   cal = cl.queue_get_clock_calibration(q, 50000_u64)
   assert(cal.gpu_timestamp >= cal.cpu_timestamp)
@@ -266,51 +330,115 @@ end
 def test_umd12_05_monitored_fences_shared_nt_and_dxgi161
   fence = sdx.monitored_fence_new(1_u32, 330_u32, 0x8001_u64, 0_u64, true)
   assert(sdx.monitored_fence_slot_valid?(fence.sync_slot))
-  t.eq!(sdx.fence_export_shared_sync!(mut fence, 0xFACE_u64), abi.OP_VK_EXPORT_SHARED_SYNC)
+  t.eq!(sdx.fence_export_shared_sync!(mut fence, 0xFACE_u64), uabi.OP_VK_EXPORT_SHARED_SYNC)
   assert(!sdx.fence_set_event_on_completion!(mut fence, 5_u64))
   assert(fence.event_armed)
-  t.eq!(sdx.fence_signal_cpu!(mut fence, 5_u64), abi.S_OK)
+  t.eq!(sdx.fence_signal_cpu!(mut fence, 5_u64), uabi.S_OK)
   assert(!fence.event_armed)
   t.eq!(sdx.fence_get_completed_value(fence), 5_u64)
   assert(sdx.fence_set_event_on_completion!(mut fence, 5_u64))
-  t.eq!(sdx.fence_signal_cpu!(mut fence, 4_u64), abi.E_INVALIDARG) # non-monotonic rejected
+  t.eq!(sdx.fence_signal_cpu!(mut fence, 4_u64), uabi.E_INVALIDARG) # non-monotonic rejected
   gpu_tok = sdx.fence_signal_gpu!(mut fence, 6_u64)
-  assert(abi.dma_private_data_valid?(gpu_tok.magic, gpu_tok.version, gpu_tok.opcode, gpu_tok.sync_slot))
-  t.eq!(sdx.fence_import_shared_sync!(mut fence, 0xBEEF_u64), abi.OP_VK_IMPORT_SHARED_SYNC)
+  assert(uabi.dma_private_data_valid?(gpu_tok.magic, gpu_tok.version, gpu_tok.opcode, gpu_tok.sync_slot))
+  t.eq!(sdx.fence_import_shared_sync!(mut fence, 0xBEEF_u64), uabi.OP_VK_IMPORT_SHARED_SYNC)
 
   # OpenHeapAndResource via 64B HeliosUmdPrivateDriverData (0x0161)
   dev = devf.device_state_new(9_u32)
-  priv = abi.HeliosUmdPrivateDriverData.new(
-    magic: abi.HELIOS_UMD_PRIVATE_DATA_MAGIC, version: abi.HELIOS_UMD_PRIVATE_DATA_VERSION,
+  priv = uabi.HeliosUmdPrivateDriverData.new(
+    magic: uabi.HELIOS_UMD_PRIVATE_DATA_MAGIC, version: uabi.HELIOS_UMD_PRIVATE_DATA_VERSION,
     global_surf_id: 0x1234_5678_u64, width: 1920_u32, height: 1080_u32, depth_or_layers: 1_u32,
     mip_levels: 1_u32, dxgi_format: 87_u32, vk_format: 44_u32, pitch: 7680_u32,
-    sample_count: 1_u32, flags: abi.UMD_ALLOC_FLAG_SHARED | abi.UMD_ALLOC_FLAG_NT_HANDLE,
+    sample_count: 1_u32, flags: uabi.UMD_ALLOC_FLAG_SHARED | uabi.UMD_ALLOC_FLAG_NT_HANDLE,
     usage_flags: 0_u32, allocation_size: 8_294_400_u64
   )
   opened = sdx.open_shared_heap_and_resource!(mut dev, priv)
-  t.eq!(opened.hr, abi.S_OK)
-  t.eq!(opened.wire_opcode, abi.OP_VK_IMPORT_SHARED_SURFACE)
+  t.eq!(opened.hr, uabi.S_OK)
+  t.eq!(opened.wire_opcode, uabi.OP_VK_IMPORT_SHARED_SURFACE)
   assert(!devf.device_get_resource_zero_init_pending?(dev, opened.resource_id))
 
   # Separate DXGI 1.6.1 DDI base functions (NEVER emitting OP_WSI_PRESENT!)
   dxgi = sdx.dxgi161_state_new
   q = cl.command_queue_new(2_u32, cl.CMD_LIST_TYPE_DIRECT, 9_u32, 0x9002_u64, 331_u32)
   pres = sdx.dxgi_present1!(mut dxgi, mut q, 0x1234_5678_u64, 1_u32, false, true)
-  t.eq!(pres.hr, abi.S_OK)
-  assert(pres.wire_opcode != abi.OP_WSI_PRESENT_FORBIDDEN)
-  t.eq!(pres.dma_token.opcode, abi.DMA_OP_PRESENT_PRIMARY)
+  t.eq!(pres.hr, uabi.S_OK)
+  assert(pres.wire_opcode != uabi.OP_WSI_PRESENT_FORBIDDEN)
+  t.eq!(pres.dma_token.opcode, uabi.DMA_OP_PRESENT_PRIMARY)
   t.eq!(dxgi.mpo_present_count, 1_u64)
 
-  t.eq!(sdx.dxgi_blt!(mut dxgi, 1_u32, 2_u32), abi.S_OK)
+  t.eq!(sdx.dxgi_blt!(mut dxgi, 1_u32, 2_u32), uabi.S_OK)
   bufs: FixedArray[UInt64, 16] = FixedArray.filled(0_u64)
   bufs[0] = 10_u64; bufs[1] = 20_u64; bufs[2] = 30_u64
-  t.eq!(sdx.dxgi_rotate_resource_identities!(mut dxgi, mut bufs, 3_u32), abi.S_OK)
+  t.eq!(sdx.dxgi_rotate_resource_identities!(mut dxgi, mut bufs, 3_u32), uabi.S_OK)
   t.eq!(bufs[0], 20_u64)
   t.eq!(bufs[2], 10_u64)
-  t.eq!(sdx.dxgi_resolve_shared_resource!(mut dxgi, 0x1234_5678_u64), abi.OP_VK_SYNC_SHARED_SURFACE)
-  t.eq!(sdx.dxgi_offer_resources1!(mut dxgi, 2_u32), abi.S_OK)
+  t.eq!(sdx.dxgi_resolve_shared_resource!(mut dxgi, 0x1234_5678_u64), uabi.OP_VK_SYNC_SHARED_SURFACE)
+  t.eq!(sdx.dxgi_offer_resources1!(mut dxgi, 2_u32), uabi.S_OK)
   t.eq!(sdx.dxgi_reclaim_resources1!(mut dxgi, 2_u32), sdx.DXGI_OFFER_NOT_DISCARDED)
-  t.eq!(sdx.dxgi_trim_residency_set!(mut dxgi), abi.S_OK)
+  t.eq!(sdx.dxgi_trim_residency_set!(mut dxgi), uabi.S_OK)
+end
+
+def test_umd12_06_live_shm_bridge_escape_and_fences
+  shm_len: UInt64 = 262144_u64
+  shm_ptr = trusted(reason: "allocate synthetic 256 KiB BAR4 SHM buffer") do
+    wheap.win_heap_alloc_zeroed(shm_len, 4096_u64)
+  end
+  assert(!Ffi.null?(shm_ptr))
+  shm_va = trusted(reason: "convert SHM buffer ptr to u64") do wheap.fs_ptr_to_u64(shm_ptr) end
+  init_umd12_synthetic_shm(shm_va)
+  trusted(reason: "publish UMD12 mock SHM globals") do
+    Mem.volatile_write_u64(Mem.addr_of(G_U12_SHM_VA), shm_va)
+    Mem.volatile_write_u64(Mem.addr_of(G_U12_SHM_LEN), shm_len)
+    Mem.volatile_write_u32(Mem.addr_of(G_U12_FREE_SLOT_SEEN), 0_u32)
+    Mem.volatile_write_u32(Mem.addr_of(G_U12_UNMAP_SEEN), 0_u32)
+    Mem.volatile_write_u32(Mem.addr_of(G_U12_RELEASE_SEEN), 0_u32)
+  end
+
+  pfn_esc = Ffi.fn_addr(mock_umd12_escape_cb)
+  sess_ptr = trusted(reason: "attach UMD12 SHM session via mock pfnEscapeCb") do
+    shmb.attach_umd12_shm_session!(pfn_esc, Ffi.null, Ffi.null)
+  end
+  assert(!Ffi.null?(sess_ptr))
+
+  op0 = trusted(reason: "verify OP_CTRL_CREATE_CONTEXT at CmdRing offset 0") do
+    Mem.volatile_read_u16(Ffi.ptr_add(shm_ptr, (0x4000_u64 + 4_u64).to_i64))
+  end
+  t.eq!(op0, shmb.OP_CTRL_CREATE_CONTEXT)
+
+  # O(1) BAR4 SHM sync_slot[333] read MUST return 777
+  comp = trusted(reason: "read monitored fence value directly from synthetic BAR4 SHM") do
+    shmb.umd12_read_completed_fence(sess_ptr, 10_u64)
+  end
+  t.eq!(comp, 777_u64)
+
+  # Submit present batch -> OP_VK_QUEUE_SUBMIT2 + OP_VK_SYNC_SHARED_SURFACE + 48B present token
+  tok = trusted(reason: "submit UMD12 present batch over SHM CmdRing") do
+    shmb.umd12_submit_batch!(sess_ptr, wabi.DMA_OP_PRESENT_PRIMARY, wabi.DMA_FLAG_WAIT_SEM | wabi.DMA_FLAG_VSYNC, 0x30001_u64)
+  end
+  assert(tok.valid?)
+  t.eq!(tok.opcode, wabi.DMA_OP_PRESENT_PRIMARY)
+  t.eq!(tok.global_surf_id, 0x30001_u64)
+  t.eq!(tok.sync_slot, 333_u32)
+  t.eq!(tok.target_val, 1_u64)
+
+  # Import cross-process NT handle surface -> OP_VK_IMPORT_SHARED_SURFACE (0x0161)
+  rc_imp = trusted(reason: "import shared surface over SHM CmdRing") do
+    shmb.umd12_import_shared_surface!(sess_ptr, 0x555_u64, 0x30001_u64)
+  end
+  t.eq!(rc_imp, tr.SHM_TR_OK)
+
+  trusted(reason: "detach UMD12 SHM session cleanly") do
+    shmb.detach_umd12_shm_session!(sess_ptr)
+  end
+  free_seen = trusted(reason: "check ESC_FREE_SYNC_SLOT") do Mem.volatile_read_u32(Mem.addr_of(G_U12_FREE_SLOT_SEEN)) end
+  unmap_seen = trusted(reason: "check ESC_UNMAP_SHM_USER") do Mem.volatile_read_u32(Mem.addr_of(G_U12_UNMAP_SEEN)) end
+  rel_seen = trusted(reason: "check ESC_RELEASE_SHM_QUEUE") do Mem.volatile_read_u32(Mem.addr_of(G_U12_RELEASE_SEEN)) end
+  t.eq!(free_seen, 1_u32)
+  t.eq!(unmap_seen, 1_u32)
+  t.eq!(rel_seen, 1_u32)
+
+  trusted(reason: "free synthetic SHM buffer") do
+    wheap.win_heap_free(shm_ptr, shm_len, 4096_u64)
+  end
 end
 
 def test_prng_fuzzer_adversarial_inputs
@@ -334,9 +462,9 @@ def test_prng_fuzzer_adversarial_inputs
     tt = r0 & 15_u32
     ps = if (r1 & 1_u32) == 0_u32 then 8_u64 else 4_u64 end
     sz = (r1 & 0x3FF_u32).to_u64
-    ok = adp.validate_ddi_table_fill_request(tt, abi.D3D12DDI_BUILD_0084, ps, sz)
+    ok = adp.validate_ddi_table_fill_request(tt, uabi.D3D12DDI_BUILD_0084, ps, sz)
     if ok
-      assert(sz >= adp.expected_ddi_table_bytes(tt, abi.D3D12DDI_BUILD_0084, ps))
+      assert(sz >= adp.expected_ddi_table_bytes(tt, uabi.D3D12DDI_BUILD_0084, ps))
     end
 
     # 4. Fuzz root signature additions (budget NEVER exceeds 64 DWORDs!)
@@ -370,5 +498,6 @@ def main
   test_umd12_03_gpuva_avl_tree_and_4set_descriptors
   test_umd12_04_device_cmdlist_barriers_and_queue
   test_umd12_05_monitored_fences_shared_nt_and_dxgi161
+  test_umd12_06_live_shm_bridge_escape_and_fences
   test_prng_fuzzer_adversarial_inputs
 end
