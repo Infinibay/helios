@@ -16,7 +16,10 @@ import std.os.ffi as ffi
 pub const VK_SUCCESS: Int32 = 0_i32
 pub const VK_NOT_READY: Int32 = 1_i32
 pub const VK_TIMEOUT: Int32 = 2_i32
+pub const VK_EVENT_SET: Int32 = 3_i32
+pub const VK_EVENT_RESET: Int32 = 4_i32
 pub const VK_INCOMPLETE: Int32 = 5_i32
+pub const VK_API_VERSION_1_2: UInt32 = 0x0040_2000_u32
 pub const VK_ERROR_OUT_OF_HOST_MEMORY: Int32 = -1_i32
 pub const VK_ERROR_OUT_OF_DEVICE_MEMORY: Int32 = -2_i32
 pub const VK_ERROR_INITIALIZATION_FAILED: Int32 = -3_i32
@@ -34,6 +37,7 @@ pub const VK_STYPE_MEMORY_ALLOCATE_INFO: UInt32 = 5_u32
 pub const VK_STYPE_MAPPED_MEMORY_RANGE: UInt32 = 6_u32
 pub const VK_STYPE_FENCE_CREATE_INFO: UInt32 = 8_u32
 pub const VK_STYPE_SEMAPHORE_CREATE_INFO: UInt32 = 9_u32
+pub const VK_STYPE_EVENT_CREATE_INFO: UInt32 = 10_u32
 pub const VK_STYPE_QUERY_POOL_CREATE_INFO: UInt32 = 11_u32
 pub const VK_STYPE_BUFFER_CREATE_INFO: UInt32 = 12_u32
 pub const VK_STYPE_IMAGE_CREATE_INFO: UInt32 = 14_u32
@@ -63,6 +67,10 @@ pub const VK_STYPE_COMMAND_BUFFER_BEGIN_INFO: UInt32 = 42_u32
 pub const VK_STYPE_RENDER_PASS_BEGIN_INFO: UInt32 = 43_u32
 pub const VK_STYPE_IMAGE_MEMORY_BARRIER: UInt32 = 45_u32
 pub const VK_STYPE_MEMORY_BARRIER: UInt32 = 46_u32
+pub const VK_STYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: UInt32 = 51_u32
+pub const VK_STYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: UInt32 = 53_u32
+pub const VK_STYPE_PHYSICAL_DEVICE_FEATURES_2: UInt32 = 1000059000_u32
+pub const VK_STYPE_MEMORY_ALLOCATE_FLAGS_INFO: UInt32 = 1000060000_u32
 pub const VK_STYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO: UInt32 = 1000072000_u32
 pub const VK_STYPE_EXPORT_MEMORY_ALLOCATE_INFO: UInt32 = 1000072002_u32
 pub const VK_STYPE_MEMORY_GET_FD_INFO_KHR: UInt32 = 1000074002_u32
@@ -70,11 +78,21 @@ pub const VK_STYPE_BIND_BUFFER_MEMORY_INFO: UInt32 = 1000157000_u32
 pub const VK_STYPE_BIND_IMAGE_MEMORY_INFO: UInt32 = 1000157001_u32
 pub const VK_STYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT: UInt32 = 1000178000_u32
 pub const VK_STYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT: UInt32 = 1000178001_u32
+pub const VK_STYPE_SEMAPHORE_TYPE_CREATE_INFO: UInt32 = 1000207002_u32
+pub const VK_STYPE_SEMAPHORE_WAIT_INFO: UInt32 = 1000207004_u32
+pub const VK_STYPE_SEMAPHORE_SIGNAL_INFO: UInt32 = 1000207005_u32
+pub const VK_STYPE_BUFFER_DEVICE_ADDRESS_INFO: UInt32 = 1000244001_u32
 pub const VK_STYPE_SYNCHRONIZATION2_FEATURES: UInt32 = 1000314002_u32
 pub const VK_STYPE_SUBMIT_INFO_2: UInt32 = 1000314004_u32
+pub const VK_STYPE_SEMAPHORE_SUBMIT_INFO: UInt32 = 1000314005_u32
 pub const VK_STYPE_COMMAND_BUFFER_SUBMIT_INFO: UInt32 = 1000314006_u32
 pub const VK_STYPE_DEVICE_FAULT_COUNTS_EXT: UInt32 = 1000341001_u32
 pub const VK_STYPE_DEVICE_FAULT_INFO_EXT: UInt32 = 1000341002_u32
+
+pub const VK_SEMAPHORE_TYPE_BINARY: UInt32 = 0_u32
+pub const VK_SEMAPHORE_TYPE_TIMELINE: UInt32 = 1_u32
+pub const VK_SEMAPHORE_WAIT_ANY_BIT: UInt32 = 1_u32
+pub const VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT: UInt32 = 2_u32
 
 # Memory properties & usage flags
 pub const VK_MEM_PROP_DEVICE_LOCAL: UInt32 = 0x0000_0001_u32
@@ -115,6 +133,9 @@ pub const VK_SHADER_STAGE_COMPUTE_BIT: UInt32 = 0x0000_0020_u32
 pub const VK_QUERY_TYPE_TIMESTAMP: UInt32 = 2_u32
 pub const VK_PIPELINE_BIND_POINT_GRAPHICS: UInt32 = 0_u32
 pub const VK_PIPELINE_BIND_POINT_COMPUTE: UInt32 = 1_u32
+pub const VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: UInt32 = 1_u32
+pub const VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: UInt32 = 2_u32
+pub const VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: UInt32 = 3_u32
 pub const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: UInt32 = 7_u32
 
 pub const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: UInt32 = 0x0000_0001_u32
@@ -369,6 +390,12 @@ pub struct HcmdReplayStats
   clears_executed: UInt64
 end
 
+pub struct VkSemSubmitEntry
+  semaphore: UInt64
+  value: UInt64
+  stage_mask: UInt64
+end
+
 # ============================================================================
 # 4. Little-Endian Buffer Helpers & Typed LP64 C-Struct Builders
 # ============================================================================
@@ -484,4 +511,33 @@ pub def build_bind_memory_info(stype: UInt32, obj_handle: UInt64, mem_handle: UI
   put_u64!(mut bi, 24, mem_handle)
   put_u64!(mut bi, 32, offset)
   bi
+end
+
+pub def build_image_copy(width: UInt32, height: UInt32, aspect: UInt32) -> Array[UInt8]
+  eff_asp = if aspect == 0_u32 then VK_IMAGE_ASPECT_COLOR_BIT else aspect end
+  mut ic = Array[UInt8].filled(68_u64, 0_u8)
+  put_u32!(mut ic, 0, eff_asp)
+  put_u32!(mut ic, 12, 1_u32) # srcSubresource.layerCount
+  put_u32!(mut ic, 28, eff_asp)
+  put_u32!(mut ic, 40, 1_u32) # dstSubresource.layerCount
+  put_u32!(mut ic, 56, width)
+  put_u32!(mut ic, 60, height)
+  put_u32!(mut ic, 64, 1_u32) # extent.depth
+  ic
+end
+
+pub def build_image_blit(sw: UInt32, sh: UInt32, dw: UInt32, dh: UInt32, aspect: UInt32) -> Array[UInt8]
+  eff_asp = if aspect == 0_u32 then VK_IMAGE_ASPECT_COLOR_BIT else aspect end
+  mut ib = Array[UInt8].filled(80_u64, 0_u8)
+  put_u32!(mut ib, 0, eff_asp)
+  put_u32!(mut ib, 12, 1_u32)  # srcSubresource.layerCount
+  put_i32!(mut ib, 28, sw.to_i32)
+  put_i32!(mut ib, 32, sh.to_i32)
+  put_i32!(mut ib, 36, 1_i32)
+  put_u32!(mut ib, 40, eff_asp)
+  put_u32!(mut ib, 52, 1_u32)  # dstSubresource.layerCount
+  put_i32!(mut ib, 68, dw.to_i32)
+  put_i32!(mut ib, 72, dh.to_i32)
+  put_i32!(mut ib, 76, 1_i32)
+  ib
 end

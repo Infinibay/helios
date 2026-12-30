@@ -164,6 +164,9 @@ pub struct CudaSessionEngine
   pinned_ring_busy: FixedArray[Bool, 8]
   pinned_ring_cursor: UInt64
   pinned_ring_ctx_id: UInt64
+  dtoh_pinned_ptr: UInt64
+  dtoh_pinned_cap: UInt64
+  dtoh_pinned_ctx_id: UInt64
   launch_flat_params: Array[UInt8]
   launch_offsets: Array[UInt64]
   launch_ptr_table: Array[UInt8]
@@ -191,6 +194,7 @@ impl CudaSessionEngine
       pinned_ring_ptrs: FixedArray.filled(0_u64), pinned_ring_caps: FixedArray.filled(0_u64),
       pinned_ring_events: FixedArray.filled(0_u64), pinned_ring_busy: FixedArray.filled(false),
       pinned_ring_cursor: 0_u64, pinned_ring_ctx_id: 0_u64,
+      dtoh_pinned_ptr: 0_u64, dtoh_pinned_cap: 0_u64, dtoh_pinned_ctx_id: 0_u64,
       launch_flat_params: Array[UInt8].with_capacity(512_u64),
       launch_offsets: Array[UInt64].with_capacity(32_u64),
       launch_ptr_table: Array[UInt8].filled(256_u64, 0_u8),
@@ -288,6 +292,45 @@ impl CudaSessionEngine
     @pinned_ring_busy = FixedArray.filled(false)
     @pinned_ring_cursor = 0_u64
     @pinned_ring_ctx_id = 0_u64
+  end
+
+  def destroy_dtoh_pinned!
+    if @driver.available? && @dtoh_pinned_ptr != 0_u64 && @dtoh_pinned_ctx_id != 0_u64 && !Ffi.null?(@driver.fn_mem_free_host)
+      if bind_ctx!(@dtoh_pinned_ctx_id) == gpu.CUDA_SUCCESS
+        trusted(reason: "freeing reusable pinned DtoH staging buffer via cuMemFreeHost before cuCtxDestroy_v2") do
+          _ = Ffi.call[UInt32](@driver.fn_mem_free_host, cu_ptr_from_u64(@dtoh_pinned_ptr))
+        end
+      end
+    end
+    @dtoh_pinned_ptr = 0_u64
+    @dtoh_pinned_cap = 0_u64
+    @dtoh_pinned_ctx_id = 0_u64
+  end
+
+  def ensure_dtoh_pinned!(cid: UInt64, needed_bytes: UInt64) -> Option[UInt64]
+    return None if !@driver.available? || Ffi.null?(@driver.fn_mem_alloc_host) || needed_bytes == 0_u64 || needed_bytes > CUDA_MAX_TRANSFER_BYTES
+    if @dtoh_pinned_ctx_id != 0_u64 && @dtoh_pinned_ctx_id != cid
+      destroy_dtoh_pinned!
+      return None if bind_ctx!(cid) != gpu.CUDA_SUCCESS
+    end
+    return Some(@dtoh_pinned_ptr) if @dtoh_pinned_ptr != 0_u64 && @dtoh_pinned_cap >= needed_bytes
+    if @dtoh_pinned_ptr != 0_u64 && !Ffi.null?(@driver.fn_mem_free_host)
+      trusted(reason: "freeing undersized pinned DtoH staging buffer before grow") do
+        _ = Ffi.call[UInt32](@driver.fn_mem_free_host, cu_ptr_from_u64(@dtoh_pinned_ptr))
+      end
+      @dtoh_pinned_ptr = 0_u64
+      @dtoh_pinned_cap = 0_u64
+    end
+    alloc_sz = if needed_bytes < 65536_u64 then 65536_u64 else needed_bytes end
+    mut p_out = Array[UInt8].filled(8_u64, 0_u8)
+    rc_a = trusted(reason: "allocating reusable pinned DtoH staging buffer via cuMemAllocHost_v2") do
+      Ffi.call[UInt32](@driver.fn_mem_alloc_host, p_out.as_mut_ptr, alloc_sz)
+    end
+    return None if rc_a != gpu.CUDA_SUCCESS
+    @dtoh_pinned_ptr = endian.read_le_u64(p_out.as_bytes, 0_u64)
+    @dtoh_pinned_cap = alloc_sz
+    @dtoh_pinned_ctx_id = cid
+    Some(@dtoh_pinned_ptr)
   end
 
   def retire_pinned_ring!
@@ -526,6 +569,41 @@ impl CudaSessionEngine
     encode_cuda_resp_status(rc)
   end
 
+  # Zero-alloc pinned DMA DtoH into reusable `cuMemAllocHost_v2` staging buffer (returns raw host address).
+  pub def memcpy_dtoh_pinned_raw!(cid: UInt64, src: UInt64, byte_len: UInt64) -> Result[UInt64, UInt32]
+    return Err(gpu.CUDA_ERROR_NO_DEVICE) if !@driver.available?
+    return Err(gpu.CUDA_ERROR_INVALID_VALUE) if byte_len == 0_u64 || byte_len > CUDA_MAX_TRANSFER_BYTES
+    rc_b = bind_ctx!(cid)
+    return Err(rc_b) if rc_b != gpu.CUDA_SUCCESS
+    p_dst = match ensure_dtoh_pinned!(cid, byte_len)
+      when Some(p) then p
+      when None    then return Err(gpu.CUDA_ERROR_OUT_OF_MEMORY)
+    end
+    rc = trusted(reason: "pinned-DMA cuMemcpyDtoH_v2 into reusable cuMemAllocHost_v2 staging buffer") do
+      Ffi.call[UInt32](@driver.fn_memcpy_dtoh, cu_ptr_from_u64(p_dst), src, byte_len)
+    end
+    log_cu_err(cid, "cuMemcpyDtoH_v2(pinned)", rc, "bytes=#{byte_len}")
+    if rc == gpu.CUDA_SUCCESS then Ok(p_dst) else Err(rc) end
+  end
+
+  pub def memcpy_dtoh_async_pinned_raw!(cid: UInt64, src: UInt64, sid: UInt64, byte_len: UInt64) -> Result[UInt64, UInt32]
+    return Err(gpu.CUDA_ERROR_NO_DEVICE) if !@driver.available?
+    return Err(gpu.CUDA_ERROR_INVALID_VALUE) if byte_len == 0_u64 || byte_len > CUDA_MAX_TRANSFER_BYTES
+    rc_b = bind_ctx!(cid)
+    return Err(rc_b) if rc_b != gpu.CUDA_SUCCESS
+    st_ptr = match resolve_stream_ptr(cid, sid) when Some(p) then p when None then return Err(gpu.CUDA_ERROR_INVALID_HANDLE) end
+    p_dst = match ensure_dtoh_pinned!(cid, byte_len)
+      when Some(p) then p
+      when None    then return Err(gpu.CUDA_ERROR_OUT_OF_MEMORY)
+    end
+    rc = trusted(reason: "pinned-DMA cuMemcpyDtoHAsync_v2 + stream sync into reusable cuMemAllocHost_v2 staging buffer") do
+      r1 = Ffi.call[UInt32](@driver.fn_memcpy_dtoh_async, cu_ptr_from_u64(p_dst), src, byte_len, st_ptr)
+      if r1 == gpu.CUDA_SUCCESS then Ffi.call[UInt32](@driver.fn_stream_synchronize, st_ptr) else r1 end
+    end
+    log_cu_err(cid, "cuMemcpyDtoHAsync_v2(pinned)", rc, "bytes=#{byte_len}")
+    if rc == gpu.CUDA_SUCCESS then Ok(p_dst) else Err(rc) end
+  end
+
   # ---- Focused Category Dispatchers (each <= 80 lines) ----
 
   def dispatch_device_query_op!(opcode: UInt16, mut r: codec.BinReader) -> Array[UInt8]
@@ -624,8 +702,19 @@ impl CudaSessionEngine
       rc_b = bind_ctx!(cid); return encode_cuda_resp_data(rc_b, "".as_bytes) if rc_b != gpu.CUDA_SUCCESS
       return encode_cuda_resp_data(gpu.CUDA_SUCCESS, "".as_bytes) if sz == 0_u64
       mut resp = Array[UInt8].filled(9_u64 + sz, 0_u8)
-      rc = trusted(reason: "zero-copy cuMemcpyDtoH_v2 directly into reply buffer at offset 9") do
-        Ffi.call[UInt32](@driver.fn_memcpy_dtoh, ffi.u64_to_ptr(ffi.ptr_to_u64(resp.as_mut_ptr) + 9_u64), src, sz)
+      rc = if sz >= 4096_u64
+        match memcpy_dtoh_pinned_raw!(cid, src, sz)
+          when Ok(p_src)
+            trusted(reason: "copying pinned DtoH staging bytes into reply buffer at offset 9") do
+              ffi.memmove!(ffi.u64_to_ptr(ffi.ptr_to_u64(resp.as_mut_ptr) + 9_u64), cu_ptr_from_u64(p_src), sz)
+            end
+            gpu.CUDA_SUCCESS
+          when Err(e) then e
+        end
+      else
+        trusted(reason: "small inline cuMemcpyDtoH_v2 directly into reply buffer at offset 9") do
+          Ffi.call[UInt32](@driver.fn_memcpy_dtoh, ffi.u64_to_ptr(ffi.ptr_to_u64(resp.as_mut_ptr) + 9_u64), src, sz)
+        end
       end
       stamp_dtoh_reply_hdr!(mut resp, rc, sz)
       return take resp
@@ -652,9 +741,20 @@ impl CudaSessionEngine
       st_ptr = match resolve_stream_ptr(cid, sid) when Some(p) then p when None then return encode_cuda_resp_data(gpu.CUDA_ERROR_INVALID_HANDLE, "".as_bytes) end
       return encode_cuda_resp_data(gpu.CUDA_SUCCESS, "".as_bytes) if sz == 0_u64
       mut resp = Array[UInt8].filled(9_u64 + sz, 0_u8)
-      rc = trusted(reason: "zero-copy cuMemcpyDtoHAsync_v2 + stream sync into reply buffer at offset 9") do
-        r1 = Ffi.call[UInt32](@driver.fn_memcpy_dtoh_async, ffi.u64_to_ptr(ffi.ptr_to_u64(resp.as_mut_ptr) + 9_u64), src, sz, st_ptr)
-        if r1 == gpu.CUDA_SUCCESS then Ffi.call[UInt32](@driver.fn_stream_synchronize, st_ptr) else r1 end
+      rc = if sz >= 4096_u64
+        match memcpy_dtoh_async_pinned_raw!(cid, src, sid, sz)
+          when Ok(p_src)
+            trusted(reason: "copying pinned DtoHAsync staging bytes into reply buffer at offset 9") do
+              ffi.memmove!(ffi.u64_to_ptr(ffi.ptr_to_u64(resp.as_mut_ptr) + 9_u64), cu_ptr_from_u64(p_src), sz)
+            end
+            gpu.CUDA_SUCCESS
+          when Err(e) then e
+        end
+      else
+        trusted(reason: "small inline cuMemcpyDtoHAsync_v2 + stream sync into reply buffer at offset 9") do
+          r1 = Ffi.call[UInt32](@driver.fn_memcpy_dtoh_async, ffi.u64_to_ptr(ffi.ptr_to_u64(resp.as_mut_ptr) + 9_u64), src, sz, st_ptr)
+          if r1 == gpu.CUDA_SUCCESS then Ffi.call[UInt32](@driver.fn_stream_synchronize, st_ptr) else r1 end
+        end
       end
       stamp_dtoh_reply_hdr!(mut resp, rc, sz)
       return take resp
@@ -993,6 +1093,7 @@ impl CudaSessionEngine
       for i in 0_u64...@contexts.size.to_u64
         if @contexts[i].alive && @contexts[i].ctx_id == cid
           if @pinned_ring_ctx_id == cid then destroy_pinned_ring! end
+          if @dtoh_pinned_ctx_id == cid then destroy_dtoh_pinned! end
           raw_ctx = @contexts[i].raw_ctx
           @contexts[i].alive = false
           if @active_ctx_id == cid then @active_ctx_id = 0_u64 end
@@ -1076,6 +1177,7 @@ impl CudaSessionEngine
       if @contexts[ci].alive && @contexts[ci].owner_group_id == owner_group_id
         cid = @contexts[ci].ctx_id
         if @pinned_ring_ctx_id == cid then destroy_pinned_ring! end
+        if @dtoh_pinned_ctx_id == cid then destroy_dtoh_pinned! end
         raw_ctx = @contexts[ci].raw_ctx
         @contexts[ci].alive = false
         if @active_ctx_id == cid then @active_ctx_id = 0_u64 end
@@ -1095,6 +1197,7 @@ impl CudaSessionEngine
 
   pub def teardown!(vm_id: StrView, mut vram: ledger.HeliosVramLedger, sb: Option[shm_layout.StatusBlockView])
     destroy_pinned_ring!
+    destroy_dtoh_pinned!
     unregister_pinned_shm!
     @active_ctx_id = 0_u64
     mut freed_bytes: UInt64 = 0_u64

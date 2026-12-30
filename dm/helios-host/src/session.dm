@@ -1,6 +1,6 @@
 # Helios Host — Per-VM Session Lifecycle & Unified Protocol Dispatcher (`VmSession`)
 # Owns:    VmSession facade, control/auth/context lifecycle, bulk fast path, CUDA/Vulkan/WSI routing
-# Flow:    shm_poller / transport -> session.VmSession -> {session_auth, session_resources, session_vk_mem, session_vk_objs, session_wsi, cuda_exec}
+# Flow:    shm_poller / transport -> session.VmSession -> {session_auth, session_resources, session_vk_mem, session_vk_objs, session_vk_sync, session_wsi, cuda_exec}
 # Failure: rejects unauthenticated/Viewer/cross-queue/SHM-shutdown requests with explicit HeliosErrorCode and structured debug_trace logs
 # Debug:   HELIOS_DEBUG=rpc,gpu,wsi traces auth rejections, context reclamation, and GPU/WSI dispatch errors
 
@@ -26,7 +26,9 @@ import session_auth as sa
 import session_resources as res
 import session_vk_mem as vk_mem
 import session_vk_objs as vk_objs
+import session_vk_sync as vk_sync
 import session_wsi as wsi
+import cuda_abi as cabi
 
 # ============================================================================
 # 1. Public Facade Re-Exports (`session_auth` + `session_resources`)
@@ -63,6 +65,13 @@ pub def shutdown_allowed_on_transport?(is_shm_queue: Bool, is_authenticated: Boo
 pub def context_slot_available?(active_contexts: UInt64) -> Bool = sa.context_slot_available?(active_contexts)
 pub def is_reclaim_context_sentinel?(context_id: UInt64) -> Bool = sa.is_reclaim_context_sentinel?(context_id)
 pub def encode_error_payload(vk_result: Int32, code: op.HeliosErrorCode, msg: StrView) -> Array[UInt8] = sa.encode_error_payload(vk_result, code, msg)
+
+# Zero-alloc H2G `BulkArena` fast-path reply descriptor (header + pinned/mapped raw payload pointer).
+pub struct FastH2gBulkReply
+  header_bytes: Array[UInt8]
+  payload_ptr: RawPtr
+  payload_len: UInt64
+end
 
 # ============================================================================
 # 2. `VmSession` — Lifecycle, Auth, Control & Unified Dispatch
@@ -163,6 +172,57 @@ impl VmSession
   def find_context_idx(context_id: UInt64) -> Option[UInt64]
     for i in 0_u64...@contexts.size.to_u64
       return Some(i) if @contexts[i].alive && @contexts[i].context_id == context_id
+    end
+    None
+  end
+
+  # Zero-alloc H2G `BulkArena` fast path for large `OP_CUDA_MEMCPY_DTOH*` and `OP_VK_READ_MEMORY_RANGE` replies.
+  pub def try_fast_h2g_bulk_reply!(
+    opcode: UInt16,
+    context_id: UInt64,
+    owner_group_id: UInt64,
+    payload: Bytes,
+    comp_max_inline: UInt64,
+    max_bulk_slice: UInt64
+  ) -> Option[FastH2gBulkReply]
+    return None if !@authenticated || comp_max_inline < 32_u64
+    if opcode == op.OP_CUDA_MEMCPY_DTOH || opcode == op.OP_CUDA_MEMCPY_DTOH_ASYNC
+      return None if !@cuda_available || !@cuda_engine.available?
+      mut r = codec.BinReader.from_bytes(payload)
+      cid = match r.read_u64! when Ok(v) then v when Err(_) then return None end
+      src = match r.read_u64! when Ok(v) then v when Err(_) then return None end
+      sid = if opcode == op.OP_CUDA_MEMCPY_DTOH_ASYNC
+        match r.read_u64! when Ok(v) then v when Err(_) then return None end
+      else
+        0_u64
+      end
+      sz = match r.read_u64! when Ok(v) then v when Err(_) then return None end
+      return None if sz == 0_u64 || 9_u64 + sz <= comp_max_inline - 32_u64 || 9_u64 + sz > max_bulk_slice
+      p_res = if opcode == op.OP_CUDA_MEMCPY_DTOH_ASYNC
+        @cuda_engine.memcpy_dtoh_async_pinned_raw!(cid, src, sid, sz)
+      else
+        @cuda_engine.memcpy_dtoh_pinned_raw!(cid, src, sz)
+      end
+      p_addr = match p_res
+        when Ok(a)  then a
+        when Err(_) then return None
+      end
+      mut hw = codec.BinWriter.create
+      hw.write_u8!(cabi.CUDA_RESP_TAG_DATA)
+      hw.write_u32!(gpu.CUDA_SUCCESS)
+      hw.write_u32!(sz.to_u32)
+      @total_packets += 1_u64
+      raw_p = trusted(reason: "passing validated pinned DtoH staging address to H2G BulkArena writer") do ffi.u64_to_ptr(p_addr) end
+      return Some(FastH2gBulkReply.new(header_bytes: hw.to_array, payload_ptr: raw_p, payload_len: sz))
+    elsif opcode == op.OP_VK_READ_MEMORY_RANGE
+      ctx_idx = match find_context_idx(context_id) when Some(idx) then idx when None then return None end
+      return None if @contexts[ctx_idx].owner_group_id != owner_group_id
+      match vk_mem.try_fast_h2g_vk_read_memory!(mut @contexts, ctx_idx, mut @vk_dev, payload, comp_max_inline, max_bulk_slice)
+        when Some((hdr, raw_p, sz))
+          @total_packets += 1_u64
+          return Some(FastH2gBulkReply.new(header_bytes: take hdr, payload_ptr: raw_p, payload_len: sz))
+        when None then return None
+      end
     end
     None
   end
@@ -388,6 +448,57 @@ impl VmSession
     None
   end
 
+  # Zero-alloc H2G `BulkArena` fast path for large `OP_CUDA_MEMCPY_DTOH*` and `OP_VK_READ_MEMORY_RANGE` replies.
+  pub def try_fast_h2g_bulk_reply!(
+    opcode: UInt16,
+    context_id: UInt64,
+    owner_group_id: UInt64,
+    payload: Bytes,
+    comp_max_inline: UInt64,
+    max_bulk_slice: UInt64
+  ) -> Option[FastH2gBulkReply]
+    return None if !@authenticated || comp_max_inline < 32_u64
+    if opcode == op.OP_CUDA_MEMCPY_DTOH || opcode == op.OP_CUDA_MEMCPY_DTOH_ASYNC
+      return None if !@cuda_available || !@cuda_engine.available?
+      mut r = codec.BinReader.from_bytes(payload)
+      cid = match r.read_u64! when Ok(v) then v when Err(_) then return None end
+      src = match r.read_u64! when Ok(v) then v when Err(_) then return None end
+      sid = if opcode == op.OP_CUDA_MEMCPY_DTOH_ASYNC
+        match r.read_u64! when Ok(v) then v when Err(_) then return None end
+      else
+        0_u64
+      end
+      sz = match r.read_u64! when Ok(v) then v when Err(_) then return None end
+      return None if sz == 0_u64 || 9_u64 + sz <= comp_max_inline - 32_u64 || 9_u64 + sz > max_bulk_slice
+      p_res = if opcode == op.OP_CUDA_MEMCPY_DTOH_ASYNC
+        @cuda_engine.memcpy_dtoh_async_pinned_raw!(cid, src, sid, sz)
+      else
+        @cuda_engine.memcpy_dtoh_pinned_raw!(cid, src, sz)
+      end
+      p_addr = match p_res
+        when Ok(a)  then a
+        when Err(_) then return None
+      end
+      mut hw = codec.BinWriter.create
+      hw.write_u8!(cabi.CUDA_RESP_TAG_DATA)
+      hw.write_u32!(gpu.CUDA_SUCCESS)
+      hw.write_u32!(sz.to_u32)
+      @total_packets += 1_u64
+      raw_p = trusted(reason: "passing validated pinned DtoH staging address to H2G BulkArena writer") do ffi.u64_to_ptr(p_addr) end
+      return Some(FastH2gBulkReply.new(header_bytes: hw.to_array, payload_ptr: raw_p, payload_len: sz))
+    elsif opcode == op.OP_VK_READ_MEMORY_RANGE
+      ctx_idx = match find_context_idx(context_id) when Some(idx) then idx when None then return None end
+      return None if @contexts[ctx_idx].owner_group_id != owner_group_id
+      match vk_mem.try_fast_h2g_vk_read_memory!(mut @contexts, ctx_idx, mut @vk_dev, payload, comp_max_inline, max_bulk_slice)
+        when Some((hdr, raw_p, sz))
+          @total_packets += 1_u64
+          return Some(FastH2gBulkReply.new(header_bytes: take hdr, payload_ptr: raw_p, payload_len: sz))
+        when None then return None
+      end
+    end
+    None
+  end
+
   def dispatch_control_local_op!(
     opcode: UInt16,
     context_id: UInt64,
@@ -430,6 +541,10 @@ impl VmSession
       when None      then ()
     end
     match vk_objs.dispatch_vk_obj_local_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, payload)
+      when Some(out) then return out
+      when None      then ()
+    end
+    match vk_sync.dispatch_vk_sync_local_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, payload)
       when Some(out) then return out
       when None      then ()
     end
@@ -501,7 +616,7 @@ impl VmSession
       when None      then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::InvalidHandle, "unknown Vulkan context_id")
     end
     return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::AuthRejected, "cross-queue context access denied") if @contexts[ctx_idx].owner_group_id != owner_group_id
-    vk_objs.dispatch_vk_queue_submit_inner!(mut @contexts, ctx_idx, mut @vk_dev, payload, throttle_ns)
+    vk_sync.dispatch_vk_queue_submit_inner!(mut @contexts, ctx_idx, mut @vk_dev, payload, throttle_ns)
   end
 
   def dispatch_cuda!(
@@ -565,7 +680,7 @@ impl VmSession
       vk_objs.dispatch_vk_create_shader!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut svc.spirv_cas)
     elsif opcode == op.OP_VK_QUEUE_SUBMIT2
       decision = svc.drr.admit_submission!(@vm_id, now_mono_ns)
-      vk_objs.dispatch_vk_queue_submit_inner!(mut @contexts, ctx_idx, mut @vk_dev, payload, decision.throttle_ns)
+      vk_sync.dispatch_vk_queue_submit_inner!(mut @contexts, ctx_idx, mut @vk_dev, payload, decision.throttle_ns)
     else
       dispatch_context_vk_local_op!(ctx_idx, opcode, payload)
     end
@@ -608,7 +723,7 @@ impl VmSession
       vk_objs.dispatch_vk_create_shader!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut spirv_cas)
     elsif opcode == op.OP_VK_QUEUE_SUBMIT2
       decision = drr.admit_submission!(@vm_id, now_mono_ns)
-      vk_objs.dispatch_vk_queue_submit_inner!(mut @contexts, ctx_idx, mut @vk_dev, payload, decision.throttle_ns)
+      vk_sync.dispatch_vk_queue_submit_inner!(mut @contexts, ctx_idx, mut @vk_dev, payload, decision.throttle_ns)
     else
       dispatch_context_vk_local_op!(ctx_idx, opcode, payload)
     end

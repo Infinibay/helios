@@ -190,6 +190,65 @@ def resolve_bulk_rx_or_fast_path!(
   end
 end
 
+def try_emit_fast_h2g_bulk_reply!(
+  mut ch: shm_region.HostQueueChannel,
+  qid: UInt16,
+  pkt_hdr: shm_layout.HeliosPacketHeader,
+  owner_group_id: UInt64,
+  inline_payload: Bytes,
+  mut vm_sess: sess.VmSession,
+  mut stats: ShmPumpStats
+) -> Result[Bool, String]
+  return Ok(false) if (pkt_hdr.flags & op.FLAG_SYNC_REPLY) == 0_u16 || (pkt_hdr.flags & op.FLAG_BULK_REF) != 0_u16
+  opc = pkt_hdr.opcode
+  if opc != op.OP_CUDA_MEMCPY_DTOH && opc != op.OP_CUDA_MEMCPY_DTOH_ASYNC && opc != op.OP_VK_READ_MEMORY_RANGE
+    return Ok(false)
+  end
+  match take ch.bulk_tx
+    when None then Ok(false)
+    when Some(btx0)
+      mut btx = btx0
+      max_slice = btx.max_slice_len.to_u64
+      comp_max_inline = ch.comp_tx.max_inline_packet_bytes
+      mut fast_opt = vm_sess.try_fast_h2g_bulk_reply!(opc, pkt_hdr.context_id, owner_group_id, inline_payload, comp_max_inline, max_slice)
+      mut write_res: Option[Result[shm_layout.BulkArenaRef, String]] = None
+      match take fast_opt
+        when None then ()
+        when Some(fast)
+          match shm_region.arena_write_header_and_raw_blocking!(
+            mut btx, fast.header_bytes.as_bytes, fast.payload_ptr, fast.payload_len, true, H2G_BULK_WRITE_TIMEOUT_NS
+          )
+            when Ok(r)  then write_res = Some(Ok(r))
+            when Err(_) then write_res = Some(Err(dt.format_shm_error("helios-host", qid.to_u32, dt.SHM_FAULT_PACKET_TOO_LARGE, "fast H2G BulkArena write failed len=#{fast.payload_len}")))
+          end
+      end
+      ch.bulk_tx = Some(take btx)
+      match take write_res
+        when None then Ok(false)
+        when Some(wres)
+          match wres
+            when Err(e) then Err(e)
+            when Ok(bref)
+              ref_fixed = op.encode_bulk_ref(bref)
+              mut ref_arr = Array[UInt8].with_capacity(16_u64)
+              for ri in 0...16
+                ref_arr.push!(ref_fixed[ri])
+              end
+              match shm_region.ring_push_blocking_bytes!(
+                mut ch.comp_tx, pkt_hdr.opcode, op.FLAG_BULK_REF, pkt_hdr.seq_id, pkt_hdr.context_id, ref_arr.as_bytes, true, H2G_BULK_WRITE_TIMEOUT_NS
+              )
+                when Ok(_)
+                  stats.replies_sent += 1_u64
+                  stats.bulk_tx_packets += 1_u64
+                  Ok(true)
+                when Err(_)
+                  Err(dt.format_shm_error("helios-host", qid.to_u32, dt.SHM_FAULT_TIMEOUT, "CompRing fast H2G bulk ref push failed"))
+              end
+          end
+      end
+  end
+end
+
 def emit_shm_async_event_and_reply!(
   mut ch: shm_region.HostQueueChannel,
   qid: UInt16,
@@ -336,6 +395,11 @@ pub def pump_shm_queue_burst!(
       next
     end
 
+    if try try_emit_fast_h2g_bulk_reply!(mut ch, qid, pkt_hdr, owner_group_id, inline_payload, mut vm_sess, mut stats)
+      ch.cmd_rx.publish_consumed_seq!(pkt_hdr.seq_id)
+      next
+    end
+
     bulk_res = try resolve_bulk_rx_or_fast_path!(mut ch, qid, pkt_hdr, owner_group_id, inline_payload, mut vm_sess, mut bulk_buf, mut stats)
     outcome = match take bulk_res
       when BulkRxResult::FastHandled(o) then o
@@ -401,6 +465,11 @@ def pump_shm_queue_burst_locked_with_scratch!(
           end
         when None then ()
       end
+      ch.cmd_rx.publish_consumed_seq!(pkt_hdr.seq_id)
+      next
+    end
+
+    if try try_emit_fast_h2g_bulk_reply!(mut ch, qid, pkt_hdr, owner_group_id, inline_payload, mut vm_sess, mut stats)
       ch.cmd_rx.publish_consumed_seq!(pkt_hdr.seq_id)
       next
     end

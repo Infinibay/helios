@@ -22,6 +22,8 @@ import vk_device_init as dev_init
 pub const VK_SUCCESS: Int32 = abi.VK_SUCCESS
 pub const VK_NOT_READY: Int32 = abi.VK_NOT_READY
 pub const VK_TIMEOUT: Int32 = abi.VK_TIMEOUT
+pub const VK_EVENT_SET: Int32 = abi.VK_EVENT_SET
+pub const VK_EVENT_RESET: Int32 = abi.VK_EVENT_RESET
 pub const VK_INCOMPLETE: Int32 = abi.VK_INCOMPLETE
 pub const VK_ERROR_OUT_OF_HOST_MEMORY: Int32 = abi.VK_ERROR_OUT_OF_HOST_MEMORY
 pub const VK_ERROR_OUT_OF_DEVICE_MEMORY: Int32 = abi.VK_ERROR_OUT_OF_DEVICE_MEMORY
@@ -67,7 +69,13 @@ pub const VK_SHADER_STAGE_COMPUTE_BIT: UInt32 = abi.VK_SHADER_STAGE_COMPUTE_BIT
 pub const VK_QUERY_TYPE_TIMESTAMP: UInt32 = abi.VK_QUERY_TYPE_TIMESTAMP
 pub const VK_PIPELINE_BIND_POINT_GRAPHICS: UInt32 = abi.VK_PIPELINE_BIND_POINT_GRAPHICS
 pub const VK_PIPELINE_BIND_POINT_COMPUTE: UInt32 = abi.VK_PIPELINE_BIND_POINT_COMPUTE
+pub const VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: UInt32 = abi.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+pub const VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: UInt32 = abi.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+pub const VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: UInt32 = abi.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
 pub const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: UInt32 = abi.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+pub const VK_SEMAPHORE_TYPE_BINARY: UInt32 = abi.VK_SEMAPHORE_TYPE_BINARY
+pub const VK_SEMAPHORE_TYPE_TIMELINE: UInt32 = abi.VK_SEMAPHORE_TYPE_TIMELINE
+pub const VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT: UInt32 = abi.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT
 pub const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: UInt32 = abi.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
 pub const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: UInt32 = abi.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
 pub const VK_PIPELINE_STAGE_TRANSFER_BIT: UInt32 = abi.VK_PIPELINE_STAGE_TRANSFER_BIT
@@ -97,6 +105,7 @@ pub type VkDescLayoutBinding = abi.VkDescLayoutBinding
 pub type VkHandleMapEntry = abi.VkHandleMapEntry
 pub type ExportedLinearSurface = abi.ExportedLinearSurface
 pub type HcmdReplayStats = abi.HcmdReplayStats
+pub type VkSemSubmitEntry = abi.VkSemSubmitEntry
 pub type VkReplayTable = replay.VkReplayTable
 
 pub def vk_buffer_copy_in_bounds?(src_off: UInt64, dst_off: UInt64, copy_size: UInt64, src_total: UInt64, dst_total: UInt64) -> Bool = abi.vk_buffer_copy_in_bounds?(src_off, dst_off, copy_size, src_total, dst_total)
@@ -126,6 +135,7 @@ extern_spec("vkexec", link: "vulkan")
   def create_buffer(dev: RawPtr, p_ci: RawPtr, p_alloc: RawPtr, p_buf: RawPtr) -> Int32 as "vkCreateBuffer"
   def destroy_buffer(dev: RawPtr, buf: UInt64, p_alloc: RawPtr) as "vkDestroyBuffer"
   def get_buffer_mem_reqs(dev: RawPtr, buf: UInt64, p_reqs: RawPtr) as "vkGetBufferMemoryRequirements"
+  def get_buffer_device_address(dev: RawPtr, p_info: RawPtr) -> UInt64 as "vkGetBufferDeviceAddress"
   def allocate_memory(dev: RawPtr, p_ai: RawPtr, p_alloc: RawPtr, p_mem: RawPtr) -> Int32 as "vkAllocateMemory"
   def free_memory(dev: RawPtr, mem: UInt64, p_alloc: RawPtr) as "vkFreeMemory"
   def bind_buffer_memory(dev: RawPtr, buf: UInt64, mem: UInt64, off: UInt64) -> Int32 as "vkBindBufferMemory"
@@ -172,8 +182,17 @@ extern_spec("vkexec", link: "vulkan")
   def get_fence_status(dev: RawPtr, fence: UInt64) -> Int32 as "vkGetFenceStatus"
   def create_semaphore(dev: RawPtr, p_ci: RawPtr, p_alloc: RawPtr, p_sem: RawPtr) -> Int32 as "vkCreateSemaphore"
   def destroy_semaphore(dev: RawPtr, sem: UInt64, p_alloc: RawPtr) as "vkDestroySemaphore"
+  def signal_semaphore(dev: RawPtr, p_info: RawPtr) -> Int32 as "vkSignalSemaphore"
+  def wait_semaphores(dev: RawPtr, p_info: RawPtr, timeout: UInt64) -> Int32 as "vkWaitSemaphores"
+  def get_semaphore_counter_value(dev: RawPtr, sem: UInt64, p_val: RawPtr) -> Int32 as "vkGetSemaphoreCounterValue"
+  def create_event(dev: RawPtr, p_ci: RawPtr, p_alloc: RawPtr, p_ev: RawPtr) -> Int32 as "vkCreateEvent"
+  def destroy_event(dev: RawPtr, ev: UInt64, p_alloc: RawPtr) as "vkDestroyEvent"
+  def set_event(dev: RawPtr, ev: UInt64) -> Int32 as "vkSetEvent"
+  def reset_event(dev: RawPtr, ev: UInt64) -> Int32 as "vkResetEvent"
+  def get_event_status(dev: RawPtr, ev: UInt64) -> Int32 as "vkGetEventStatus"
   def create_query_pool(dev: RawPtr, p_ci: RawPtr, p_alloc: RawPtr, p_qp: RawPtr) -> Int32 as "vkCreateQueryPool"
   def destroy_query_pool(dev: RawPtr, qp: UInt64, p_alloc: RawPtr) as "vkDestroyQueryPool"
+  def reset_query_pool(dev: RawPtr, qp: UInt64, first: UInt32, cnt: UInt32) as "vkResetQueryPool"
   def get_query_pool_results(dev: RawPtr, qp: UInt64, first: UInt32, cnt: UInt32, data_sz: UInt64, p_data: RawPtr, stride: UInt64, flags: UInt32) -> Int32 as "vkGetQueryPoolResults"
 
   def destroy_cmd_pool(dev: RawPtr, pool: UInt64, p_alloc: RawPtr) as "vkDestroyCommandPool"
@@ -519,6 +538,16 @@ impl VkExecDevice
     abi.VkMemRequirements.new(size: endian.read_le_u64(rb, 0_u64), alignment: endian.read_le_u64(rb, 8_u64), memory_type_bits: endian.read_le_u32(rb, 16_u64))
   end
 
+  pub def get_buffer_device_address(buf: UInt64) -> UInt64
+    return 0_u64 if !@alive || !@bda_allowed || buf == 0_u64 || @api_version < abi.VK_API_VERSION_1_2
+    mut info = Array[UInt8].filled(24_u64, 0_u8)
+    abi.put_u32!(mut info, abi.VK_OFF_STYPE, abi.VK_STYPE_BUFFER_DEVICE_ADDRESS_INFO)
+    abi.put_u64!(mut info, 16, buf)
+    trusted(reason: "querying 64-bit GPU virtual address via vkGetBufferDeviceAddress") do
+      vkexec.get_buffer_device_address(dev_ptr, info.as_ptr)
+    end
+  end
+
   def finish_allocated_memory!(mem_h: UInt64, mt_idx: UInt32, alloc_sz: UInt64, is_shm_import: Bool) -> UInt64
     mt_flags = @mem_type_props[mt_idx.to_int]
     if (mt_flags & abi.VK_MEM_PROP_HOST_COHERENT) != 0_u32 then mark_memory_coherent!(mem_h) end
@@ -555,7 +584,7 @@ impl VkExecDevice
     Ok(finish_allocated_memory!(endian.read_le_u64(mem_out.as_bytes, 0_u64), mt_idx, alloc_sz, is_shm_import))
   end
 
-  pub def allocate_memory_by_type!(size: UInt64, mem_type_idx: UInt32) -> Result[UInt64, Int32]
+  pub def allocate_memory_by_type_with_flags!(size: UInt64, mem_type_idx: UInt32, alloc_flags: UInt32) -> Result[UInt64, Int32]
     return Err(abi.VK_ERROR_DEVICE_LOST) if !@alive
     alloc_sz = if size == 0_u64 then 4096_u64 else size end
     mt_idx = if mem_type_idx < @mem_type_count && mem_type_idx < 32_u32
@@ -566,11 +595,24 @@ impl VkExecDevice
         when None    then return Err(abi.VK_ERROR_OUT_OF_DEVICE_MEMORY)
       end
     end
-    ai = abi.build_memory_allocate_info(alloc_sz, mt_idx, 0_u64)
+    eff_flags = if @bda_allowed then alloc_flags else (alloc_flags & (0xFFFF_FFFF_u32 ^ abi.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)) end
+    mut fl_info = Array[UInt8].filled(24_u64, 0_u8)
+    p_next = if eff_flags != 0_u32
+      abi.put_u32!(mut fl_info, abi.VK_OFF_STYPE, abi.VK_STYPE_MEMORY_ALLOCATE_FLAGS_INFO)
+      abi.put_u32!(mut fl_info, 16, eff_flags)
+      ffi.ptr_to_u64(fl_info.as_ptr)
+    else
+      0_u64
+    end
+    ai = abi.build_memory_allocate_info(alloc_sz, mt_idx, p_next)
     mut mem_out = Array[UInt8].filled(8_u64, 0_u8)
-    rc = trusted(reason: "allocating real VkDeviceMemory by explicit memoryTypeIndex") do vkexec.allocate_memory(dev_ptr, ai.as_ptr, Ffi.null, mem_out.as_mut_ptr) end
+    rc = trusted(reason: "allocating real VkDeviceMemory by explicit memoryTypeIndex and optional VkMemoryAllocateFlagsInfo") do vkexec.allocate_memory(dev_ptr, ai.as_ptr, Ffi.null, mem_out.as_mut_ptr) end
     return Err(rc) if rc != abi.VK_SUCCESS
     Ok(finish_allocated_memory!(endian.read_le_u64(mem_out.as_bytes, 0_u64), mt_idx, alloc_sz, false))
+  end
+
+  pub def allocate_memory_by_type!(size: UInt64, mem_type_idx: UInt32) -> Result[UInt64, Int32]
+    allocate_memory_by_type_with_flags!(size, mem_type_idx, 0_u32)
   end
 
   pub def free_memory!(mem: UInt64)
@@ -624,6 +666,17 @@ impl VkExecDevice
     return abi.VK_ERROR_DEVICE_LOST if !@alive
     return abi.VK_SUCCESS if data.size == 0_u64
     write_memory_range_raw!(mem, offset, data.as_ptr, data.size)
+  end
+
+  pub def read_memory_range_raw_ptr!(mem: UInt64, offset: UInt64) -> Result[RawPtr, Int32]
+    return Err(abi.VK_ERROR_DEVICE_LOST) if !@alive
+    mapped_u64 = match get_or_map_memory_ptr!(mem) when Ok(p) then p when Err(e) then return Err(e) end
+    return Err(abi.VK_ERROR_UNKNOWN) if mapped_u64 == 0_u64
+    if !is_memory_coherent?(mem)
+      mr = abi.build_mapped_memory_range(mem)
+      trusted(reason: "invalidating non-coherent VkDeviceMemory before zero-copy raw readback") do _ = vkexec.invalidate_mapped_ranges(dev_ptr, 1_u32, mr.as_ptr) end
+    end
+    Ok(abi.u64_to_raw(mapped_u64 + offset))
   end
 
   pub def read_memory_range!(mem: UInt64, offset: UInt64, byte_len: UInt64) -> Result[Array[UInt8], Int32]
@@ -828,6 +881,22 @@ impl VkExecDevice
     trusted(reason: "updating VkDescriptorSet buffer binding via vkUpdateDescriptorSets") do vkexec.update_desc_sets(dev_ptr, 1_u32, wr.as_ptr, 0_u32, Ffi.null) end
   end
 
+  pub def update_descriptor_set_image!(dst_set: UInt64, dst_binding: UInt32, desc_type: UInt32, sampler: UInt64, image_view: UInt64, image_layout: UInt32)
+    return if !@alive
+    mut iinfo = Array[UInt8].filled(24_u64, 0_u8)
+    abi.put_u64!(mut iinfo, 0, sampler)
+    abi.put_u64!(mut iinfo, 8, image_view)
+    abi.put_u32!(mut iinfo, 16, image_layout)
+    mut wr = Array[UInt8].filled(64_u64, 0_u8)
+    abi.put_u32!(mut wr, abi.VK_OFF_STYPE, abi.VK_STYPE_WRITE_DESCRIPTOR_SET)
+    abi.put_u64!(mut wr, 16, dst_set)
+    abi.put_u32!(mut wr, 24, dst_binding)
+    abi.put_u32!(mut wr, 32, 1_u32)
+    abi.put_u32!(mut wr, 36, desc_type)
+    abi.put_u64!(mut wr, 40, ffi.ptr_to_u64(iinfo.as_ptr))
+    trusted(reason: "updating VkDescriptorSet image/sampler binding via vkUpdateDescriptorSets") do vkexec.update_desc_sets(dev_ptr, 1_u32, wr.as_ptr, 0_u32, Ffi.null) end
+  end
+
   pub def create_pipeline_layout!(set_layouts: Array[UInt64], push_stage_flags: UInt32, push_size: UInt32) -> Result[UInt64, Int32]
     return Err(abi.VK_ERROR_DEVICE_LOST) if !@alive
     sc = set_layouts.size.to_u64
@@ -1022,6 +1091,18 @@ impl VkExecDevice
     trusted(reason: "waiting on VkFence via vkWaitForFences") do vkexec.wait_for_fences(dev_ptr, 1_u32, fbuf.as_ptr, 1_u32, timeout_ns) end
   end
 
+  pub def wait_for_fences!(fences: Array[UInt64], wait_all: Bool, timeout_ns: UInt64) -> Int32
+    return abi.VK_ERROR_DEVICE_LOST if !@alive
+    cnt = fences.size.to_u32
+    return abi.VK_SUCCESS if cnt == 0_u32
+    mut fbuf = Array[UInt8].filled(cnt.to_u64 * 8_u64, 0_u8)
+    for i in 0_u32...cnt
+      abi.put_u64!(mut fbuf, i.to_int * 8, fences[i.to_u64])
+    end
+    wa = if wait_all then 1_u32 else 0_u32 end
+    trusted(reason: "waiting on multi-fence array via vkWaitForFences") do vkexec.wait_for_fences(dev_ptr, cnt, fbuf.as_ptr, wa, timeout_ns) end
+  end
+
   pub def reset_fence!(fence: UInt64) -> Int32
     return abi.VK_ERROR_DEVICE_LOST if !@alive
     mut fbuf = Array[UInt8].filled(8_u64, 0_u8)
@@ -1034,18 +1115,94 @@ impl VkExecDevice
     trusted(reason: "querying VkFence status via vkGetFenceStatus") do vkexec.get_fence_status(dev_ptr, fence) end
   end
 
-  pub def create_semaphore! -> Result[UInt64, Int32]
+  pub def create_semaphore_typed!(is_timeline: Bool, initial_val: UInt64) -> Result[UInt64, Int32]
     return Err(abi.VK_ERROR_DEVICE_LOST) if !@alive
+    mut tci = Array[UInt8].filled(32_u64, 0_u8)
     mut ci = Array[UInt8].filled(24_u64, 0_u8)
     abi.put_u32!(mut ci, abi.VK_OFF_STYPE, abi.VK_STYPE_SEMAPHORE_CREATE_INFO)
+    if is_timeline
+      abi.put_u32!(mut tci, abi.VK_OFF_STYPE, abi.VK_STYPE_SEMAPHORE_TYPE_CREATE_INFO)
+      abi.put_u32!(mut tci, 16, abi.VK_SEMAPHORE_TYPE_TIMELINE)
+      abi.put_u64!(mut tci, 24, initial_val)
+      abi.put_u64!(mut ci, abi.VK_OFF_PNEXT, ffi.ptr_to_u64(tci.as_ptr))
+    end
     mut out = Array[UInt8].filled(8_u64, 0_u8)
-    rc = trusted(reason: "creating VkSemaphore via vkCreateSemaphore") do vkexec.create_semaphore(dev_ptr, ci.as_ptr, Ffi.null, out.as_mut_ptr) end
+    rc = trusted(reason: "creating binary/timeline VkSemaphore via vkCreateSemaphore") do vkexec.create_semaphore(dev_ptr, ci.as_ptr, Ffi.null, out.as_mut_ptr) end
     if rc == abi.VK_SUCCESS then Ok(endian.read_le_u64(out.as_bytes, 0_u64)) else Err(rc) end
+  end
+
+  pub def create_semaphore! -> Result[UInt64, Int32]
+    create_semaphore_typed!(false, 0_u64)
   end
 
   pub def destroy_semaphore!(sem: UInt64)
     return if !@alive || sem == 0_u64
     trusted(reason: "destroying live VkSemaphore handle") do vkexec.destroy_semaphore(dev_ptr, sem, Ffi.null) end
+  end
+
+  pub def signal_semaphore!(sem: UInt64, val: UInt64) -> Int32
+    return abi.VK_ERROR_DEVICE_LOST if !@alive
+    mut si = Array[UInt8].filled(32_u64, 0_u8)
+    abi.put_u32!(mut si, abi.VK_OFF_STYPE, abi.VK_STYPE_SEMAPHORE_SIGNAL_INFO)
+    abi.put_u64!(mut si, 16, sem)
+    abi.put_u64!(mut si, 24, val)
+    trusted(reason: "signaling timeline VkSemaphore via vkSignalSemaphore") do vkexec.signal_semaphore(dev_ptr, si.as_ptr) end
+  end
+
+  pub def wait_semaphores!(sems: Array[UInt64], vals: Array[UInt64], flags: UInt32, timeout_ns: UInt64) -> Int32
+    return abi.VK_ERROR_DEVICE_LOST if !@alive
+    cnt = sems.size.to_u32
+    return abi.VK_SUCCESS if cnt == 0_u32
+    return abi.VK_ERROR_UNKNOWN if vals.size != sems.size
+    mut sbuf = Array[UInt8].filled(cnt.to_u64 * 8_u64, 0_u8)
+    mut vbuf = Array[UInt8].filled(cnt.to_u64 * 8_u64, 0_u8)
+    for i in 0_u32...cnt
+      abi.put_u64!(mut sbuf, i.to_int * 8, sems[i.to_u64])
+      abi.put_u64!(mut vbuf, i.to_int * 8, vals[i.to_u64])
+    end
+    mut wi = Array[UInt8].filled(40_u64, 0_u8)
+    abi.put_u32!(mut wi, abi.VK_OFF_STYPE, abi.VK_STYPE_SEMAPHORE_WAIT_INFO)
+    abi.put_u32!(mut wi, 16, flags)
+    abi.put_u32!(mut wi, 20, cnt)
+    abi.put_u64!(mut wi, 24, ffi.ptr_to_u64(sbuf.as_ptr))
+    abi.put_u64!(mut wi, 32, ffi.ptr_to_u64(vbuf.as_ptr))
+    trusted(reason: "waiting on timeline VkSemaphores via vkWaitSemaphores") do vkexec.wait_semaphores(dev_ptr, wi.as_ptr, timeout_ns) end
+  end
+
+  pub def get_semaphore_counter_value(sem: UInt64) -> Result[UInt64, Int32]
+    return Err(abi.VK_ERROR_DEVICE_LOST) if !@alive
+    mut out = Array[UInt8].filled(8_u64, 0_u8)
+    rc = trusted(reason: "reading timeline VkSemaphore counter via vkGetSemaphoreCounterValue") do vkexec.get_semaphore_counter_value(dev_ptr, sem, out.as_mut_ptr) end
+    if rc == abi.VK_SUCCESS then Ok(endian.read_le_u64(out.as_bytes, 0_u64)) else Err(rc) end
+  end
+
+  pub def create_event! -> Result[UInt64, Int32]
+    return Err(abi.VK_ERROR_DEVICE_LOST) if !@alive
+    mut ci = Array[UInt8].filled(24_u64, 0_u8)
+    abi.put_u32!(mut ci, abi.VK_OFF_STYPE, abi.VK_STYPE_EVENT_CREATE_INFO)
+    mut out = Array[UInt8].filled(8_u64, 0_u8)
+    rc = trusted(reason: "creating VkEvent via vkCreateEvent") do vkexec.create_event(dev_ptr, ci.as_ptr, Ffi.null, out.as_mut_ptr) end
+    if rc == abi.VK_SUCCESS then Ok(endian.read_le_u64(out.as_bytes, 0_u64)) else Err(rc) end
+  end
+
+  pub def destroy_event!(ev: UInt64)
+    return if !@alive || ev == 0_u64
+    trusted(reason: "destroying live VkEvent handle") do vkexec.destroy_event(dev_ptr, ev, Ffi.null) end
+  end
+
+  pub def set_event!(ev: UInt64) -> Int32
+    return abi.VK_ERROR_DEVICE_LOST if !@alive
+    trusted(reason: "setting VkEvent via vkSetEvent") do vkexec.set_event(dev_ptr, ev) end
+  end
+
+  pub def reset_event!(ev: UInt64) -> Int32
+    return abi.VK_ERROR_DEVICE_LOST if !@alive
+    trusted(reason: "resetting VkEvent via vkResetEvent") do vkexec.reset_event(dev_ptr, ev) end
+  end
+
+  pub def get_event_status(ev: UInt64) -> Int32
+    return abi.VK_ERROR_DEVICE_LOST if !@alive
+    trusted(reason: "querying VkEvent status via vkGetEventStatus") do vkexec.get_event_status(dev_ptr, ev) end
   end
 
   pub def create_timestamp_query_pool!(query_count: UInt32) -> Result[UInt64, Int32]
@@ -1064,6 +1221,21 @@ impl VkExecDevice
   pub def destroy_query_pool!(qp: UInt64)
     return if !@alive || qp == 0_u64
     trusted(reason: "destroying live VkQueryPool handle") do vkexec.destroy_query_pool(dev_ptr, qp, Ffi.null) end
+  end
+
+  pub def reset_query_pool!(qp: UInt64, first: UInt32, cnt: UInt32)
+    return if !@alive || qp == 0_u64 || cnt == 0_u32
+    trusted(reason: "resetting host VkQueryPool via vkResetQueryPool") do vkexec.reset_query_pool(dev_ptr, qp, first, cnt) end
+  end
+
+  pub def get_query_pool_results_raw!(qp: UInt64, first: UInt32, cnt: UInt32, data_sz: UInt64, stride: UInt64, flags: UInt32) -> (Int32, Array[UInt8])
+    return (abi.VK_ERROR_DEVICE_LOST, Array[UInt8].new) if !@alive
+    return (abi.VK_ERROR_UNKNOWN, Array[UInt8].new) if data_sz == 0_u64 || data_sz > 1_048_576_u64
+    mut out = Array[UInt8].filled(data_sz, 0_u8)
+    rc = trusted(reason: "reading VkQueryPool results via vkGetQueryPoolResults") do
+      vkexec.get_query_pool_results(dev_ptr, qp, first, cnt, data_sz, out.as_mut_ptr, stride, flags)
+    end
+    (rc, take out)
   end
 
   pub def read_timestamp_u64!(qp: UInt64, query_index: UInt32) -> Result[UInt64, Int32]
@@ -1138,9 +1310,30 @@ impl VkExecDevice
     Ok(slot)
   end
 
-  def submit_cbs_raw!(cbs: Array[UInt64], fence: UInt64) -> Int32
+  def pack_sem_submit_infos(entries: Array[abi.VkSemSubmitEntry]) -> Array[UInt8]
+    n = entries.size.to_u64
+    mut buf = Array[UInt8].filled(if n == 0_u64 then 48_u64 else n * 48_u64 end, 0_u8)
+    for i in 0_u64...n
+      off = i.to_int * 48
+      abi.put_u32!(mut buf, off, abi.VK_STYPE_SEMAPHORE_SUBMIT_INFO)
+      abi.put_u64!(mut buf, off + 16, entries[i].semaphore)
+      abi.put_u64!(mut buf, off + 24, entries[i].value)
+      sm = entries[i].stage_mask
+      abi.put_u64!(mut buf, off + 32, if sm == 0_u64 then abi.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT.to_u64 else sm end)
+    end
+    buf
+  end
+
+  def submit_cbs_with_semaphores_raw!(
+    cbs: Array[UInt64],
+    waits: Array[abi.VkSemSubmitEntry],
+    signals: Array[abi.VkSemSubmitEntry],
+    fence: UInt64
+  ) -> Int32
     cnt = cbs.size.to_u32
-    if cnt == 0_u32
+    w_cnt = waits.size.to_u32
+    s_cnt = signals.size.to_u32
+    if cnt == 0_u32 && w_cnt == 0_u32 && s_cnt == 0_u32
       return abi.VK_SUCCESS if fence == 0_u64
       if @api_version >= gpu.VK_API_VERSION_1_3
         return trusted(reason: "queue-order 0-CB sentinel vkQueueSubmit2 for async ring retirement") do vkexec.queue_submit2(queue_ptr, 0_u32, Ffi.null, fence) end
@@ -1149,28 +1342,44 @@ impl VkExecDevice
       end
     end
     if @api_version >= gpu.VK_API_VERSION_1_3
-      mut cbsis = Array[UInt8].filled(cnt.to_u64 * 32_u64, 0_u8)
+      mut cbsis = Array[UInt8].filled(if cnt == 0_u32 then 32_u64 else cnt.to_u64 * 32_u64 end, 0_u8)
       for i in 0_u32...cnt
         off = i.to_int * 32
         abi.put_u32!(mut cbsis, off, abi.VK_STYPE_COMMAND_BUFFER_SUBMIT_INFO)
         abi.put_u64!(mut cbsis, off + 16, cbs[i.to_u64])
       end
+      w_buf = pack_sem_submit_infos(waits)
+      s_buf = pack_sem_submit_infos(signals)
       mut si2 = Array[UInt8].filled(64_u64, 0_u8)
       abi.put_u32!(mut si2, abi.VK_OFF_STYPE, abi.VK_STYPE_SUBMIT_INFO_2)
-      abi.put_u32!(mut si2, 32, cnt)
-      abi.put_u64!(mut si2, 40, ffi.ptr_to_u64(cbsis.as_ptr))
-      trusted(reason: "submitting batched VkCommandBuffers via Vulkan 1.3 vkQueueSubmit2") do vkexec.queue_submit2(queue_ptr, 1_u32, si2.as_ptr, fence) end
+      if w_cnt > 0_u32
+        abi.put_u32!(mut si2, 20, w_cnt)
+        abi.put_u64!(mut si2, 24, ffi.ptr_to_u64(w_buf.as_ptr))
+      end
+      if cnt > 0_u32
+        abi.put_u32!(mut si2, 32, cnt)
+        abi.put_u64!(mut si2, 40, ffi.ptr_to_u64(cbsis.as_ptr))
+      end
+      if s_cnt > 0_u32
+        abi.put_u32!(mut si2, 48, s_cnt)
+        abi.put_u64!(mut si2, 56, ffi.ptr_to_u64(s_buf.as_ptr))
+      end
+      trusted(reason: "submitting batched VkCommandBuffers + wait/signal semaphores via Vulkan 1.3 vkQueueSubmit2") do vkexec.queue_submit2(queue_ptr, 1_u32, si2.as_ptr, fence) end
     else
-      mut cbuf = Array[UInt8].filled(cnt.to_u64 * 8_u64, 0_u8)
+      mut cbuf = Array[UInt8].filled(if cnt == 0_u32 then 8_u64 else cnt.to_u64 * 8_u64 end, 0_u8)
       for i in 0_u32...cnt
         abi.put_u64!(mut cbuf, i.to_int * 8, cbs[i.to_u64])
       end
       mut si = Array[UInt8].filled(72_u64, 0_u8)
       abi.put_u32!(mut si, abi.VK_OFF_STYPE, abi.VK_STYPE_SUBMIT_INFO)
       abi.put_u32!(mut si, 40, cnt)
-      abi.put_u64!(mut si, 48, ffi.ptr_to_u64(cbuf.as_ptr))
+      if cnt > 0_u32 then abi.put_u64!(mut si, 48, ffi.ptr_to_u64(cbuf.as_ptr)) end
       trusted(reason: "submitting batched VkCommandBuffers via vkQueueSubmit") do vkexec.queue_submit(queue_ptr, 1_u32, si.as_ptr, fence) end
     end
+  end
+
+  def submit_cbs_raw!(cbs: Array[UInt64], fence: UInt64) -> Int32
+    submit_cbs_with_semaphores_raw!(cbs, Array[abi.VkSemSubmitEntry].new, Array[abi.VkSemSubmitEntry].new, fence)
   end
 
   def submit_and_wait!(cb_u64: UInt64, fence: UInt64) -> Int32
@@ -1203,12 +1412,22 @@ impl VkExecDevice
     )
   end
 
-  pub def replay_hcmd_batch_async!(streams: Array[Bytes], table: replay.VkReplayTable, guest_fence_vk: UInt64) -> abi.HcmdReplayStats
+  pub def replay_hcmd_batch_async_with_semaphores!(
+    streams: Array[Bytes],
+    table: replay.VkReplayTable,
+    waits: Array[abi.VkSemSubmitEntry],
+    signals: Array[abi.VkSemSubmitEntry],
+    guest_fence_vk: UInt64
+  ) -> abi.HcmdReplayStats
     return abi.HcmdReplayStats.new(vk_result: abi.VK_ERROR_DEVICE_LOST, records_replayed: 0_u64, dispatches_executed: 0_u64, draws_executed: 0_u64, copies_executed: 0_u64, clears_executed: 0_u64) if !@alive
     _ = retire_completed_submits!
     total_streams = streams.size.to_u64
     if total_streams == 0_u64
-      rc_e = if guest_fence_vk != 0_u64 then submit_cbs_raw!(Array[UInt64].new, guest_fence_vk) else abi.VK_SUCCESS end
+      rc_e = if guest_fence_vk != 0_u64 || waits.size > 0 || signals.size > 0
+        submit_cbs_with_semaphores_raw!(Array[UInt64].new, waits, signals, guest_fence_vk)
+      else
+        abi.VK_SUCCESS
+      end
       return abi.HcmdReplayStats.new(vk_result: rc_e, records_replayed: 0_u64, dispatches_executed: 0_u64, draws_executed: 0_u64, copies_executed: 0_u64, clears_executed: 0_u64)
     end
     mut recs: UInt64 = 0_u64
@@ -1217,7 +1436,9 @@ impl VkExecDevice
     mut copies: UInt64 = 0_u64
     mut clears: UInt64 = 0_u64
     mut offset: UInt64 = 0_u64
+    empty_sems = Array[abi.VkSemSubmitEntry].new
     while offset < total_streams
+      is_first_chunk = (offset == 0_u64)
       rem = total_streams - offset
       chunk_n = if rem > abi.SUBMIT_RING_SIZE then abi.SUBMIT_RING_SIZE else rem end
       is_last_chunk = (offset + chunk_n) == total_streams
@@ -1231,21 +1452,19 @@ impl VkExecDevice
         cb_u64 = @submit_cbs[slot.to_int]
         st = replay.record_hcmd_into_cb!(abi.u64_to_raw(cb_u64), streams[offset + bi], table, supports_timestamps?)
         return abi.HcmdReplayStats.new(vk_result: st.vk_result, records_replayed: recs, dispatches_executed: dispatches, draws_executed: draws, copies_executed: copies, clears_executed: clears) if st.vk_result != abi.VK_SUCCESS
-        recs += st.records_replayed
-        dispatches += st.dispatches_executed
-        draws += st.draws_executed
-        copies += st.copies_executed
-        clears += st.clears_executed
+        recs += st.records_replayed; dispatches += st.dispatches_executed; draws += st.draws_executed; copies += st.copies_executed; clears += st.clears_executed
         batch_cbs.push!(cb_u64)
         batch_slots.push!(slot)
       end
       last_slot = batch_slots[batch_slots.size.to_u64 - 1_u64].to_int
       ring_fence = @submit_fences[last_slot]
+      chunk_waits = if is_first_chunk then waits else empty_sems end
+      chunk_sigs = if is_last_chunk then signals else empty_sems end
       rc_sub = if is_last_chunk && guest_fence_vk != 0_u64
-        r1 = submit_cbs_raw!(batch_cbs, guest_fence_vk)
+        r1 = submit_cbs_with_semaphores_raw!(batch_cbs, chunk_waits, chunk_sigs, guest_fence_vk)
         if r1 == abi.VK_SUCCESS then submit_cbs_raw!(Array[UInt64].new, ring_fence) else r1 end
       else
-        submit_cbs_raw!(batch_cbs, ring_fence)
+        submit_cbs_with_semaphores_raw!(batch_cbs, chunk_waits, chunk_sigs, ring_fence)
       end
       return abi.HcmdReplayStats.new(vk_result: rc_sub, records_replayed: recs, dispatches_executed: dispatches, draws_executed: draws, copies_executed: copies, clears_executed: clears) if rc_sub != abi.VK_SUCCESS
       for si in 0_u64...batch_slots.size.to_u64
@@ -1255,6 +1474,10 @@ impl VkExecDevice
       offset += chunk_n
     end
     abi.HcmdReplayStats.new(vk_result: abi.VK_SUCCESS, records_replayed: recs, dispatches_executed: dispatches, draws_executed: draws, copies_executed: copies, clears_executed: clears)
+  end
+
+  pub def replay_hcmd_batch_async!(streams: Array[Bytes], table: replay.VkReplayTable, guest_fence_vk: UInt64) -> abi.HcmdReplayStats
+    replay_hcmd_batch_async_with_semaphores!(streams, table, Array[abi.VkSemSubmitEntry].new, Array[abi.VkSemSubmitEntry].new, guest_fence_vk)
   end
 
   # ---- Zero-Copy HPRS Linear VRAM Export & Pipelined WSI Readback ----

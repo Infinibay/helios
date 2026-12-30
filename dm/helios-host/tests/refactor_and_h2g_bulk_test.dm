@@ -28,6 +28,7 @@ import session_auth as sa
 import session_resources as sres
 import session_vk_mem as vk_mem
 import session_vk_objs as vk_objs
+import session_vk_sync as vk_sync
 import session_wsi as wsi
 import shm_poller as sp
 import vk_abi as vk_abi
@@ -226,6 +227,16 @@ def test_vk_abi_builders_and_helpers
   t.eq!(endian.read_le_u64(bmi.as_bytes, 16_u64), 11_u64)
   t.eq!(endian.read_le_u64(bmi.as_bytes, 24_u64), 22_u64)
   t.eq!(endian.read_le_u64(bmi.as_bytes, 32_u64), 4096_u64)
+
+  ic = vk_abi.build_image_copy(128_u32, 64_u32, 0_u32)
+  t.eq!(ic.size.to_u64, 68_u64)
+  t.eq!(endian.read_le_u32(ic.as_bytes, 56_u64), 128_u32)
+  t.eq!(endian.read_le_u32(ic.as_bytes, 60_u64), 64_u32)
+
+  ib2 = vk_abi.build_image_blit(128_u32, 64_u32, 64_u32, 32_u32, 0_u32)
+  t.eq!(ib2.size.to_u64, 80_u64)
+  t.eq!(endian.read_le_i32(ib2.as_bytes, 28_u64), 128_i32)
+  t.eq!(endian.read_le_i32(ib2.as_bytes, 68_u64), 64_i32)
 end
 
 # ============================================================================
@@ -260,16 +271,19 @@ def test_submodules_direct_coverage
   assert(vk_mem.dispatch_vk_mem_local_op!(op.OP_CTRL_PING, mut ctxs, 0_u64, mut vk_dev, false, false, "".as_bytes).none?)
   sh_bad = vk_objs.dispatch_vk_create_shader!(mut ctxs, 0_u64, mut vk_dev, "".as_bytes, mut cas)
   t.eq!(sh_bad.reply_flags, op.FLAG_ERROR)
-  sub_bad = vk_objs.dispatch_vk_queue_submit_inner!(mut ctxs, 0_u64, mut vk_dev, "".as_bytes, 0)
+  sub_bad = vk_sync.dispatch_vk_queue_submit_inner!(mut ctxs, 0_u64, mut vk_dev, "".as_bytes, 0)
   t.eq!(sub_bad.reply_flags, op.FLAG_ERROR)
   assert(vk_objs.dispatch_vk_obj_local_op!(op.OP_CTRL_PING, mut ctxs, 0_u64, mut vk_dev, "".as_bytes).none?)
+  assert(vk_sync.dispatch_vk_sync_local_op!(op.OP_CTRL_PING, mut ctxs, 0_u64, mut vk_dev, "".as_bytes).none?)
+  assert(vk_mem.try_fast_h2g_vk_read_memory!(mut ctxs, 0_u64, mut vk_dev, "".as_bytes, 65536_u64, 4_194_304_u64).none?)
   assert(wsi.dispatch_wsi_op!(op.OP_CTRL_PING, "vm-sub", mut ctxs, 0_u64, mut vk_dev, mut pipc_cli, mut wsi_pool, false, 0_u32, "".as_bytes).none?)
 
   sres.release_vm_context!("vm-sub", mut ctxs, 0_u64, mut vk_dev, mut pipc_cli, mut wsi_pool, mut vram, None)
   assert(!ctxs[0].alive)
 
   # 3. `vk_replay.record_hcmd_into_cb!` error guard on malformed HCMD stream (returns before touching cb_ptr)
-  rt = vk_replay.VkReplayTable.create
+  mut rt = vk_replay.VkReplayTable.create
+  rt.add_event!(1_u64, 2_u64)
   bad_hcmd = vk_replay.record_hcmd_into_cb!(Ffi.null, "".as_bytes, rt, false)
   t.eq!(bad_hcmd.vk_result, vk_abi.VK_ERROR_UNKNOWN)
 

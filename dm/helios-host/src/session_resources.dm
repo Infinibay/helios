@@ -162,6 +162,7 @@ pub struct VmContextEntry
   framebuffers: slab.GenSlab[VkObjResource]
   fences: slab.GenSlab[FenceResource]
   semaphores: slab.GenSlab[VkObjResource]
+  events: slab.GenSlab[VkObjResource]
   query_pools: slab.GenSlab[VkObjResource]
   swapchains: slab.GenSlab[pipc.HostSwapchainEntry]
   icd_buffers: Array[IcdBufferEntry]
@@ -201,6 +202,7 @@ impl VmContextEntry
       framebuffers: slab.GenSlab[VkObjResource].create_default(handle.HandleType::Framebuffer, device_slot),
       fences: slab.GenSlab[FenceResource].create_default(handle.HandleType::Fence, device_slot),
       semaphores: slab.GenSlab[VkObjResource].create_default(handle.HandleType::Semaphore, device_slot),
+      events: slab.GenSlab[VkObjResource].create_default(handle.HandleType::Event, device_slot),
       query_pools: slab.GenSlab[VkObjResource].create_default(handle.HandleType::QueryPool, device_slot),
       swapchains: slab.GenSlab[pipc.HostSwapchainEntry].create_default(handle.HandleType::Swapchain, device_slot),
       icd_buffers: Array[IcdBufferEntry].new,
@@ -275,6 +277,10 @@ def destroy_context_non_mem_objects!(mut contexts: Array[VmContextEntry], idx: U
   sems = contexts[idx].semaphores.drain_live!
   for i in 0_u64...sems.size.to_u64
     if vk_dev.alive? && sems[i].value.vk_handle != 0_u64 then vk_dev.destroy_semaphore!(sems[i].value.vk_handle) end
+  end
+  evs = contexts[idx].events.drain_live!
+  for i in 0_u64...evs.size.to_u64
+    if vk_dev.alive? && evs[i].value.vk_handle != 0_u64 then vk_dev.destroy_event!(evs[i].value.vk_handle) end
   end
 end
 

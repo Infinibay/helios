@@ -18,6 +18,7 @@ extern_spec("vkinit", link: "vulkan")
   def destroy_instance(inst: RawPtr, p_alloc: RawPtr) as "vkDestroyInstance"
   def enum_phys_devs(inst: RawPtr, p_cnt: RawPtr, p_devs: RawPtr) -> Int32 as "vkEnumeratePhysicalDevices"
   def get_phys_dev_props(pdev: RawPtr, p_props: RawPtr) as "vkGetPhysicalDeviceProperties"
+  def get_phys_dev_features2(pdev: RawPtr, p_feats: RawPtr) as "vkGetPhysicalDeviceFeatures2"
   def get_phys_dev_mem_props(pdev: RawPtr, p_mem: RawPtr) as "vkGetPhysicalDeviceMemoryProperties"
   def get_phys_dev_queue_props(pdev: RawPtr, p_cnt: RawPtr, p_props: RawPtr) as "vkGetPhysicalDeviceQueueFamilyProperties"
   def enum_dev_exts(pdev: RawPtr, p_layer: RawPtr, p_cnt: RawPtr, p_exts: RawPtr) -> Int32 as "vkEnumerateDeviceExtensionProperties"
@@ -367,7 +368,8 @@ def create_vk_logical_device(
   pdev_ptr: RawPtr,
   api_version: UInt32,
   chosen_qfi: UInt32,
-  enabled_exts: Array[String]
+  enabled_exts: Array[String],
+  bda_allowed: Bool
 ) -> Result[UInt64, Int32]
   mut ext_ptrs = Array[UInt8].filled(enabled_exts.size.to_u64 * 8_u64 + 8_u64, 0_u8)
   for exi in 0_u64...enabled_exts.size.to_u64
@@ -381,20 +383,53 @@ def create_vk_logical_device(
   abi.put_u32!(mut qci, 24, 1_u32)
   abi.put_u64!(mut qci, 32, ffi.ptr_to_u64(prio_buf.as_ptr))
 
-  mut sync2_feat = Array[UInt8].filled(24_u64, 0_u8)
-  abi.put_u32!(mut sync2_feat, abi.VK_OFF_STYPE, abi.VK_STYPE_SYNCHRONIZATION2_FEATURES)
-  abi.put_u32!(mut sync2_feat, 16, 1_u32)
+  mut vk12_q = Array[UInt8].filled(208_u64, 0_u8)
+  abi.put_u32!(mut vk12_q, abi.VK_OFF_STYPE, abi.VK_STYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+  mut vk13_q = Array[UInt8].filled(80_u64, 0_u8)
+  abi.put_u32!(mut vk13_q, abi.VK_OFF_STYPE, abi.VK_STYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)
+  mut vk12_en = Array[UInt8].filled(208_u64, 0_u8)
+  abi.put_u32!(mut vk12_en, abi.VK_OFF_STYPE, abi.VK_STYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+  mut vk13_en = Array[UInt8].filled(80_u64, 0_u8)
+  abi.put_u32!(mut vk13_en, abi.VK_OFF_STYPE, abi.VK_STYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)
+
+  mut pnext_u64: UInt64 = 0_u64
+  if api_version >= abi.VK_API_VERSION_1_2
+    mut f2 = Array[UInt8].filled(240_u64, 0_u8)
+    abi.put_u32!(mut f2, abi.VK_OFF_STYPE, abi.VK_STYPE_PHYSICAL_DEVICE_FEATURES_2)
+    if api_version >= gpu.VK_API_VERSION_1_3
+      abi.put_u64!(mut vk13_q, abi.VK_OFF_PNEXT, ffi.ptr_to_u64(vk12_q.as_mut_ptr))
+      abi.put_u64!(mut f2, abi.VK_OFF_PNEXT, ffi.ptr_to_u64(vk13_q.as_mut_ptr))
+    else
+      abi.put_u64!(mut f2, abi.VK_OFF_PNEXT, ffi.ptr_to_u64(vk12_q.as_mut_ptr))
+    end
+    trusted(reason: "querying Vulkan 1.2/1.3 physical device features via vkGetPhysicalDeviceFeatures2") do
+      vkinit.get_phys_dev_features2(pdev_ptr, f2.as_mut_ptr)
+    end
+    q12 = vk12_q.as_bytes
+    if endian.read_le_u32(q12, 160_u64) != 0_u32 then abi.put_u32!(mut vk12_en, 160, 1_u32) end
+    if endian.read_le_u32(q12, 164_u64) != 0_u32 then abi.put_u32!(mut vk12_en, 164, 1_u32) end
+    if bda_allowed && endian.read_le_u32(q12, 168_u64) != 0_u32 then abi.put_u32!(mut vk12_en, 168, 1_u32) end
+    if api_version >= gpu.VK_API_VERSION_1_3
+      q13 = vk13_q.as_bytes
+      if endian.read_le_u32(q13, 52_u64) != 0_u32 then abi.put_u32!(mut vk13_en, 52, 1_u32) end
+      if endian.read_le_u32(q13, 64_u64) != 0_u32 then abi.put_u32!(mut vk13_en, 64, 1_u32) end
+      abi.put_u64!(mut vk13_en, abi.VK_OFF_PNEXT, ffi.ptr_to_u64(vk12_en.as_ptr))
+      pnext_u64 = ffi.ptr_to_u64(vk13_en.as_ptr)
+    else
+      pnext_u64 = ffi.ptr_to_u64(vk12_en.as_ptr)
+    end
+  end
 
   mut dci = Array[UInt8].filled(72_u64, 0_u8)
   abi.put_u32!(mut dci, abi.VK_OFF_STYPE, abi.VK_STYPE_DEVICE_CREATE_INFO)
-  if api_version >= gpu.VK_API_VERSION_1_3 then abi.put_u64!(mut dci, abi.VK_OFF_PNEXT, ffi.ptr_to_u64(sync2_feat.as_ptr)) end
+  if pnext_u64 != 0_u64 then abi.put_u64!(mut dci, abi.VK_OFF_PNEXT, pnext_u64) end
   abi.put_u32!(mut dci, 20, 1_u32)
   abi.put_u64!(mut dci, 24, ffi.ptr_to_u64(qci.as_ptr))
   abi.put_u32!(mut dci, 48, enabled_exts.size.to_u32)
   if enabled_exts.size > 0 then abi.put_u64!(mut dci, 56, ffi.ptr_to_u64(ext_ptrs.as_ptr)) end
 
   mut dev_out = Array[UInt8].filled(8_u64, 0_u8)
-  rc_dev = trusted(reason: "creating headless VkDevice with filtered non-swapchain extensions") do
+  rc_dev = trusted(reason: "creating headless VkDevice with filtered non-swapchain extensions and Vulkan 1.2/1.3 features") do
     vkinit.create_device(pdev_ptr, dci.as_ptr, Ffi.null, dev_out.as_mut_ptr)
   end
   if rc_dev != abi.VK_SUCCESS
@@ -436,7 +471,7 @@ pub def open_headless_vk_device(requested_gpu_index: Option[UInt32], bda_allowed
     if en == "VK_EXT_robustness2" then robust2_on = true end
   end
 
-  dev_u64 = match create_vk_logical_device(pdev_ptr, sel.api_version, qsnap.chosen_qfi, enabled_exts)
+  dev_u64 = match create_vk_logical_device(pdev_ptr, sel.api_version, qsnap.chosen_qfi, enabled_exts, bda_allowed)
     when Ok(d) then d
     when Err(rc)
       trusted(reason: "destroying VkInstance after failed vkCreateDevice") do vkinit.destroy_instance(inst_ptr, Ffi.null) end

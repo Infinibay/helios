@@ -184,22 +184,72 @@ end
 def dispatch_vk_get_buffer_mem_reqs!(mut contexts: Array[res.VmContextEntry], ctx_idx: UInt64, vk_dev: vk_exec.VkExecDevice, payload: Bytes) -> sa.DispatchOutcome
   mut r = codec.BinReader.from_bytes(payload)
   raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "GetBufferMemReqs missing handle") end
-  buf = match contexts[ctx_idx].buffers.get_clone(handle.HeliosHandle.from_raw(raw_h))
-    when Ok(b)  then b
-    when Err(e) then return sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid buffer handle")
+  mut buf_vk: UInt64 = 0_u64
+  mut buf_sz: UInt64 = 0_u64
+  mut found = false
+  if contexts[ctx_idx].icd_wire_mode
+    for bi in 0_u64...contexts[ctx_idx].icd_buffers.size.to_u64
+      if contexts[ctx_idx].icd_buffers[bi].alive && contexts[ctx_idx].icd_buffers[bi].guest_handle == raw_h
+        buf_vk = contexts[ctx_idx].icd_buffers[bi].vk_handle
+        buf_sz = contexts[ctx_idx].icd_buffers[bi].size
+        found = true
+        break
+      end
+    end
+  end
+  if !found
+    buf = match contexts[ctx_idx].buffers.get_clone(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(b)  then b
+      when Err(e) then return sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid buffer handle")
+    end
+    buf_vk = buf.vk_handle
+    buf_sz = buf.size
   end
   mut w = codec.BinWriter.create
-  if vk_dev.alive? && buf.vk_handle != 0_u64
-    reqs = vk_dev.get_buffer_mem_reqs(buf.vk_handle)
+  if vk_dev.alive? && buf_vk != 0_u64
+    reqs = vk_dev.get_buffer_mem_reqs(buf_vk)
     w.write_u64!(reqs.size)
     w.write_u64!(reqs.alignment)
     w.write_u32!(reqs.memory_type_bits)
   else
-    aligned = if buf.size == 0_u64 then 256_u64 else ((buf.size + 255_u64) / 256_u64) * 256_u64 end
+    aligned = if buf_sz == 0_u64 then 256_u64 else ((buf_sz + 255_u64) / 256_u64) * 256_u64 end
     w.write_u64!(aligned)
     w.write_u64!(256_u64)
     w.write_u32!(0xFFFF_FFFF_u32)
   end
+  sa.DispatchOutcome.ok_reply(w.to_array)
+end
+
+def dispatch_vk_get_buffer_device_address!(
+  mut contexts: Array[res.VmContextEntry],
+  ctx_idx: UInt64,
+  vk_dev: vk_exec.VkExecDevice,
+  bda_allowed: Bool,
+  payload: Bytes
+) -> sa.DispatchOutcome
+  mut r = codec.BinReader.from_bytes(payload)
+  raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "GetBufferDeviceAddress missing handle") end
+  mut buf_vk: UInt64 = 0_u64
+  mut found = false
+  if contexts[ctx_idx].icd_wire_mode
+    for bi in 0_u64...contexts[ctx_idx].icd_buffers.size.to_u64
+      if contexts[ctx_idx].icd_buffers[bi].alive && contexts[ctx_idx].icd_buffers[bi].guest_handle == raw_h
+        buf_vk = contexts[ctx_idx].icd_buffers[bi].vk_handle
+        found = true
+        break
+      end
+    end
+  end
+  if !found
+    buf = match contexts[ctx_idx].buffers.get_clone(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(b)  then b
+      when Err(e) then return sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid buffer handle")
+    end
+    buf_vk = buf.vk_handle
+  end
+  addr = if bda_allowed && vk_dev.alive? && buf_vk != 0_u64 then vk_dev.get_buffer_device_address(buf_vk) else 0_u64 end
+  mut w = codec.BinWriter.create
+  w.write_u64!(addr)
   sa.DispatchOutcome.ok_reply(w.to_array)
 end
 
@@ -286,7 +336,7 @@ def dispatch_vk_allocate_memory_icd!(
   mem_h = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
   alloc_sz = match r.read_u64! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
   mt_idx = match r.read_u32! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
-  _alloc_flags = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  alloc_flags = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
   _ded_img = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
   _ded_buf = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
   prop_flags = vk_dev.memory_type_flags(mt_idx)
@@ -302,7 +352,7 @@ def dispatch_vk_allocate_memory_icd!(
   end
   mut vk_mem: UInt64 = 0_u64
   if vk_dev.alive?
-    vk_mem = match vk_dev.allocate_memory_by_type!(alloc_sz, mt_idx)
+    vk_mem = match vk_dev.allocate_memory_by_type_with_flags!(alloc_sz, mt_idx, alloc_flags)
       when Ok(m) then m
       when Err(rc)
         if is_dev_local then _ = vram.release!(vm_id, alloc_sz) end
@@ -459,9 +509,17 @@ def dispatch_vk_register_shm_memory!(mut contexts: Array[res.VmContextEntry], ct
     end
   end
   zero_init = gpu.memory_requires_zero_init?(true, true)
-  mem = res.MemoryResource.new(size: size, is_device_local: false, is_host_visible: true, zero_initialized: zero_init, vk_handle: vk_mem)
+  is_icd = contexts[ctx_idx].icd_wire_mode
+  slab_vk = if is_icd then 0_u64 else vk_mem end
+  mem = res.MemoryResource.new(size: size, is_device_local: false, is_host_visible: true, zero_initialized: zero_init, vk_handle: slab_vk)
   match contexts[ctx_idx].memories.insert!(mem)
     when Ok(h)
+      if is_icd
+        contexts[ctx_idx].icd_memories.push!(res.IcdMemoryEntry.new(
+          guest_handle: h.raw, alive: true, size: size, is_device_local: false,
+          is_host_visible: true, zero_initialized: zero_init, vk_handle: vk_mem
+        ))
+      end
       mut w = codec.BinWriter.create
       w.write_u64!(h.raw)
       w.write_bool!(zero_init)
@@ -581,6 +639,61 @@ def dispatch_vk_read_memory_range!(mut contexts: Array[res.VmContextEntry], ctx_
   sa.DispatchOutcome.ok_reply(Array[UInt8].filled(sz, 0_u8))
 end
 
+# Zero-alloc H2G `BulkArena` fast path for large `OP_VK_READ_MEMORY_RANGE` replies.
+pub def try_fast_h2g_vk_read_memory!(
+  mut contexts: Array[res.VmContextEntry],
+  ctx_idx: UInt64,
+  mut vk_dev: vk_exec.VkExecDevice,
+  payload: Bytes,
+  comp_max_inline: UInt64,
+  max_bulk_slice: UInt64
+) -> Option[(Array[UInt8], RawPtr, UInt64)]
+  return None if !vk_dev.alive? || comp_max_inline < 32_u64
+  mut r = codec.BinReader.from_bytes(payload)
+  mem_h = match r.read_u64! when Ok(v) then v when Err(_) then return None end
+  off = match r.read_u64! when Ok(v) then v when Err(_) then return None end
+  sz = match r.read_u64! when Ok(v) then v when Err(_) then return None end
+  return None if sz == 0_u64 || sz > sa.MAX_SHADER_UPLOAD_BYTES
+  is_icd = contexts[ctx_idx].icd_wire_mode
+  hdr_len = if is_icd then 8_u64 else 0_u64 end
+  return None if hdr_len + sz <= comp_max_inline - 32_u64 || hdr_len + sz > max_bulk_slice
+
+  mut vh: UInt64 = 0_u64
+  mut msz: UInt64 = 0_u64
+  mut is_hv = false
+  mut found = false
+  if is_icd
+    for mi in 0_u64...contexts[ctx_idx].icd_memories.size.to_u64
+      if contexts[ctx_idx].icd_memories[mi].alive && contexts[ctx_idx].icd_memories[mi].guest_handle == mem_h
+        vh = contexts[ctx_idx].icd_memories[mi].vk_handle
+        msz = contexts[ctx_idx].icd_memories[mi].size
+        is_hv = contexts[ctx_idx].icd_memories[mi].is_host_visible
+        found = true
+        break
+      end
+    end
+  else
+    match contexts[ctx_idx].memories.get_clone(handle.HeliosHandle.from_raw(mem_h))
+      when Ok(m)
+        vh = m.vk_handle; msz = m.size; is_hv = m.is_host_visible; found = true
+      when Err(_) then ()
+    end
+  end
+  return None if !found || !is_hv || vh == 0_u64 || off > msz || sz > (msz - off)
+  raw_ptr = match vk_dev.read_memory_range_raw_ptr!(vh, off)
+    when Ok(p)  then p
+    when Err(_) then return None
+  end
+  mut hdr = Array[UInt8].with_capacity(hdr_len)
+  if is_icd
+    mut hw = codec.BinWriter.create
+    hw.write_i32!(gpu.VK_SUCCESS)
+    hw.write_u32!(sz.to_u32)
+    hdr = hw.to_array
+  end
+  Some((take hdr, raw_ptr, sz))
+end
+
 # Dispatches VRAM-ledger-backed memory ops (`OP_VK_ALLOCATE_MEMORY`, `OP_VK_FREE_MEMORY`).
 pub def dispatch_vk_mem_service_op!(
   opcode: UInt16,
@@ -617,6 +730,8 @@ pub def dispatch_vk_mem_local_op!(
     Some(dispatch_vk_destroy_buffer!(mut contexts, ctx_idx, mut vk_dev, payload))
   elsif opcode == op.OP_VK_GET_BUFFER_MEM_REQS
     Some(dispatch_vk_get_buffer_mem_reqs!(mut contexts, ctx_idx, vk_dev, payload))
+  elsif opcode == op.OP_VK_GET_BUFFER_DEVICE_ADDRESS
+    Some(dispatch_vk_get_buffer_device_address!(mut contexts, ctx_idx, vk_dev, bda_allowed, payload))
   elsif opcode == op.OP_VK_BIND_BUFFER_MEMORY2
     Some(dispatch_vk_bind_buffer_memory!(mut contexts, ctx_idx, mut vk_dev, payload))
   elsif opcode == op.OP_VK_REGISTER_SHM_MEMORY
