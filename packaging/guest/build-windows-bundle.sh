@@ -26,6 +26,7 @@ RUNTIMES_DIR="${SCRIPT_DIR}/windows-runtimes"
 ZIP_OUT=""
 DM_BIN="${DM_BIN:-}"
 WITH_CUDA=0
+WITH_WDDM="auto"
 SKIP_X86=0
 SKIP_SHM_DRIVER=0
 SKIP_VGA_DRIVER=0
@@ -42,6 +43,8 @@ Options:
                         drivers/, bin/*.exe, and/or VulkanRT-Installer.exe to include in the bundle
   --zip <path>          Optionally package the staged directory into a .zip archive
   --with-cuda           Also cross-compile helios_cuda_icd.dll (x64)
+  --with-wddm           Require & cross-compile WDDM 2.x helios_kmd.sys + 6 UMD DLLs + PE gate
+  --skip-wddm           Skip WDDM 2.x helios_kmd.sys / UMD DLL builds even when present
   --skip-x86            Skip building 32-bit WOW64 helios_vk_icd_x86.dll
   --skip-shm-driver     Skip cross-compiling custom Windows helios_shm.sys kernel driver
   --skip-vga-driver     Skip cross-compiling custom Windows helios_vga.sys WDDM 1.2 display driver
@@ -82,6 +85,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --with-cuda)
       WITH_CUDA=1
+      shift
+      ;;
+    --with-wddm)
+      WITH_WDDM="1"
+      shift
+      ;;
+    --skip-wddm)
+      WITH_WDDM="0"
       shift
       ;;
     --skip-x86)
@@ -155,7 +166,11 @@ if ! command -v "${MINGW64_CC}" >/dev/null 2>&1; then
   exit 1
 fi
 
-rm -rf "${OUT_DIR}"
+# Preserve any pre-staged Linux guest bundle under ${OUT_DIR}/linux while cleaning Windows staging dirs.
+mkdir -p "${OUT_DIR}"
+rm -rf "${OUT_DIR}/bin" "${OUT_DIR}/drivers" "${OUT_DIR}/dxvk" "${OUT_DIR}/vkd3d" "${OUT_DIR}/zink" \
+       "${OUT_DIR}/install-helios-guest.ps1" "${OUT_DIR}/README.md" "${OUT_DIR}/VulkanRT-Installer.exe" \
+       "${OUT_DIR}/SHA256SUMS.txt"
 mkdir -p "${OUT_DIR}/bin"
 TMP_BUILD="$(mktemp -d)"
 trap 'rm -rf "${TMP_BUILD}"' EXIT
@@ -164,7 +179,7 @@ echo "[helios-win-bundle] Using Demantoid compiler: ${DM_BIN}"
 echo "[helios-win-bundle] Verifying & cross-compiling Demantoid helios_vk_icd.dll (x86_64-pc-windows-gnu)..."
 (
   cd "${HELIOS_ROOT}/dm/helios-vk-icd"
-  "${DM_BIN}" verify --check-lock specs.lock src/main.dm
+  "${DM_BIN}" verify --all-modules --check-lock specs.lock src/main.dm
   "${DM_BIN}" build --verified --no-runtime-contracts -O3 --lto full --target x86_64-pc-windows-gnu -o "${TMP_BUILD}/helios_vk_icd_x64.o" src/icd_abi.dm
 )
 write_def_from_dm_exports "${HELIOS_ROOT}/dm/helios-vk-icd/src/icd_abi.dm" "${TMP_BUILD}/vk.def"
@@ -190,7 +205,7 @@ if [[ "${WITH_CUDA}" -eq 1 ]]; then
   echo "[helios-win-bundle] Verifying & cross-compiling Demantoid helios_cuda_icd.dll (x86_64-pc-windows-gnu)..."
   (
     cd "${HELIOS_ROOT}/dm/helios-cuda-icd"
-    "${DM_BIN}" verify --check-lock specs.lock src/main.dm
+    "${DM_BIN}" verify --all-modules --check-lock specs.lock src/main.dm
     "${DM_BIN}" build --verified --no-runtime-contracts -O3 --lto full --target x86_64-pc-windows-gnu -o "${TMP_BUILD}/helios_cuda_icd_x64.o" src/cuda_abi.dm
   )
   write_def_from_dm_exports "${HELIOS_ROOT}/dm/helios-cuda-icd/src/cuda_abi.dm" "${TMP_BUILD}/cuda.def"
@@ -206,7 +221,7 @@ for dm_pkg in helios-guest-agent helios-ctl; do
     echo "[helios-win-bundle] Cross-compiling Demantoid ${dm_pkg}.exe (x86_64-pc-windows-gnu)..."
     (
       cd "${HELIOS_ROOT}/dm/${dm_pkg}"
-      "${DM_BIN}" verify --check-lock specs.lock src/main.dm
+      "${DM_BIN}" verify --all-modules --check-lock specs.lock src/main.dm
       "${DM_BIN}" build --verified --no-runtime-contracts -O3 --lto full --target x86_64-pc-windows-gnu -o "${TMP_BUILD}/${dm_pkg}.o" src/main.dm
     )
     "${MINGW64_CC}" -O2 "${TMP_BUILD}/${dm_pkg}.o" "${DM_WIN64_RT_LIB}" -lws2_32 -ladvapi32 -lbcrypt -luserenv -o "${OUT_DIR}/bin/${dm_pkg}.exe"
@@ -245,6 +260,106 @@ if [[ "${SKIP_VGA_DRIVER}" -eq 0 && -x "${SCRIPT_DIR}/helios-vga-win/build.sh" ]
   else
     echo "[helios-win-bundle] WARN: ${MINGW64_CC} not found; skipping custom helios_vga.sys driver."
   fi
+fi
+
+# RFC-0003 INT-03: Unified WDDM 2.x KMD (`helios_kmd.sys`) + 6 UMD DLLs + Layer B PE gate
+WDDM_KMD_DIR="${HELIOS_ROOT}/dm/helios-kmd"
+PE_VERIFY_PY="${HELIOS_ROOT}/scripts/verify-windows-pe.py"
+SHOULD_BUILD_WDDM=0
+if [[ "${WITH_WDDM}" == "1" ]]; then
+  SHOULD_BUILD_WDDM=1
+elif [[ "${WITH_WDDM}" == "auto" && -x "${WDDM_KMD_DIR}/build.sh" ]]; then
+  SHOULD_BUILD_WDDM=1
+fi
+
+verify_wddm_pe() {
+  local kind="$1"
+  local arch="$2"
+  local bin_path="$3"
+  local stdcall_exports="${4:-}"
+  if [[ ! -f "${PE_VERIFY_PY}" ]]; then
+    echo "ERROR: Layer B PE gate missing at ${PE_VERIFY_PY}" >&2
+    exit 1
+  fi
+  local args=(--kind "${kind}")
+  if [[ "${kind}" != "kmd" ]]; then
+    args+=(--arch "${arch}")
+  fi
+  if [[ -n "${stdcall_exports}" ]]; then
+    args+=(--require-stdcall-exports "${stdcall_exports}")
+  fi
+  python3 "${PE_VERIFY_PY}" "${args[@]}" "${bin_path}"
+}
+
+if [[ "${SHOULD_BUILD_WDDM}" -eq 1 ]]; then
+  if [[ ! -x "${WDDM_KMD_DIR}/build.sh" ]]; then
+    echo "ERROR: --with-wddm requested but ${WDDM_KMD_DIR}/build.sh not found" >&2
+    exit 1
+  fi
+  WDDM_STAGE="${OUT_DIR}/drivers/helios_kmd"
+  mkdir -p "${WDDM_STAGE}"
+
+  echo "[helios-win-bundle] Verifying & building RFC-0003 WDDM 2.x helios_kmd.sys..."
+  if [[ -f "${WDDM_KMD_DIR}/specs.lock" && -f "${WDDM_KMD_DIR}/src/main.dm" ]]; then
+    (cd "${WDDM_KMD_DIR}" && "${DM_BIN}" verify --all-modules --check-lock specs.lock src/main.dm)
+  fi
+  DM_BIN="${DM_BIN}" OUT_DIR="${WDDM_STAGE}" "${WDDM_KMD_DIR}/build.sh"
+  for kmd_art in helios_kmd.sys helios_kmd.inf; do
+    if [[ ! -f "${WDDM_STAGE}/${kmd_art}" && -f "${WDDM_KMD_DIR}/build/${kmd_art}" ]]; then
+      cp -f "${WDDM_KMD_DIR}/build/${kmd_art}" "${WDDM_STAGE}/${kmd_art}"
+    elif [[ ! -f "${WDDM_STAGE}/${kmd_art}" && -f "${WDDM_KMD_DIR}/${kmd_art}" ]]; then
+      cp -f "${WDDM_KMD_DIR}/${kmd_art}" "${WDDM_STAGE}/${kmd_art}"
+    fi
+  done
+  if [[ ! -f "${WDDM_STAGE}/helios_kmd.sys" || ! -f "${WDDM_STAGE}/helios_kmd.inf" ]]; then
+    echo "ERROR: helios-kmd build did not produce helios_kmd.sys + helios_kmd.inf in ${WDDM_STAGE}" >&2
+    exit 1
+  fi
+  verify_wddm_pe "kmd" "x64" "${WDDM_STAGE}/helios_kmd.sys"
+
+  # Cross-compile & PE-gate all 6 WDDM UMD DLLs (x64 + x86 WoW64) when each crate exists
+  for umd_spec in \
+    "helios-umd11|umd-d3d|helios_umd11.dll|helios_umd11_32.dll|OpenAdapter10_2" \
+    "helios-ogl|umd-ogl|helios_ogl.dll|helios_ogl_32.dll|DrvValidateVersion,DrvSetContext" \
+    "helios-umd12|umd-d3d|helios_umd12.dll|helios_umd12_32.dll|OpenAdapter12"; do
+    IFS='|' read -r umd_pkg umd_kind dll64 dll32 x86_exports <<< "${umd_spec}"
+    umd_dir="${HELIOS_ROOT}/dm/${umd_pkg}"
+    if [[ -x "${umd_dir}/build.sh" ]]; then
+      echo "[helios-win-bundle] Verifying & building WDDM UMD ${umd_pkg} (${dll64} + ${dll32})..."
+      if [[ -f "${umd_dir}/specs.lock" && -f "${umd_dir}/src/main.dm" ]]; then
+        (cd "${umd_dir}" && "${DM_BIN}" verify --all-modules --check-lock specs.lock src/main.dm)
+      fi
+      DM_BIN="${DM_BIN}" OUT_DIR="${WDDM_STAGE}" "${umd_dir}/build.sh"
+      for dll_name in "${dll64}" "${dll32}"; do
+        if [[ ! -f "${WDDM_STAGE}/${dll_name}" && -f "${umd_dir}/build/${dll_name}" ]]; then
+          cp -f "${umd_dir}/build/${dll_name}" "${WDDM_STAGE}/${dll_name}"
+        fi
+      done
+      if [[ -f "${WDDM_STAGE}/${dll64}" ]]; then
+        verify_wddm_pe "${umd_kind}" "x64" "${WDDM_STAGE}/${dll64}"
+      elif [[ "${STRICT}" -eq 1 ]]; then
+        echo "ERROR: missing ${dll64} after ${umd_pkg}/build.sh" >&2
+        exit 1
+      fi
+      if [[ "${SKIP_X86}" -eq 0 && -f "${WDDM_STAGE}/${dll32}" ]]; then
+        verify_wddm_pe "${umd_kind}" "x86" "${WDDM_STAGE}/${dll32}" "${x86_exports}"
+      elif [[ "${SKIP_X86}" -eq 0 && "${STRICT}" -eq 1 ]]; then
+        echo "ERROR: missing ${dll32} after ${umd_pkg}/build.sh" >&2
+        exit 1
+      fi
+    elif [[ "${WITH_WDDM}" == "1" && "${STRICT}" -eq 1 ]]; then
+      echo "ERROR: --with-wddm --strict requires ${umd_dir}/build.sh" >&2
+      exit 1
+    fi
+  done
+
+  # Stage optional HeliosGop.rom if built
+  for rom_cand in "${REPO_ROOT}/hyperion/build/HeliosGop.rom" "${WDDM_KMD_DIR}/build/HeliosGop.rom"; do
+    if [[ -f "${rom_cand}" ]]; then
+      cp -f "${rom_cand}" "${WDDM_STAGE}/HeliosGop.rom"
+      break
+    fi
+  done
 fi
 
 if [[ -d "${RUNTIMES_DIR}" ]]; then
