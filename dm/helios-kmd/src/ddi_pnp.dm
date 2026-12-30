@@ -775,3 +775,22 @@ pub trusted def ddi_calibrate_gpu_clock(miniport_ctx: RawPtr, node_ordinal: UInt
   Mem.volatile_write_u32(dst + 24_u64, 0_u32)
   abi.STATUS_SUCCESS
 end
+
+# Mandatory WDDM 2.0+ DDI stubs (required by Win11 dxgkrnl.sys for Version >= 0x5008)
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_set_stable_power_state(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> Int32
+  _ = (miniport_ctx, arg_ptr)
+  abi.STATUS_SUCCESS
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_format_history_buffer(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> Int32
+  _ = (miniport_ctx, arg_ptr)
+  abi.STATUS_SUCCESS
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_set_display_private_driver_format(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> Int32
+  _ = (miniport_ctx, arg_ptr)
+  abi.STATUS_SUCCESS
+end

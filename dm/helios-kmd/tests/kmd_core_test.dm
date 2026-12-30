@@ -235,8 +235,40 @@ def test_adversarial_prng_fuzz!
   test.eq!(accepted_maps <= 500_u64, true)
 end
 
+def test_driver_init_data_wddm20_layout!
+  # Ground-truth Win11 dxgkrnl.sys (10.0.26100) DRIVER_INITIALIZATION_DATA for WDDM 2.0 (0x5023)
+  test.eq!(Mem.size_of[abi.DriverInitializationData](), 0x340_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :version](), 0x000_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_add_device](), 0x008_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_set_display_private_driver_format](), 0x1E8_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_render_km](), 0x220_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_query_vidpn_hw_capability](), 0x230_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_set_power_component_f_state](), 0x238_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_query_dependent_engine_group](), 0x240_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_query_engine_status](), 0x248_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_reset_engine](), 0x250_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_stop_device_and_release_post_display_ownership](), 0x258_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_system_display_enable](), 0x260_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_system_display_write](), 0x268_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_cancel_command](), 0x270_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_notify_surprise_removal](), 0x290_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_get_node_metadata](), 0x298_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_control_interrupt2](), 0x2A8_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_calibrate_gpu_clock](), 0x2B8_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_format_history_buffer](), 0x2C0_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_submit_command_virtual](), 0x2D0_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_set_root_page_table](), 0x2D8_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_get_root_page_table_size](), 0x2E0_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_create_process](), 0x300_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_destroy_process](), 0x308_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_power_runtime_set_device_handle](), 0x328_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_set_stable_power_state](), 0x330_u64)
+  test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_set_video_protected_region](), 0x338_u64)
+end
+
 def main
   test_abi_and_bar2_isolation!
+  test_driver_init_data_wddm20_layout!
   test_gpuva_and_shadow_page_table!
   test_shm_ring_slots_and_wire_encoders!
   test_sync_irq_coalescing_and_tdr!

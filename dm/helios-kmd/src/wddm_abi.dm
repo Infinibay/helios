@@ -748,63 +748,49 @@ pub struct DriverInitializationData
   dxgk_ddi_destroy_context: RawPtr
   dxgk_ddi_link_device: RawPtr
   dxgk_ddi_set_display_private_driver_format: RawPtr
-  # --- WDDM 1.1 (Win7) ---
-  dxgk_ddi_render_km: RawPtr
-  dxgk_ddi_query_vidpn_hw_capability: RawPtr
-  dxgk_ddi_present_display_only: RawPtr
-  # --- WDDM 1.2 (Win8) ---
-  dxgk_ddi_stop_device_and_release_post_display_ownership: RawPtr
-  dxgk_ddi_system_display_enable: RawPtr
-  dxgk_ddi_system_display_write: RawPtr
-  dxgk_ddi_get_child_container_id: RawPtr
-  dxgk_ddi_control_interrupt2: RawPtr
-  dxgk_ddi_set_power_component_f_state: RawPtr
-  dxgk_ddi_power_runtime_control_request: RawPtr
-  dxgk_ddi_notify_surprise_removal: RawPtr
-  dxgk_ddi_power_runtime_set_device_handle: RawPtr
-  dxgk_ddi_cancel_command: RawPtr
-  dxgk_ddi_query_dependent_engine_group: RawPtr
-  dxgk_ddi_query_engine_status: RawPtr
-  dxgk_ddi_reset_engine: RawPtr
-  dxgk_ddi_present_to_hw_queue_reserved: RawPtr
-  dxgk_ddi_pin_direct_flip_resources: RawPtr
-  dxgk_ddi_unpin_direct_flip_resources: RawPtr
-  # --- WDDM 1.3 (Win8.1) ---
-  dxgk_ddi_check_multiplane_overlay_support: RawPtr
-  dxgk_ddi_set_vidpn_source_address_with_multiplane_overlay: RawPtr
-  dxgk_ddi_get_node_metadata: RawPtr
-  dxgk_ddi_set_power_p_state: RawPtr
-  dxgk_ddi_control_mode_behavior: RawPtr
-  dxgk_ddi_format_history_buffer: RawPtr
-  dxgk_ddi_calibrate_gpu_clock: RawPtr
-  # --- WDDM 2.0 (Win10 1507, 0x5023) ---
-  dxgk_ddi_escape_2_reserved: RawPtr
-  dxgk_ddi_submit_command_virtual: RawPtr
-  dxgk_ddi_set_root_page_table: RawPtr
-  dxgk_ddi_get_root_page_table_size: RawPtr
-  dxgk_ddi_map_cpu_host_aperture: RawPtr
-  dxgk_ddi_unmap_cpu_host_aperture: RawPtr
-  dxgk_ddi_check_multiplane_overlay_support2: RawPtr
-  dxgk_ddi_set_vidpn_source_address_with_multiplane_overlay2: RawPtr
-  dxgk_ddi_create_process: RawPtr
-  dxgk_ddi_destroy_process: RawPtr
-  dxgk_ddi_set_stable_power_state: RawPtr
-  dxgk_ddi_set_video_protected_region: RawPtr
-  dxgk_ddi_check_multiplane_overlay_support3: RawPtr
-  dxgk_ddi_set_vidpn_source_address_with_multiplane_overlay3: RawPtr
-  dxgk_ddi_set_virtual_gpu_resources: RawPtr
-  dxgk_ddi_get_backing_store: RawPtr
-  dxgk_ddi_signal_monitored_fence: RawPtr
-  dxgk_ddi_destroy_allocation2: RawPtr
-  dxgk_ddi_update_allocation_property: RawPtr
-  dxgk_ddi_flush_heap_transitions: RawPtr
-  dxgk_ddi_notify_focus_present: RawPtr
-  dxgk_ddi_set_context_scheduling_properties: RawPtr
-  dxgk_ddi_suspend_context: RawPtr
-  dxgk_ddi_resume_context: RawPtr
-  dxgk_ddi_set_context_scheduling_priority: RawPtr
-  dxgk_ddi_query_mitigated_range_count: RawPtr
-  dxgk_ddi_query_mitigated_ranges: RawPtr
+  # --- WDDM 1.1 -> 1.2 -> 1.3 -> 2.0 (Exact Win11 dxgkrnl.sys 0x5023 layout, total = 0x340 = 832 B) ---
+  _reserved_wddm11_0: RawPtr                                    # 0x1F0
+  _reserved_wddm11_1: RawPtr                                    # 0x1F8
+  _reserved_wddm11_2: RawPtr                                    # 0x200
+  _reserved_wddm11_3: RawPtr                                    # 0x208
+  _reserved_wddm11_4: RawPtr                                    # 0x210
+  _reserved_wddm11_5: RawPtr                                    # 0x218
+  dxgk_ddi_render_km: RawPtr                                    # 0x220
+  _reserved_wddm11_6: RawPtr                                    # 0x228
+  dxgk_ddi_query_vidpn_hw_capability: RawPtr                    # 0x230
+  dxgk_ddi_set_power_component_f_state: RawPtr                  # 0x238
+  dxgk_ddi_query_dependent_engine_group: RawPtr                 # 0x240
+  dxgk_ddi_query_engine_status: RawPtr                          # 0x248
+  dxgk_ddi_reset_engine: RawPtr                                 # 0x250
+  dxgk_ddi_stop_device_and_release_post_display_ownership: RawPtr # 0x258
+  dxgk_ddi_system_display_enable: RawPtr                        # 0x260
+  dxgk_ddi_system_display_write: RawPtr                         # 0x268
+  dxgk_ddi_cancel_command: RawPtr                               # 0x270
+  dxgk_ddi_get_child_container_id: RawPtr                       # 0x278
+  dxgk_ddi_power_runtime_control_request: RawPtr                # 0x280
+  dxgk_ddi_set_vidpn_source_address_with_multiplane_overlay: RawPtr # 0x288
+  dxgk_ddi_notify_surprise_removal: RawPtr                      # 0x290
+  dxgk_ddi_get_node_metadata: RawPtr                            # 0x298
+  dxgk_ddi_set_power_p_state: RawPtr                            # 0x2A0
+  dxgk_ddi_control_interrupt2: RawPtr                           # 0x2A8
+  dxgk_ddi_check_multiplane_overlay_support: RawPtr             # 0x2B0
+  dxgk_ddi_calibrate_gpu_clock: RawPtr                          # 0x2B8
+  dxgk_ddi_format_history_buffer: RawPtr                        # 0x2C0
+  dxgk_ddi_render_gdi: RawPtr                                   # 0x2C8
+  dxgk_ddi_submit_command_virtual: RawPtr                       # 0x2D0
+  dxgk_ddi_set_root_page_table: RawPtr                          # 0x2D8
+  dxgk_ddi_get_root_page_table_size: RawPtr                     # 0x2E0
+  dxgk_ddi_map_cpu_host_aperture: RawPtr                        # 0x2E8
+  dxgk_ddi_unmap_cpu_host_aperture: RawPtr                      # 0x2F0
+  dxgk_ddi_check_multiplane_overlay_support2: RawPtr            # 0x2F8
+  dxgk_ddi_create_process: RawPtr                               # 0x300
+  dxgk_ddi_destroy_process: RawPtr                              # 0x308
+  dxgk_ddi_set_vidpn_source_address_with_multiplane_overlay2: RawPtr # 0x310
+  _reserved_wddm20_0: RawPtr                                    # 0x318
+  _reserved_wddm20_1: RawPtr                                    # 0x320
+  dxgk_ddi_power_runtime_set_device_handle: RawPtr              # 0x328
+  dxgk_ddi_set_stable_power_state: RawPtr                       # 0x330
+  dxgk_ddi_set_video_protected_region: RawPtr                   # 0x338
 end
 
 # ============================================================================

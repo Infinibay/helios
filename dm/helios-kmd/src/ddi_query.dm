@@ -47,8 +47,9 @@ def fill_driver_caps(out_addr: UInt64, out_size: UInt32) -> Int32
   # 0x040: SchedulingCaps: MultiEngineAware(bit0=1) | VSyncPowerSaveAware(bit1=2) | CancelCommandAware(bit3=8) = 0x0B
   #        (Strictly omits NoHardwareScheduling which is invalid for WDDM 2.0!)
   Mem.volatile_write_u32(out_addr + 64_u64, 0x0B_u32)
-  # 0x044: MemoryManagementCaps.Value: VirtualAddressingSupported(bit0=1) | PagingNode at 0x048 = 0
-  Mem.volatile_write_u32(out_addr + 68_u64, 0x01_u32)
+  # 0x044: MemoryManagementCaps.Value: VirtualAddressingSupported(bit5=0x20) | GpuMmuSupported(bit6=0x40) = 0x60
+  #        PagingNode at 0x048 = 0
+  Mem.volatile_write_u32(out_addr + 68_u64, 0x60_u32)
   Mem.volatile_write_u32(out_addr + 72_u64, 0_u32)
   # 0x04C: GpuEngineTopology.NbAsymetricProcessingNodes = 2 (Engine 0 = 3D, Engine 1 = Copy)
   Mem.volatile_write_u32(out_addr + 76_u64, 2_u32)
@@ -59,8 +60,8 @@ def fill_driver_caps(out_addr: UInt64, out_size: UInt32) -> Int32
   Mem.volatile_write_u32(out_addr + 532_u64, abi.DXGK_PREEMPTION_DMA_BUFFER_BOUNDARY)
   # 0x218 (536): SupportNonVGA = TRUE (1)
   Mem.volatile_write_u8(out_addr + 536_u64, 1_u8)
-  # 0x219 (537): SupportSmoothRotation = FALSE (0)
-  Mem.volatile_write_u8(out_addr + 537_u64, 0_u8)
+  # 0x219 (537): SupportSmoothRotation = TRUE (1) — mandatory for WDDM >= 1.2 display adapters
+  Mem.volatile_write_u8(out_addr + 537_u64, 1_u8)
   # 0x21A (538): SupportPerEngineTDR = TRUE (1)
   Mem.volatile_write_u8(out_addr + 538_u64, 1_u8)
   # 0x21B (539): SupportDirectFlip = TRUE (1)
@@ -205,6 +206,28 @@ def fill_um_driver_private(adp_addr: UInt64, out_addr: UInt64, out_size: UInt32)
   abi.STATUS_SUCCESS
 end
 
+# DXGKQAITYPE_PHYSICALADAPTERCAPS (15):
+#   NumExecutionNodes: u16 (+0), PagingNodeIndex: u16 (+2), pad (+4..+7),
+#   DxgkPhysicalAdapterHandle: RawPtr (+8), Flags: u32 (+16, bit1=GpuMmuSupported), VPRPagingNode: u32 (+20)
+def fill_physical_adapter_caps(adp_addr: UInt64, out_addr: UInt64, out_size: UInt32) -> Int32
+  return abi.STATUS_BUFFER_TOO_SMALL if out_addr == 0_u64 || out_size < 20_u32
+  existing_handle = Mem.volatile_read_u64(out_addr + 8_u64)
+  nt.zero_mem(out_addr, out_size.to_u64)
+
+  Mem.volatile_write_u16(out_addr + 0_u64, 2_u16) # NumExecutionNodes = 2 (3D + Copy)
+  Mem.volatile_write_u16(out_addr + 2_u64, 0_u16) # PagingNodeIndex = 0
+  dev_handle = if existing_handle != 0_u64
+    existing_handle
+  else
+    Mem.volatile_read_u64(
+      adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :dxgk]() + Mem.offset_of[abi.DxgkrnlInterface, :device_handle]()
+    )
+  end
+  Mem.volatile_write_u64(out_addr + 8_u64, dev_handle)
+  Mem.volatile_write_u32(out_addr + 16_u64, 0x02_u32) # Flags: GpuMmuSupported (bit 1)
+  abi.STATUS_SUCCESS
+end
+
 # ============================================================================
 # 4. Master DxgkDdiQueryAdapterInfo Entrypoint
 # ============================================================================
@@ -235,6 +258,8 @@ pub trusted def ddi_query_adapter_info(miniport_ctx: RawPtr, arg_ptr: RawPtr) ->
     fill_gpu_mmu_caps(out_addr, out_sz)
   elsif qtype == abi.DXGKQAITYPE_PAGETABLELEVELDESC
     fill_page_table_level_desc(in_addr, in_sz, out_addr, out_sz)
+  elsif qtype == abi.DXGKQAITYPE_PHYSICALADAPTERCAPS
+    fill_physical_adapter_caps(adp_addr, out_addr, out_sz)
   elsif qtype == abi.DXGKQAITYPE_NUMPOWERCOMPONENTS
     return abi.STATUS_BUFFER_TOO_SMALL if out_addr == 0_u64 || out_sz < 4_u32
     Mem.volatile_write_u32(out_addr, 0_u32)

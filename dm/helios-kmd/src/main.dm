@@ -87,6 +87,9 @@ def populate_driver_init_data!
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_notify_surprise_removal](), nt.ptr_to_u64(Ffi.fn_addr(dpnp.ddi_notify_surprise_removal)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_get_node_metadata](), nt.ptr_to_u64(Ffi.fn_addr(dpnp.ddi_get_node_metadata)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_calibrate_gpu_clock](), nt.ptr_to_u64(Ffi.fn_addr(dpnp.ddi_calibrate_gpu_clock)))
+    Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_set_stable_power_state](), nt.ptr_to_u64(Ffi.fn_addr(dpnp.ddi_set_stable_power_state)))
+    Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_format_history_buffer](), nt.ptr_to_u64(Ffi.fn_addr(dpnp.ddi_format_history_buffer)))
+    Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_set_display_private_driver_format](), nt.ptr_to_u64(Ffi.fn_addr(dpnp.ddi_set_display_private_driver_format)))
 
     # Category B: VidPN 60 Hz CVT-RB, VSync & Cursor
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_set_palette](), nt.ptr_to_u64(Ffi.fn_addr(dvid.ddi_set_palette)))
@@ -105,23 +108,20 @@ def populate_driver_init_data!
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_control_interrupt](), nt.ptr_to_u64(Ffi.fn_addr(dvid.ddi_control_interrupt)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_control_interrupt2](), nt.ptr_to_u64(Ffi.fn_addr(dvid.ddi_control_interrupt2)))
 
-    # Categories C & D: GPUVA, Shadow Page Tables, Paging, Process & Allocations
+    # Categories C & D: GPUVA, Shadow Page Tables, Paging, Process & Allocations (WDDM 2.0 0x5023 slots)
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_get_root_page_table_size](), nt.ptr_to_u64(Ffi.fn_addr(dmem.ddi_get_root_page_table_size)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_set_root_page_table](), nt.ptr_to_u64(Ffi.fn_addr(dmem.ddi_set_root_page_table)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_create_process](), nt.ptr_to_u64(Ffi.fn_addr(dmem.ddi_create_process)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_destroy_process](), nt.ptr_to_u64(Ffi.fn_addr(dmem.ddi_destroy_process)))
-    Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_flush_heap_transitions](), nt.ptr_to_u64(Ffi.fn_addr(dmem.ddi_flush_heap_transitions)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_build_paging_buffer](), nt.ptr_to_u64(Ffi.fn_addr(dmem.ddi_build_paging_buffer)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_get_standard_allocation_driver_data](), nt.ptr_to_u64(Ffi.fn_addr(dmem.ddi_get_standard_allocation_driver_data)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_create_allocation](), nt.ptr_to_u64(Ffi.fn_addr(dmem.ddi_create_allocation)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_open_allocation](), nt.ptr_to_u64(Ffi.fn_addr(dmem.ddi_open_allocation)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_close_allocation](), nt.ptr_to_u64(Ffi.fn_addr(dmem.ddi_close_allocation)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_destroy_allocation](), nt.ptr_to_u64(Ffi.fn_addr(dmem.ddi_destroy_allocation)))
-    Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_destroy_allocation2](), nt.ptr_to_u64(Ffi.fn_addr(dmem.ddi_destroy_allocation2)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_describe_allocation](), nt.ptr_to_u64(Ffi.fn_addr(dmem.ddi_describe_allocation)))
-    Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_update_allocation_property](), nt.ptr_to_u64(Ffi.fn_addr(dmem.ddi_update_allocation_property)))
 
-    # Categories E, F, G & H: Device, Context, SubmitVirtual, Monitored Fences, TDR, Present, DirectFlip & Escape
+    # Categories E, F, G & H: Device, Context, SubmitVirtual, TDR, Present & Escape (WDDM 2.0 0x5023 slots)
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_create_device](), nt.ptr_to_u64(Ffi.fn_addr(dsub.ddi_create_device)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_destroy_device](), nt.ptr_to_u64(Ffi.fn_addr(dsub.ddi_destroy_device)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_create_context](), nt.ptr_to_u64(Ffi.fn_addr(dsub.ddi_create_context)))
@@ -130,7 +130,6 @@ def populate_driver_init_data!
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_patch](), nt.ptr_to_u64(Ffi.fn_addr(dsub.ddi_patch)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_submit_command](), nt.ptr_to_u64(Ffi.fn_addr(dsub.ddi_submit_command)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_submit_command_virtual](), nt.ptr_to_u64(Ffi.fn_addr(dsub.ddi_submit_command_virtual)))
-    Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_signal_monitored_fence](), nt.ptr_to_u64(Ffi.fn_addr(dsub.ddi_signal_monitored_fence)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_preempt_command](), nt.ptr_to_u64(Ffi.fn_addr(dsub.ddi_preempt_command)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_cancel_command](), nt.ptr_to_u64(Ffi.fn_addr(dsub.ddi_cancel_command)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_query_current_fence](), nt.ptr_to_u64(Ffi.fn_addr(dsub.ddi_query_current_fence)))
@@ -142,8 +141,6 @@ def populate_driver_init_data!
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_collect_dbg_info](), nt.ptr_to_u64(Ffi.fn_addr(dsub.ddi_collect_dbg_info)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_present](), nt.ptr_to_u64(Ffi.fn_addr(dsub.ddi_present)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_set_vidpn_source_address](), nt.ptr_to_u64(Ffi.fn_addr(dsub.ddi_set_vidpn_source_address)))
-    Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_pin_direct_flip_resources](), nt.ptr_to_u64(Ffi.fn_addr(dsub.ddi_pin_direct_flip_resources)))
-    Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_unpin_direct_flip_resources](), nt.ptr_to_u64(Ffi.fn_addr(dsub.ddi_unpin_direct_flip_resources)))
     Mem.volatile_write_u64(init_addr + Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_escape](), nt.ptr_to_u64(Ffi.fn_addr(dsub.ddi_escape)))
   end
 end
