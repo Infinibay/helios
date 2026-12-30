@@ -1,0 +1,534 @@
+# Helios Client Core — Comprehensive Unit, Wire-Parity & Cross-ABI Test Suite
+# Owns:    Full test coverage for win_heap, wddm_abi, dxgi_formats, win_shm_transport, vk_wire_client
+# Flow:    DM_ALLOC_DEBUG=1 dm test tests/client_core_test.dm
+# Failure: fails on any ABI drift, constant mismatch, ring/arena bug, or memory leak
+# Debug:   Also cross-checked against helios/tests/abi_verify/extract_c_abi.py for x64 & x86
+
+module HeliosClientCoreTests
+
+import std.test as test
+import helios_shm.constants as shm_c
+import helios_proto.opcodes as op
+import helios_proto.handle as ph
+import src.win_heap as wheap
+import src.wddm_abi as abi
+import src.dxgi_formats as fmt
+import src.win_shm_transport as tr
+import src.vk_wire_client as vkw
+import src.main as cmain
+
+# ============================================================================
+# 1. `win_heap` Tests: Aligned Alloc, Zeroed, Realloc, Free & Bounds
+# ============================================================================
+
+def test_win_heap_aligned_alloc_realloc_free!
+  test.eq!(wheap.win_heap_align_valid?(1_u64), true)
+  test.eq!(wheap.win_heap_align_valid?(16_u64), true)
+  test.eq!(wheap.win_heap_align_valid?(64_u64), true)
+  test.eq!(wheap.win_heap_align_valid?(4096_u64), true)
+  test.eq!(wheap.win_heap_align_valid?(65536_u64), true)
+  test.eq!(wheap.win_heap_align_valid?(0_u64), false)
+  test.eq!(wheap.win_heap_align_valid?(3_u64), false)
+  test.eq!(wheap.win_heap_align_valid?(131072_u64), false)
+
+  mut aligns: FixedArray[UInt64, 4] = FixedArray.filled(16_u64)
+  aligns[0] = 16_u64
+  aligns[1] = 64_u64
+  aligns[2] = 256_u64
+  aligns[3] = 4096_u64
+
+  for idx in 0...4
+    al = aligns[idx]
+    p = trusted(reason: "test win_heap_alloc_zeroed") do
+      wheap.win_heap_alloc_zeroed(512_u64, al)
+    end
+    test.eq!(Ffi.null?(p), false)
+    addr = trusted(reason: "inspect win_heap pointer alignment") do
+      wheap.fs_ptr_to_u64(p)
+    end
+    test.eq!(addr % al, 0_u64)
+    first_word = trusted(reason: "read zeroed first u64") do Mem.volatile_read_u64(p) end
+    last_word = trusted(reason: "read zeroed last u64") do Mem.volatile_read_u64(Ffi.ptr_add(p, 504)) end
+    test.eq!(first_word, 0_u64)
+    test.eq!(last_word, 0_u64)
+    trusted(reason: "write realloc sentinel") do
+      Mem.volatile_write_u64(p, 0xCAFE_BABE_1234_5678_u64)
+      Mem.volatile_write_u64(Ffi.ptr_add(p, 504), 0xDEAD_BEEF_9988_7766_u64)
+    end
+    p2 = trusted(reason: "test win_heap_realloc") do
+      wheap.win_heap_realloc(p, 512_u64, 1024_u64, al)
+    end
+    test.eq!(Ffi.null?(p2), false)
+    addr2 = trusted(reason: "inspect realloc pointer alignment") do wheap.fs_ptr_to_u64(p2) end
+    test.eq!(addr2 % al, 0_u64)
+    v0 = trusted(reason: "verify preserved first u64") do Mem.volatile_read_u64(p2) end
+    v1 = trusted(reason: "verify preserved tail u64") do Mem.volatile_read_u64(Ffi.ptr_add(p2, 504)) end
+    test.eq!(v0, 0xCAFE_BABE_1234_5678_u64)
+    test.eq!(v1, 0xDEAD_BEEF_9988_7766_u64)
+    trusted(reason: "free test win_heap block") do
+      wheap.win_heap_free(p2, 1024_u64, al)
+    end
+  end
+
+  bad_p = trusted(reason: "test win_heap invalid align") do wheap.win_heap_alloc(64_u64, 3_u64) end
+  test.eq!(Ffi.null?(bad_p), true)
+  test.eq!(wheap.win_qpc_freq > 0_u64, true)
+end
+
+# ============================================================================
+# 2. `wddm_abi` Tests: Exact Sizes, Offsets, Constructors & Escape Bounds
+# ============================================================================
+
+def test_wddm_abi_layouts_and_constructors!
+  test.eq!(abi.verify_wddm_abi_layouts, true)
+  test.eq!(Mem.size_of[abi.HeliosUmdPrivateDriverData](), 64_u64)
+  test.eq!(Mem.size_of[abi.HeliosDmaPrivateData](), 48_u64)
+  test.eq!(Mem.size_of[abi.HeliosKmdEscapeHeader](), 24_u64)
+  test.eq!(Mem.size_of[abi.HeliosKmdEscapeMapShm](), 64_u64)
+
+  umd = abi.HeliosUmdPrivateDriverData.create(
+    42_u64, 1920_u32, 1080_u32, 1_u32, 1_u32,
+    fmt.DXGI_FORMAT_B8G8R8A8_UNORM, fmt.VK_FORMAT_B8G8R8A8_UNORM,
+    7680_u32, 1_u32, abi.UMD_PRIV_FLAG_PRIMARY | abi.UMD_PRIV_FLAG_SHARED, 0x20_u32, 8294400_u64
+  )
+  test.eq!(umd.valid?, true)
+  test.eq!(umd.global_surf_id, 42_u64)
+
+  dma = abi.HeliosDmaPrivateData.create(
+    abi.DMA_OP_PRESENT_PRIMARY, abi.DMA_FLAG_VSYNC | abi.DMA_FLAG_WAIT_SEM,
+    77_u64, 1001_u64, 42_u64, 320_u32, 9_u32
+  )
+  test.eq!(dma.valid?, true)
+  test.eq!(abi.dma_sync_slot_valid?(320_u32), true)
+  test.eq!(abi.dma_sync_slot_valid?(383_u32), true)
+  test.eq!(abi.dma_sync_slot_valid?(abi.DMA_SYNC_SLOT_NONE), true)
+  test.eq!(abi.dma_sync_slot_valid?(319_u32), false)
+  test.eq!(abi.dma_sync_slot_valid?(384_u32), false)
+
+  test.eq!(abi.escape_map_range_valid?(0_u64, 16777216_u64, 268435456_u64), true)
+  test.eq!(abi.escape_map_range_valid?(1_u64, 4096_u64, 268435456_u64), false)
+  test.eq!(abi.escape_map_range_valid?(0_u64, 0_u64, 268435456_u64), false)
+  test.eq!(cmain.verify_wow64_escape_map_always_valid?(268435456_u64, 67108864_u64), true)
+  test.eq!(cmain.verify_win_heap_overaligned_in_bounds?(0x10000_u64, 512_u64, 4096_u64), true)
+end
+
+# ============================================================================
+# 3. `dxgi_formats` Tests: DWM + ANGLE + BC1..BC7 + NV12/P010 + Pitch Math
+# ============================================================================
+
+def test_dxgi_formats_and_pitch_math!
+  test.eq!(fmt.dxgi_to_vk_format(fmt.DXGI_FORMAT_B8G8R8A8_UNORM), fmt.VK_FORMAT_B8G8R8A8_UNORM)
+  test.eq!(fmt.dxgi_to_vk_format(fmt.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB), fmt.VK_FORMAT_B8G8R8A8_SRGB)
+  test.eq!(fmt.dxgi_to_vk_format(fmt.DXGI_FORMAT_R8G8B8A8_UNORM), fmt.VK_FORMAT_R8G8B8A8_UNORM)
+  test.eq!(fmt.dxgi_to_vk_format(fmt.DXGI_FORMAT_R16G16B16A16_FLOAT), fmt.VK_FORMAT_R16G16B16A16_SFLOAT)
+  test.eq!(fmt.dxgi_to_vk_format(fmt.DXGI_FORMAT_D24_UNORM_S8_UINT), fmt.VK_FORMAT_D24_UNORM_S8_UINT)
+  test.eq!(fmt.dxgi_to_vk_format(fmt.DXGI_FORMAT_D32_FLOAT), fmt.VK_FORMAT_D32_SFLOAT)
+  test.eq!(fmt.dxgi_to_vk_format(fmt.DXGI_FORMAT_A8_UNORM), fmt.VK_FORMAT_R8_UNORM)
+  test.eq!(fmt.dxgi_format_needs_a8_swizzle?(fmt.DXGI_FORMAT_A8_UNORM), true)
+  test.eq!(fmt.dxgi_format_needs_a8_swizzle?(fmt.DXGI_FORMAT_R8_UNORM), false)
+
+  test.eq!(fmt.dxgi_to_vk_format(fmt.DXGI_FORMAT_BC1_UNORM), fmt.VK_FORMAT_BC1_RGBA_UNORM_BLOCK)
+  test.eq!(fmt.dxgi_to_vk_format(fmt.DXGI_FORMAT_BC7_UNORM), fmt.VK_FORMAT_BC7_UNORM_BLOCK)
+  test.eq!(fmt.dxgi_to_vk_format(fmt.DXGI_FORMAT_BC7_UNORM_SRGB), fmt.VK_FORMAT_BC7_SRGB_BLOCK)
+  test.eq!(fmt.dxgi_to_vk_format(fmt.DXGI_FORMAT_NV12), fmt.VK_FORMAT_G8_B8R8_2PLANE_420_UNORM)
+  test.eq!(fmt.dxgi_to_vk_format(fmt.DXGI_FORMAT_P010), fmt.VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16)
+  test.eq!(fmt.dxgi_to_vk_format(9999_u32), fmt.VK_FORMAT_UNDEFINED)
+
+  test.eq!(fmt.dxgi_format_is_bc?(fmt.DXGI_FORMAT_BC1_UNORM), true)
+  test.eq!(fmt.dxgi_format_is_bc?(fmt.DXGI_FORMAT_BC7_UNORM_SRGB), true)
+  test.eq!(fmt.dxgi_format_is_bc?(fmt.DXGI_FORMAT_B8G8R8A8_UNORM), false)
+  test.eq!(fmt.dxgi_format_is_depth_stencil?(fmt.DXGI_FORMAT_D24_UNORM_S8_UINT), true)
+  test.eq!(fmt.dxgi_format_is_srgb?(fmt.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB), true)
+  test.eq!(fmt.dxgi_format_is_planar_yuv?(fmt.DXGI_FORMAT_NV12), true)
+  test.eq!(fmt.dxgi_format_is_planar_yuv?(fmt.DXGI_FORMAT_P010), true)
+
+  test.eq!(fmt.dxgi_format_block_dim(fmt.DXGI_FORMAT_BC7_UNORM), 4_u64)
+  test.eq!(fmt.dxgi_format_block_bytes(fmt.DXGI_FORMAT_BC1_UNORM), 8_u64)
+  test.eq!(fmt.dxgi_format_block_bytes(fmt.DXGI_FORMAT_BC7_UNORM), 16_u64)
+  test.eq!(fmt.dxgi_format_block_bytes(fmt.DXGI_FORMAT_B8G8R8A8_UNORM), 4_u64)
+
+  test.eq!(fmt.calc_subresource(3_u32, 2_u32, 8_u32), 19_u32)
+  test.eq!(fmt.mip_extent(1920_u32, 0_u32), 1920_u32)
+  test.eq!(fmt.mip_extent(1920_u32, 1_u32), 960_u32)
+  test.eq!(fmt.mip_extent(16_u32, 10_u32), 1_u32)
+  test.eq!(fmt.calc_row_pitch(13_u64, 4_u64, 16_u64), 64_u64)
+  test.eq!(fmt.calc_slice_pitch(64_u64, 9_u64, 4_u64), 192_u64)
+
+  nv12 = fmt.calc_nv12_plane_layout(1920_u64, 1080_u64)
+  test.eq!(nv12.y_pitch, 1920_u64)
+  test.eq!(nv12.y_size, 2073600_u64)
+  test.eq!(nv12.uv_offset, 2073600_u64)
+  test.eq!(nv12.uv_size, 1036800_u64)
+  test.eq!(nv12.total_bytes, 3110400_u64)
+  test.eq!(fmt.calc_planar_yuv_total_bytes(1920_u64, 1080_u64, 1_u64), 3110400_u64)
+  test.eq!(fmt.calc_planar_yuv_total_bytes(1920_u64, 1080_u64, 2_u64), 6220800_u64)
+  test.eq!(cmain.verify_bc7_pitch_and_subresource?(1920_u64, 2_u32, 5_u32), true)
+end
+
+# ============================================================================
+# 4. Constant Parity Gate vs Live `helios-shm` & `helios-proto`
+# ============================================================================
+
+def test_constant_parity_against_live_shm_and_proto!
+  test.eq!(tr.HELIOS_SHM_MAGIC_U32, shm_c.HELIOS_SHM_MAGIC_U32)
+  test.eq!(tr.SB_OFF_MAGIC, shm_c.SB_OFF_MAGIC)
+  test.eq!(tr.SB_OFF_QUEUE_COUNT, shm_c.SB_OFF_QUEUE_COUNT)
+  test.eq!(tr.SB_OFF_STATUS_BLOCK_OFFSET, shm_c.SB_OFF_STATUS_BLOCK_OFFSET)
+  test.eq!(tr.SB_OFF_QUEUE_TABLE_OFFSET, shm_c.SB_OFF_QUEUE_TABLE_OFFSET)
+  test.eq!(tr.SB_OFF_BULK_ARENA_OFFSET, shm_c.SB_OFF_BULK_ARENA_OFFSET)
+  test.eq!(tr.SB_OFF_BULK_ARENA_SIZE, shm_c.SB_OFF_BULK_ARENA_SIZE)
+  test.eq!(tr.SB_OFF_COHERENT_HEAP_OFFSET, shm_c.SB_OFF_COHERENT_HEAP_OFFSET)
+  test.eq!(tr.SB_OFF_COHERENT_HEAP_SIZE, shm_c.SB_OFF_COHERENT_HEAP_SIZE)
+  test.eq!(tr.SB_OFF_MAX_INLINE_PACKET_BYTES, shm_c.SB_OFF_MAX_INLINE_PACKET_BYTES)
+  test.eq!(tr.SB_OFF_ACTIVE_FEATURES, shm_c.SB_OFF_ACTIVE_FEATURES)
+  test.eq!(tr.HSB_OFF_KMD_FENCE_COMPLETED, shm_c.HSB_OFF_KMD_FENCE_COMPLETED)
+  test.eq!(tr.HSB_OFF_KMD_FENCE_NODE1_COMPLETED, shm_c.HSB_OFF_KMD_FENCE_NODE1_COMPLETED)
+  test.eq!(tr.HSB_OFF_KMD_VSYNC_SEQ, shm_c.HSB_OFF_KMD_VSYNC_SEQ)
+  test.eq!(tr.HSB_OFF_KMD_ACTIVE_PRIMARY_SURFACE_ID, shm_c.HSB_OFF_KMD_ACTIVE_PRIMARY_SURFACE_ID)
+  test.eq!(tr.HSB_OFF_KMD_ACTIVE_PRESENT_ID, shm_c.HSB_OFF_KMD_ACTIVE_PRESENT_ID)
+  test.eq!(tr.HSB_OFF_SYNC_SLOTS, shm_c.HSB_OFF_SYNC_SLOTS)
+  test.eq!(tr.QPC_OFF_CMD_HEAD, shm_c.QPC_OFF_CMD_HEAD)
+  test.eq!(tr.QPC_OFF_CMD_TAIL, shm_c.QPC_OFF_CMD_TAIL)
+  test.eq!(tr.QPC_OFF_COMP_HEAD, shm_c.QPC_OFF_COMP_HEAD)
+  test.eq!(tr.QPC_OFF_COMP_TAIL, shm_c.QPC_OFF_COMP_TAIL)
+  test.eq!(tr.BAH_OFF_QUEUES, shm_c.BAH_OFF_QUEUES)
+  test.eq!(tr.BQC_STRIDE, shm_c.BQC_STRIDE)
+  test.eq!(tr.BQC_OFF_G2H, shm_c.BQC_OFF_G2H)
+  test.eq!(tr.BQC_OFF_H2G, shm_c.BQC_OFF_H2G)
+  test.eq!(tr.BSAC_OFF_HEAD, shm_c.BSAC_OFF_HEAD)
+  test.eq!(tr.BSAC_OFF_TAIL, shm_c.BSAC_OFF_TAIL)
+
+  test.eq!(vkw.OP_VK_WRITE_MEMORY_RANGE, op.OP_VK_WRITE_MEMORY_RANGE)
+  test.eq!(vkw.OP_VK_READ_MEMORY_RANGE, op.OP_VK_READ_MEMORY_RANGE)
+  test.eq!(vkw.OP_VK_EXPORT_SHARED_SURFACE, op.OP_VK_EXPORT_SHARED_SURFACE)
+  test.eq!(vkw.OP_VK_IMPORT_SHARED_SURFACE, op.OP_VK_IMPORT_SHARED_SURFACE)
+  test.eq!(vkw.OP_VK_SYNC_SHARED_SURFACE, op.OP_VK_SYNC_SHARED_SURFACE)
+  test.eq!(vkw.OP_VK_EXPORT_SHARED_SYNC, op.OP_VK_EXPORT_SHARED_SYNC)
+  test.eq!(vkw.OP_VK_IMPORT_SHARED_SYNC, op.OP_VK_IMPORT_SHARED_SYNC)
+  test.eq!(vkw.OP_VK_CREATE_SHADER_MODULE, op.OP_VK_CREATE_SHADER_MODULE)
+  test.eq!(vkw.OP_VK_CREATE_SHADER_MODULE_BY_HASH, op.OP_VK_CREATE_SHADER_MODULE_BY_HASH)
+  test.eq!(vkw.OP_VK_QUEUE_SUBMIT2, op.OP_VK_QUEUE_SUBMIT2)
+end
+
+# ============================================================================
+# 5. `win_shm_transport` Live SHM Ring, Wrap-Around, BulkArena, CL3 & Escape Tests
+# ============================================================================
+
+def init_synthetic_shm(base_u64: UInt64)
+  trusted(reason: "populate synthetic SHM superblock, QPC, and BulkArena for unit test") do
+    b = wheap.fs_u64_to_ptr(base_u64)
+    Mem.volatile_write_u32(Ffi.ptr_add(b, tr.SB_OFF_MAGIC.to_i64), tr.HELIOS_SHM_MAGIC_U32)
+    Mem.volatile_write_u32(Ffi.ptr_add(b, tr.SB_OFF_QUEUE_COUNT.to_i64), 2_u32)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, tr.SB_OFF_STATUS_BLOCK_OFFSET.to_i64), 0x1000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, tr.SB_OFF_QUEUE_TABLE_OFFSET.to_i64), 0x2000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, tr.SB_OFF_BULK_ARENA_OFFSET.to_i64), 0x24000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, tr.SB_OFF_BULK_ARENA_SIZE.to_i64), 0xD000_u64)
+    Mem.volatile_write_u32(Ffi.ptr_add(b, tr.SB_OFF_MAX_INLINE_PACKET_BYTES.to_i64), 4096_u32)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, tr.SB_OFF_ACTIVE_FEATURES.to_i64), 0xFF_u64)
+
+    q1 = 0x2000_u64 + tr.SHM_QUEUE_PAIR_STRIDE
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (q1 + tr.QPC_OFF_CMD_RING_OFFSET).to_i64), 0x4000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (q1 + tr.QPC_OFF_CMD_RING_CAPACITY).to_i64), 65536_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (q1 + tr.QPC_OFF_COMP_RING_OFFSET).to_i64), 0x14000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (q1 + tr.QPC_OFF_COMP_RING_CAPACITY).to_i64), 65536_u64)
+
+    bq1 = 0x24000_u64 + tr.BAH_OFF_QUEUES + tr.BQC_STRIDE
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (bq1 + tr.BQC_OFF_G2H + tr.BSAC_OFF_OFFSET).to_i64), 0x29000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (bq1 + tr.BQC_OFF_G2H + tr.BSAC_OFF_CAPACITY).to_i64), 16384_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (bq1 + tr.BQC_OFF_H2G + tr.BSAC_OFF_OFFSET).to_i64), 0x2D000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (bq1 + tr.BQC_OFF_H2G + tr.BSAC_OFF_CAPACITY).to_i64), 16384_u64)
+
+    hsb = 0x1000_u64
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (hsb + tr.HSB_OFF_VRAM_USED_BYTES).to_i64), 1048576_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (hsb + tr.HSB_OFF_KMD_FENCE_COMPLETED).to_i64), 55_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (hsb + tr.HSB_OFF_KMD_FENCE_NODE1_COMPLETED).to_i64), 12_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (hsb + tr.HSB_OFF_KMD_VSYNC_SEQ).to_i64), 120_u64)
+    Mem.volatile_write_u32(Ffi.ptr_add(b, (hsb + tr.HSB_OFF_KMD_ACTIVE_PRIMARY_SURFACE_ID).to_i64), 77_u32)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (hsb + tr.HSB_OFF_KMD_ACTIVE_PRESENT_ID).to_i64), 999_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(b, (hsb + tr.HSB_OFF_SYNC_SLOTS + 320_u64 * 8_u64).to_i64), 88_u64)
+  end
+end
+
+static mut G_MOCK_SHM_VA: UInt64 = 0_u64
+static mut G_MOCK_SHM_LEN: UInt64 = 262144_u64
+
+#[extern_c(no_unwind, system)]
+def mock_kmd_escape_cb(_h_adapter: RawPtr, p_esc: RawPtr) -> Int32
+  trusted(reason: "mock KMD pfnEscapeCb handler for unit testing win_shm_transport") do
+    data_ptr = Mem.volatile_read_u64(Ffi.ptr_add(p_esc, Mem.offset_of[tr.D3dDdiCbEscape, :p_private_driver_data]().to_i64))
+    dp = wheap.fs_u64_to_ptr(data_ptr)
+    opcode = Mem.volatile_read_u32(Ffi.ptr_add(dp, 8))
+    if opcode == abi.ESC_QUERY_SHM_INFO
+      Mem.volatile_write_u64(Ffi.ptr_add(dp, 24), Mem.volatile_read_u64(Mem.addr_of(G_MOCK_SHM_LEN)))
+      Mem.volatile_write_u32(Ffi.ptr_add(dp, 32), 2_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(dp, 16), 0_u32)
+    elsif opcode == abi.ESC_LEASE_SHM_QUEUE
+      Mem.volatile_write_u32(Ffi.ptr_add(dp, 24), 1_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(dp, 16), 0_u32)
+    elsif opcode == abi.ESC_MAP_SHM_USER
+      Mem.volatile_write_u64(Ffi.ptr_add(dp, 40), Mem.volatile_read_u64(Mem.addr_of(G_MOCK_SHM_VA)))
+      Mem.volatile_write_u64(Ffi.ptr_add(dp, 48), Mem.volatile_read_u64(Mem.addr_of(G_MOCK_SHM_LEN)))
+      Mem.volatile_write_u32(Ffi.ptr_add(dp, 16), 0_u32)
+    elsif opcode == abi.ESC_ALLOC_GET_GLOBAL_ID
+      Mem.volatile_write_u64(Ffi.ptr_add(dp, 32), 0x1234_5678_u64)
+      Mem.volatile_write_u64(Ffi.ptr_add(dp, 40), 8294400_u64)
+      Mem.volatile_write_u32(Ffi.ptr_add(dp, 16), 0_u32)
+    elsif opcode == abi.ESC_ALLOC_SYNC_SLOT
+      Mem.volatile_write_u32(Ffi.ptr_add(dp, 24), 42_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(dp, 16), 0_u32)
+    else
+      Mem.volatile_write_u32(Ffi.ptr_add(dp, 16), 0_u32)
+    end
+  end
+  0_i32
+end
+
+def test_win_shm_transport_escape_ring_bulk_and_cl3!
+  shm_len: UInt64 = 262144_u64
+  shm_ptr = trusted(reason: "alloc 256 KiB synthetic SHM buffer") do
+    wheap.win_heap_alloc_zeroed(shm_len, 4096_u64)
+  end
+  test.eq!(Ffi.null?(shm_ptr), false)
+  shm_va = trusted(reason: "convert synthetic SHM ptr to u64") do wheap.fs_ptr_to_u64(shm_ptr) end
+  init_synthetic_shm(shm_va)
+  trusted(reason: "publish synthetic SHM VA for mock escape") do
+    Mem.volatile_write_u64(Mem.addr_of(G_MOCK_SHM_VA), shm_va)
+    Mem.volatile_write_u64(Mem.addr_of(G_MOCK_SHM_LEN), shm_len)
+  end
+
+  pfn_esc = Ffi.fn_addr(mock_kmd_escape_cb)
+  mut trs = match trusted(reason: "attach via mock KMD escape") do
+    tr.WinShmTransport.attach_via_escape!(pfn_esc, Ffi.null, Ffi.null, Ffi.null, 0_u64)
+  end
+    when Some(v) then v
+    when None
+      test.eq!(true, false)
+      return
+  end
+  test.eq!(trs.queue_id, 1_u32)
+
+  mut gid_resp = abi.HeliosKmdEscapeAllocGlobalId.create(7_u32)
+  rc_gid = trusted(reason: "test escape_alloc_get_global_id!") do
+    tr.escape_alloc_get_global_id!(pfn_esc, Ffi.null, Ffi.null, Ffi.null, 7_u32, mut gid_resp)
+  end
+  test.eq!(rc_gid, 0_i32)
+  test.eq!(gid_resp.global_surf_id, 0x1234_5678_u64)
+
+  mut slot_resp = abi.HeliosKmdEscapeSyncSlot.create_alloc(0_u64)
+  rc_slot = trusted(reason: "test escape_alloc_sync_slot!") do
+    tr.escape_alloc_sync_slot!(pfn_esc, Ffi.null, Ffi.null, Ffi.null, 0_u64, mut slot_resp)
+  end
+  test.eq!(rc_slot, 0_i32)
+  test.eq!(slot_resp.sync_slot, 42_u32)
+
+  test.eq!(trs.read_device_lost, false)
+  test.eq!(trs.read_vram_used, 1048576_u64)
+  test.eq!(trs.read_kmd_fence_completed, 55_u64)
+  test.eq!(trs.read_kmd_fence_node1_completed, 12_u64)
+  test.eq!(trs.read_kmd_vsync_seq, 120_u64)
+  test.eq!(trs.read_kmd_active_primary_surface_id, 77_u32)
+  test.eq!(trs.read_kmd_active_present_id, 999_u64)
+  test.eq!(trs.read_sync_slot(320_u16), 88_u64)
+  test.eq!(trs.poll_sync_slot_until(320_u16, 88_u64, 10_u32), tr.SHM_TR_OK)
+
+  trs.set_context_id!(9_u32)
+  trs.set_timeline_sem!(0xABCD_u64, 320_u32)
+  test.eq!(trs.next_timeline_milestone!, 1_u64)
+  tok = trs.build_dma_sync_token(abi.DMA_OP_PRESENT_PRIMARY, abi.DMA_FLAG_VSYNC, 0x1234_5678_u64, abi.DMA_SYNC_SLOT_NONE)
+  test.eq!(tok.valid?, true)
+  test.eq!(tok.host_sem_id, 0xABCD_u64)
+  test.eq!(tok.target_val, 1_u64)
+  test.eq!(tok.global_surf_id, 0x1234_5678_u64)
+  test.eq!(tok.sync_slot, 320_u32)
+  test.eq!(tok.context_id, 9_u32)
+
+  mut req_bytes: FixedArray[UInt8, 16] = FixedArray.filled(0x5A_u8)
+  rc_push = trusted(reason: "push inline CmdRing packet") do
+    trs.cmd_ring_try_push!(vkw.OP_VK_SYNC_SHARED_SURFACE, tr.SHM_FLAG_SYNC_REPLY, 1_u64, 9_u64, Mem.addr_of(req_bytes), 16_u64)
+  end
+  test.eq!(rc_push, tr.SHM_TR_OK)
+
+  Atomic.store_u64_release(trs.ctrl_addr + tr.QPC_OFF_CMD_HEAD, 65496_u64)
+  Atomic.store_u64_release(trs.ctrl_addr + tr.QPC_OFF_CMD_TAIL, 65496_u64)
+  rc_wrap = trusted(reason: "push wrapping CmdRing packet") do
+    trs.cmd_ring_try_push!(vkw.OP_VK_SYNC_SHARED_SURFACE, 0_u16, 2_u64, 9_u64, Mem.addr_of(req_bytes), 16_u64)
+  end
+  test.eq!(rc_wrap, tr.SHM_TR_OK)
+  nop_op = trusted(reason: "verify OP_NOP_PAD at wrap tail") do
+    Mem.volatile_read_u16(Ffi.ptr_add(shm_ptr, (0x4000_u64 + 65496_u64 + 4_u64).to_i64))
+  end
+  wrap_op = trusted(reason: "verify wrapped opcode at offset 0") do
+    Mem.volatile_read_u16(Ffi.ptr_add(shm_ptr, (0x4000_u64 + 4_u64).to_i64))
+  end
+  test.eq!(nop_op, tr.SHM_OP_NOP_PAD)
+  test.eq!(wrap_op, vkw.OP_VK_SYNC_SHARED_SURFACE)
+
+  mut hdr4: FixedArray[UInt8, 4] = FixedArray.filled(0x11_u8)
+  mut body8: FixedArray[UInt8, 8] = FixedArray.filled(0x22_u8)
+  g2h_ref = match trusted(reason: "test BulkArena G2H 2-part write") do
+    trs.bulk_g2h_write_2part!(Mem.addr_of(hdr4), 4_u64, Mem.addr_of(body8), 8_u64)
+  end
+    when Some(r) then r
+    when None
+      test.eq!(true, false)
+      return
+  end
+  test.eq!(g2h_ref.arena_offset, 0_u64)
+  test.eq!(g2h_ref.byte_len, 12_u32)
+
+  trusted(reason: "stage synthetic H2G BulkArena reply") do
+    h2g_data = Ffi.ptr_add(shm_ptr, 0x2D000)
+    Mem.volatile_write_u64(h2g_data, 0x0102_0304_0506_0708_u64)
+  end
+  bq1 = 0x24000_u64 + tr.BAH_OFF_QUEUES + tr.BQC_STRIDE
+  Atomic.store_u64_release(shm_va + bq1 + tr.BQC_OFF_H2G + tr.BSAC_OFF_HEAD, 64_u64)
+  mut dst8: FixedArray[UInt8, 8] = FixedArray.filled(0_u8)
+  h2g_rc = trusted(reason: "test bulk_h2g_read_into!") do
+    trs.bulk_h2g_read_into!(tr.ShmBulkRef.new(arena_offset: 0_u64, byte_len: 8_u32, epoch: 0_u32), Mem.addr_of(dst8), 8_u64)
+  end
+  test.eq!(h2g_rc, tr.SHM_TR_OK)
+  test.eq!(dst8[0], 0x08_u8)
+  test.eq!(dst8[7], 0x01_u8)
+
+  trusted(reason: "detach escape & free synthetic SHM") do
+    trs.detach_via_escape!(pfn_esc, Ffi.null, Ffi.null, Ffi.null)
+    wheap.win_heap_free(shm_ptr, shm_len, 4096_u64)
+  end
+end
+
+# ============================================================================
+# 6. `vk_wire_client` Tests: HCMD, HostShadow, Buddy, StagingRing, Handles & Codecs
+# ============================================================================
+
+def test_vk_wire_client_hcmd_shadow_staging_and_codecs!
+  mut pri_buf: FixedArray[UInt8, 1024] = FixedArray.filled(0_u8)
+  mut sec_buf: FixedArray[UInt8, 256] = FixedArray.filled(0_u8)
+  mut sec = trusted(reason: "create secondary HcmdRecorder") do
+    vkw.HcmdRecorder.create(Mem.addr_of(sec_buf), 256_u64, true)
+  end
+  test.eq!(sec.begin!, true)
+  test.eq!(sec.cmd_draw!(3_u32, 1_u32, 0_u32, 0_u32), true)
+  test.eq!(sec.cmd_dispatch!(4_u32, 2_u32, 1_u32), true)
+  test.eq!(sec.finish!, true)
+  test.eq!(sec.cmd_count, 2_u32)
+  test.eq!(sec.byte_len % 8_u64, 0_u64)
+
+  mut pri = trusted(reason: "create primary HcmdRecorder") do
+    vkw.HcmdRecorder.create(Mem.addr_of(pri_buf), 1024_u64, false)
+  end
+  test.eq!(pri.begin!, true)
+  test.eq!(pri.cmd_bind_pipeline!(0_u32, 0x1111_u64), true)
+  mut pc_data: FixedArray[UInt32, 2] = FixedArray.filled(0_u32)
+  pc_data[0] = 0xAAAA_BBBB_u32; pc_data[1] = 0xCCCC_DDDD_u32
+  pc_ok = trusted(reason: "emit push constants") do
+    pri.cmd_push_constants!(0x2222_u64, 0x1F_u32, 0_u32, Mem.addr_of(pc_data), 8_u32)
+  end
+  test.eq!(pc_ok, true)
+  test.eq!(pri.cmd_bind_vertex_buffer_one!(0_u32, 0x3333_u64, 64_u64), true)
+  test.eq!(pri.cmd_bind_index_buffer!(0x4444_u64, 0_u64, 0_u32), true)
+  test.eq!(pri.cmd_pipeline_barrier2_global!(1_u32, 2_u32, 4_u32, 8_u32), true)
+  test.eq!(pri.cmd_pipeline_barrier2_image!(1_u32, 2_u32, 4_u32, 8_u32, 0x5555_u64, 0_u32, 2_u32, 1_u32, 0_u32, 1_u32, 0_u32, 1_u32), true)
+  test.eq!(pri.cmd_copy_buffer2_one!(0x6666_u64, 0x7777_u64, 0_u64, 128_u64, 256_u64), true)
+  test.eq!(pri.cmd_fill_buffer!(0x7777_u64, 0_u64, 64_u64, 0xFF_u32), true)
+  test.eq!(pri.cmd_begin_conditional_rendering!(0x8888_u64, 0_u64, 0_u32), true)
+  test.eq!(pri.cmd_end_conditional_rendering!, true)
+  test.eq!(pri.cmd_end_rendering!, true)
+  test.eq!(pri.cmd_end_render_pass2!, true)
+  sp_ok = trusted(reason: "splice secondary HCMD stream") do
+    pri.splice_secondary!(Mem.addr_of(sec_buf), sec.byte_len)
+  end
+  test.eq!(sp_ok, true)
+  test.eq!(pri.finish!, true)
+  test.eq!(pri.cmd_count, 14_u32)
+  test.eq!(pri.byte_len % 8_u64, 0_u64)
+
+  mut page: FixedArray[UInt8, 256] = FixedArray.filled(0_u8)
+  h0 = trusted(reason: "hash zero 256B shadow block") do vkw.hash_shadow_page_ptr(Mem.addr_of(page), 256_u64) end
+  page[128] = 0x42_u8
+  h1 = trusted(reason: "hash mutated 256B shadow block") do vkw.hash_shadow_page_ptr(Mem.addr_of(page), 256_u64) end
+  test.eq!(h0 != h1, true)
+  test.eq!(vkw.shadow_should_overwrite_block?(true, true), false)
+  test.eq!(vkw.shadow_should_overwrite_block?(true, false), true)
+  test.eq!(vkw.shadow_effective_merge_gap(4096_u64, 1_u64), 0_u64)
+  test.eq!(vkw.shadow_effective_merge_gap(4096_u64, 0_u64), 4096_u64)
+
+  mut fsm = vkw.SubmitOrderFsm.create
+  test.eq!(fsm.advance_to!(vkw.SUBMIT_PHASE_ENQUEUED_SUBMIT), false)
+  test.eq!(fsm.advance_to!(vkw.SUBMIT_PHASE_FLUSHING_SHADOWS), true)
+  test.eq!(fsm.advance_to!(vkw.SUBMIT_PHASE_ENQUEUED_SUBMIT), true)
+  test.eq!(fsm.advance_to!(vkw.SUBMIT_PHASE_MARKED_GPU_WRITES), true)
+  test.eq!(fsm.advance_to!(vkw.SUBMIT_PHASE_SYNCING_READBACKS), true)
+  test.eq!(fsm.advance_to!(vkw.SUBMIT_PHASE_IDLE), true)
+  test.eq!(fsm.completed_cycles, 1_u64)
+  test.eq!(cmain.verify_submit_order_full_cycle, true)
+
+  mut buddy = match vkw.SuperSlabBuddy.create(0x100000_u64, 262144_u64)
+    when Some(b) then b
+    when None
+      test.eq!(true, false)
+      return
+  end
+  a0 = match buddy.alloc!(8192_u64) when Some(o) then o when None then 0_u64 end
+  a1 = match buddy.alloc!(4096_u64) when Some(o) then o when None then 0_u64 end
+  test.eq!(a0, 0x100000_u64)
+  test.eq!(a1, 0x102000_u64)
+  test.eq!(buddy.used_bytes, 12288_u64)
+  test.eq!(buddy.free!(a0, 8192_u64), true)
+  test.eq!(buddy.used_bytes, 4096_u64)
+
+  mut ring = match vkw.DynamicStagingRing.create(0x200000_u64, 65536_u64)
+    when Some(r) then r
+    when None
+      test.eq!(true, false)
+      return
+  end
+  s0 = match ring.alloc_discard!(32768_u64, 256_u64) when Some(s) then s when None then test.eq!(true, false); return end
+  test.eq!(s0.offset, 0x200000_u64)
+  test.eq!(s0.wrapped, false)
+  test.eq!(ring.retire_epoch!(10_u64, 32768_u64), true)
+  s1 = match ring.alloc_discard!(16384_u64, 256_u64) when Some(s) then s when None then test.eq!(true, false); return end
+  test.eq!(s1.offset, 0x208000_u64)
+  test.eq!(ring.retire_epoch!(20_u64, 16384_u64), true)
+  test.eq!(ring.reclaim_completed!(5_u64), 0_u64)
+  test.eq!(ring.reclaim_completed!(10_u64), 32768_u64)
+  s2 = match ring.alloc_discard!(24576_u64, 256_u64) when Some(s) then s when None then test.eq!(true, false); return end
+  test.eq!(s2.offset, 0x200000_u64)
+  test.eq!(s2.wrapped, true)
+  test.eq!(cmain.verify_staging_ring_aligned_reclaim?(100_u64, 256_u64, 4096_u64, 65536_u64, 10_u64), true)
+
+  mut halloc = vkw.ClientHandleAllocator.create(3_u8)
+  h_img = halloc.alloc!(ph.HANDLE_TYPE_IMAGE)
+  test.eq!(h_img.raw != 0_u64, true)
+  test.eq!(h_img.device_slot, 3_u8)
+  test.eq!(h_img.generation, 1_u16)
+  test.eq!(h_img.slot_index, 1_u32)
+
+  mut exp_req = vkw.encode_export_shared_surface_req(h_img.raw, 1920_u32, 1080_u32, 44_i32, 0x10_u32)
+  exp_img = trusted(reason: "read encoded image_h from 24B export req") do
+    Mem.volatile_read_u64(Mem.addr_of(exp_req))
+  end
+  exp_w = trusted(reason: "read encoded width from 24B export req") do
+    Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(exp_req), 8))
+  end
+  test.eq!(exp_img, h_img.raw)
+  test.eq!(exp_w, 1920_u32)
+  imp_req = vkw.encode_import_shared_surface_req(h_img.raw, 999_u64)
+  test.eq!(imp_req[8], 0xE7_u8)
+  test.eq!(imp_req[9], 0x03_u8)
+  sync_req = vkw.encode_sync_shared_surface_req(999_u64, 0x55_u64, 42_u64)
+  test.eq!(sync_req[16], 42_u8)
+  mut b3: FixedArray[UInt8, 32] = FixedArray.filled(0xAB_u8)
+  sh_req = vkw.encode_create_shader_by_hash_req(0x7777_u64, b3)
+  test.eq!(sh_req[0], 0x77_u8)
+  test.eq!(sh_req[8], 0xAB_u8)
+  test.eq!(sh_req[39], 0xAB_u8)
+end
+
+def main
+  test_win_heap_aligned_alloc_realloc_free!
+  test_wddm_abi_layouts_and_constructors!
+  test_dxgi_formats_and_pitch_math!
+  test_constant_parity_against_live_shm_and_proto!
+  test_win_shm_transport_escape_ring_bulk_and_cl3!
+  test_vk_wire_client_hcmd_shadow_staging_and_codecs!
+end

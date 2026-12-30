@@ -1,0 +1,18 @@
+[package]
+name = "helios-client-core"
+version = "0.1.0"
+edition = "2026"
+description = "Freestanding pure-Demantoid Windows WDDM 2.x client core (Win32 HeapAlloc hooks, fixed-width WDDM ABI, KMD Escape SHM transport, HCMD recorder, HostShadow, DynamicStagingRing, DXGI formats)"
+authors = ["Infinibay Contributors"]
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+helios_shm = { path = "../helios-shm" }
+helios_proto = { path = "../helios-proto" }
+
+[build]
+entry = "src/main.dm"
+
+[verify]
+verify_gate = true
+specs_lock = "specs.lock"
