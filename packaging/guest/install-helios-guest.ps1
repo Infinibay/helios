@@ -293,6 +293,16 @@ function Add-HeliosCertToMachineStores {
     }
 }
 
+function Clear-HeliosReadOnlyAttributes {
+    param([string]$TargetPath)
+    if (-not (Test-Path $TargetPath)) { return }
+    Get-ChildItem -Path $TargetPath -File -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.IsReadOnly) {
+            $_.IsReadOnly = $false
+        }
+    }
+}
+
 function Ensure-HeliosDriverTestSignedCatalog {
     param(
         [string]$DriverName,
@@ -331,6 +341,7 @@ function Ensure-HeliosDriverTestSignedCatalog {
         Add-HeliosCertToMachineStores -Cert $cert
 
         # 1. Sign <DriverName>.sys BEFORE hashing it into the catalog so catalog hashes match.
+        Clear-HeliosReadOnlyAttributes -TargetPath $DriverDir
         $sysSig = Set-AuthenticodeSignature -FilePath $SysPath -Certificate $cert -HashAlgorithm SHA256
         if ($sysSig.Status -ne "Valid") {
             Write-Warning "[helios] Signing ${DriverName}.sys returned status $($sysSig.Status): $($sysSig.StatusMessage)"
@@ -381,7 +392,9 @@ function Install-HeliosCustomKernelDriver {
 
     $srcDirDrv = Split-Path $srcInf -Parent
     $dstDir = Join-Path $InstallDir "drivers\$DriverName"
+    Clear-HeliosReadOnlyAttributes -TargetPath $dstDir
     Copy-Item -Path (Join-Path $srcDirDrv "*") -Destination $dstDir -Recurse -Force
+    Clear-HeliosReadOnlyAttributes -TargetPath $dstDir
     $dstInf = Join-Path $dstDir "${DriverName}.inf"
     $dstSys = Join-Path $dstDir "${DriverName}.sys"
     $dstCat = Join-Path $dstDir "${DriverName}.cat"
@@ -514,6 +527,7 @@ function Ensure-HeliosWddmSignedPackage {
         Add-HeliosCertToMachineStores -Cert $cert
 
         # 1. Authenticode-sign helios_kmd.sys AND ALL 6 UMD DLLs BEFORE catalog generation (mandatory for DWM/Chromium CIG!)
+        Clear-HeliosReadOnlyAttributes -TargetPath $DriverDir
         $umdDlls = @(
             "helios_umd11.dll", "helios_umd11_32.dll",
             "helios_ogl.dll", "helios_ogl_32.dll",
@@ -575,7 +589,9 @@ function Install-HeliosWddmDriver {
     }
     $srcDirDrv = Split-Path $srcInf -Parent
     $dstDir = Join-Path $InstallDir "drivers\helios_kmd"
+    Clear-HeliosReadOnlyAttributes -TargetPath $dstDir
     Copy-Item -Path (Join-Path $srcDirDrv "*") -Destination $dstDir -Recurse -Force
+    Clear-HeliosReadOnlyAttributes -TargetPath $dstDir
     $dstInf = Join-Path $dstDir "helios_kmd.inf"
     $dstSys = Join-Path $dstDir "helios_kmd.sys"
     $dstCat = Join-Path $dstDir "helios_kmd.cat"
