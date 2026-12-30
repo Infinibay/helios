@@ -18,6 +18,7 @@ import scheduler as sched
 import cache as cache
 import gpu_backend as gpu
 import session as sess
+import diag_probe as diag
 import helios_proto.debug_trace as dt
 import helios_shm.constants as shm_c
 import helios_shm.geometry as shm_geom
@@ -346,6 +347,7 @@ pub struct VmRegistry
   pending_shm_workers: Array[PendingShmWorker]
   active_shm_workers: Array[ActiveShmWorker]
   services: sess.HostServices
+  debug_traces: diag.VmDebugTraceTable
   active_stream_conns: UInt64
   cuda_available: Bool
 end
@@ -382,6 +384,7 @@ impl VmRegistry
       pending_shm_workers: Array[PendingShmWorker].new,
       active_shm_workers: Array[ActiveShmWorker].new,
       services: sess.HostServices.create(auth_sec, total_vram, reserve),
+      debug_traces: diag.VmDebugTraceTable.create,
       active_stream_conns: 0_u64,
       cuda_available: any_cuda
     )
@@ -667,6 +670,7 @@ impl VmRegistry
         _ = @vms.pop!
         _ = @services.vram_ledger.unregister_vm!(vm_id)
         _ = @services.drr.unregister_vm!(vm_id)
+        @debug_traces.remove_vm!(vm_id)
         # Signal any active SHM poller worker for this VM to shut down cleanly
         for wi in 0_u64...@active_shm_workers.size.to_u64
           if @active_shm_workers[wi].vm_id == vm_id
@@ -910,6 +914,19 @@ def handle_vm_route!(mut reg: VmRegistry, req: HttpRequest) -> HttpResponse
     end
   elsif req.method == "POST" && action == "vram-policy"
     return handle_vm_post_vram_policy!(mut reg, vm_id, req.body)
+  elsif req.method == "POST" && action == "debug-trace"
+    enabled = match json.get_bool(req.body, "enabled") when Some(b) then b when None then true end
+    raw_ttl = match json.get_i64(req.body, "ttl_sec")
+      when Some(v) then if v > 0 && v <= 86400 then v.to_u32 elsif v > 86400 then 86400_u32 else 0_u32 end
+      when None    then 0_u32
+    end
+    now_ms = (Clock.monotonic_ns / 1000000).to_u64
+    res = reg.debug_traces.set_trace!(vm_id, enabled, raw_ttl, now_ms)
+    reg_flag = reg.find_vm(vm_id).some?
+    return HttpResponse.json(200_u16, "OK", diag.render_trace_post_json(reg_flag, res))
+  elsif req.method == "GET" && action == "debug-trace"
+    now_ms = (Clock.monotonic_ns / 1000000).to_u64
+    return HttpResponse.json(200_u16, "OK", reg.debug_traces.render_trace_get_json!(vm_id, now_ms))
   elsif req.method == "DELETE" && action.empty?
     if reg.unregister_vm!(vm_id)
       mut jb = json.JsonBuilder.object
@@ -934,6 +951,13 @@ pub def handle_http_request!(mut reg: VmRegistry, req: HttpRequest) -> HttpRespo
     return HttpResponse.json(200_u16, "OK", render_gpus_json(reg))
   elsif req.method == "GET" && req.path == "/v1/vms"
     return HttpResponse.json(200_u16, "OK", render_vms_json(reg))
+  elsif req.method == "GET" && req.path == "/v1/diag/gpu-caps"
+    body = diag.render_diag_gpu_caps_json(reg.gpus, reg.host_cfg.bda_allowed?, reg.vms.size.to_u64, reg.services.vram_ledger.total_allocated)
+    return HttpResponse.json(200_u16, "OK", body)
+  elsif req.method == "POST" && req.path == "/v1/diag/active-probe"
+    g_cnt = reg.gpus.size.to_u64
+    body = diag.run_active_probe_json!(g_cnt, mut reg.services.vram_ledger)
+    return HttpResponse.json(200_u16, "OK", body)
   elsif req.path.starts_with?("/v1/vms/")
     return handle_vm_route!(mut reg, req)
   end

@@ -21,6 +21,7 @@ import session as sess
 import session_auth as sa
 import control_api as api
 import control_http as chttp
+import diag_probe as diag
 import transport as xport
 import shm_poller as sp
 import vk_abi as vk_abi
@@ -330,6 +331,13 @@ pub verified total def host_cuda_chunk_transfer_covers(total_bytes: UInt64) -> r
   steps
 end
 
+# End-to-end Phase 2 diagnostic TTL clamp & heartbeat freshness invariant.
+pub verified total def host_diag_ttl_clamped(raw_sec: UInt32) -> res: UInt32
+  ensures res >= 60_u32 && res <= 7200_u32
+
+  diag.clamp_debug_trace_ttl_sec(raw_sec)
+end
+
 # ============================================================================
 # 2. CLI Help, Self-Test / Live GPU Probe, and Control-Plane Daemon Loop
 # ============================================================================
@@ -382,6 +390,7 @@ pub def run_self_test(host_cfg: cfg.HostConfig) -> Int32
   if host_vk_zero_dispatch_rejected(1_u32, 1_u32) then return 1_i32 end
   if host_cuda_oversized_block_rejected(1_u32, 2048_u32) then return 1_i32 end
   if host_cuda_memset_d32_within_1gib(256_u64) != 1024_u64 then return 1_i32 end
+  if host_diag_ttl_clamped(0_u32) != 1800_u32 then return 1_i32 end
   if h_resp.status != 200_u16 || g_resp.status != 200_u16 then return 1_i32 end
   0_i32
 end
@@ -420,6 +429,17 @@ def run_tcp_accept_loop!(mut tl: net.TcpListener, mut shared_reg: sync_mu.Locked
         when Err(_) then break
       end
     end
+  end
+end
+
+#[cfg(not(test))]
+def run_daemon_meta_heartbeat!(mut shared_reg: sync_mu.Locked[api.VmRegistry])
+  while true
+    sthread.sleep_ns(10_000_000_000)
+    (g_cnt, v_cnt) = shared_reg.lock! do |reg|
+      (reg.gpu_count, reg.vm_count)
+    end
+    _ = diag.write_daemon_meta_json!(diag.DAEMON_META_DEFAULT_PATH, diag.HELIOS_PROTO_VERSION, diag.HELIOS_DAEMON_VERSION, g_cnt, v_cnt)
   end
 end
 
@@ -470,7 +490,11 @@ def main -> Int32
   end
 
   puts "helios-host listening on http://#{bind_host}:#{bind_port} and tcp://#{tcp_host}:#{tcp_port} (gpus=#{gpu_n})"
+  _ = diag.write_daemon_meta_json!(diag.DAEMON_META_DEFAULT_PATH, diag.HELIOS_PROTO_VERSION, diag.HELIOS_DAEMON_VERSION, gpu_n.to_u64, 0_u64)
   task_scope do |scope|
+    _t_meta = scope.spawn do
+      run_daemon_meta_heartbeat!(mut shared_reg)
+    end
     _t_shm = scope.spawn do
       run_shm_supervisor!(mut shared_reg)
     end
