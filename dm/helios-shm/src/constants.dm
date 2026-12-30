@@ -48,6 +48,12 @@ pub const MAX_STREAM_PACKET_LEN: UInt32 = 16777216_u32  # 16 MiB
 pub const PRE_AUTH_MAX_PACKET_LEN: UInt32 = 16384_u32   # 16 KiB
 
 pub const SYNC_SLOT_COUNT: UInt64 = 480_u64
+pub const SYNC_SLOT_UMD_START: UInt16 = 0_u16
+pub const SYNC_SLOT_UMD_END: UInt16 = 320_u16
+pub const SYNC_SLOT_KMD_START: UInt16 = 320_u16
+pub const SYNC_SLOT_KMD_END: UInt16 = 384_u16
+pub const SYNC_SLOT_WSI_START: UInt16 = 384_u16
+pub const SYNC_SLOT_WSI_END: UInt16 = 480_u16
 pub const SYNC_SLOT_NONE: UInt16 = 0xFFFF_u16
 pub const BULK_ARENA_HEADER_SIZE: UInt64 = 0x5000_u64 # 20 KiB (4 KiB aligned)
 pub const QUEUE_PAIR_CONTROL_STRIDE: UInt32 = 512_u32
@@ -160,6 +166,9 @@ pub const PRESENT_FLAG_RESIZE_PENDING: UInt16 = 2_u16
 pub const PRESENT_FLAG_HAS_SYNC_FD: UInt16 = 4_u16
 pub const PRESENT_FLAG_HDR10: UInt16 = 8_u16
 pub const PRESENT_FLAG_DEMOTE_DESKTOP: UInt16 = 16_u16
+pub const HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP: UInt16 = 32_u16
+pub const HPRS_PRESENT_FLAG_DEMOTE_DESKTOP: UInt16 = 64_u16
+pub const WDDM_DESKTOP_SURFACE_ID: UInt64 = 0xFFFF_0001_u64
 
 pub const PRESENT_ACK_STATUS_OK: UInt16 = 0_u16
 pub const PRESENT_ACK_STATUS_FALLBACK_STAGING: UInt16 = 1_u16
@@ -237,7 +246,35 @@ pub const HSB_OFF_LAST_ENCODE_US: UInt64 = 0x0098_u64
 pub const HSB_OFF_PACING_FLAGS: UInt64 = 0x009C_u64
 pub const HSB_OFF_PACING_PHASE_OFFSET_NS: UInt64 = 0x00A0_u64
 pub const HSB_OFF_RESERVED_TELEMETRY: UInt64 = 0x00C0_u64
+# CL 3 (0x10C0..0x1100 SHM / 0x00C0..0x0100 relative to HostStatusBlock): WDDM KMD Sync & Scanout
+pub const HSB_OFF_KMD_FENCE_COMPLETED: UInt64 = 0x00C0_u64
+pub const HSB_OFF_KMD_FENCE_NODE1_COMPLETED: UInt64 = 0x00C8_u64
+pub const HSB_OFF_KMD_VSYNC_SEQ: UInt64 = 0x00D0_u64
+pub const HSB_OFF_KMD_IRQ_ARMED: UInt64 = 0x00D8_u64
+pub const HSB_OFF_KMD_ACTIVE_PRIMARY_SURFACE_ID: UInt64 = 0x00DC_u64
+pub const HSB_OFF_KMD_ACTIVE_PRESENT_ID: UInt64 = 0x00E0_u64
+pub const HSB_OFF_KMD_RESERVED: UInt64 = 0x00E8_u64
 pub const HSB_OFF_SYNC_SLOTS: UInt64 = 0x0100_u64
+
+# Verified disjoint sync_slots[0..479] partition classifier:
+# 0 = UMD [0..319], 1 = KMD [320..383], 2 = WSI [384..479], 3 = invalid (>= 480).
+pub verified total def sync_slot_partition(slot: UInt16) -> res: UInt8
+  ensures res <= 3_u8
+  ensures (slot < 320_u16 ==> res == 0_u8)
+  ensures (slot >= 320_u16 && slot < 384_u16 ==> res == 1_u8)
+  ensures (slot >= 384_u16 && slot < 480_u16 ==> res == 2_u8)
+  ensures (slot >= 480_u16 ==> res == 3_u8)
+
+  if slot < SYNC_SLOT_UMD_END
+    0_u8
+  elsif slot < SYNC_SLOT_KMD_END
+    1_u8
+  elsif slot < SYNC_SLOT_WSI_END
+    2_u8
+  else
+    3_u8
+  end
+end
 
 # QueuePairControl (512 B = 8 cache lines)
 pub const QPC_OFF_QUEUE_ID: UInt64 = 0x000_u64

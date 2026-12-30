@@ -301,9 +301,97 @@ pub def replay_dxvk_state_and_queries!(dev_ptr: RawPtr, cb_ptr: RawPtr, opc: UIn
     if qp != 0_u64 && dst != 0_u64
       trusted(reason: "vkCmdCopyQueryPoolResults(DXVK)") do dffi.vkdxvk.cmd_copy_query_pool_results(cb_ptr, qp, endian.read_le_u32(p, 32_u64), endian.read_le_u32(p, 36_u64), dst, endian.read_le_u64(p, 16_u64), endian.read_le_u64(p, 24_u64), endian.read_le_u32(p, 40_u64)) end
     end
+  elsif replay_dxvk_xfb_and_cond!(dev_ptr, cb_ptr, opc, p, table)
+    ()
   else
     replay_dxvk_eds3_state!(dev_ptr, cb_ptr, opc, p)
   end
+end
+
+# Replays VK_EXT_transform_feedback (0x004A..0x004F) & VK_EXT_conditional_rendering (0x005E/0x005F) (HOST-08).
+def replay_dxvk_xfb_and_cond!(dev_ptr: RawPtr, cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: replay.VkReplayTable) -> Bool
+  if opc == 0x004A_u16 && p.size >= 16_u64
+    first = endian.read_le_u32(p, 0_u64); cnt = endian.read_le_u32(p, 4_u64)
+    if cnt > 0_u32 && cnt <= 4_u32 && p.size >= 8_u64 + cnt.to_u64 * 24_u64
+      pfn = dffi.resolve_dev_pfn(dev_ptr, "vkCmdBindTransformFeedbackBuffersEXT")
+      if pfn != 0_u64
+        mut bufs = Array[UInt8].filled(cnt.to_u64 * 8_u64, 0_u8)
+        mut offs = Array[UInt8].filled(cnt.to_u64 * 8_u64, 0_u8)
+        mut szs = Array[UInt8].filled(cnt.to_u64 * 8_u64, 0_u8)
+        for i in 0_u64...cnt.to_u64
+          base = 8_u64 + i * 24_u64
+          abi.put_u64!(mut bufs, i.to_int * 8, table.buffers.get(endian.read_le_u64(p, base)))
+          abi.put_u64!(mut offs, i.to_int * 8, endian.read_le_u64(p, base + 8_u64))
+          abi.put_u64!(mut szs, i.to_int * 8, endian.read_le_u64(p, base + 16_u64))
+        end
+        trusted(reason: "vkCmdBindTransformFeedbackBuffersEXT") do
+          Ffi.call[Unit](abi.u64_to_raw(pfn), cb_ptr, first, cnt, bufs.as_ptr, offs.as_ptr, szs.as_ptr)
+        end
+      end
+    end
+    return true
+  elsif (opc == 0x004B_u16 || opc == 0x004C_u16) && p.size >= 8_u64
+    first = endian.read_le_u32(p, 0_u64); cnt = endian.read_le_u32(p, 4_u64)
+    fn_n = if opc == 0x004B_u16 then "vkCmdBeginTransformFeedbackEXT" else "vkCmdEndTransformFeedbackEXT" end
+    pfn = dffi.resolve_dev_pfn(dev_ptr, fn_n)
+    if pfn != 0_u64 && cnt <= 4_u32
+      if cnt > 0_u32 && p.size >= 8_u64 + cnt.to_u64 * 16_u64
+        mut cbs = Array[UInt8].filled(cnt.to_u64 * 8_u64, 0_u8)
+        mut cofs = Array[UInt8].filled(cnt.to_u64 * 8_u64, 0_u8)
+        for i in 0_u64...cnt.to_u64
+          abi.put_u64!(mut cbs, i.to_int * 8, table.buffers.get(endian.read_le_u64(p, 8_u64 + i * 16_u64)))
+          abi.put_u64!(mut cofs, i.to_int * 8, endian.read_le_u64(p, 16_u64 + i * 16_u64))
+        end
+        trusted(reason: "vkCmdBegin/EndTransformFeedbackEXT") do
+          Ffi.call[Unit](abi.u64_to_raw(pfn), cb_ptr, first, cnt, cbs.as_ptr, cofs.as_ptr)
+        end
+      else
+        trusted(reason: "vkCmdBegin/EndTransformFeedbackEXT(null counters)") do
+          Ffi.call[Unit](abi.u64_to_raw(pfn), cb_ptr, first, 0_u32, Ffi.null, Ffi.null)
+        end
+      end
+    end
+    return true
+  elsif (opc == 0x004D_u16 || opc == 0x004E_u16) && p.size >= 20_u64
+    qp = table.query_pools.get(endian.read_le_u64(p, 0_u64))
+    q_i = endian.read_le_u32(p, 8_u64); fl = endian.read_le_u32(p, 12_u64); idx = endian.read_le_u32(p, 16_u64)
+    if qp != 0_u64
+      if opc == 0x004D_u16
+        pfn = dffi.resolve_dev_pfn(dev_ptr, "vkCmdBeginQueryIndexedEXT")
+        if pfn != 0_u64 then trusted(reason: "vkCmdBeginQueryIndexedEXT") do Ffi.call[Unit](abi.u64_to_raw(pfn), cb_ptr, qp, q_i, fl, idx) end end
+      else
+        pfn = dffi.resolve_dev_pfn(dev_ptr, "vkCmdEndQueryIndexedEXT")
+        if pfn != 0_u64 then trusted(reason: "vkCmdEndQueryIndexedEXT") do Ffi.call[Unit](abi.u64_to_raw(pfn), cb_ptr, qp, q_i, idx) end end
+      end
+    end
+    return true
+  elsif opc == 0x004F_u16 && p.size >= 32_u64
+    cbuf = table.buffers.get(endian.read_le_u64(p, 8_u64))
+    pfn = dffi.resolve_dev_pfn(dev_ptr, "vkCmdDrawIndirectByteCountEXT")
+    if pfn != 0_u64 && cbuf != 0_u64
+      trusted(reason: "vkCmdDrawIndirectByteCountEXT") do
+        Ffi.call[Unit](abi.u64_to_raw(pfn), cb_ptr, endian.read_le_u32(p, 0_u64), endian.read_le_u32(p, 4_u64), cbuf, endian.read_le_u64(p, 16_u64), endian.read_le_u32(p, 24_u64), endian.read_le_u32(p, 28_u64))
+      end
+    end
+    return true
+  elsif opc == 0x005E_u16 && p.size >= 20_u64
+    buf = table.buffers.get(endian.read_le_u64(p, 0_u64))
+    pfn = dffi.resolve_dev_pfn(dev_ptr, "vkCmdBeginConditionalRenderingEXT")
+    if pfn != 0_u64 && buf != 0_u64
+      mut info = Array[UInt8].filled(40_u64, 0_u8)
+      abi.put_u32!(mut info, abi.VK_OFF_STYPE, dffi.STYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT)
+      abi.put_u64!(mut info, 16, buf)
+      abi.put_u64!(mut info, 24, endian.read_le_u64(p, 8_u64))
+      abi.put_u32!(mut info, 32, endian.read_le_u32(p, 16_u64))
+      trusted(reason: "vkCmdBeginConditionalRenderingEXT") do Ffi.call[Unit](abi.u64_to_raw(pfn), cb_ptr, info.as_ptr) end
+    end
+    return true
+  elsif opc == 0x005F_u16
+    pfn = dffi.resolve_dev_pfn(dev_ptr, "vkCmdEndConditionalRenderingEXT")
+    if pfn != 0_u64 then trusted(reason: "vkCmdEndConditionalRenderingEXT") do Ffi.call[Unit](abi.u64_to_raw(pfn), cb_ptr) end end
+    return true
+  end
+  false
 end
 
 def call_eds3_u32!(dev_ptr: RawPtr, cb_ptr: RawPtr, fn_name: StrView, val: UInt32)

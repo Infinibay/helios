@@ -60,6 +60,50 @@ pub def dispatch_dxvk_create_shader!(
   vk_res_reply(gpu.VK_SUCCESS)
 end
 
+def spirv_words_to_le_bytes(words: Array[UInt32]) -> Array[UInt8]
+  mut out = Array[UInt8].with_capacity(words.size.to_u64 * 4_u64)
+  for i in 0_u64...words.size.to_u64
+    w = words[i]
+    out.push!((w & 0xFF_u32).to_u8)
+    out.push!(((w >> 8_u32) & 0xFF_u32).to_u8)
+    out.push!(((w >> 16_u32) & 0xFF_u32).to_u8)
+    out.push!(((w >> 24_u32) & 0xFF_u32).to_u8)
+  end
+  out
+end
+
+# Real 32-byte BLAKE3 SpirvCas lookup for OP_VK_CREATE_SHADER_MODULE_BY_HASH (0x0181) (HOST-04).
+pub def dispatch_dxvk_create_shader_by_hash!(
+  mut contexts: Array[res.VmContextEntry],
+  ctx_idx: UInt64,
+  mut vk_dev: vk_exec.VkExecDevice,
+  payload: Bytes,
+  spirv_cas: cache.SpirvCas
+) -> sa.DispatchOutcome
+  mut r = codec.BinReader.from_bytes(payload)
+  sh = match r.read_u64! when Ok(v) then v when Err(_) then return vk_res_reply(slab.VK_ERROR_UNKNOWN) end
+  mut h32: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  for hi in 0...32
+    h32[hi] = match r.read_u8! when Ok(v) then v when Err(_) then return vk_res_reply(slab.VK_ERROR_UNKNOWN) end
+  end
+  validated = match spirv_cas.get(h32)
+    when Some(v) then v
+    when None    then return vk_res_reply(-3_i32)
+  end
+  code_bytes = spirv_words_to_le_bytes(validated.words)
+  mut vk_sm: UInt64 = 0_u64
+  if vk_dev.alive?
+    vk_sm = match vk_dev.create_shader_module!(code_bytes.as_bytes)
+      when Ok(m) then m
+      when Err(rc)
+        log_err(contexts[ctx_idx].context_id, "vkCreateShaderModuleByHash(DXVK)", rc, "CAS shader creation failed")
+        return vk_res_reply(rc)
+    end
+  end
+  contexts[ctx_idx].dxvk.shaders.put!(sh, vk_sm)
+  vk_res_reply(gpu.VK_SUCCESS)
+end
+
 def dispatch_dxvk_create_dsl!(mut contexts: Array[res.VmContextEntry], ctx_idx: UInt64, mut vk_dev: vk_exec.VkExecDevice, payload: Bytes) -> sa.DispatchOutcome
   mut r = codec.BinReader.from_bytes(payload)
   lh = match r.read_u64! when Ok(v) then v when Err(_) then return vk_res_reply(slab.VK_ERROR_UNKNOWN) end
@@ -448,8 +492,6 @@ pub def dispatch_dxvk_desc_op!(
   if opcode == op.OP_VK_GET_DESC_SET_LAYOUT_SUPPORT
     mut w = codec.BinWriter.create; w.write_bool!(true)
     Some(sa.DispatchOutcome.ok_reply(w.to_array))
-  elsif opcode == op.OP_VK_CREATE_SHADER_MODULE_BY_HASH
-    Some(vk_res_reply(-3_i32))
   elsif opcode == op.OP_VK_DESTROY_SHADER_MODULE
     mut r = codec.BinReader.from_bytes(payload)
     h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end

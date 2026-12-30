@@ -61,7 +61,10 @@ pub verified total def opcode_needs_shared_services?(opcode: UInt16) -> res: Boo
   opcode == op.OP_VK_ALLOCATE_MEMORY ||
   opcode == op.OP_VK_FREE_MEMORY ||
   opcode == op.OP_VK_CREATE_SHADER_MODULE ||
+  opcode == op.OP_VK_CREATE_SHADER_MODULE_BY_HASH ||
   opcode == op.OP_VK_QUEUE_SUBMIT2 ||
+  opcode == op.OP_WDDM_CREATE_STANDARD_SURFACE ||
+  opcode == op.OP_WDDM_RELEASE_SHARED_SURFACE ||
   opcode == op.OP_CUDA_DEVICE_TOTAL_MEM ||
   opcode == op.OP_CUDA_CTX_DESTROY ||
   opcode == op.OP_CUDA_MEM_GET_INFO ||
@@ -509,16 +512,21 @@ def create_worker_vm_session!(
   region: shm_region.ShmRegion,
   mut locked_reg: sync_mu.Locked[api.VmRegistry]
 ) -> sess.VmSession
-  (bda_allowed, cuda_ok, has_real_gpus, present_sock) = locked_reg.lock! do |reg|
+  (bda_allowed, cuda_ok, has_real_gpus, present_sock, irq_sock) = locked_reg.lock! do |reg|
     ps = match reg.host_cfg.present_sock
       when Some(p) then Some(p.clone)
       when None    then None
     end
-    (reg.host_cfg.bda_allowed?, reg.cuda_available, reg.gpu_count > 0_u64, take ps)
+    isock = match reg.find_vm(vm_id)
+      when Some(v) then v.irq_sock_path
+      when None    then None
+    end
+    (reg.host_cfg.bda_allowed?, reg.cuda_available, reg.gpu_count > 0_u64, take ps, take isock)
   end
   mut vm_sess = sess.VmSession.create(vm_id, bda_allowed, has_heap, cuda_ok)
   vm_sess.set_shm_hypervisor_bound!(true)
   vm_sess.attach_present_ipc!(take present_sock)
+  _ = vm_sess.attach_wddm_irq_sock!(take irq_sock)
   if has_real_gpus
     match vm_sess.enable_real_vulkan!(Some(gpu_index))
       when Ok(_)  then ()
@@ -641,6 +649,9 @@ pub def serve_vm_shm_session_locked!(
     elsif idle_yields < 32_u32
       sthread.yield_now!
       idle_yields += 1_u32
+    elsif vm_sess.poll_wddm_doorbells!(1_i32)
+      last_active_ns = now_ns
+      idle_yields = 0_u32
     else
       sthread.sleep_ns(idle_sleep_ns)
       if idle_sleep_ns < 200000 then idle_sleep_ns = 200000 elsif idle_sleep_ns < 1000000 then idle_sleep_ns = 1000000 end

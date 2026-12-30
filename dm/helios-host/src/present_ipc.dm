@@ -683,4 +683,18 @@ impl PresentIpcClient
     end
     send_raw!(vec.as_bytes)
   end
+
+  # Sends a 32-byte HPRS `SetCursorHeader` followed by raw RGBA cursor pixels (`HOST-07`).
+  pub def send_set_cursor!(hdr: shm_layout.SetCursorHeader, rgba: Bytes) -> Result[Unit, String]
+    raw_hdr = present.set_cursor_header_to_le_bytes(hdr)
+    total = 32_u64 + rgba.size
+    mut vec = Array[UInt8].with_capacity(total)
+    for i in 0...32
+      vec.push!(raw_hdr[i])
+    end
+    for k in 0_u64...rgba.size
+      vec.push!(rgba[k])
+    end
+    send_raw!(vec.as_bytes)
+  end
 end

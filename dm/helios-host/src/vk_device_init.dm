@@ -68,6 +68,7 @@ pub struct VkDeviceInitResult
   ext_memory_dma_buf_enabled: Bool
   device_fault_enabled: Bool
   robustness2_enabled: Bool
+  conditional_rendering_enabled: Bool
   pfn_get_device_fault_info: UInt64
   pfn_get_mem_host_ptr_props: UInt64
   pfn_get_mem_fd_khr: UInt64
@@ -374,6 +375,8 @@ def enumerate_host_device_extensions(pdev_ptr: RawPtr, bda_allowed: Bool) -> VkE
   req_exts.push!("VK_EXT_dynamic_rendering_unused_attachments")
   req_exts.push!("VK_EXT_4444_formats")
   req_exts.push!("VK_EXT_mutable_descriptor_type")
+  req_exts.push!("VK_EXT_conditional_rendering")
+  req_exts.push!("VK_EXT_conservative_rasterization")
   enabled = gpu.filter_host_device_extensions(available_exts, req_exts, bda_allowed)
   VkExtEnumResult.new(enabled: take enabled, avail_names: take available_exts, avail_vers: take available_vers)
 end
@@ -556,6 +559,7 @@ def build_dxvk_ext_feature_chain!(exts: Array[String], mut keep: Array[Array[UIn
   append_ext_feat_struct!(exts, "VK_EXT_extended_dynamic_state3", "", abi.VK_STYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT, 144_u64, mut c, mut keep)
   append_ext_feat_struct!(exts, "VK_KHR_vertex_attribute_divisor", "VK_EXT_vertex_attribute_divisor", abi.VK_STYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_KHR, 24_u64, mut c, mut keep)
   append_ext_feat_struct!(exts, "VK_KHR_line_rasterization", "VK_EXT_line_rasterization", abi.VK_STYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR, 40_u64, mut c, mut keep)
+  append_ext_feat_struct!(exts, "VK_EXT_conditional_rendering", "", 1000081001_u32, 24_u64, mut c, mut keep)
   c
 end
 
@@ -694,6 +698,7 @@ pub def open_headless_vk_device(requested_gpu_index: Option[UInt32], bda_allowed
   ext_mem_dmabuf_on = enabled_exts_has?(enabled_exts, "VK_EXT_external_memory_dma_buf")
   dev_fault_on = enabled_exts_has?(enabled_exts, "VK_EXT_device_fault")
   robust2_on = enabled_exts_has?(enabled_exts, "VK_EXT_robustness2")
+  cond_rend_on = enabled_exts_has?(enabled_exts, "VK_EXT_conditional_rendering")
   extra_p = query_vk_device_props2(pdev_ptr, sel.api_version, ext_mem_host_on, sel.pipeline_cache_uuid)
   avail_qcnt = if qsnap.chosen_qfi < 16_u32 then qsnap.queue_family_counts[qsnap.chosen_qfi.to_int] else 1_u32 end
   host_qcnt = abi.vk_clamp_host_queue_count(avail_qcnt)
@@ -750,6 +755,7 @@ pub def open_headless_vk_device(requested_gpu_index: Option[UInt32], bda_allowed
     ext_memory_host_enabled: ext_mem_host_on, ext_memory_fd_enabled: ext_mem_fd_on,
     ext_memory_dma_buf_enabled: ext_mem_dmabuf_on,
     device_fault_enabled: dev_fault_on, robustness2_enabled: robust2_on,
+    conditional_rendering_enabled: cond_rend_on,
     pfn_get_device_fault_info: pfn_df, pfn_get_mem_host_ptr_props: pfn_hp, pfn_get_mem_fd_khr: pfn_fd,
     coherent_shm_mem_type_index: coh_shm_idx,
     snapshot_data: take snap_data

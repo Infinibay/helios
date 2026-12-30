@@ -33,6 +33,8 @@ import vk_dxvk_res as dxres
 import vk_dxvk_desc as dxdesc
 import vk_dxvk_pipe as dxpipe
 import vk_dxvk_sync_wsi as dxsync
+import shared_res as shres
+import wddm_dispatch as wddm
 import cuda_abi as cabi
 
 # ============================================================================
@@ -103,6 +105,10 @@ pub struct VmSession
   cuda_engine: cuda_exec.CudaSessionEngine
   present_ipc: pipc.PresentIpcClient
   wsi_pool: pipc.WsiSyncSlotPool
+  shared_res: shres.SharedResourceTable
+  shared_syncs: shres.SharedSyncTable
+  wddm_scanout: wddm.WddmScanoutState
+  wddm_irq: wddm.WddmIrqLink
   last_pressure_ack_seq: UInt64
   total_packets: UInt64
 end
@@ -130,6 +136,10 @@ impl VmSession
       cuda_engine: cuda_exec.CudaSessionEngine.create(cuda_available),
       present_ipc: pipc.PresentIpcClient.connect_optional(None),
       wsi_pool: pipc.WsiSyncSlotPool.create,
+      shared_res: shres.SharedResourceTable.create,
+      shared_syncs: shres.SharedSyncTable.create,
+      wddm_scanout: wddm.WddmScanoutState.empty,
+      wddm_irq: wddm.WddmIrqLink.empty,
       last_pressure_ack_seq: 0_u64,
       total_packets: 0_u64
     )
@@ -142,6 +152,7 @@ impl VmSession
       when Err(rc) then return Err(rc)
     end
     @vk_dev = take dev
+    @conditional_rendering_enabled = @vk_dev.supports_conditional_rendering?
     Ok(0_i32)
   end
 
@@ -196,6 +207,26 @@ impl VmSession
     @present_ipc.close!
     @present_ipc = pipc.PresentIpcClient.connect_optional(socket_path)
   end
+
+  pub def attach_wddm_irq_sock!(irq_sock_path: Option[String]) -> Bool
+    @wddm_irq.close!
+    match irq_sock_path
+      when None then false
+      when Some(p)
+        match wddm.WddmIrqLink.connect_hirq(p)
+          when Ok(lnk) then @wddm_irq = take lnk; true
+          when Err(_)  then false
+        end
+    end
+  end
+
+  pub def attach_wddm_irq_fds!(kmd_db: Int32, present_db: Int32, fence_efd: Int32)
+    @wddm_irq.close!
+    @wddm_irq = wddm.WddmIrqLink.from_fds(kmd_db, present_db, fence_efd)
+  end
+
+  pub def wddm_irq_connected? -> Bool = @wddm_irq.connected?
+  pub def poll_wddm_doorbells!(timeout_ms: Int32) -> Bool = @wddm_irq.poll_and_drain_doorbells!(timeout_ms)
 
   pub def set_shm_hypervisor_bound!(bound: Bool)
     @shm_hypervisor_bound = bound
@@ -289,6 +320,7 @@ impl VmSession
     mut reclaimed: UInt64 = 0_u64
     for i in 0_u64...@contexts.size.to_u64
       if @contexts[i].alive && @contexts[i].owner_group_id == owner_group_id
+        release_ctx_shared_refs!(i, mut vram)
         res.release_vm_context!(@vm_id, mut @contexts, i, mut @vk_dev, mut @present_ipc, mut @wsi_pool, mut vram, sb)
         reclaimed += 1_u64
       end
@@ -301,15 +333,47 @@ impl VmSession
     reclaimed
   end
 
+  def release_ctx_shared_refs!(ctx_idx: UInt64, mut vram: ledger.HeliosVramLedger)
+    # Detach imported shared image/semaphore handles from context tables so destroy_all_dxvk_tables!
+    # never double-destroys Vulkan handles owned by VM-wide SharedResourceTable / SharedSyncTable.
+    for ii in 0_u64...@contexts[ctx_idx].dxvk.imported_shared_img_handles.size.to_u64
+      _ = @contexts[ctx_idx].dxvk.images.remove_val!(@contexts[ctx_idx].dxvk.imported_shared_img_handles[ii])
+    end
+    @contexts[ctx_idx].dxvk.imported_shared_img_handles = Array[UInt64].new
+    for smi in 0_u64...@contexts[ctx_idx].dxvk.imported_shared_sem_handles.size.to_u64
+      old_s = @contexts[ctx_idx].dxvk.semaphores.remove_val!(@contexts[ctx_idx].dxvk.imported_shared_sem_handles[smi])
+      @contexts[ctx_idx].dxvk.scrub_pending_semaphore!(old_s)
+    end
+    @contexts[ctx_idx].dxvk.imported_shared_sem_handles = Array[UInt64].new
+    for si in 0_u64...@contexts[ctx_idx].dxvk.imported_shared_surfs.size.to_u64
+      gid = @contexts[ctx_idx].dxvk.imported_shared_surfs[si]
+      match @shared_res.release_ctx_ref!(gid)
+        when Some(act)
+          if act.owns_vk_image && @vk_dev.alive?
+            if act.vk_image != 0_u64 then @vk_dev.destroy_image!(act.vk_image) end
+            if act.vk_memory != 0_u64 then @vk_dev.free_memory!(act.vk_memory) end
+          end
+          if act.mem_size_bytes > 0_u64 then _ = vram.release!(@vm_id, act.mem_size_bytes) end
+        when None then ()
+      end
+    end
+    @contexts[ctx_idx].dxvk.imported_shared_surfs = Array[UInt64].new
+  end
+
   pub def teardown!(
     mut vram: ledger.HeliosVramLedger,
     sb: Option[shm_layout.StatusBlockView]
   )
     for i in 0_u64...@contexts.size.to_u64
       if @contexts[i].alive
+        release_ctx_shared_refs!(i, mut vram)
         res.release_vm_context!(@vm_id, mut @contexts, i, mut @vk_dev, mut @present_ipc, mut @wsi_pool, mut vram, sb)
       end
     end
+    @wddm_scanout.teardown!(mut @vk_dev, mut @present_ipc)
+    @shared_res.destroy_all!(@vm_id, mut @vk_dev, mut vram)
+    @shared_syncs.destroy_all!(mut @vk_dev)
+    @wddm_irq.close!
     @cuda_engine.teardown!(@vm_id, mut vram, sb)
     @vk_dev.destroy!
     @present_ipc.close!
@@ -443,6 +507,7 @@ impl VmSession
         if @contexts[ci].alive && @contexts[ci].owner_group_id == owner_group_id
           c = @contexts[ci].context_id
           if c == context_id || (context_id != 0_u64 && (c / 256_u64) == context_id)
+            release_ctx_shared_refs!(ci, mut vram)
             res.release_vm_context!(@vm_id, mut @contexts, ci, mut @vk_dev, mut @present_ipc, mut @wsi_pool, mut vram, sb)
           end
         end
@@ -453,6 +518,7 @@ impl VmSession
       match find_context_idx(context_id)
         when Some(idx)
           if @contexts[idx].owner_group_id == owner_group_id
+            release_ctx_shared_refs!(idx, mut vram)
             res.release_vm_context!(@vm_id, mut @contexts, idx, mut @vk_dev, mut @present_ipc, mut @wsi_pool, mut vram, sb)
           end
         when None then ()
@@ -464,6 +530,7 @@ impl VmSession
         sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::InvalidHandle, "unknown context_id")
       when Some(idx)
         return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::AuthRejected, "cross-owner context destroy rejected") if @contexts[idx].owner_group_id != owner_group_id
+        release_ctx_shared_refs!(idx, mut vram)
         res.release_vm_context!(@vm_id, mut @contexts, idx, mut @vk_dev, mut @present_ipc, mut @wsi_pool, mut vram, sb)
         sa.DispatchOutcome.ok_reply(Array[UInt8].new)
     end
@@ -537,6 +604,8 @@ impl VmSession
       Some(handle_create_context_or_instance!(opcode, owner_group_id, payload))
     elsif opcode == op.OP_VK_CREATE_DEVICE
       Some(handle_vk_create_device!(context_id, owner_group_id, payload))
+    elsif opcode == op.OP_VK_GET_FORMAT_PROPS || opcode == op.OP_VK_GET_IMAGE_FORMAT_PROPS
+      wddm.dispatch_format_props_op!(opcode, @vk_dev, payload)
     elsif opcode == op.OP_EVT_VRAM_PRESSURE_ACK
       match events.VramPressureAck.from_le_bytes(payload)
         when Ok(ack)
@@ -578,6 +647,10 @@ impl VmSession
       when Some(out) then return out
       when None      then ()
     end
+    match shres.dispatch_shared_vk_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, mut @shared_res, mut @shared_syncs, eff_sb, payload)
+      when Some(out) then return out
+      when None      then ()
+    end
     match vk_objs.dispatch_vk_obj_local_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, payload)
       when Some(out) then return out
       when None      then ()
@@ -609,9 +682,20 @@ impl VmSession
     if opcode == op.OP_CTRL_DESTROY_CONTEXT || opcode == op.OP_VK_DESTROY_INSTANCE ||
        opcode == op.OP_VK_DESTROY_DEVICE || opcode == op.OP_VK_ALLOCATE_MEMORY ||
        opcode == op.OP_VK_FREE_MEMORY || opcode == op.OP_VK_CREATE_SHADER_MODULE ||
+       opcode == op.OP_VK_CREATE_SHADER_MODULE_BY_HASH ||
        opcode == op.OP_VK_QUEUE_SUBMIT2 || opcode == op.OP_WSI_CREATE_SWAPCHAIN ||
-       opcode == op.OP_WSI_DESTROY_SWAPCHAIN
+       opcode == op.OP_WSI_DESTROY_SWAPCHAIN ||
+       opcode == op.OP_WDDM_CREATE_STANDARD_SURFACE || opcode == op.OP_WDDM_RELEASE_SHARED_SURFACE
       return None
+    end
+    if opcode >= op.OP_WDDM_RANGE_START && opcode <= op.OP_WDDM_RANGE_END
+      mut dummy_vram = ledger.HeliosVramLedger.create(0_u64, 0_u64)
+      match wddm.dispatch_wddm_op!(opcode, @vm_id, mut @vk_dev, mut @present_ipc, mut @shared_res, @shared_syncs, mut @wddm_scanout, mut @wddm_irq, mut dummy_vram, resolve_sb(None), payload)
+        when Some(out)
+          @total_packets += 1_u64
+          return Some(take out)
+        when None then return None
+      end
     end
     match dispatch_control_local_op!(opcode, context_id, owner_group_id, is_shm_queue, payload)
       when Some(out)
@@ -655,7 +739,8 @@ impl VmSession
       when None      then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::InvalidHandle, "unknown Vulkan context_id")
     end
     return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::AuthRejected, "cross-queue context access denied") if @contexts[ctx_idx].owner_group_id != owner_group_id
-    vk_sync.dispatch_vk_queue_submit_inner!(mut @contexts, ctx_idx, mut @vk_dev, resolve_sb(None), payload, throttle_ns)
+    extra_w = @shared_res.collect_pending_waits(@contexts[ctx_idx].dxvk.imported_shared_surfs)
+    vk_sync.dispatch_vk_queue_submit_with_waits!(mut @contexts, ctx_idx, mut @vk_dev, resolve_sb(None), extra_w, payload, throttle_ns)
   end
 
   def dispatch_cuda!(
@@ -707,6 +792,12 @@ impl VmSession
       return handle_destroy_context_or_instance!(opcode, context_id, owner_group_id, mut svc.vram_ledger, sb)
     end
     return dispatch_cuda!(opcode, owner_group_id, payload, mut svc.vram_ledger, sb) if opcode >= op.OP_CUDA_RANGE_START && opcode <= op.OP_CUDA_RANGE_END
+    if opcode >= op.OP_WDDM_RANGE_START && opcode <= op.OP_WDDM_RANGE_END
+      match wddm.dispatch_wddm_op!(opcode, @vm_id, mut @vk_dev, mut @present_ipc, mut @shared_res, @shared_syncs, mut @wddm_scanout, mut @wddm_irq, mut svc.vram_ledger, resolve_sb(sb), payload)
+        when Some(out) then return out
+        when None      then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::UnknownOpcode, "unhandled WDDM opcode")
+      end
+    end
     ctx_idx = match lookup_owned_context(context_id, owner_group_id)
       when Ok(idx)  then idx
       when Err(out) then return out
@@ -727,9 +818,16 @@ impl VmSession
       else
         vk_objs.dispatch_vk_create_shader!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut svc.spirv_cas)
       end
+    elsif opcode == op.OP_VK_CREATE_SHADER_MODULE_BY_HASH
+      if @contexts[ctx_idx].dxvk_proto_mode
+        dxdesc.dispatch_dxvk_create_shader_by_hash!(mut @contexts, ctx_idx, mut @vk_dev, payload, svc.spirv_cas)
+      else
+        vk_objs.dispatch_vk_create_shader_by_hash!(mut @contexts, ctx_idx, mut @vk_dev, payload, svc.spirv_cas)
+      end
     elsif opcode == op.OP_VK_QUEUE_SUBMIT2
       decision = svc.drr.admit_submission!(@vm_id, now_mono_ns)
-      vk_sync.dispatch_vk_queue_submit_inner!(mut @contexts, ctx_idx, mut @vk_dev, resolve_sb(sb), payload, decision.throttle_ns)
+      extra_w = @shared_res.collect_pending_waits(@contexts[ctx_idx].dxvk.imported_shared_surfs)
+      vk_sync.dispatch_vk_queue_submit_with_waits!(mut @contexts, ctx_idx, mut @vk_dev, resolve_sb(sb), extra_w, payload, decision.throttle_ns)
     else
       dispatch_context_vk_local_op!(ctx_idx, opcode, sb, payload)
     end
@@ -760,6 +858,12 @@ impl VmSession
       return handle_destroy_context_or_instance!(opcode, context_id, owner_group_id, mut vram, sb)
     end
     return dispatch_cuda!(opcode, owner_group_id, payload, mut vram, sb) if opcode >= op.OP_CUDA_RANGE_START && opcode <= op.OP_CUDA_RANGE_END
+    if opcode >= op.OP_WDDM_RANGE_START && opcode <= op.OP_WDDM_RANGE_END
+      match wddm.dispatch_wddm_op!(opcode, @vm_id, mut @vk_dev, mut @present_ipc, mut @shared_res, @shared_syncs, mut @wddm_scanout, mut @wddm_irq, mut vram, resolve_sb(sb), payload)
+        when Some(out) then return out
+        when None      then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::UnknownOpcode, "unhandled WDDM opcode")
+      end
+    end
     ctx_idx = match lookup_owned_context(context_id, owner_group_id)
       when Ok(idx)  then idx
       when Err(out) then return out
@@ -780,9 +884,16 @@ impl VmSession
       else
         vk_objs.dispatch_vk_create_shader!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut spirv_cas)
       end
+    elsif opcode == op.OP_VK_CREATE_SHADER_MODULE_BY_HASH
+      if @contexts[ctx_idx].dxvk_proto_mode
+        dxdesc.dispatch_dxvk_create_shader_by_hash!(mut @contexts, ctx_idx, mut @vk_dev, payload, spirv_cas)
+      else
+        vk_objs.dispatch_vk_create_shader_by_hash!(mut @contexts, ctx_idx, mut @vk_dev, payload, spirv_cas)
+      end
     elsif opcode == op.OP_VK_QUEUE_SUBMIT2
       decision = drr.admit_submission!(@vm_id, now_mono_ns)
-      vk_sync.dispatch_vk_queue_submit_inner!(mut @contexts, ctx_idx, mut @vk_dev, resolve_sb(sb), payload, decision.throttle_ns)
+      extra_w = @shared_res.collect_pending_waits(@contexts[ctx_idx].dxvk.imported_shared_surfs)
+      vk_sync.dispatch_vk_queue_submit_with_waits!(mut @contexts, ctx_idx, mut @vk_dev, resolve_sb(sb), extra_w, payload, decision.throttle_ns)
     else
       dispatch_context_vk_local_op!(ctx_idx, opcode, sb, payload)
     end

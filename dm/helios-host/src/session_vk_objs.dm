@@ -817,6 +817,49 @@ pub def dispatch_vk_create_shader!(
   end
 end
 
+# Real 32-byte BLAKE3 SpirvCas lookup for non-DXVK OP_VK_CREATE_SHADER_MODULE_BY_HASH (0x0181) (HOST-04).
+pub def dispatch_vk_create_shader_by_hash!(
+  mut contexts: Array[res.VmContextEntry],
+  ctx_idx: UInt64,
+  mut vk_dev: vk_exec.VkExecDevice,
+  payload: Bytes,
+  spirv_cas: cache.SpirvCas
+) -> sa.DispatchOutcome
+  mut r = codec.BinReader.from_bytes(payload)
+  mut h32: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  for hi in 0...32
+    h32[hi] = match r.read_u8! when Ok(v) then v when Err(_) then return vk_result_ok_reply(slab.VK_ERROR_UNKNOWN) end
+  end
+  validated = match spirv_cas.get(h32)
+    when Some(v) then v
+    when None    then return vk_result_ok_reply(-3_i32)
+  end
+  mut code_bytes = Array[UInt8].with_capacity(validated.words.size.to_u64 * 4_u64)
+  for i in 0_u64...validated.words.size.to_u64
+    w_u = validated.words[i]
+    code_bytes.push!((w_u & 0xFF_u32).to_u8); code_bytes.push!(((w_u >> 8_u32) & 0xFF_u32).to_u8)
+    code_bytes.push!(((w_u >> 16_u32) & 0xFF_u32).to_u8); code_bytes.push!(((w_u >> 24_u32) & 0xFF_u32).to_u8)
+  end
+  mut vk_sm: UInt64 = 0_u64
+  if vk_dev.alive?
+    vk_sm = match vk_dev.create_shader_module!(code_bytes.as_bytes)
+      when Ok(sm)  then sm
+      when Err(rc) then return sa.DispatchOutcome.err_reply(rc, op.HeliosErrorCode::SpirvValidationFailed, "vkCreateShaderModuleByHash failed")
+    end
+  end
+  shader = res.ShaderResource.new(blake3_hash: validated.blake3_hash, word_count: validated.words.size.to_u64, vk_handle: vk_sm)
+  match contexts[ctx_idx].shaders.insert!(shader)
+    when Ok(h)
+      mut w = codec.BinWriter.create
+      w.write_u64!(h.raw)
+      w.write_u64!(validated.words.size.to_u64)
+      sa.DispatchOutcome.ok_reply(w.to_array)
+    when Err(e)
+      if vk_dev.alive? && vk_sm != 0_u64 then vk_dev.destroy_shader_module!(vk_sm) end
+      sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "shader handle cap exceeded")
+  end
+end
+
 def dispatch_vk_destroy_shader!(mut contexts: Array[res.VmContextEntry], ctx_idx: UInt64, mut vk_dev: vk_exec.VkExecDevice, payload: Bytes) -> sa.DispatchOutcome
   mut r = codec.BinReader.from_bytes(payload)
   raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyShaderModule missing handle") end

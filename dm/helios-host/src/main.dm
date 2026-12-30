@@ -22,6 +22,8 @@ import session_auth as sa
 import control_api as api
 import control_http as chttp
 import diag_probe as diag
+import shared_res as shres
+import wddm_dispatch as wddm
 import transport as xport
 import shm_poller as sp
 import vk_abi as vk_abi
@@ -30,6 +32,7 @@ import cuda_abi as cuda_abi
 import cuda_exec as cuda_exec
 import helios_proto.opcodes as op
 import helios_proto.handle as handle
+import helios_shm.constants as shm_c
 
 # ============================================================================
 # 1. Cross-Module Formally Verified Invariants (Locked in `specs.lock`)
@@ -338,6 +341,17 @@ pub verified total def host_diag_ttl_clamped(raw_sec: UInt32) -> res: UInt32
   diag.clamp_debug_trace_ttl_sec(raw_sec)
 end
 
+# End-to-end RFC-0003 WDDM shared refcount conservation, coalesced IRQ, and KMD sync slot invariant.
+pub verified total def host_wddm_shared_refs_and_irq_safe?(kmd_refs: UInt32, ctx_refs: UInt32) -> res: Bool
+  requires kmd_refs < 0xFFFF_FFFE_u32 && ctx_refs < 0xFFFF_FFFE_u32
+  ensures  res == true
+
+  shres.shared_ref_roundtrip_conserved?(kmd_refs, ctx_refs) &&
+  shm_c.sync_slot_partition(320_u16) == 1_u8 &&
+  wddm.wddm_hirq_header_valid?(0x51524948_u32, 1_u32, 3_u32) &&
+  !wddm.wddm_should_pulse_fence_irq?(false, true)
+end
+
 # ============================================================================
 # 2. CLI Help, Self-Test / Live GPU Probe, and Control-Plane Daemon Loop
 # ============================================================================
@@ -391,6 +405,7 @@ pub def run_self_test(host_cfg: cfg.HostConfig) -> Int32
   if host_cuda_oversized_block_rejected(1_u32, 2048_u32) then return 1_i32 end
   if host_cuda_memset_d32_within_1gib(256_u64) != 1024_u64 then return 1_i32 end
   if host_diag_ttl_clamped(0_u32) != 1800_u32 then return 1_i32 end
+  if !host_wddm_shared_refs_and_irq_safe?(1_u32, 2_u32) then return 1_i32 end
   if h_resp.status != 200_u16 || g_resp.status != 200_u16 then return 1_i32 end
   0_i32
 end

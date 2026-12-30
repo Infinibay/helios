@@ -379,11 +379,14 @@ def dispatch_dxvk_create_image_view!(mut contexts: Array[res.VmContextEntry], ct
   acnt = match r.read_u32! when Ok(v) then v when Err(_) then 1_u32 end
   vusage = if r.remaining >= 4_u64 then match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end else 0_u32 end
   min_lod = if r.remaining >= 4_u64 then match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end else 0_u32 end
+  ycbcr_h = if r.remaining >= 8_u64 then match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end else 0_u64 end
   vk_img = contexts[ctx_idx].dxvk.images.get(ih)
+  vk_ycbcr = if ycbcr_h != 0_u64 then contexts[ctx_idx].dxvk.ycbcr_conversions.get(ycbcr_h) else 0_u64 end
   mut vk_iv: UInt64 = 0_u64
   if vk_dev.alive? && vk_img != 0_u64
     mut u_ci = Array[UInt8].filled(24_u64, 0_u8)
     mut ml_ci = Array[UInt8].filled(24_u64, 0_u8)
+    mut yc_ci = Array[UInt8].filled(24_u64, 0_u8)
     mut p_next: UInt64 = 0_u64
     if vusage != 0_u32
       abi.put_u32!(mut u_ci, abi.VK_OFF_STYPE, dffi.STYPE_IMAGE_VIEW_USAGE_CREATE_INFO)
@@ -395,6 +398,12 @@ def dispatch_dxvk_create_image_view!(mut contexts: Array[res.VmContextEntry], ct
       abi.put_u64!(mut ml_ci, abi.VK_OFF_PNEXT, p_next)
       abi.put_u32!(mut ml_ci, 16, min_lod)
       p_next = ffi.ptr_to_u64(ml_ci.as_ptr)
+    end
+    if vk_ycbcr != 0_u64
+      abi.put_u32!(mut yc_ci, abi.VK_OFF_STYPE, dffi.STYPE_SAMPLER_YCBCR_CONVERSION_INFO)
+      abi.put_u64!(mut yc_ci, abi.VK_OFF_PNEXT, p_next)
+      abi.put_u64!(mut yc_ci, 16, vk_ycbcr)
+      p_next = ffi.ptr_to_u64(yc_ci.as_ptr)
     end
     mut ci = Array[UInt8].filled(80_u64, 0_u8)
     abi.put_u32!(mut ci, abi.VK_OFF_STYPE, abi.VK_STYPE_IMAGE_VIEW_CREATE_INFO)
@@ -442,6 +451,7 @@ def dispatch_dxvk_create_sampler!(mut contexts: Array[res.VmContextEntry], ctx_i
   mut cbc_ci = Array[UInt8].filled(40_u64, 0_u8)
   mut red_ci = Array[UInt8].filled(24_u64, 0_u8)
   mut swz_ci = Array[UInt8].filled(40_u64, 0_u8)
+  mut yc_ci = Array[UInt8].filled(24_u64, 0_u8)
   mut p_next: UInt64 = 0_u64
   if has_cbc
     abi.put_u32!(mut cbc_ci, abi.VK_OFF_STYPE, dffi.STYPE_SAMPLER_CUSTOM_BORDER_COLOR_EXT)
@@ -469,6 +479,16 @@ def dispatch_dxvk_create_sampler!(mut contexts: Array[res.VmContextEntry], ctx_i
     abi.put_u32!(mut swz_ci, 32, if srgb then 1_u32 else 0_u32 end)
     p_next = ffi.ptr_to_u64(swz_ci.as_ptr)
   end
+  if r.remaining >= 8_u64
+    yc_h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+    vk_yc = if yc_h != 0_u64 then contexts[ctx_idx].dxvk.ycbcr_conversions.get(yc_h) else 0_u64 end
+    if vk_yc != 0_u64
+      abi.put_u32!(mut yc_ci, abi.VK_OFF_STYPE, dffi.STYPE_SAMPLER_YCBCR_CONVERSION_INFO)
+      abi.put_u64!(mut yc_ci, abi.VK_OFF_PNEXT, p_next)
+      abi.put_u64!(mut yc_ci, 16, vk_yc)
+      p_next = ffi.ptr_to_u64(yc_ci.as_ptr)
+    end
+  end
   mut vk_s: UInt64 = 0_u64
   if vk_dev.alive?
     mut ci = Array[UInt8].filled(80_u64, 0_u8)
@@ -490,6 +510,40 @@ def dispatch_dxvk_create_sampler!(mut contexts: Array[res.VmContextEntry], ctx_i
   end
   contexts[ctx_idx].dxvk.samplers.put!(sh, vk_s)
   if vk_s != 0_u64 then contexts[ctx_idx].replay_table.add_sampler!(sh, vk_s) end
+  vk_res_reply(gpu.VK_SUCCESS)
+end
+
+def dispatch_dxvk_create_sampler_ycbcr!(mut contexts: Array[res.VmContextEntry], ctx_idx: UInt64, mut vk_dev: vk_exec.VkExecDevice, payload: Bytes) -> sa.DispatchOutcome
+  mut r = codec.BinReader.from_bytes(payload)
+  yh = match r.read_u64! when Ok(v) then v when Err(_) then return vk_res_reply(slab.VK_ERROR_UNKNOWN) end
+  fmt = match r.read_i32! when Ok(v) then v when Err(_) then 1000156003_i32 end
+  model = match r.read_i32! when Ok(v) then v when Err(_) then 3_i32 end
+  rng = match r.read_i32! when Ok(v) then v when Err(_) then 1_i32 end
+  c0 = match r.read_i32! when Ok(v) then v when Err(_) then 0_i32 end
+  c1 = match r.read_i32! when Ok(v) then v when Err(_) then 0_i32 end
+  c2 = match r.read_i32! when Ok(v) then v when Err(_) then 0_i32 end
+  c3 = match r.read_i32! when Ok(v) then v when Err(_) then 0_i32 end
+  xoff = match r.read_i32! when Ok(v) then v when Err(_) then 0_i32 end
+  yoff = match r.read_i32! when Ok(v) then v when Err(_) then 0_i32 end
+  flt = match r.read_i32! when Ok(v) then v when Err(_) then 1_i32 end
+  expl = match r.read_bool! when Ok(v) then v when Err(_) then false end
+  mut vk_yc: UInt64 = 0_u64
+  if vk_dev.alive?
+    # LP64 VkSamplerYcbcrConversionCreateInfo (64B)
+    mut ci = Array[UInt8].filled(64_u64, 0_u8)
+    abi.put_u32!(mut ci, abi.VK_OFF_STYPE, dffi.STYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO)
+    abi.put_u32!(mut ci, 16, fmt.to_u32); abi.put_u32!(mut ci, 20, model.to_u32); abi.put_u32!(mut ci, 24, rng.to_u32)
+    abi.put_u32!(mut ci, 28, c0.to_u32); abi.put_u32!(mut ci, 32, c1.to_u32); abi.put_u32!(mut ci, 36, c2.to_u32); abi.put_u32!(mut ci, 40, c3.to_u32)
+    abi.put_u32!(mut ci, 44, xoff.to_u32); abi.put_u32!(mut ci, 48, yoff.to_u32); abi.put_u32!(mut ci, 52, flt.to_u32)
+    abi.put_u32!(mut ci, 56, if expl then 1_u32 else 0_u32 end)
+    vk_yc = match dffi.create_sampler_ycbcr_conversion_raw!(vk_dev.device_ptr, ci.as_ptr)
+      when Ok(v) then v
+      when Err(rc)
+        log_err(contexts[ctx_idx].context_id, "vkCreateSamplerYcbcrConversion", rc, "YCbCr conversion failed")
+        return vk_res_reply(rc)
+    end
+  end
+  contexts[ctx_idx].dxvk.ycbcr_conversions.put!(yh, vk_yc)
   vk_res_reply(gpu.VK_SUCCESS)
 end
 
@@ -547,6 +601,14 @@ pub def dispatch_dxvk_res_op!(
     h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
     old = contexts[ctx_idx].dxvk.samplers.remove_val!(h)
     if vk_dev.alive? && old != 0_u64 then vk_dev.destroy_sampler!(old) end
+    Some(vk_res_reply(gpu.VK_SUCCESS))
+  elsif opcode == op.OP_VK_CREATE_SAMPLER_YCBCR
+    Some(dispatch_dxvk_create_sampler_ycbcr!(mut contexts, ctx_idx, mut vk_dev, payload))
+  elsif opcode == op.OP_VK_DESTROY_SAMPLER_YCBCR
+    mut r = codec.BinReader.from_bytes(payload)
+    h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+    old = contexts[ctx_idx].dxvk.ycbcr_conversions.remove_val!(h)
+    if vk_dev.alive? && old != 0_u64 then dffi.destroy_sampler_ycbcr_conversion_raw!(vk_dev.device_ptr, old) end
     Some(vk_res_reply(gpu.VK_SUCCESS))
   elsif opcode == op.OP_VK_GET_DEVICE_IMAGE_MEM_REQS
     Some(dispatch_dxvk_get_dev_image_mem_reqs(vk_dev, payload))

@@ -52,6 +52,12 @@ pub const STYPE_IMAGE_SUBRESOURCE_2_KHR: UInt32 = 1000338003_u32
 pub const STYPE_MUTABLE_DESC_TYPE_CREATE_INFO_EXT: UInt32 = 1000351002_u32
 pub const STYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_EXT: UInt32 = 1000355001_u32
 pub const STYPE_PIPELINE_COLOR_WRITE_CREATE_INFO_EXT: UInt32 = 1000381001_u32
+pub const STYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO: UInt32 = 1000156000_u32
+pub const STYPE_SAMPLER_YCBCR_CONVERSION_INFO: UInt32 = 1000156001_u32
+pub const STYPE_PIPELINE_RAST_STATE_STREAM_EXT: UInt32 = 1000028012_u32
+pub const STYPE_PIPELINE_RAST_CONSERVATIVE_STATE_EXT: UInt32 = 1000101001_u32
+pub const STYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT: UInt32 = 1000081000_u32
+pub const STYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT: UInt32 = 1000081001_u32
 pub const STYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT: UInt32 = 1000391001_u32
 pub const STYPE_SAMPLER_BORDER_COLOR_COMP_MAP_EXT: UInt32 = 1000411001_u32
 pub const STYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS: UInt32 = 1000413003_u32
@@ -288,6 +294,28 @@ pub def create_sampler_raw!(dev_ptr: RawPtr, p_ci: RawPtr) -> Result[UInt64, Int
   mut out = Array[UInt8].filled(8_u64, 0_u8)
   rc = trusted(reason: "vkCreateSampler(DXVK)") do vkdxvk.create_sampler(dev_ptr, p_ci, Ffi.null, out.as_mut_ptr) end
   if rc == abi.VK_SUCCESS then Ok(endian.read_le_u64(out.as_bytes, 0_u64)) else Err(rc) end
+end
+
+pub def create_sampler_ycbcr_conversion_raw!(dev_ptr: RawPtr, p_ci: RawPtr) -> Result[UInt64, Int32]
+  pfn0 = resolve_dev_pfn(dev_ptr, "vkCreateSamplerYcbcrConversion")
+  pfn = if pfn0 != 0_u64 then pfn0 else resolve_dev_pfn(dev_ptr, "vkCreateSamplerYcbcrConversionKHR") end
+  return Err(abi.VK_ERROR_EXTENSION_NOT_PRESENT) if pfn == 0_u64
+  mut out = Array[UInt8].filled(8_u64, 0_u8)
+  rc = trusted(reason: "vkCreateSamplerYcbcrConversion") do
+    Ffi.call[Int32](abi.u64_to_raw(pfn), dev_ptr, p_ci, Ffi.null, out.as_mut_ptr)
+  end
+  if rc == abi.VK_SUCCESS then Ok(endian.read_le_u64(out.as_bytes, 0_u64)) else Err(rc) end
+end
+
+pub def destroy_sampler_ycbcr_conversion_raw!(dev_ptr: RawPtr, conv: UInt64)
+  return if conv == 0_u64
+  pfn0 = resolve_dev_pfn(dev_ptr, "vkDestroySamplerYcbcrConversion")
+  pfn = if pfn0 != 0_u64 then pfn0 else resolve_dev_pfn(dev_ptr, "vkDestroySamplerYcbcrConversionKHR") end
+  if pfn != 0_u64
+    trusted(reason: "vkDestroySamplerYcbcrConversion") do
+      Ffi.call[Unit](abi.u64_to_raw(pfn), dev_ptr, conv, Ffi.null)
+    end
+  end
 end
 
 pub def create_desc_set_layout_raw!(dev_ptr: RawPtr, p_ci: RawPtr) -> Result[UInt64, Int32]

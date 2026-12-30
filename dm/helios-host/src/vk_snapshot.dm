@@ -196,6 +196,7 @@ pub def is_guest_allowed_device_extension?(name: StrView, bda_allowed: Bool) -> 
   return true if name == "VK_EXT_subgroup_size_control" || name == "VK_EXT_inline_uniform_block" || name == "VK_EXT_shader_demote_to_helper_invocation"
   return true if name == "VK_EXT_provoking_vertex" || name == "VK_EXT_color_write_enable" || name == "VK_EXT_custom_border_color"
   return true if name == "VK_EXT_shader_subgroup_ballot" || name == "VK_EXT_shader_subgroup_vote"
+  return true if name == "VK_EXT_conditional_rendering" || name == "VK_EXT_conservative_rasterization"
   false
 end
 
@@ -248,6 +249,13 @@ def probe_all_formats(pdev_ptr: RawPtr, api_version: UInt32, avail_names: Array[
       when None    then ()
     end
     match query_single_format(pdev_ptr, VK_FORMAT_A4B4G4R4_EXT, use_ff2)
+      when Some(e) then out.push!(e)
+      when None    then ()
+    end
+  end
+  # Multi-planar video formats (NV12, P010, I420) packed into 0-RTT PhysicalDeviceSnapshot bitmap (HOST-07/08).
+  for yuv_fmt in [1000156002_i32, 1000156003_i32, 1000156014_i32]
+    match query_single_format(pdev_ptr, yuv_fmt, use_ff2)
       when Some(e) then out.push!(e)
       when None    then ()
     end

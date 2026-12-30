@@ -24,6 +24,7 @@ import vk_dxvk_ffi as dffi
 import vk_dxvk_state as dxstate
 import session_auth as sa
 import session_resources as res
+import session_wsi as swsi
 
 def vk_res_reply(rc: Int32) -> sa.DispatchOutcome
   mut w = codec.BinWriter.create
@@ -639,7 +640,7 @@ pub def dispatch_dxvk_wsi_op!(
   elsif opcode == op.OP_WSI_WAIT_FOR_PRESENT
     Some(wait_dxvk_present(contexts, ctx_idx, payload))
   elsif opcode == op.OP_WSI_SET_CURSOR
-    Some(vk_res_reply(gpu.VK_SUCCESS))
+    Some(vk_res_reply(swsi.forward_wsi_set_cursor!(contexts[ctx_idx].context_id, mut present_ipc, payload)))
   elsif opcode == op.OP_WSI_PRESENT
     Some(present_dxvk_swapchain!(mut contexts, ctx_idx, mut vk_dev, mut present_ipc, sb, payload))
   else

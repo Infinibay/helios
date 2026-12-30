@@ -102,6 +102,12 @@ pub const OP_VK_CREATE_SAMPLER_YCBCR: UInt16 = 0x0159_u16
 pub const OP_VK_DESTROY_SAMPLER_YCBCR: UInt16 = 0x015A_u16
 pub const OP_VK_GET_DEVICE_IMAGE_MEM_REQS: UInt16 = 0x015B_u16
 pub const OP_VK_GET_DEVICE_IMAGE_SUBRESOURCE_LAYOUT: UInt16 = 0x015C_u16
+# 0x0160..=0x0164: Cross-Process Shared Surface & Shared Sync (RFC-0003 HOST-03)
+pub const OP_VK_EXPORT_SHARED_SURFACE: UInt16 = 0x0160_u16
+pub const OP_VK_IMPORT_SHARED_SURFACE: UInt16 = 0x0161_u16
+pub const OP_VK_SYNC_SHARED_SURFACE: UInt16 = 0x0162_u16
+pub const OP_VK_EXPORT_SHARED_SYNC: UInt16 = 0x0163_u16
+pub const OP_VK_IMPORT_SHARED_SYNC: UInt16 = 0x0164_u16
 
 # 0x0180..=0x01BF: Shaders, Descriptors & Pipelines
 pub const OP_VK_CREATE_SHADER_MODULE: UInt16 = 0x0180_u16
@@ -232,6 +238,20 @@ pub const OP_CUDA_MEMCPY_DTOH_ASYNC: UInt16 = 0x0A26_u16
 pub const OP_CUDA_MEMCPY_DTOD_ASYNC: UInt16 = 0x0A27_u16
 pub const OP_CUDA_FUNC_GET_PARAM_INFO: UInt16 = 0x0A28_u16
 
+# 0x0B00..=0x0BFF: WDDM 2.0+ KMD Wire Opcodes (RFC-0003 HOST-04)
+pub const OP_WDDM_RANGE_START: UInt16 = 0x0B00_u16
+pub const OP_WDDM_RANGE_END: UInt16 = 0x0BFF_u16
+
+pub const OP_WDDM_CREATE_STANDARD_SURFACE: UInt16 = 0x0B00_u16
+pub const OP_WDDM_PIN_SHARED_SURFACE: UInt16 = 0x0B01_u16
+pub const OP_WDDM_RELEASE_SHARED_SURFACE: UInt16 = 0x0B02_u16
+pub const OP_WDDM_SET_SCANOUT_MODE: UInt16 = 0x0B03_u16
+pub const OP_WDDM_PRESENT_PRIMARY: UInt16 = 0x0B04_u16
+pub const OP_WDDM_SUBMIT_DMA_BATCH: UInt16 = 0x0B05_u16
+pub const OP_WDDM_SIGNAL_FENCE: UInt16 = 0x0B06_u16
+pub const OP_WDDM_PREEMPT_ENGINE: UInt16 = 0x0B07_u16
+pub const OP_WDDM_RESET_ENGINE: UInt16 = 0x0B08_u16
+
 # Opcode domain classifiers
 pub const DOMAIN_UNKNOWN: UInt8 = 0_u8
 pub const DOMAIN_NOP_PAD: UInt8 = 1_u8
@@ -241,6 +261,7 @@ pub const DOMAIN_VULKAN_RT: UInt8 = 4_u8
 pub const DOMAIN_WSI: UInt8 = 5_u8
 pub const DOMAIN_EVENT: UInt8 = 6_u8
 pub const DOMAIN_CUDA: UInt8 = 7_u8
+pub const DOMAIN_WDDM: UInt8 = 8_u8
 
 # ============================================================================
 # Formally Verified Alignment, Opcode Range & Packet Header Framing Theorems
@@ -310,7 +331,7 @@ end
 
 # Disjoint opcode domain classification covering all Helios wire ranges.
 pub verified total def opcode_domain(op: UInt16) -> res: UInt8
-  ensures res <= 7_u8
+  ensures res <= 8_u8
   ensures (op == 0x0000_u16 ==> res == 1_u8)
   ensures ((op >= 0x0001_u16 && op <= 0x0007_u16) ==> res == 2_u8)
   ensures ((op >= 0x0100_u16 && op <= 0x021F_u16) ==> res == 3_u8)
@@ -318,6 +339,7 @@ pub verified total def opcode_domain(op: UInt16) -> res: UInt8
   ensures ((op >= 0x0801_u16 && op <= 0x0806_u16) ==> res == 5_u8)
   ensures ((op >= 0x0901_u16 && op <= 0x0905_u16) ==> res == 6_u8)
   ensures ((op >= 0x0A01_u16 && op <= 0x0A28_u16) ==> res == 7_u8)
+  ensures ((op >= 0x0B00_u16 && op <= 0x0B08_u16) ==> res == 8_u8)
 
   if op == 0x0000_u16
     1_u8
@@ -333,6 +355,8 @@ pub verified total def opcode_domain(op: UInt16) -> res: UInt8
     6_u8
   elsif op >= 0x0A01_u16 && op <= 0x0A28_u16
     7_u8
+  elsif op >= 0x0B00_u16 && op <= 0x0B08_u16
+    8_u8
   else
     0_u8
   end
@@ -348,6 +372,12 @@ pub verified total def opcode_cuda?(op: UInt16) -> res: Bool
   ensures res == (op >= 0x0A00_u16 && op <= 0x0AFF_u16)
 
   op >= 0x0A00_u16 && op <= 0x0AFF_u16
+end
+
+pub verified total def opcode_wddm?(op: UInt16) -> res: Bool
+  ensures res == (op >= 0x0B00_u16 && op <= 0x0BFF_u16)
+
+  op >= 0x0B00_u16 && op <= 0x0BFF_u16
 end
 
 # ============================================================================

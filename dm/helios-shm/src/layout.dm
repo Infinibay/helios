@@ -157,8 +157,14 @@ pub struct HostStatusBlock
   pacing_phase_offset_ns: Int64
   _pad_present: FixedArray[UInt8, 24]
 
-  # CL 3 (0x00C0..0x0100): Reserved Telemetry
-  _reserved_telemetry: FixedArray[UInt8, 64]
+  # CL 3 (0x00C0..0x0100): WDDM KMD Monitored Fences, VSync, Coalesced IRQ & Active Primary
+  kmd_fence_completed: UInt64
+  kmd_fence_node1_completed: UInt64
+  kmd_vsync_seq: UInt64
+  kmd_irq_armed: UInt32
+  kmd_active_primary_surface_id: UInt32
+  kmd_active_present_id: UInt64
+  _reserved_kmd: FixedArray[UInt64, 3]
 
   # CL 4..63 (0x0100..0x1000): Fast Sync / Timeline / Present ID Slots (480 * 8 = 3840 B)
   sync_slots: FixedArray[UInt64, 480]
@@ -573,6 +579,15 @@ pub def atomic_cas_u32(addr: UInt64, expected: UInt32, desired: UInt32) -> Bool
   Atomic.cas_i32(addr, expected.to_i32, desired.to_i32)
 end
 
+# Lock-free atomic exchange on an aligned 32-bit SHM slot (CAS loop).
+pub def atomic_exchange_u32(addr: UInt64, val: UInt32) -> UInt32
+  while true
+    cur = atomic_load_u32_acquire(addr)
+    return cur if atomic_cas_u32(addr, cur, val)
+  end
+  0_u32
+end
+
 # Monotonic lock-free `fetch_max` on an aligned 64-bit SHM slot (AcqRel CAS loop).
 pub def atomic_fetch_max_u64(addr: UInt64, val: UInt64) -> UInt64
   while true
@@ -916,5 +931,55 @@ impl StatusBlockView
     off = sync_slot_byte_offset(idx)
     Atomic.store_u64_release(@base_addr + off, value)
     true
+  end
+
+  # CL 3 (0x10C0..0x1100): WDDM KMD Monitored Fences, VSync, Coalesced IRQ & Active Primary
+  pub def load_kmd_fence_completed -> UInt64
+    Atomic.load_u64_acquire(@base_addr + c.HSB_OFF_KMD_FENCE_COMPLETED)
+  end
+
+  pub def advance_kmd_fence_completed!(val: UInt64) -> UInt64
+    atomic_fetch_max_u64(@base_addr + c.HSB_OFF_KMD_FENCE_COMPLETED, val)
+  end
+
+  pub def load_kmd_fence_node1_completed -> UInt64
+    Atomic.load_u64_acquire(@base_addr + c.HSB_OFF_KMD_FENCE_NODE1_COMPLETED)
+  end
+
+  pub def advance_kmd_fence_node1_completed!(val: UInt64) -> UInt64
+    atomic_fetch_max_u64(@base_addr + c.HSB_OFF_KMD_FENCE_NODE1_COMPLETED, val)
+  end
+
+  pub def load_kmd_vsync_seq -> UInt64
+    Atomic.load_u64_acquire(@base_addr + c.HSB_OFF_KMD_VSYNC_SEQ)
+  end
+
+  pub def advance_kmd_vsync_seq!(val: UInt64) -> UInt64
+    atomic_fetch_max_u64(@base_addr + c.HSB_OFF_KMD_VSYNC_SEQ, val)
+  end
+
+  pub def arm_kmd_irq!
+    atomic_store_u32_release(@base_addr + c.HSB_OFF_KMD_IRQ_ARMED, 1_u32)
+  end
+
+  # Coalesced fence IRQ latch: atomically clears `kmd_irq_armed` and returns true iff armed.
+  pub def consume_kmd_irq_armed! -> Bool
+    atomic_exchange_u32(@base_addr + c.HSB_OFF_KMD_IRQ_ARMED, 0_u32) != 0_u32
+  end
+
+  pub def load_kmd_active_primary_surface_id -> UInt32
+    atomic_load_u32_acquire(@base_addr + c.HSB_OFF_KMD_ACTIVE_PRIMARY_SURFACE_ID)
+  end
+
+  pub def store_kmd_active_primary_surface_id!(surf_id: UInt32)
+    atomic_store_u32_release(@base_addr + c.HSB_OFF_KMD_ACTIVE_PRIMARY_SURFACE_ID, surf_id)
+  end
+
+  pub def load_kmd_active_present_id -> UInt64
+    Atomic.load_u64_acquire(@base_addr + c.HSB_OFF_KMD_ACTIVE_PRESENT_ID)
+  end
+
+  pub def store_kmd_active_present_id!(present_id: UInt64)
+    Atomic.store_u64_release(@base_addr + c.HSB_OFF_KMD_ACTIVE_PRESENT_ID, present_id)
   end
 end

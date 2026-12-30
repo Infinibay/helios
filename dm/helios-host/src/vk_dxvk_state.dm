@@ -70,9 +70,13 @@ pub struct DxvkHandleTables
   events: replay.VkHandleMap
   query_pools: replay.VkHandleMap
   query_counts: replay.VkHandleMap
+  ycbcr_conversions: replay.VkHandleMap
   shm_slabs: Array[DxvkShmSlabEntry]
   swapchains: Array[DxvkSwapchainEntry]
   pending_retires: Array[DxvkPendingSyncRetire]
+  imported_shared_surfs: Array[UInt64]
+  imported_shared_img_handles: Array[UInt64]
+  imported_shared_sem_handles: Array[UInt64]
 end
 
 impl DxvkHandleTables
@@ -99,9 +103,13 @@ impl DxvkHandleTables
       events: replay.VkHandleMap.create,
       query_pools: replay.VkHandleMap.create,
       query_counts: replay.VkHandleMap.create,
+      ycbcr_conversions: replay.VkHandleMap.create,
       shm_slabs: Array[DxvkShmSlabEntry].new,
       swapchains: Array[DxvkSwapchainEntry].new,
-      pending_retires: Array[DxvkPendingSyncRetire].new
+      pending_retires: Array[DxvkPendingSyncRetire].new,
+      imported_shared_surfs: Array[UInt64].new,
+      imported_shared_img_handles: Array[UInt64].new,
+      imported_shared_sem_handles: Array[UInt64].new
     )
   end
 
@@ -262,6 +270,10 @@ pub def destroy_all_dxvk_tables!(
   samps = tbl.samplers.collect_non_zero_vals
   for i in 0_u64...samps.size
     vk_dev.destroy_sampler!(samps[i])
+  end
+  ycbcrs = tbl.ycbcr_conversions.collect_non_zero_vals
+  for i in 0_u64...ycbcrs.size
+    dffi.destroy_sampler_ycbcr_conversion_raw!(dev_ptr, ycbcrs[i])
   end
   ivs = tbl.image_views.collect_non_zero_vals
   for i in 0_u64...ivs.size

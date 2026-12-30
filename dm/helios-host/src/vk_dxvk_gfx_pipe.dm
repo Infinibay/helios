@@ -131,6 +131,9 @@ struct ParsedGfxTail
   has_tess: Bool
   has_vi: Bool
   has_ia: Bool
+  has_cons_rast: Bool
+  cons_rast_mode: Int32
+  cons_overest_bits: UInt32
 end
 
 def decode_gfx_tail!(mut r: codec.BinReader) -> Result[ParsedGfxTail, String]
@@ -177,8 +180,10 @@ def decode_gfx_tail!(mut r: codec.BinReader) -> Result[ParsedGfxTail, String]
   _flags2 = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
   has_vi = match r.read_bool! when Ok(v) then v when Err(_) then true end
   has_ia = match r.read_bool! when Ok(v) then v when Err(_) then true end
-  # Skip trailing optional conservative rast / FSR / dynamic rendering local read fields.
-  _ = r.read_bool!; _ = r.read_i32!; _ = r.read_u32!
+  # Trailing optional conservative rast / FSR / dynamic rendering local read fields (HOST-08).
+  has_cons_rast = match r.read_bool! when Ok(v) then v when Err(_) then false end
+  cons_rast_mode = match r.read_i32! when Ok(v) then v when Err(_) then 0_i32 end
+  cons_overest_bits = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
   _ = r.read_bool!; _ = r.read_u32!; _ = r.read_u32!; _ = r.read_i32!; _ = r.read_i32!
   _ = r.read_bool!
   rl_cnt = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
@@ -198,7 +203,8 @@ def decode_gfx_tail!(mut r: codec.BinReader) -> Result[ParsedGfxTail, String]
     has_dclip: has_dclip, dclip_en: dclip_en, has_tdom: has_tdom, tdom: tdom,
     has_rstream: has_rstream, rstream: rstream, neg_one: neg_one, has_prov: has_prov, prov_mode: prov_mode,
     has_line: has_line, line_mode: line_mode, stip_en: stip_en, stip_fac: stip_fac, stip_pat: stip_pat,
-    cw_enables: take cws, has_tess: has_tess, has_vi: has_vi, has_ia: has_ia
+    cw_enables: take cws, has_tess: has_tess, has_vi: has_vi, has_ia: has_ia,
+    has_cons_rast: has_cons_rast, cons_rast_mode: cons_rast_mode, cons_overest_bits: cons_overest_bits
   ))
 end
 
@@ -370,6 +376,23 @@ def build_rast_and_cb_pnext!(tail: ParsedGfxTail, mut st: ParsedGfxStates, mut k
     line_ci[29] = ((tail.stip_pat >> 8_u16) & 0xFF_u16).to_u8
     rast_pnext = ffi.ptr_to_u64(line_ci.as_ptr)
     keep.push!(take line_ci)
+  end
+  if tail.has_rstream
+    mut rs_ci = Array[UInt8].filled(24_u64, 0_u8)
+    abi.put_u32!(mut rs_ci, 0, dffi.STYPE_PIPELINE_RAST_STATE_STREAM_EXT)
+    abi.put_u64!(mut rs_ci, 8, rast_pnext)
+    abi.put_u32!(mut rs_ci, 20, tail.rstream)
+    rast_pnext = ffi.ptr_to_u64(rs_ci.as_ptr)
+    keep.push!(take rs_ci)
+  end
+  if tail.has_cons_rast
+    mut cr_ci = Array[UInt8].filled(32_u64, 0_u8)
+    abi.put_u32!(mut cr_ci, 0, dffi.STYPE_PIPELINE_RAST_CONSERVATIVE_STATE_EXT)
+    abi.put_u64!(mut cr_ci, 8, rast_pnext)
+    abi.put_u32!(mut cr_ci, 20, tail.cons_rast_mode.to_u32)
+    abi.put_u32!(mut cr_ci, 24, tail.cons_overest_bits)
+    rast_pnext = ffi.ptr_to_u64(cr_ci.as_ptr)
+    keep.push!(take cr_ci)
   end
   abi.put_u64!(mut st.rast, 8, rast_pnext)
   if tail.cw_enables.size > 0_u64

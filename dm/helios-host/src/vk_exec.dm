@@ -299,7 +299,7 @@ impl VkExecDevice
       submit_in_flight: FixedArray.filled(false), submit_cursor: 0_u64,
       readback_stg_buf: FixedArray.filled(0_u64), readback_stg_mem: FixedArray.filled(0_u64),
       readback_stg_cap: FixedArray.filled(0_u64), readback_fences: FixedArray.filled(0_u64),
-      readback_in_flight: FixedArray.filled(false), bda_allowed: bda_allowed, conditional_rendering_enabled: false,
+      readback_in_flight: FixedArray.filled(false), bda_allowed: bda_allowed, conditional_rendering_enabled: init.conditional_rendering_enabled,
       snapshot_data: init.snapshot_data
     ))
   end
@@ -316,6 +316,7 @@ impl VkExecDevice
   pub def supports_external_memory_host? -> Bool = @ext_memory_host_enabled
   pub def supports_external_memory_fd? -> Bool = @ext_memory_fd_enabled && @pfn_get_mem_fd_khr != 0_u64
   pub def supports_device_fault? -> Bool = @device_fault_enabled && @pfn_get_device_fault_info != 0_u64
+  pub def supports_conditional_rendering? -> Bool = @conditional_rendering_enabled
   pub def coherent_shm_memory_type_index -> UInt32 = @coherent_shm_mem_type_index
 
   pub def memory_type_flags(mem_type_idx: UInt32) -> UInt32

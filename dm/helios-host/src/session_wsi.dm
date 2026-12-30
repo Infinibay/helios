@@ -252,6 +252,26 @@ def dispatch_wsi_present!(
   sa.DispatchOutcome.ok_reply(w.to_array)
 end
 
+# Forwards `OP_WSI_SET_CURSOR` over HPRS `present_ipc.send_set_cursor!` (`HOST-07`).
+pub def forward_wsi_set_cursor!(
+  ctx_id: UInt32,
+  mut present_ipc: pipc.PresentIpcClient,
+  payload: Bytes
+) -> Int32
+  return gpu.VK_SUCCESS if payload.size == 0_u64
+  mut r = codec.BinReader.from_bytes(payload)
+  req = match present.WsiSetCursorReq.decode(mut r)
+    when Ok(v)  then v
+    when Err(_) then return slab.VK_ERROR_UNKNOWN
+  end
+  if present_ipc.connected?
+    flags = if req.visible then present.CURSOR_FLAG_VISIBLE else 0_u16 end
+    hdr = present.set_cursor_header_new(flags, ctx_id, req.width, req.height, req.hotspot_x, req.hotspot_y, req.rgba.size.to_u32)
+    _ = present_ipc.send_set_cursor!(hdr, req.rgba.as_bytes)
+  end
+  gpu.VK_SUCCESS
+end
+
 # Dispatches all `OP_WSI_*` swapchain/present operations.
 pub def dispatch_wsi_op!(
   opcode: UInt16,
@@ -271,6 +291,10 @@ pub def dispatch_wsi_op!(
     Some(dispatch_wsi_destroy_swapchain!(mut contexts, ctx_idx, mut vk_dev, mut present_ipc, mut wsi_pool, payload))
   elsif opcode == op.OP_WSI_PRESENT
     Some(dispatch_wsi_present!(mut contexts, ctx_idx, mut vk_dev, mut present_ipc, payload))
+  elsif opcode == op.OP_WSI_SET_CURSOR
+    rc = forward_wsi_set_cursor!(contexts[ctx_idx].context_id, mut present_ipc, payload)
+    mut w = codec.BinWriter.create; w.write_i32!(rc)
+    Some(sa.DispatchOutcome.ok_reply(w.to_array))
   else
     None
   end

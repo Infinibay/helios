@@ -112,7 +112,13 @@ def test_status_block_and_queue_ctrl_abi!
     pacing_flags: 0_u32,
     pacing_phase_offset_ns: 0,
     _pad_present: FixedArray.filled(0_u8),
-    _reserved_telemetry: FixedArray.filled(0_u8),
+    kmd_fence_completed: 0_u64,
+    kmd_fence_node1_completed: 0_u64,
+    kmd_vsync_seq: 0_u64,
+    kmd_irq_armed: 0_u32,
+    kmd_active_primary_surface_id: 0_u32,
+    kmd_active_present_id: 0_u64,
+    _reserved_kmd: FixedArray.filled(0_u64),
     sync_slots: FixedArray.filled(0_u64)
   )
   hb = Mem.addr_of(hsb)
@@ -134,8 +140,37 @@ def test_status_block_and_queue_ctrl_abi!
   test.eq!(off_of(hb, Mem.addr_of(hsb.last_encode_us)), 0x0098_u64)
   test.eq!(off_of(hb, Mem.addr_of(hsb.pacing_flags)), 0x009C_u64)
   test.eq!(off_of(hb, Mem.addr_of(hsb.pacing_phase_offset_ns)), 0x00A0_u64)
-  test.eq!(off_of(hb, Mem.addr_of(hsb._reserved_telemetry)), 0x00C0_u64)
+  test.eq!(off_of(hb, Mem.addr_of(hsb.kmd_fence_completed)), 0x00C0_u64)
+  test.eq!(off_of(hb, Mem.addr_of(hsb.kmd_fence_node1_completed)), 0x00C8_u64)
+  test.eq!(off_of(hb, Mem.addr_of(hsb.kmd_vsync_seq)), 0x00D0_u64)
+  test.eq!(off_of(hb, Mem.addr_of(hsb.kmd_irq_armed)), 0x00D8_u64)
+  test.eq!(off_of(hb, Mem.addr_of(hsb.kmd_active_primary_surface_id)), 0x00DC_u64)
+  test.eq!(off_of(hb, Mem.addr_of(hsb.kmd_active_present_id)), 0x00E0_u64)
+  test.eq!(off_of(hb, Mem.addr_of(hsb._reserved_kmd)), 0x00E8_u64)
   test.eq!(off_of(hb, Mem.addr_of(hsb.sync_slots)), 0x0100_u64)
+  test.eq!(c.sync_slot_partition(0_u16), 0_u8)
+  test.eq!(c.sync_slot_partition(319_u16), 0_u8)
+  test.eq!(c.sync_slot_partition(320_u16), 1_u8)
+  test.eq!(c.sync_slot_partition(383_u16), 1_u8)
+  test.eq!(c.sync_slot_partition(384_u16), 2_u8)
+  test.eq!(c.sync_slot_partition(479_u16), 2_u8)
+  test.eq!(c.sync_slot_partition(480_u16), 3_u8)
+  test.eq!(c.HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP, 32_u16)
+  test.eq!(c.HPRS_PRESENT_FLAG_DEMOTE_DESKTOP, 64_u16)
+  mut sbv = layout.StatusBlockView.from_addr(ffi.ptr_to_u64(hb))
+  _ = sbv.advance_kmd_fence_completed!(42_u64)
+  _ = sbv.advance_kmd_fence_node1_completed!(7_u64)
+  _ = sbv.advance_kmd_vsync_seq!(99_u64)
+  sbv.arm_kmd_irq!
+  assert(sbv.consume_kmd_irq_armed!)
+  assert(!sbv.consume_kmd_irq_armed!)
+  sbv.store_kmd_active_primary_surface_id!(123_u32)
+  sbv.store_kmd_active_present_id!(456_u64)
+  test.eq!(sbv.load_kmd_fence_completed, 42_u64)
+  test.eq!(sbv.load_kmd_fence_node1_completed, 7_u64)
+  test.eq!(sbv.load_kmd_vsync_seq, 99_u64)
+  test.eq!(sbv.load_kmd_active_primary_surface_id, 123_u32)
+  test.eq!(sbv.load_kmd_active_present_id, 456_u64)
 
   test.eq!(Mem.size_of[layout.QueuePairControl](), 512_u64)
   test.eq!(Mem.align_of[layout.QueuePairControl](), 64_u64)

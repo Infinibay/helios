@@ -75,10 +75,16 @@ pub struct RegisteredVm
   vram_hard_mib: UInt64
   vram_soft_mib: UInt64
   drr_weight: UInt32
+  irq_sock_path: Option[String]
+  wddm_mode: Bool
 end
 
 impl Clone for RegisteredVm
   pub def clone -> RegisteredVm
+    irq_copy = match @irq_sock_path
+      when Some(p) then Some(p.clone)
+      when None    then None
+    end
     RegisteredVm.new(
       vm_id: @vm_id.clone,
       shm_path: @shm_path.clone,
@@ -90,7 +96,9 @@ impl Clone for RegisteredVm
       worker_pid: @worker_pid,
       vram_hard_mib: @vram_hard_mib,
       vram_soft_mib: @vram_soft_mib,
-      drr_weight: @drr_weight
+      drr_weight: @drr_weight,
+      irq_sock_path: take irq_copy,
+      wddm_mode: @wddm_mode
     )
   end
 end
@@ -257,6 +265,8 @@ pub struct RegisterVmParams
   vram_hard_mib: UInt64
   vram_soft_mib: UInt64
   drr_weight: UInt32
+  irq_sock_path: Option[String]
+  wddm_mode: Bool
 end
 
 pub struct PendingShmWorker
@@ -589,6 +599,11 @@ impl VmRegistry
         @vms[idx].vram_hard_mib = hard_mib
         @vms[idx].vram_soft_mib = soft_mib
         @vms[idx].drr_weight = weight
+        match params.irq_sock_path
+          when Some(p) then @vms[idx].irq_sock_path = Some(p.clone)
+          when None    then ()
+        end
+        if params.wddm_mode then @vms[idx].wddm_mode = true end
         @services.vram_ledger.register_vm!(ledger.VmVramPolicy.new(
           vm_id: vm_id.to_string,
           hard_limit_bytes: hard_bytes,
@@ -633,7 +648,9 @@ impl VmRegistry
           worker_pid: None,
           vram_hard_mib: hard_mib,
           vram_soft_mib: soft_mib,
-          drr_weight: weight
+          drr_weight: weight,
+          irq_sock_path: params.irq_sock_path,
+          wddm_mode: params.wddm_mode
         )
         @vms.push!(entry.clone)
         Ok(entry)
@@ -754,6 +771,11 @@ def render_vm_json(vm: RegisteredVm, reg: VmRegistry) -> String
   end
   vb.kv_i64!("gpu_index", vm.gpu_index.to_i64)
   vb.kv_str!("mode", cfg.sandbox_mode_name(vm.sandbox_mode))
+  vb.kv_bool!("wddm_mode", vm.wddm_mode)
+  match vm.irq_sock_path
+    when Some(p) then vb.kv_str!("irq_sock_path", p)
+    when None    then vb.kv_null!("irq_sock_path")
+  end
   match vm.worker_pid
     when Some(p) then vb.kv_i64!("pid", p)
     when None    then vb.kv_i64!("pid", os.pid)
@@ -860,10 +882,13 @@ def parse_register_vm_params(body: StrView, host_cfg: cfg.HostConfig) -> Registe
     when Some(v) then if v >= 1 && v <= 16 then v.to_u32 else 1_u32 end
     when None    then 1_u32
   end
+  irq_sock_opt = json.get_str(body, "irq_sock_path")
+  wddm_flag = match json.get_bool(body, "wddm_mode") when Some(b) then b when None then false end
   RegisterVmParams.new(
     shm_path: take shm_path_opt, shm_size_mib: shm_mib, queue_count: q_cnt,
     gpu_index: gpu_idx, vsock_cid: cid, vram_hard_mib: hard_mib,
-    vram_soft_mib: soft_mib, drr_weight: weight
+    vram_soft_mib: soft_mib, drr_weight: weight,
+    irq_sock_path: take irq_sock_opt, wddm_mode: wddm_flag
   )
 end
 
@@ -951,6 +976,16 @@ pub def handle_http_request!(mut reg: VmRegistry, req: HttpRequest) -> HttpRespo
     return HttpResponse.json(200_u16, "OK", render_gpus_json(reg))
   elsif req.method == "GET" && req.path == "/v1/vms"
     return HttpResponse.json(200_u16, "OK", render_vms_json(reg))
+  elsif req.method == "POST" && (req.path == "/v1/vms" || req.path == "/vms")
+    vm_id = match json.get_str(req.body, "vm_id")
+      when Some(v) then v
+      when None    then return HttpResponse.error(400_u16, "Bad Request", "missing vm_id")
+    end
+    params = parse_register_vm_params(req.body, reg.host_cfg)
+    return match reg.register_vm!(vm_id, take params)
+      when Ok(vm)   then HttpResponse.json(200_u16, "OK", render_vm_json(vm, reg))
+      when Err(msg) then HttpResponse.error(400_u16, "Bad Request", msg)
+    end
   elsif req.method == "GET" && req.path == "/v1/diag/gpu-caps"
     body = diag.render_diag_gpu_caps_json(reg.gpus, reg.host_cfg.bda_allowed?, reg.vms.size.to_u64, reg.services.vram_ledger.total_allocated)
     return HttpResponse.json(200_u16, "OK", body)
