@@ -481,7 +481,10 @@ rm -f "${DESTDIR}${LEGACY_ENV_D_PATH}" "${DESTDIR}${LEGACY_PROFILE_PATH}"
   # Native GTK4 Vulkan rendering directly on Helios (skips EGL swrast -> Zink double translation).
   echo "GSK_RENDERER=vulkan"
   if [[ "${ENABLE_GLOBAL_ZINK}" -eq 1 ]]; then
-    echo "MESA_LOADER_DRIVER_OVERRIDE=zink"
+    # Use GALLIUM_DRIVER=zink + LIBGL_KOPPER_DRI2=1 WITHOUT MESA_LOADER_DRIVER_OVERRIDE=zink:
+    # on Mesa 26.2+ with 2D-only virtio-gpu, omitting MESA_LOADER_DRIVER_OVERRIDE routes
+    # GLX and all 6 EGL platforms (Wayland, X11, Surfaceless, GBM, Device) cleanly to
+    # Kopper non-DRM Zink without failing zink_drm_create_screen(renderD128).
     echo "GALLIUM_DRIVER=zink"
     echo "MESA_GL_VERSION_OVERRIDE=4.6"
     echo "ZINK_DESCRIPTORS=lazy"
@@ -503,7 +506,6 @@ strip_etc_environment_block "${DESTDIR}${ETC_ENV_PATH}"
   echo "PRESSURE_VESSEL_FILESYSTEMS_RW=/run/helios"
   echo "GSK_RENDERER=vulkan"
   if [[ "${ENABLE_GLOBAL_ZINK}" -eq 1 ]]; then
-    echo "MESA_LOADER_DRIVER_OVERRIDE=zink"
     echo "GALLIUM_DRIVER=zink"
     echo "MESA_GL_VERSION_OVERRIDE=4.6"
     echo "ZINK_DESCRIPTORS=lazy"
@@ -546,7 +548,6 @@ fi
   echo "export PRESSURE_VESSEL_FILESYSTEMS_RW=\"/run/helios\""
   echo "export GSK_RENDERER=\"vulkan\""
   if [[ "${ENABLE_GLOBAL_ZINK}" -eq 1 ]]; then
-    echo "export MESA_LOADER_DRIVER_OVERRIDE=\"zink\""
     echo "export GALLIUM_DRIVER=\"zink\""
     echo "export MESA_GL_VERSION_OVERRIDE=\"4.6\""
     echo "export ZINK_DESCRIPTORS=\"lazy\""
@@ -630,10 +631,10 @@ fi
 # Per-app Mesa Zink OpenGL 4.6 wrapper (/usr/local/bin/helios-gl)
 cat >"${DESTDIR}${GL_WRAPPER_PATH}" <<EOF
 #!/usr/bin/env bash
-# Launch an OpenGL application accelerated by Helios Vulkan 1.3 via Mesa Zink.
+# Launch an OpenGL application accelerated by Helios Vulkan 1.3 via Mesa Zink (Kopper).
+unset MESA_LOADER_DRIVER_OVERRIDE
 export VK_DRIVER_FILES="${VK_DRIVERS_LINE}"
 export VK_ICD_FILENAMES="${VK_DRIVERS_LINE}"
-export MESA_LOADER_DRIVER_OVERRIDE=zink
 export GALLIUM_DRIVER=zink
 export MESA_GL_VERSION_OVERRIDE=4.6
 export ZINK_DESCRIPTORS=lazy

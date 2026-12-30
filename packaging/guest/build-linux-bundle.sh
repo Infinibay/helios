@@ -169,8 +169,12 @@ if ! grep -q "VK_ICD_FILENAMES=" "${SMOKE_DIR}/etc/environment.d/60-helios-gpu.c
   echo "ERROR: 60-helios-gpu.conf missing VK_ICD_FILENAMES" >&2
   exit 1
 fi
-if ! grep -q "MESA_LOADER_DRIVER_OVERRIDE=zink" "${SMOKE_DIR}/etc/environment"; then
-  echo "ERROR: /etc/environment missing MESA_LOADER_DRIVER_OVERRIDE=zink" >&2
+if ! grep -q "GALLIUM_DRIVER=zink" "${SMOKE_DIR}/etc/environment" || ! grep -q "LIBGL_KOPPER_DRI2=1" "${SMOKE_DIR}/etc/environment"; then
+  echo "ERROR: /etc/environment missing GALLIUM_DRIVER=zink or LIBGL_KOPPER_DRI2=1" >&2
+  exit 1
+fi
+if grep -q "MESA_LOADER_DRIVER_OVERRIDE=zink" "${SMOKE_DIR}/etc/environment" "${SMOKE_DIR}/etc/environment.d/60-helios-gpu.conf"; then
+  echo "ERROR: MESA_LOADER_DRIVER_OVERRIDE=zink must not be set (breaks Mesa 26.2 EGL Kopper)" >&2
   exit 1
 fi
 "${OUT_DIR}/install-helios-guest.sh" --uninstall --destdir "${SMOKE_DIR}" >/dev/null
