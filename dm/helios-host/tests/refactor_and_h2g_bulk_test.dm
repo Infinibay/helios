@@ -237,6 +237,16 @@ def test_vk_abi_builders_and_helpers
   t.eq!(ib2.size.to_u64, 80_u64)
   t.eq!(endian.read_le_i32(ib2.as_bytes, 28_u64), 128_i32)
   t.eq!(endian.read_le_i32(ib2.as_bytes, 68_u64), 64_i32)
+
+  # Wave 2 contracts: bounded wait slice + clamped multi-queue count
+  t.eq!(vk_abi.vk_clamp_wait_slice_ns(0_u64), 0_u64)
+  t.eq!(vk_abi.vk_clamp_wait_slice_ns(1_000_000_u64), 1_000_000_u64)
+  t.eq!(vk_abi.vk_clamp_wait_slice_ns(0xFFFF_FFFF_FFFF_FFFF_u64), vk_abi.VK_HOST_WAIT_SLICE_NS)
+  t.eq!(vk_exec.vk_clamp_wait_slice_ns(999_000_000_u64), vk_abi.VK_HOST_WAIT_SLICE_NS)
+  t.eq!(vk_abi.vk_clamp_host_queue_count(0_u32), 1_u32)
+  t.eq!(vk_abi.vk_clamp_host_queue_count(2_u32), 2_u32)
+  t.eq!(vk_abi.vk_clamp_host_queue_count(16_u32), vk_abi.VK_MAX_HOST_QUEUES)
+  t.eq!(vk_exec.vk_clamp_host_queue_count(8_u32), vk_abi.VK_MAX_HOST_QUEUES)
 end
 
 # ============================================================================
@@ -281,9 +291,13 @@ def test_submodules_direct_coverage
   sres.release_vm_context!("vm-sub", mut ctxs, 0_u64, mut vk_dev, mut pipc_cli, mut wsi_pool, mut vram, None)
   assert(!ctxs[0].alive)
 
-  # 3. `vk_replay.record_hcmd_into_cb!` error guard on malformed HCMD stream (returns before touching cb_ptr)
+  # 3. `vk_replay.record_hcmd_into_cb!` error guard + dynamic UBO count tracking
   mut rt = vk_replay.VkReplayTable.create
   rt.add_event!(1_u64, 2_u64)
+  rt.add_dsl_dyn_count!(10_u64, 2_u32)
+  t.eq!(rt.get_dsl_dyn_count(10_u64), 2_u32)
+  t.eq!(rt.get_dsl_dyn_count(99_u64), 0_u32)
+  rt.add_desc_set_dyn_count!(20_u64, 2_u32)
   bad_hcmd = vk_replay.record_hcmd_into_cb!(Ffi.null, "".as_bytes, rt, false)
   t.eq!(bad_hcmd.vk_result, vk_abi.VK_ERROR_UNKNOWN)
 

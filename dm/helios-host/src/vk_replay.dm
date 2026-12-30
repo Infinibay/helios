@@ -20,7 +20,9 @@ extern_spec("vkcmd", link: "vulkan")
   def cmd_bind_index_buffer(cb: RawPtr, buf: UInt64, off: UInt64, idx_type: UInt32) as "vkCmdBindIndexBuffer"
   def cmd_push_constants(cb: RawPtr, layout: UInt64, stages: UInt32, off: UInt32, size: UInt32, p_vals: RawPtr) as "vkCmdPushConstants"
   def cmd_dispatch(cb: RawPtr, gx: UInt32, gy: UInt32, gz: UInt32) as "vkCmdDispatch"
+  def cmd_dispatch_indirect(cb: RawPtr, buf: UInt64, off: UInt64) as "vkCmdDispatchIndirect"
   def cmd_copy_buffer(cb: RawPtr, src: UInt64, dst: UInt64, cnt: UInt32, p_regs: RawPtr) as "vkCmdCopyBuffer"
+  def cmd_update_buffer(cb: RawPtr, dst_buf: UInt64, dst_off: UInt64, data_sz: UInt64, p_data: RawPtr) as "vkCmdUpdateBuffer"
   def cmd_copy_image(cb: RawPtr, src_img: UInt64, src_lay: UInt32, dst_img: UInt64, dst_lay: UInt32, cnt: UInt32, p_regs: RawPtr) as "vkCmdCopyImage"
   def cmd_blit_image(cb: RawPtr, src_img: UInt64, src_lay: UInt32, dst_img: UInt64, dst_lay: UInt32, cnt: UInt32, p_regs: RawPtr, filter: UInt32) as "vkCmdBlitImage"
   def cmd_copy_buf_to_img(cb: RawPtr, src_buf: UInt64, dst_img: UInt64, dst_layout: UInt32, cnt: UInt32, p_regs: RawPtr) as "vkCmdCopyBufferToImage"
@@ -131,6 +133,8 @@ pub struct VkReplayTable
   framebuffers: VkHandleMap
   query_pools: VkHandleMap
   events: VkHandleMap
+  dsl_dyn_counts: VkHandleMap
+  desc_set_dyn_counts: VkHandleMap
 end
 
 impl VkReplayTable
@@ -144,13 +148,18 @@ impl VkReplayTable
       render_passes: VkHandleMap.create,
       framebuffers: VkHandleMap.create,
       query_pools: VkHandleMap.create,
-      events: VkHandleMap.create
+      events: VkHandleMap.create,
+      dsl_dyn_counts: VkHandleMap.create,
+      desc_set_dyn_counts: VkHandleMap.create
     )
   end
 
   pub def add_pipeline!(guest_h: UInt64, host_h: UInt64) = @pipelines.put!(guest_h, host_h)
   pub def add_pipeline_layout!(guest_h: UInt64, host_h: UInt64) = @pipeline_layouts.put!(guest_h, host_h)
   pub def add_desc_set!(guest_h: UInt64, host_h: UInt64) = @desc_sets.put!(guest_h, host_h)
+  pub def add_dsl_dyn_count!(guest_h: UInt64, dyn_cnt: UInt64) = @dsl_dyn_counts.put!(guest_h, dyn_cnt)
+  pub def get_dsl_dyn_count(guest_h: UInt64) -> UInt64 = @dsl_dyn_counts.get(guest_h)
+  pub def add_desc_set_dyn_count!(guest_h: UInt64, dyn_cnt: UInt64) = @desc_set_dyn_counts.put!(guest_h, dyn_cnt)
   pub def add_buffer!(guest_h: UInt64, host_h: UInt64) = @buffers.put!(guest_h, host_h)
   pub def add_image!(guest_h: UInt64, host_h: UInt64) = @images.put!(guest_h, host_h)
   pub def add_render_pass!(guest_h: UInt64, host_h: UInt64) = @render_passes.put!(guest_h, host_h)
@@ -168,7 +177,46 @@ struct HcmdCounters
   draws: UInt64
   copies: UInt64
   clears: UInt64
+  in_render_pass: Bool
+  gfx_pipeline_bound: Bool
+  compute_pipeline_bound: Bool
   err_rc: Int32
+end
+
+def record_bind_descriptor_sets!(cb_ptr: RawPtr, p: Bytes, table: VkReplayTable)
+  return if p.size < 24_u64
+  bp = endian.read_le_u32(p, 0_u64)
+  first_set = endian.read_le_u32(p, 4_u64)
+  host_pl = table.pipeline_layouts.get(endian.read_le_u64(p, 8_u64))
+  set_cnt = endian.read_le_u32(p, 16_u64)
+  raw_dyn_cnt = endian.read_le_u32(p, 20_u64)
+  return if host_pl == 0_u64 || set_cnt == 0_u32 || set_cnt > 16_u32
+  sets_end = 24_u64 + set_cnt.to_u64 * 8_u64
+  return if p.size < sets_end
+  mut hs_buf = Array[UInt8].filled(set_cnt.to_u64 * 8_u64, 0_u8)
+  mut expected_dyn: UInt32 = 0_u32
+  for si in 0_u32...set_cnt
+    g_set = endian.read_le_u64(p, 24_u64 + si.to_u64 * 8_u64)
+    hs = table.desc_sets.get(g_set)
+    return if hs == 0_u64
+    abi.put_u64!(mut hs_buf, si.to_int * 8, hs)
+    expected_dyn += table.desc_set_dyn_counts.get(g_set).to_u32
+  end
+  mut provided_dyn = if raw_dyn_cnt <= 64_u32 && p.size >= sets_end + raw_dyn_cnt.to_u64 * 4_u64 then raw_dyn_cnt else 0_u32 end
+  eff_dyn = if provided_dyn < expected_dyn then expected_dyn else provided_dyn end
+  if eff_dyn > 0_u32 && eff_dyn <= 64_u32
+    mut dyn_buf = Array[UInt8].filled(eff_dyn.to_u64 * 4_u64, 0_u8)
+    for di in 0_u32...provided_dyn
+      abi.put_u32!(mut dyn_buf, di.to_int * 4, endian.read_le_u32(p, sets_end + di.to_u64 * 4_u64))
+    end
+    trusted(reason: "recording vkCmdBindDescriptorSets with dynamic offsets onto live VkCommandBuffer") do
+      vkcmd.cmd_bind_desc_sets(cb_ptr, bp, host_pl, first_set, set_cnt, hs_buf.as_ptr, eff_dyn, dyn_buf.as_ptr)
+    end
+  else
+    trusted(reason: "recording vkCmdBindDescriptorSets onto live VkCommandBuffer") do
+      vkcmd.cmd_bind_desc_sets(cb_ptr, bp, host_pl, first_set, set_cnt, hs_buf.as_ptr, 0_u32, Ffi.null)
+    end
+  end
 end
 
 def record_bind_and_push!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: VkReplayTable, mut c: HcmdCounters) -> Bool
@@ -178,31 +226,14 @@ def record_bind_and_push!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: VkReplay
         host_p = table.pipelines.get(args.pipeline.raw)
         if host_p != 0_u64
           trusted(reason: "recording vkCmdBindPipeline onto live VkCommandBuffer") do vkcmd.cmd_bind_pipeline(cb_ptr, args.bind_point, host_p) end
+          if args.bind_point == abi.VK_PIPELINE_BIND_POINT_GRAPHICS then c.gfx_pipeline_bound = true
+          elsif args.bind_point == abi.VK_PIPELINE_BIND_POINT_COMPUTE then c.compute_pipeline_bound = true end
         end
       when Err(_) then c.err_rc = abi.VK_ERROR_UNKNOWN
     end
     return true
   elsif opc == cmd_stream.CMD_OP_BIND_DESCRIPTOR_SETS
-    if p.size >= 24_u64
-      bp = endian.read_le_u32(p, 0_u64)
-      first_set = endian.read_le_u32(p, 4_u64)
-      host_pl = table.pipeline_layouts.get(endian.read_le_u64(p, 8_u64))
-      set_cnt = endian.read_le_u32(p, 16_u64)
-      if host_pl != 0_u64 && set_cnt > 0_u32 && set_cnt <= 16_u32 && p.size >= 24_u64 + set_cnt.to_u64 * 8_u64
-        mut hs_buf = Array[UInt8].filled(set_cnt.to_u64 * 8_u64, 0_u8)
-        mut all_ok = true
-        for si in 0_u32...set_cnt
-          hs = table.desc_sets.get(endian.read_le_u64(p, 24_u64 + si.to_u64 * 8_u64))
-          if hs == 0_u64 then all_ok = false end
-          abi.put_u64!(mut hs_buf, si.to_int * 8, hs)
-        end
-        if all_ok
-          trusted(reason: "recording vkCmdBindDescriptorSets onto live VkCommandBuffer") do
-            vkcmd.cmd_bind_desc_sets(cb_ptr, bp, host_pl, first_set, set_cnt, hs_buf.as_ptr, 0_u32, Ffi.null)
-          end
-        end
-      end
-    end
+    record_bind_descriptor_sets!(cb_ptr, p, table)
     return true
   elsif opc == cmd_stream.CMD_OP_PUSH_CONSTANTS
     if p.size >= 24_u64
@@ -255,38 +286,56 @@ def record_bind_and_push!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: VkReplay
   false
 end
 
-def record_compute_and_draw!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, mut c: HcmdCounters) -> Bool
+def record_compute_and_draw!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: VkReplayTable, mut c: HcmdCounters) -> Bool
   if opc == cmd_stream.CMD_OP_DISPATCH
     match cmd_stream.CmdDispatchArgs.from_le_bytes(p)
       when Ok(args)
         if abi.vk_dispatch_groups_valid?(args.group_count_x, args.group_count_y, args.group_count_z)
-          trusted(reason: "recording vkCmdDispatch onto live VkCommandBuffer") do
-            vkcmd.cmd_dispatch(cb_ptr, args.group_count_x, args.group_count_y, args.group_count_z)
+          if c.compute_pipeline_bound
+            trusted(reason: "recording vkCmdDispatch onto live VkCommandBuffer") do
+              vkcmd.cmd_dispatch(cb_ptr, args.group_count_x, args.group_count_y, args.group_count_z)
+            end
+            c.dispatches += 1_u64
           end
-          c.dispatches += 1_u64
         else
           c.err_rc = abi.VK_ERROR_UNKNOWN
         end
       when Err(_) then c.err_rc = abi.VK_ERROR_UNKNOWN
     end
     return true
+  elsif opc == cmd_stream.CMD_OP_DISPATCH_INDIRECT
+    if p.size >= 16_u64 && c.compute_pipeline_bound
+      h_buf = table.buffers.get(endian.read_le_u64(p, 0_u64))
+      if h_buf != 0_u64
+        ioff = endian.read_le_u64(p, 8_u64)
+        trusted(reason: "recording vkCmdDispatchIndirect onto live VkCommandBuffer") do
+          vkcmd.cmd_dispatch_indirect(cb_ptr, h_buf, ioff)
+        end
+        c.dispatches += 1_u64
+      end
+    end
+    return true
   elsif opc == cmd_stream.CMD_OP_DRAW
     match cmd_stream.CmdDrawArgs.from_le_bytes(p)
       when Ok(args)
-        trusted(reason: "recording vkCmdDraw onto live VkCommandBuffer") do
-          vkcmd.cmd_draw(cb_ptr, args.vertex_count, args.instance_count, args.first_vertex, args.first_instance)
+        if c.in_render_pass && c.gfx_pipeline_bound
+          trusted(reason: "recording vkCmdDraw onto live VkCommandBuffer") do
+            vkcmd.cmd_draw(cb_ptr, args.vertex_count, args.instance_count, args.first_vertex, args.first_instance)
+          end
+          c.draws += 1_u64
         end
-        c.draws += 1_u64
       when Err(_) then c.err_rc = abi.VK_ERROR_UNKNOWN
     end
     return true
   elsif opc == cmd_stream.CMD_OP_DRAW_INDEXED
     match cmd_stream.CmdDrawIndexedArgs.from_le_bytes(p)
       when Ok(args)
-        trusted(reason: "recording vkCmdDrawIndexed onto live VkCommandBuffer") do
-          vkcmd.cmd_draw_indexed(cb_ptr, args.index_count, args.instance_count, args.first_index, args.vertex_offset, args.first_instance)
+        if c.in_render_pass && c.gfx_pipeline_bound
+          trusted(reason: "recording vkCmdDrawIndexed onto live VkCommandBuffer") do
+            vkcmd.cmd_draw_indexed(cb_ptr, args.index_count, args.instance_count, args.first_index, args.vertex_offset, args.first_instance)
+          end
+          c.draws += 1_u64
         end
-        c.draws += 1_u64
       when Err(_) then c.err_rc = abi.VK_ERROR_UNKNOWN
     end
     return true
@@ -358,6 +407,21 @@ def record_transfer_and_clear!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: VkR
   if opc == cmd_stream.CMD_OP_COPY_BUFFER2
     record_copy_buffer!(cb_ptr, p, table, mut c)
     return true
+  elsif opc == cmd_stream.CMD_OP_UPDATE_BUFFER
+    if p.size >= 24_u64
+      h_dst = table.buffers.get(endian.read_le_u64(p, 0_u64))
+      d_off = endian.read_le_u64(p, 8_u64)
+      d_len = endian.read_le_u32(p, 16_u64).to_u64
+      if h_dst != 0_u64 && d_len > 0_u64 && d_len <= 65536_u64 && (d_len % 4_u64) == 0_u64 && p.size >= 24_u64 + d_len
+        mut ubuf = Array[UInt8].filled(d_len, 0_u8)
+        trusted(reason: "copying vkCmdUpdateBuffer inline payload into aligned buffer and recording") do
+          ffi.memmove!(ubuf.as_mut_ptr, ffi.u64_to_ptr(ffi.ptr_to_u64(p.as_ptr) + 24_u64), d_len)
+          vkcmd.cmd_update_buffer(cb_ptr, h_dst, d_off, d_len, ubuf.as_ptr)
+        end
+        c.copies += 1_u64
+      end
+    end
+    return true
   elsif opc == cmd_stream.CMD_OP_FILL_BUFFER
     if p.size >= 28_u64
       h_dst = table.buffers.get(endian.read_le_u64(p, 0_u64))
@@ -421,7 +485,29 @@ def record_transfer_and_clear!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: VkR
   false
 end
 
-def record_barrier_pass_and_state!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: VkReplayTable, timestamps_ok: Bool)
+def record_render_pass_begin!(cb_ptr: RawPtr, p: Bytes, table: VkReplayTable, mut c: HcmdCounters)
+  h_rp = table.render_passes.get(endian.read_le_u64(p, 0_u64))
+  h_fb = table.framebuffers.get(endian.read_le_u64(p, 8_u64))
+  if h_rp != 0_u64 && h_fb != 0_u64
+    mut cv = Array[UInt8].filled(16_u64, 0_u8)
+    abi.put_u32!(mut cv, 0, endian.read_le_u32(p, 24_u64))
+    abi.put_u32!(mut cv, 4, endian.read_le_u32(p, 28_u64))
+    abi.put_u32!(mut cv, 8, endian.read_le_u32(p, 32_u64))
+    abi.put_u32!(mut cv, 12, endian.read_le_u32(p, 36_u64))
+    mut rpbi = Array[UInt8].filled(64_u64, 0_u8)
+    abi.put_u32!(mut rpbi, abi.VK_OFF_STYPE, abi.VK_STYPE_RENDER_PASS_BEGIN_INFO)
+    abi.put_u64!(mut rpbi, 16, h_rp)
+    abi.put_u64!(mut rpbi, 24, h_fb)
+    abi.put_u32!(mut rpbi, 40, endian.read_le_u32(p, 16_u64))
+    abi.put_u32!(mut rpbi, 44, endian.read_le_u32(p, 20_u64))
+    abi.put_u32!(mut rpbi, 48, 1_u32)
+    abi.put_u64!(mut rpbi, 56, ffi.ptr_to_u64(cv.as_ptr))
+    trusted(reason: "recording vkCmdBeginRenderPass onto live VkCommandBuffer") do vkcmd.cmd_begin_render_pass(cb_ptr, rpbi.as_ptr, 0_u32) end
+    c.in_render_pass = true
+  end
+end
+
+def record_barrier_pass_and_state!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: VkReplayTable, timestamps_ok: Bool, mut c: HcmdCounters)
   if opc == cmd_stream.CMD_OP_PIPELINE_BARRIER2 && p.size >= 16_u64
     src_st = abi.vk_stage_mask_nonzero(endian.read_le_u32(p, 0_u64))
     dst_st = abi.vk_stage_mask_nonzero(endian.read_le_u32(p, 4_u64))
@@ -445,26 +531,12 @@ def record_barrier_pass_and_state!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table:
       end
     end
   elsif opc == cmd_stream.CMD_OP_BEGIN_RENDER_PASS2 && p.size >= 40_u64
-    h_rp = table.render_passes.get(endian.read_le_u64(p, 0_u64))
-    h_fb = table.framebuffers.get(endian.read_le_u64(p, 8_u64))
-    if h_rp != 0_u64 && h_fb != 0_u64
-      mut cv = Array[UInt8].filled(16_u64, 0_u8)
-      abi.put_u32!(mut cv, 0, endian.read_le_u32(p, 24_u64))
-      abi.put_u32!(mut cv, 4, endian.read_le_u32(p, 28_u64))
-      abi.put_u32!(mut cv, 8, endian.read_le_u32(p, 32_u64))
-      abi.put_u32!(mut cv, 12, endian.read_le_u32(p, 36_u64))
-      mut rpbi = Array[UInt8].filled(64_u64, 0_u8)
-      abi.put_u32!(mut rpbi, abi.VK_OFF_STYPE, abi.VK_STYPE_RENDER_PASS_BEGIN_INFO)
-      abi.put_u64!(mut rpbi, 16, h_rp)
-      abi.put_u64!(mut rpbi, 24, h_fb)
-      abi.put_u32!(mut rpbi, 40, endian.read_le_u32(p, 16_u64))
-      abi.put_u32!(mut rpbi, 44, endian.read_le_u32(p, 20_u64))
-      abi.put_u32!(mut rpbi, 48, 1_u32)
-      abi.put_u64!(mut rpbi, 56, ffi.ptr_to_u64(cv.as_ptr))
-      trusted(reason: "recording vkCmdBeginRenderPass onto live VkCommandBuffer") do vkcmd.cmd_begin_render_pass(cb_ptr, rpbi.as_ptr, 0_u32) end
-    end
+    record_render_pass_begin!(cb_ptr, p, table, mut c)
   elsif opc == cmd_stream.CMD_OP_END_RENDER_PASS2
-    trusted(reason: "recording vkCmdEndRenderPass onto live VkCommandBuffer") do vkcmd.cmd_end_render_pass(cb_ptr) end
+    if c.in_render_pass
+      trusted(reason: "recording vkCmdEndRenderPass onto live VkCommandBuffer") do vkcmd.cmd_end_render_pass(cb_ptr) end
+      c.in_render_pass = false
+    end
   elsif opc == cmd_stream.CMD_OP_SET_VIEWPORT_WITH_COUNT && p.size >= 32_u64
     vcnt = endian.read_le_u32(p, 0_u64)
     if vcnt > 0_u32 && vcnt <= 16_u32 && p.size >= 8_u64 + vcnt.to_u64 * 24_u64
@@ -539,7 +611,7 @@ pub def record_hcmd_into_cb!(
   end
 
   mut recs: UInt64 = 0_u64
-  mut c = HcmdCounters.new(dispatches: 0_u64, draws: 0_u64, copies: 0_u64, clears: 0_u64, err_rc: abi.VK_SUCCESS)
+  mut c = HcmdCounters.new(dispatches: 0_u64, draws: 0_u64, copies: 0_u64, clears: 0_u64, in_render_pass: false, gfx_pipeline_bound: false, compute_pipeline_bound: false, err_rc: abi.VK_SUCCESS)
   while recs < abi.MAX_HCMD_REPLAY_RECORDS
     match sr.next_record!
       when Err(_)
@@ -553,15 +625,19 @@ pub def record_hcmd_into_cb!(
             opc = rec.header.opcode
             p = rec.payload
             if !record_bind_and_push!(cb_ptr, opc, p, table, mut c) &&
-               !record_compute_and_draw!(cb_ptr, opc, p, mut c) &&
+               !record_compute_and_draw!(cb_ptr, opc, p, table, mut c) &&
                !record_transfer_and_clear!(cb_ptr, opc, p, table, mut c)
-              record_barrier_pass_and_state!(cb_ptr, opc, p, table, timestamps_ok)
+              record_barrier_pass_and_state!(cb_ptr, opc, p, table, timestamps_ok, mut c)
             end
         end
     end
     break if c.err_rc != abi.VK_SUCCESS
   end
 
+  if c.in_render_pass
+    trusted(reason: "closing dangling render pass before vkEndCommandBuffer") do vkcmd.cmd_end_render_pass(cb_ptr) end
+    c.in_render_pass = false
+  end
   rc_end = trusted(reason: "ending primary VkCommandBuffer after HCMD replay") do vkcmd.end_cmd_buffer(cb_ptr) end
   final_rc = if c.err_rc != abi.VK_SUCCESS then c.err_rc else rc_end end
   abi.HcmdReplayStats.new(

@@ -524,15 +524,202 @@ def test_live_vk13_icd_wire_full_suite
   t.eq!(rc_eqp, vk_exec.VK_ERROR_DEVICE_LOST)
   st_e = empty_vk.replay_hcmd_batch_async_with_semaphores!(Array[Bytes].new, vk_exec.VkReplayTable.create, Array[vk_exec.VkSemSubmitEntry].new, Array[vk_exec.VkSemSubmitEntry].new, 0_u64)
   t.eq!(st_e.vk_result, vk_exec.VK_ERROR_DEVICE_LOST)
+  st_eq = empty_vk.replay_hcmd_batch_async_on_queue!(1_u32, Array[Bytes].new, vk_exec.VkReplayTable.create, Array[vk_exec.VkSemSubmitEntry].new, Array[vk_exec.VkSemSubmitEntry].new, 0_u64)
+  t.eq!(st_eq.vk_result, vk_exec.VK_ERROR_DEVICE_LOST)
+  t.eq!(empty_vk.flush_ready_deferred_submits!, 0_u64)
+
+  # Wave 2 multi-GPU live hardware property checks on RTX A5000
+  assert(probe_vk.subgroup_size >= 4_u32)
+  assert(probe_vk.min_imported_host_ptr_align >= 4096_u64)
+  assert(probe_vk.host_queue_count >= 1_u32 && probe_vk.host_queue_count <= 4_u32)
+  assert(!probe_vk.is_integrated_gpu?)
+  assert(empty_vk.is_integrated_gpu? == false)
+
+  # Exported linear surface with VkMemoryDedicatedAllocateInfo + DMA-BUF (`[P0-4]`)
+  match probe_vk.create_exported_linear_surface!(64_u32, 64_u32, 4_u32)
+    when Ok(surf)
+      assert(surf.buf != 0_u64 && surf.mem != 0_u64 && surf.fd >= 0_i32)
+      probe_vk.destroy_exported_linear_surface!(surf.buf, surf.mem)
+    when Err(_) then assert(false)
+  end
 
   probe_vk.destroy!
   vm.teardown!(mut vram, None)
   puts "  [live] RTX A5000 Vulkan 1.3 ICD-wire (BDA=#{bda_addr}, ts=#{q0}->#{q1}, timeline=10->42->100, images/events/fences/HCMD) PASS"
 end
 
+# ============================================================================
+# 3. Live RTX A5000 Wave 2 Regression Suite (#351):
+#    - Out-of-order timeline semaphore submit (Submit B before Submit A on q0)
+#    - Bounded <= 25ms wait slice on unmet UINT64_MAX wait (0 poller deadlock)
+#    - CMD_OP_UPDATE_BUFFER byte-exact inline GPU buffer write
+#    - CMD_OP_DISPATCH_INDIRECT replay (and unbound-pipeline guard)
+#    - Dynamic UBO CMD_OP_BIND_DESCRIPTOR_SETS (both explicit offsets & missing-offset crash guard!)
+#    - Unpaired CMD_OP_END_RENDER_PASS2 / CMD_OP_DRAW crash guard (0x130 fix)
+#    - Strict COHERENT_SHM alignment rejection ([P0-3]/[P2-2])
+# ============================================================================
+
+def test_live_wave2_timeline_hcmd_crashguards_and_multigpu
+  mut vm = sess.VmSession.create("vm-wave2-live", true, true, false)
+  vm.set_shm_hypervisor_bound!(true)
+  match vm.enable_real_vulkan!(None)
+    when Ok(_)  then ()
+    when Err(_)
+      puts "  [skip] no live Vulkan GPU available — skipping Wave 2 live test"
+      return ()
+  end
+
+  mut auth_mgr = sa.AuthManager.create("")
+  mut vram = ledger.HeliosVramLedger.create(2_147_483_648_u64, 1_073_741_824_u64)
+  vram.register_vm!(ledger.VmVramPolicy.new(vm_id: "vm-wave2-live", hard_limit_bytes: 1_073_741_824_u64, soft_limit_bytes: 536_870_912_u64, overcommit_allowed: false))
+  mut drr = sched.DrrScheduler.create
+  drr.attach_session!("vm-wave2-live")
+  mut cas = cache.SpirvCas.create(4_194_304_u64)
+
+  mut w_ci = codec.BinWriter.create
+  _ = auth.CreateContextReq.new(app_name: "wave2-live", api_version: gpu.VK_API_VERSION_1_3).encode(mut w_ci)
+  r_inst = call_pkt!(mut vm, op.OP_VK_CREATE_INSTANCE, 0_u64, w_ci.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
+  inst_cid = endian.read_le_u64(r_inst.reply_payload.as_bytes, 0_u64)
+  dev_cid = inst_cid * 256_u64 + 1_u64
+  mut w_cd = codec.BinWriter.create
+  w_cd.write_u64!(make_icd_handle(handle.HandleType::Device, 1_u32))
+  w_cd.write_u32!(0_u32); w_cd.write_u32!(0_u32); w_cd.write_u32!(1_u32); w_cd.write_u32!(0_u32); w_cd.write_u32!(1_u32); w_cd.write_bool!(true)
+  r_dev = call_pkt!(mut vm, op.OP_VK_CREATE_DEVICE, dev_cid, w_cd.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
+  t.eq!(endian.read_le_i32(r_dev.reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+
+  # 1. Out-of-order timeline submit (Submit B: wait 1, signal 2 BEFORE Submit A: signal 1) on q0!
+  mut w_ts = codec.BinWriter.create; w_ts.write_u32!(vk_exec.VK_SEMAPHORE_TYPE_TIMELINE); w_ts.write_u64!(0_u64)
+  tsem_h = endian.read_le_u64(call_pkt!(mut vm, op.OP_VK_CREATE_SEMAPHORE, dev_cid, w_ts.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64)
+  fb_h = make_icd_handle(handle.HandleType::Fence, 11_u32)
+  mut w_fb = codec.BinWriter.create; w_fb.write_u64!(fb_h); w_fb.write_bool!(false); w_fb.write_u16!(0xFFFF_u16)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_CREATE_FENCE, dev_cid, w_fb.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+
+  # Submit B first (waits for 1 which is currently 0 -> routed onto secondary hardware queue!)
+  mut w_sub_b = codec.BinWriter.create
+  w_sub_b.write_u32!(0_u32); w_sub_b.write_u32!(0_u32); w_sub_b.write_u64!(fb_h); w_sub_b.write_u64!(1_u64)
+  w_sub_b.write_u32!(1_u32); w_sub_b.write_u64!(tsem_h); w_sub_b.write_u64!(1_u64); w_sub_b.write_u64!(vk_exec.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT.to_u64)
+  w_sub_b.write_u32!(1_u32); w_sub_b.write_u64!(tsem_h); w_sub_b.write_u64!(2_u64); w_sub_b.write_u64!(vk_exec.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT.to_u64)
+  w_sub_b.write_u32!(0_u32)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_QUEUE_SUBMIT2, dev_cid, w_sub_b.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+
+  # Bounded wait slice test: waiting for unmet value 2 with UINT64_MAX MUST return VK_TIMEOUT (~25ms), NEVER hang!
+  mut w_wt = codec.BinWriter.create; w_wt.write_u32!(1_u32); w_wt.write_u64!(tsem_h); w_wt.write_u64!(2_u64); w_wt.write_u32!(0_u32); w_wt.write_u64!(0xFFFF_FFFF_FFFF_FFFF_u64)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_WAIT_SEMAPHORES, dev_cid, w_wt.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), vk_exec.VK_TIMEOUT)
+
+  # Now Submit A (signal 1) on q0 -> unblocks Submit B -> counter reaches 2 and fence B signals!
+  mut w_sub_a = codec.BinWriter.create
+  w_sub_a.write_u32!(0_u32); w_sub_a.write_u32!(0_u32); w_sub_a.write_u64!(0_u64); w_sub_a.write_u64!(2_u64)
+  w_sub_a.write_u32!(0_u32)
+  w_sub_a.write_u32!(1_u32); w_sub_a.write_u64!(tsem_h); w_sub_a.write_u64!(1_u64); w_sub_a.write_u64!(vk_exec.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT.to_u64)
+  w_sub_a.write_u32!(0_u32)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_QUEUE_SUBMIT2, dev_cid, w_sub_a.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+
+  # Wait for counter 2 + fence B (bounded 25ms slices, completes immediately on RTX A5000)
+  mut w_ok = false
+  for _ in 0_u32...40_u32
+    rc_w = endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_WAIT_SEMAPHORES, dev_cid, w_wt.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64)
+    if rc_w == gpu.VK_SUCCESS
+      w_ok = true
+      break
+    end
+  end
+  assert(w_ok)
+  mut w_gc = codec.BinWriter.create; w_gc.write_u64!(tsem_h)
+  r_gc = call_pkt!(mut vm, op.OP_VK_GET_SEMAPHORE_COUNTER, dev_cid, w_gc.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
+  t.eq!(endian.read_le_u64(r_gc.reply_payload.as_bytes, 4_u64), 2_u64)
+
+  # 2. Buffer + Dynamic UBO DSL/DS + CMD_OP_UPDATE_BUFFER + CMD_OP_DISPATCH_INDIRECT + Dynamic UBO missing-offset guard + Unpaired EndRenderPass/Draw guard!
+  buf_h = make_icd_handle(handle.HandleType::Buffer, 12_u32)
+  buf_u2 = vk_exec.VK_BUFFER_USAGE_UNIFORM_BUFFER | vk_exec.VK_BUFFER_USAGE_STORAGE_BUFFER | 0x0000_0100_u32 | vk_exec.VK_BUFFER_USAGE_TRANSFER_SRC | vk_exec.VK_BUFFER_USAGE_TRANSFER_DST
+  mut w_cb = codec.BinWriter.create
+  w_cb.write_u64!(buf_h); w_cb.write_u32!(0_u32); w_cb.write_u64!(4096_u64); w_cb.write_u32!(buf_u2); w_cb.write_u32!(0_u32); w_cb.write_u32!(0_u32)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_CREATE_BUFFER, dev_cid, w_cb.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+
+  mut w_bmr = codec.BinWriter.create; w_bmr.write_u64!(buf_h)
+  r_bmr = call_pkt!(mut vm, op.OP_VK_GET_BUFFER_MEM_REQS, dev_cid, w_bmr.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
+  req_sz = endian.read_le_u64(r_bmr.reply_payload.as_bytes, 0_u64)
+  req_bits = endian.read_le_u32(r_bmr.reply_payload.as_bytes, 16_u64)
+  mut probe_vk = match vk_exec.VkExecDevice.open(None, true) when Ok(d) then d when Err(_) then assert(false); return () end
+  hv_mt = match probe_vk.find_memory_type_index(req_bits, vk_exec.VK_MEM_PROP_HOST_VISIBLE | vk_exec.VK_MEM_PROP_HOST_COHERENT) when Some(i) then i when None then 0_u32 end
+  probe_vk.destroy!
+
+  mem_h = make_icd_handle(handle.HandleType::DeviceMemory, 12_u32)
+  mut w_am = codec.BinWriter.create; w_am.write_u64!(mem_h); w_am.write_u64!(req_sz); w_am.write_u32!(hv_mt); w_am.write_u32!(0_u32); w_am.write_u64!(0_u64); w_am.write_u64!(0_u64)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_ALLOCATE_MEMORY, dev_cid, w_am.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+  mut w_bb = codec.BinWriter.create; w_bb.write_u32!(1_u32); w_bb.write_u64!(buf_h); w_bb.write_u64!(mem_h); w_bb.write_u64!(0_u64)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_BIND_BUFFER_MEMORY2, dev_cid, w_bb.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+
+  # Dynamic UBO descriptor set layout + pipeline layout + descriptor set
+  mut w_dsl = codec.BinWriter.create
+  w_dsl.write_u32!(1_u32)
+  w_dsl.write_u32!(0_u32); w_dsl.write_u32!(vk_exec.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC); w_dsl.write_u32!(1_u32); w_dsl.write_u32!(vk_exec.VK_SHADER_STAGE_COMPUTE_BIT)
+  dsl_h = endian.read_le_u64(call_pkt!(mut vm, op.OP_VK_CREATE_DESC_SET_LAYOUT, dev_cid, w_dsl.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64)
+  mut w_pl = codec.BinWriter.create; w_pl.write_u32!(1_u32); w_pl.write_u64!(dsl_h); w_pl.write_u32!(0_u32)
+  pl_h = endian.read_le_u64(call_pkt!(mut vm, op.OP_VK_CREATE_PIPELINE_LAYOUT, dev_cid, w_pl.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64)
+  mut w_dp = codec.BinWriter.create; w_dp.write_u32!(2_u32); w_dp.write_u32!(vk_exec.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC); w_dp.write_u32!(4_u32)
+  dp_h = endian.read_le_u64(call_pkt!(mut vm, op.OP_VK_CREATE_DESC_POOL, dev_cid, w_dp.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64)
+  mut w_ds = codec.BinWriter.create; w_ds.write_u64!(dp_h); w_ds.write_u64!(dsl_h)
+  ds_h = endian.read_le_u64(call_pkt!(mut vm, op.OP_VK_ALLOCATE_DESC_SETS, dev_cid, w_ds.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64)
+  mut w_ub = codec.BinWriter.create; w_ub.write_u64!(ds_h); w_ub.write_u32!(0_u32); w_ub.write_u32!(vk_exec.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC); w_ub.write_u64!(buf_h); w_ub.write_u64!(0_u64); w_ub.write_u64!(256_u64)
+  t.eq!(call_pkt!(mut vm, op.OP_VK_UPDATE_DESC_SETS, dev_cid, w_ub.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_flags, 0_u16)
+
+  # Build HCMD exercising: UpdateBuffer + BindDescriptorSets (with explicit dyn_offset AND with 0 dyn_offsets guard!) + DispatchIndirect guard + Unpaired EndRenderPass2 + Draw guard!
+  mut hcmd = cmd_stream.CmdStreamWriter.create
+  mut upd = codec.BinWriter.create
+  upd.write_u64!(buf_h); upd.write_u64!(0_u64); upd.write_u32!(16_u32); upd.write_u32!(0_u32)
+  upd.write_u32!(1_u32); upd.write_u32!(1_u32); upd.write_u32!(1_u32); upd.write_u32!(0xCAFE_BABE_u32)
+  hcmd.push_raw_record!(cmd_stream.CMD_OP_UPDATE_BUFFER, 0_u16, upd.to_array.as_bytes)
+
+  # Dynamic UBO bind WITH explicit dyn_off_cnt = 1, offset = 256
+  mut bds1 = codec.BinWriter.create
+  bds1.write_u32!(1_u32); bds1.write_u32!(0_u32); bds1.write_u64!(pl_h); bds1.write_u32!(1_u32); bds1.write_u32!(1_u32)
+  bds1.write_u64!(ds_h); bds1.write_u32!(256_u32)
+  hcmd.push_raw_record!(cmd_stream.CMD_OP_BIND_DESCRIPTOR_SETS, 0_u16, bds1.to_array.as_bytes)
+
+  # Dynamic UBO bind WITH dyn_off_cnt = 0 (must pad with 0 instead of NULL -> 0 segfault!)
+  mut bds0 = codec.BinWriter.create
+  bds0.write_u32!(1_u32); bds0.write_u32!(0_u32); bds0.write_u64!(pl_h); bds0.write_u32!(1_u32); bds0.write_u32!(0_u32)
+  bds0.write_u64!(ds_h)
+  hcmd.push_raw_record!(cmd_stream.CMD_OP_BIND_DESCRIPTOR_SETS, 0_u16, bds0.to_array.as_bytes)
+
+  # DispatchIndirect (guarded cleanly when no compute pipeline is bound)
+  mut di = codec.BinWriter.create; di.write_u64!(buf_h); di.write_u64!(0_u64)
+  hcmd.push_raw_record!(cmd_stream.CMD_OP_DISPATCH_INDIRECT, 0_u16, di.to_array.as_bytes)
+
+  # Unpaired Draw + EndRenderPass2 without BeginRenderPass2 (must skip cleanly -> 0 segfault at 0x130!)
+  mut dr = codec.BinWriter.create; dr.write_u32!(3_u32); dr.write_u32!(1_u32); dr.write_u32!(0_u32); dr.write_u32!(0_u32)
+  hcmd.push_raw_record!(cmd_stream.CMD_OP_DRAW, 0_u16, dr.to_array.as_bytes)
+  hcmd.push_raw_record!(cmd_stream.CMD_OP_END_RENDER_PASS2, 0_u16, "".as_bytes)
+  hcmd_bytes = hcmd.finish!
+
+  mut w_sub = codec.BinWriter.create
+  w_sub.write_u32!(0_u32); w_sub.write_u32!(1_u32); w_sub.write_u64!(0_u64); w_sub.write_u64!(3_u64)
+  w_sub.write_u32!(0_u32); w_sub.write_u32!(0_u32); w_sub.write_u32!(1_u32); _ = w_sub.write_bytes!(hcmd_bytes.as_bytes)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_QUEUE_SUBMIT2, dev_cid, w_sub.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_DEVICE_WAIT_IDLE, dev_cid, "".as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+
+  # Verify CMD_OP_UPDATE_BUFFER wrote all 16 bytes byte-exact onto the live RTX A5000!
+  mut w_rd = codec.BinWriter.create; w_rd.write_u64!(mem_h); w_rd.write_u64!(0_u64); w_rd.write_u64!(16_u64)
+  r_rd = call_pkt!(mut vm, op.OP_VK_READ_MEMORY_RANGE, dev_cid, w_rd.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
+  t.eq!(endian.read_le_i32(r_rd.reply_payload.as_bytes, 0_u64), gpu.VK_SUCCESS)
+  t.eq!(endian.read_le_u32(r_rd.reply_payload.as_bytes, 8_u64), 1_u32)
+  t.eq!(endian.read_le_u32(r_rd.reply_payload.as_bytes, 12_u64), 1_u32)
+  t.eq!(endian.read_le_u32(r_rd.reply_payload.as_bytes, 16_u64), 1_u32)
+  t.eq!(endian.read_le_u32(r_rd.reply_payload.as_bytes, 20_u64), 0xCAFE_BABE_u32)
+
+  # 3. Strict COHERENT_SHM alignment rejection (`[P0-3]` / `[P2-2]`)
+  mut w_shm = codec.BinWriter.create; w_shm.write_u64!(7_u64); w_shm.write_u64!(4096_u64); w_shm.write_u32!(0_u32)
+  r_shm = call_pkt!(mut vm, op.OP_VK_REGISTER_SHM_MEMORY, dev_cid, w_shm.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
+  t.eq!(r_shm.reply_flags, op.FLAG_ERROR)
+
+  vm.teardown!(mut vram, None)
+  puts "  [live] RTX A5000 Wave 2 (out-of-order timeline 0->1->2, <=25ms wait slice, UpdateBuffer 0xCAFEBABE, Dynamic UBO + RenderPass crash guards, strict SHM align) PASS"
+end
+
 def main -> Int32
   test_live_pinned_cuda_dtoh_4m_over_shm_bulk_arena
   test_live_vk13_icd_wire_full_suite
-  puts "Live Vulkan 1.3 ICD + Pinned CUDA DtoH 4 MiB SHM Suite PASS"
+  test_live_wave2_timeline_hcmd_crashguards_and_multigpu
+  puts "Live Vulkan 1.3 ICD + Pinned CUDA DtoH 4 MiB SHM + Wave 2 Suite PASS"
   0_i32
 end

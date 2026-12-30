@@ -221,11 +221,15 @@ def dispatch_vk_create_desc_set_layout!(mut contexts: Array[res.VmContextEntry],
   cnt = match r.read_u32! when Ok(v) then v.to_u64 when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "CreateDescSetLayout missing count") end
   return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "too many descriptor bindings") if cnt > 64_u64
   mut bindings = Array[vk_exec.VkDescLayoutBinding].with_capacity(cnt)
+  mut dyn_cnt_total: UInt64 = 0_u64
   for _i in 0_u64...cnt
     b = match r.read_u32! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "truncated binding") end
     dtype = match r.read_u32! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "truncated desc_type") end
     dc = match r.read_u32! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "truncated desc_count") end
     sf = match r.read_u32! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "truncated stage_flags") end
+    if dtype == vk_exec.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || dtype == vk_exec.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+      dyn_cnt_total += dc.to_u64
+    end
     bindings.push!(vk_exec.VkDescLayoutBinding.new(binding: b, descriptor_type: dtype, descriptor_count: dc, stage_flags: sf))
   end
   mut vk_h: UInt64 = 0_u64
@@ -239,6 +243,7 @@ def dispatch_vk_create_desc_set_layout!(mut contexts: Array[res.VmContextEntry],
   end
   match contexts[ctx_idx].desc_set_layouts.insert!(res.VkObjResource.new(vk_handle: vk_h))
     when Ok(h)
+      if dyn_cnt_total > 0_u64 then contexts[ctx_idx].replay_table.add_dsl_dyn_count!(h.raw, dyn_cnt_total) end
       mut w = codec.BinWriter.create
       w.write_u64!(h.raw)
       sa.DispatchOutcome.ok_reply(w.to_array)
@@ -330,6 +335,8 @@ def dispatch_vk_allocate_desc_sets!(mut contexts: Array[res.VmContextEntry], ctx
   match contexts[ctx_idx].desc_sets.insert!(res.VkObjResource.new(vk_handle: vk_h))
     when Ok(h)
       if vk_h != 0_u64 then contexts[ctx_idx].replay_table.add_desc_set!(h.raw, vk_h) end
+      dyn_cnt = contexts[ctx_idx].replay_table.get_dsl_dyn_count(dsl_raw)
+      if dyn_cnt > 0_u64 then contexts[ctx_idx].replay_table.add_desc_set_dyn_count!(h.raw, dyn_cnt) end
       mut w = codec.BinWriter.create
       w.write_u64!(h.raw)
       sa.DispatchOutcome.ok_reply(w.to_array)

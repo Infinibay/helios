@@ -342,9 +342,10 @@ def dispatch_vk_allocate_memory_icd!(
   prop_flags = vk_dev.memory_type_flags(mt_idx)
   is_dev_local = (prop_flags & gpu.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0_u32
   is_host_vis = (prop_flags & gpu.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0_u32
+  charge_vram = is_dev_local && !(vk_dev.is_integrated_gpu? && is_host_vis)
   zero_init = gpu.memory_requires_zero_init?(is_host_vis, false)
   mut pressure_evt: Option[events.VramPressureEvent] = None
-  if is_dev_local
+  if charge_vram
     match vram.try_reserve!(vm_id, alloc_sz)
       when Ok(outcome) then pressure_evt = outcome.pressure_event
       when Err(_)      then return vk_result_ok_reply(-2_i32)
@@ -355,13 +356,13 @@ def dispatch_vk_allocate_memory_icd!(
     vk_mem = match vk_dev.allocate_memory_by_type_with_flags!(alloc_sz, mt_idx, alloc_flags)
       when Ok(m) then m
       when Err(rc)
-        if is_dev_local then _ = vram.release!(vm_id, alloc_sz) end
+        if charge_vram then _ = vram.release!(vm_id, alloc_sz) end
         log_vk_failure(contexts[ctx_idx].context_id, "vkAllocateMemory(ICD)", rc, "allocation failed")
         return vk_result_ok_reply(rc)
     end
   end
   contexts[ctx_idx].icd_memories.push!(res.IcdMemoryEntry.new(
-    guest_handle: mem_h, alive: true, size: alloc_sz, is_device_local: is_dev_local,
+    guest_handle: mem_h, alive: true, size: alloc_sz, is_device_local: charge_vram,
     is_host_visible: is_host_vis, zero_initialized: zero_init, vk_handle: vk_mem
   ))
   match sb
@@ -393,9 +394,10 @@ def dispatch_vk_allocate_memory!(
   prop_flags = match r.read_u32! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "AllocateMemory missing prop_flags") end
   is_dev_local = (prop_flags & gpu.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0_u32
   is_host_vis = (prop_flags & gpu.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0_u32
+  charge_vram = is_dev_local && !(vk_dev.is_integrated_gpu? && is_host_vis)
   zero_init = gpu.memory_requires_zero_init?(is_host_vis, false)
   mut pressure_evt: Option[events.VramPressureEvent] = None
-  if is_dev_local
+  if charge_vram
     match vram.try_reserve!(vm_id, size)
       when Ok(outcome) then pressure_evt = outcome.pressure_event
       when Err(_)      then return sa.DispatchOutcome.err_reply(-2_i32, op.HeliosErrorCode::VramQuotaExceeded, "VM VRAM quota exceeded")
@@ -407,12 +409,12 @@ def dispatch_vk_allocate_memory!(
     vk_mem = match vk_dev.allocate_memory!(size, 0xFFFF_FFFF_u32, req_props, 0_u64)
       when Ok(m) then m
       when Err(rc)
-        if is_dev_local then _ = vram.release!(vm_id, size) end
+        if charge_vram then _ = vram.release!(vm_id, size) end
         log_vk_failure(contexts[ctx_idx].context_id, "vkAllocateMemory", rc, "allocation failed")
         return sa.DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkAllocateMemory failed")
     end
   end
-  mem = res.MemoryResource.new(size: size, is_device_local: is_dev_local, is_host_visible: is_host_vis, zero_initialized: zero_init, vk_handle: vk_mem)
+  mem = res.MemoryResource.new(size: size, is_device_local: charge_vram, is_host_visible: is_host_vis, zero_initialized: zero_init, vk_handle: vk_mem)
   match contexts[ctx_idx].memories.insert!(mem)
     when Ok(h)
       match sb
@@ -428,7 +430,7 @@ def dispatch_vk_allocate_memory!(
       end
     when Err(e)
       if vk_dev.alive? && vk_mem != 0_u64 then vk_dev.free_memory!(vk_mem) end
-      if is_dev_local then _ = vram.release!(vm_id, size) end
+      if charge_vram then _ = vram.release!(vm_id, size) end
       sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "device memory handle cap exceeded")
   end
 end
@@ -486,8 +488,9 @@ def dispatch_vk_register_shm_memory!(mut contexts: Array[res.VmContextEntry], ct
   size = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "RegisterShmMemory missing size") end
   host_ptr = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "RegisterShmMemory missing host_ptr") end
   type_bits = match r.read_u32! when Ok(v) then v when Err(_) then 0xFFFF_FFFF_u32 end
-  if !vk_exec.vk_host_ptr_aligned?(host_ptr, 4096_u64)
-    return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "RegisterShmMemory requires 4 KiB-aligned host pointer")
+  req_align = if vk_dev.alive? && vk_dev.min_imported_host_ptr_align >= 4096_u64 && vk_dev.min_imported_host_ptr_align <= 65536_u64 then vk_dev.min_imported_host_ptr_align else 4096_u64 end
+  if !vk_exec.vk_host_ptr_aligned?(host_ptr, req_align)
+    return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "RegisterShmMemory requires minImportedHostPointerAlignment-aligned host pointer")
   end
   mut vk_mem: UInt64 = 0_u64
   if vk_dev.alive?
@@ -499,7 +502,9 @@ def dispatch_vk_register_shm_memory!(mut contexts: Array[res.VmContextEntry], ct
           return sa.DispatchOutcome.err_reply(-1000072003_i32, op.HeliosErrorCode::InternalError, "COHERENT_SHM host pointer incompatible with requested memoryTypeBits")
         end
         masked
-      when Err(_) then type_bits
+      when Err(rc)
+        log_vk_failure(contexts[ctx_idx].context_id, "vkGetMemoryHostPointerPropertiesEXT", rc, "COHERENT_SHM host-pointer property query failed")
+        return sa.DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "COHERENT_SHM host-pointer property query failed")
     end
     vk_mem = match vk_dev.allocate_memory!(size, eff_bits, vk_exec.VK_MEM_PROP_HOST_VISIBLE | vk_exec.VK_MEM_PROP_HOST_COHERENT, host_ptr)
       when Ok(m) then m
