@@ -1,11 +1,8 @@
 # Helios Host — Work-Conserving Deficit Round-Robin GPU Fair Scheduler (`DrrScheduler`)
-#
-# Exact parity with `helios/crates/helios-host/src/scheduler.rs`:
-# - Single-VM zero-overhead fast path (`has_multiple_vms?` == false -> 0ns throttle)
-# - Multi-VM weighted DRR (weights 1..=16, base quantum 2ms, deficit clamped [-16ms, +16ms])
-# - Work-conserving throttle delay clamped to [250us, 4ms]
-# - EWMA GPU job-time predictor (alpha = 1/4, clamped [50us, 50ms])
-# - Formally verified weight, quantum, deficit, delay, and EWMA bounds
+# Owns:    Multi-VM weighted DRR quantum/deficit accounting, EWMA GPU job-time predictor, single-VM 0ns fast path
+# Flow:    shm_poller / session -> scheduler.DrrScheduler.admit_submission! -> throttle_ns decision
+# Failure: all weight/quantum/deficit/delay/EWMA arithmetic is clamped and Z3-verified overflow-free
+# Debug:   HELIOS_DEBUG=gpu traces multi-VM DRR throttling decisions via helios_proto.debug_trace
 
 module HeliosHostScheduler
 

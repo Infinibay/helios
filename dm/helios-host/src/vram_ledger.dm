@@ -1,11 +1,8 @@
 # Helios Host — Unified Multi-VM VRAM Quota & Pressure Ledger (`HeliosVramLedger`)
-#
-# Exact parity with `helios/crates/helios-host/src/vram_ledger.rs`:
-# - Shared across Vulkan `DEVICE_LOCAL` allocations AND CUDA `cuMemAlloc` allocations
-# - Enforces per-VM `hard_limit_bytes` AND global `host_cap_bytes`
-# - Computes 3-level pressure (`Normal`, `Elevated` >= soft, `Critical` >= 95% hard)
-# - Mirrors live VRAM usage & pressure directly into SHM `StatusBlockView` (CL1)
-# - Formally proves conservation (`reserve` / `release` exact accounting and cap invariants)
+# Owns:    Shared Vulkan+CUDA per-VM hard/soft VRAM quotas, host reserve cap, 3-level pressure, SHM StatusBlock mirroring
+# Flow:    session_vk_mem / cuda_exec / control_api -> vram_ledger.HeliosVramLedger -> helios_shm.StatusBlockView
+# Failure: quota violations return VramQuotaError before native allocation; reserve/release conservation is Z3-verified
+# Debug:   HELIOS_DEBUG=gpu traces VRAM quota rejections and Elevated/Critical pressure transitions
 
 module HeliosHostVramLedger
 

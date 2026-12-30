@@ -1,0 +1,627 @@
+# Helios Host — Headless Vulkan 1.3 Device Initialization & PhysicalDeviceSnapshot Encoder
+# Owns:    6-step headless VkInstance/VkPhysicalDevice/VkDevice/VkCommandPool init, COHERENT_SHM memory-type probe, PhysicalDeviceSnapshot wire encoder
+# Flow:    vk_exec.open -> vk_device_init.open_headless_vk_device -> libvulkan + gpu_backend.filter_host_device_extensions
+# Failure: cleans up VkCommandPool/VkDevice/VkInstance on every error path and returns named VkResult via helios_proto.debug_trace
+# Debug:   HELIOS_DEBUG=gpu traces physical GPU selection, enabled extensions, and probed COHERENT_SHM memory type
+
+module HeliosHostVkDeviceInit
+
+import std.core.endian as endian
+import std.os.ffi as ffi
+import gpu_backend as gpu
+import helios_proto.codec as codec
+import helios_proto.debug_trace as dt
+import vk_abi as abi
+
+extern_spec("vkinit", link: "vulkan")
+  def create_instance(p_ci: RawPtr, p_alloc: RawPtr, p_inst: RawPtr) -> Int32 as "vkCreateInstance"
+  def destroy_instance(inst: RawPtr, p_alloc: RawPtr) as "vkDestroyInstance"
+  def enum_phys_devs(inst: RawPtr, p_cnt: RawPtr, p_devs: RawPtr) -> Int32 as "vkEnumeratePhysicalDevices"
+  def get_phys_dev_props(pdev: RawPtr, p_props: RawPtr) as "vkGetPhysicalDeviceProperties"
+  def get_phys_dev_mem_props(pdev: RawPtr, p_mem: RawPtr) as "vkGetPhysicalDeviceMemoryProperties"
+  def get_phys_dev_queue_props(pdev: RawPtr, p_cnt: RawPtr, p_props: RawPtr) as "vkGetPhysicalDeviceQueueFamilyProperties"
+  def enum_dev_exts(pdev: RawPtr, p_layer: RawPtr, p_cnt: RawPtr, p_exts: RawPtr) -> Int32 as "vkEnumerateDeviceExtensionProperties"
+  def get_dev_proc_addr(dev: RawPtr, name: ffi.CStr) -> RawPtr as "vkGetDeviceProcAddr"
+  def create_device(pdev: RawPtr, p_ci: RawPtr, p_alloc: RawPtr, p_dev: RawPtr) -> Int32 as "vkCreateDevice"
+  def destroy_device(dev: RawPtr, p_alloc: RawPtr) as "vkDestroyDevice"
+  def get_device_queue(dev: RawPtr, qfi: UInt32, qi: UInt32, p_queue: RawPtr) as "vkGetDeviceQueue"
+  def create_cmd_pool(dev: RawPtr, p_ci: RawPtr, p_alloc: RawPtr, p_pool: RawPtr) -> Int32 as "vkCreateCommandPool"
+end
+
+pub struct VkDeviceInitResult
+  gpu_index: UInt32
+  device_name: String
+  vendor_id: UInt32
+  device_id: UInt32
+  device_type: Int32
+  driver_version: UInt32
+  api_version: UInt32
+  pipeline_cache_uuid: FixedArray[UInt8, 16]
+  instance_raw: UInt64
+  phys_dev_raw: UInt64
+  device_raw: UInt64
+  queue_raw: UInt64
+  queue_family_index: UInt32
+  queue_flags: UInt32
+  timestamp_valid_bits: UInt32
+  queue_family_count: UInt32
+  queue_family_flags: FixedArray[UInt32, 16]
+  queue_family_counts: FixedArray[UInt32, 16]
+  queue_family_ts_bits: FixedArray[UInt32, 16]
+  cmd_pool: UInt64
+  mem_type_count: UInt32
+  mem_type_props: FixedArray[UInt32, 32]
+  mem_type_heaps: FixedArray[UInt32, 32]
+  mem_heap_count: UInt32
+  mem_heap_sizes: FixedArray[UInt64, 16]
+  mem_heap_flags: FixedArray[UInt32, 16]
+  ext_memory_host_enabled: Bool
+  ext_memory_fd_enabled: Bool
+  device_fault_enabled: Bool
+  robustness2_enabled: Bool
+  pfn_get_device_fault_info: UInt64
+  pfn_get_mem_host_ptr_props: UInt64
+  pfn_get_mem_fd_khr: UInt64
+  coherent_shm_mem_type_index: UInt32
+end
+
+struct SelectedPhysDev
+  gpu_index: UInt32
+  phys_dev_raw: UInt64
+  device_name: String
+  vendor_id: UInt32
+  device_id: UInt32
+  device_type: Int32
+  driver_version: UInt32
+  api_version: UInt32
+  pipeline_cache_uuid: FixedArray[UInt8, 16]
+end
+
+struct VkMemPropsSnapshot
+  mem_type_count: UInt32
+  mem_type_props: FixedArray[UInt32, 32]
+  mem_type_heaps: FixedArray[UInt32, 32]
+  mem_heap_count: UInt32
+  mem_heap_sizes: FixedArray[UInt64, 16]
+  mem_heap_flags: FixedArray[UInt32, 16]
+end
+
+struct VkQueueFamilySnapshot
+  chosen_qfi: UInt32
+  chosen_qflags: UInt32
+  chosen_ts_bits: UInt32
+  queue_family_count: UInt32
+  queue_family_flags: FixedArray[UInt32, 16]
+  queue_family_counts: FixedArray[UInt32, 16]
+  queue_family_ts_bits: FixedArray[UInt32, 16]
+end
+
+# Step 1: Create headless Vulkan 1.3 VkInstance (zero surface/WSI extensions).
+def create_vk_instance -> Result[UInt64, Int32]
+  mut app_info = Array[UInt8].filled(48_u64, 0_u8)
+  abi.put_u32!(mut app_info, abi.VK_OFF_STYPE, abi.VK_STYPE_APPLICATION_INFO)
+  abi.put_u32!(mut app_info, 44, gpu.VK_API_VERSION_1_3)
+  mut inst_ci = Array[UInt8].filled(64_u64, 0_u8)
+  abi.put_u32!(mut inst_ci, abi.VK_OFF_STYPE, abi.VK_STYPE_INSTANCE_CREATE_INFO)
+  abi.put_u64!(mut inst_ci, 24, ffi.ptr_to_u64(app_info.as_ptr))
+  mut inst_out = Array[UInt8].filled(8_u64, 0_u8)
+  rc = trusted(reason: "calling vkCreateInstance with valid C-ABI VkInstanceCreateInfo") do
+    vkinit.create_instance(inst_ci.as_ptr, Ffi.null, inst_out.as_mut_ptr)
+  end
+  return Err(rc) if rc != abi.VK_SUCCESS
+  inst_u64 = endian.read_le_u64(inst_out.as_bytes, 0_u64)
+  if inst_u64 == 0_u64 then Err(abi.VK_ERROR_INITIALIZATION_FAILED) else Ok(inst_u64) end
+end
+
+def read_device_local_vram_bytes(mb: Bytes) -> UInt64
+  raw_hc = endian.read_le_u32(mb, abi.VK_MEM_PROPS_HEAP_COUNT)
+  hc = if raw_hc > 16_u32 then 16_u32 else raw_hc end
+  mut vram: UInt64 = 0_u64
+  for hi in 0_u32...hc
+    hoff = abi.VK_MEM_PROPS_HEAPS_BASE + hi.to_u64 * 16_u64
+    hsz = endian.read_le_u64(mb, hoff)
+    hfl = endian.read_le_u32(mb, hoff + 8_u64)
+    if (hfl & gpu.VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0_u32 then vram += hsz end
+  end
+  vram
+end
+
+# Step 2: Enumerate physical GPUs and pick explicit `requested_gpu_index` or highest-ranked discrete GPU.
+def select_vk_physical_device(inst_ptr: RawPtr, requested_gpu_index: Option[UInt32]) -> Result[SelectedPhysDev, Int32]
+  mut cnt_buf = Array[UInt8].filled(4_u64, 0_u8)
+  rc_cnt = trusted(reason: "querying physical device count on live VkInstance") do
+    vkinit.enum_phys_devs(inst_ptr, cnt_buf.as_mut_ptr, Ffi.null)
+  end
+  mut dev_cnt = if rc_cnt == abi.VK_SUCCESS || rc_cnt == abi.VK_INCOMPLETE then endian.read_le_u32(cnt_buf.as_bytes, 0_u64) else 0_u32 end
+  return Err(abi.VK_ERROR_INITIALIZATION_FAILED) if dev_cnt == 0_u32
+  if dev_cnt > gpu.MAX_ENUMERATED_GPUS
+    dev_cnt = gpu.MAX_ENUMERATED_GPUS
+    abi.put_u32!(mut cnt_buf, 0, dev_cnt)
+  end
+  mut devs_buf = Array[UInt8].filled(dev_cnt.to_u64 * 8_u64, 0_u8)
+  rc_enum = trusted(reason: "enumerating VkPhysicalDevice handles into sized buffer") do
+    vkinit.enum_phys_devs(inst_ptr, cnt_buf.as_mut_ptr, devs_buf.as_mut_ptr)
+  end
+  return Err(rc_enum) if rc_enum != abi.VK_SUCCESS && rc_enum != abi.VK_INCOMPLETE
+  actual = endian.read_le_u32(cnt_buf.as_bytes, 0_u64)
+  limit = if actual < dev_cnt then actual else dev_cnt end
+
+  mut found = false
+  mut best_rank: UInt32 = 0_u32
+  mut best_vram: UInt64 = 0_u64
+  mut sel = SelectedPhysDev.new(
+    gpu_index: 0_u32, phys_dev_raw: 0_u64, device_name: "", vendor_id: 0_u32, device_id: 0_u32,
+    device_type: 0_i32, driver_version: 0_u32, api_version: 0_u32, pipeline_cache_uuid: FixedArray.filled(0_u8)
+  )
+  mut props_buf = Array[UInt8].filled(abi.VK_PHYS_PROPS_SIZE, 0_u8)
+  mut mem_buf = Array[UInt8].filled(abi.VK_MEM_PROPS_SIZE, 0_u8)
+  for idx in 0_u32...limit
+    pd_u64 = endian.read_le_u64(devs_buf.as_bytes, idx.to_u64 * 8_u64)
+    if pd_u64 != 0_u64
+      pd_ptr = abi.u64_to_raw(pd_u64)
+      trusted(reason: "reading VkPhysicalDeviceProperties and memory properties") do
+        vkinit.get_phys_dev_props(pd_ptr, props_buf.as_mut_ptr)
+        vkinit.get_phys_dev_mem_props(pd_ptr, mem_buf.as_mut_ptr)
+      end
+      pb = props_buf.as_bytes
+      dtype = endian.read_le_u32(pb, abi.VK_PHYS_PROPS_DEVICE_TYPE)
+      vram = read_device_local_vram_bytes(mem_buf.as_bytes)
+      rank = gpu.gpu_type_rank(dtype)
+      pick = match requested_gpu_index
+        when Some(req_i) then idx == req_i
+        when None        then !found || rank > best_rank || (rank == best_rank && vram > best_vram)
+      end
+      if pick
+        mut uuid16: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+        for ui in 0...16
+          uuid16[ui] = pb[abi.VK_PHYS_PROPS_UUID + ui.to_u64]
+        end
+        sel = SelectedPhysDev.new(
+          gpu_index: idx, phys_dev_raw: pd_u64,
+          device_name: abi.read_cstr(pb, abi.VK_PHYS_PROPS_DEVICE_NAME, 256_u64),
+          vendor_id: endian.read_le_u32(pb, abi.VK_PHYS_PROPS_VENDOR_ID),
+          device_id: endian.read_le_u32(pb, abi.VK_PHYS_PROPS_DEVICE_ID),
+          device_type: dtype.to_i32,
+          driver_version: endian.read_le_u32(pb, abi.VK_PHYS_PROPS_DRV_VER),
+          api_version: endian.read_le_u32(pb, abi.VK_PHYS_PROPS_API_VER),
+          pipeline_cache_uuid: uuid16
+        )
+        best_rank = rank
+        best_vram = vram
+        found = true
+        match requested_gpu_index
+          when Some(_) then break
+          when None    then ()
+        end
+      end
+    end
+  end
+  if found then Ok(take sel) else Err(abi.VK_ERROR_INITIALIZATION_FAILED) end
+end
+
+# Step 3: Read memory types and heaps for the selected physical GPU.
+def read_vk_memory_props(pdev_ptr: RawPtr) -> VkMemPropsSnapshot
+  mut mem_buf = Array[UInt8].filled(abi.VK_MEM_PROPS_SIZE, 0_u8)
+  trusted(reason: "fetching VkPhysicalDeviceMemoryProperties for chosen GPU") do
+    vkinit.get_phys_dev_mem_props(pdev_ptr, mem_buf.as_mut_ptr)
+  end
+  mb = mem_buf.as_bytes
+  raw_mtc = endian.read_le_u32(mb, abi.VK_MEM_PROPS_TYPE_COUNT)
+  mtc = if raw_mtc > 32_u32 then 32_u32 else raw_mtc end
+  mut mt_props: FixedArray[UInt32, 32] = FixedArray.filled(0_u32)
+  mut mt_heaps: FixedArray[UInt32, 32] = FixedArray.filled(0_u32)
+  for mti in 0_u32...mtc
+    mt_props[mti.to_int] = endian.read_le_u32(mb, abi.VK_MEM_PROPS_TYPES_BASE + mti.to_u64 * 8_u64)
+    mt_heaps[mti.to_int] = endian.read_le_u32(mb, abi.VK_MEM_PROPS_TYPES_BASE + 4_u64 + mti.to_u64 * 8_u64)
+  end
+  raw_mhc = endian.read_le_u32(mb, abi.VK_MEM_PROPS_HEAP_COUNT)
+  mhc = if raw_mhc > 16_u32 then 16_u32 else raw_mhc end
+  mut mh_sizes: FixedArray[UInt64, 16] = FixedArray.filled(0_u64)
+  mut mh_flags: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
+  for mhi in 0_u32...mhc
+    hoff = abi.VK_MEM_PROPS_HEAPS_BASE + mhi.to_u64 * 16_u64
+    mh_sizes[mhi.to_int] = endian.read_le_u64(mb, hoff)
+    mh_flags[mhi.to_int] = endian.read_le_u32(mb, hoff + 8_u64)
+  end
+  VkMemPropsSnapshot.new(
+    mem_type_count: mtc, mem_type_props: mt_props, mem_type_heaps: mt_heaps,
+    mem_heap_count: mhc, mem_heap_sizes: mh_sizes, mem_heap_flags: mh_flags
+  )
+end
+
+# Step 4: Select primary GRAPHICS|COMPUTE (or fallback COMPUTE) queue family.
+def select_vk_queue_family(pdev_ptr: RawPtr) -> Result[VkQueueFamilySnapshot, Int32]
+  mut qcnt_buf = Array[UInt8].filled(4_u64, 0_u8)
+  trusted(reason: "querying queue family count on chosen physical device") do
+    vkinit.get_phys_dev_queue_props(pdev_ptr, qcnt_buf.as_mut_ptr, Ffi.null)
+  end
+  raw_qc = endian.read_le_u32(qcnt_buf.as_bytes, 0_u64)
+  qc = if raw_qc > 16_u32 then 16_u32 else raw_qc end
+  return Err(abi.VK_ERROR_INITIALIZATION_FAILED) if qc == 0_u32
+  abi.put_u32!(mut qcnt_buf, 0, qc)
+  mut qprops_buf = Array[UInt8].filled(qc.to_u64 * abi.VK_QFP_STRIDE, 0_u8)
+  trusted(reason: "fetching VkQueueFamilyProperties array for chosen GPU") do
+    vkinit.get_phys_dev_queue_props(pdev_ptr, qcnt_buf.as_mut_ptr, qprops_buf.as_mut_ptr)
+  end
+
+  mut chosen_qfi: UInt32 = 0_u32
+  mut chosen_qflags: UInt32 = 0_u32
+  mut chosen_ts_bits: UInt32 = 0_u32
+  mut qf_flags: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
+  mut qf_counts: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
+  mut qf_ts_bits: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
+  mut q_found = false
+  mut q_both_found = false
+  qb = qprops_buf.as_bytes
+  for qi in 0_u32...qc
+    qoff = qi.to_u64 * abi.VK_QFP_STRIDE
+    qfl = endian.read_le_u32(qb, qoff)
+    qcnt_fam = endian.read_le_u32(qb, qoff + 4_u64)
+    tsb = endian.read_le_u32(qb, qoff + 8_u64)
+    qf_flags[qi.to_int] = qfl
+    qf_counts[qi.to_int] = qcnt_fam
+    qf_ts_bits[qi.to_int] = tsb
+    if qcnt_fam > 0_u32
+      both = (qfl & (gpu.VK_QUEUE_GRAPHICS_BIT | gpu.VK_QUEUE_COMPUTE_BIT)) == (gpu.VK_QUEUE_GRAPHICS_BIT | gpu.VK_QUEUE_COMPUTE_BIT)
+      cmp = (qfl & gpu.VK_QUEUE_COMPUTE_BIT) != 0_u32
+      if both && !q_both_found
+        chosen_qfi = qi
+        chosen_qflags = qfl
+        chosen_ts_bits = tsb
+        q_found = true
+        q_both_found = true
+      elsif cmp && !q_found
+        chosen_qfi = qi
+        chosen_qflags = qfl
+        chosen_ts_bits = tsb
+        q_found = true
+      end
+    end
+  end
+  return Err(abi.VK_ERROR_INITIALIZATION_FAILED) if !q_found
+  Ok(VkQueueFamilySnapshot.new(
+    chosen_qfi: chosen_qfi, chosen_qflags: chosen_qflags, chosen_ts_bits: chosen_ts_bits,
+    queue_family_count: qc, queue_family_flags: qf_flags, queue_family_counts: qf_counts, queue_family_ts_bits: qf_ts_bits
+  ))
+end
+
+# Step 5: Enumerate & strictly filter headless device extensions (NEVER enables VK_KHR_swapchain).
+def enumerate_host_device_extensions(pdev_ptr: RawPtr, bda_allowed: Bool) -> Array[String]
+  mut available_exts = Array[String].new
+  mut ec_buf = Array[UInt8].filled(4_u64, 0_u8)
+  rc_ec = trusted(reason: "querying device extension count") do
+    vkinit.enum_dev_exts(pdev_ptr, Ffi.null, ec_buf.as_mut_ptr, Ffi.null)
+  end
+  if rc_ec == abi.VK_SUCCESS || rc_ec == abi.VK_INCOMPLETE
+    raw_ec = endian.read_le_u32(ec_buf.as_bytes, 0_u64)
+    ec = if raw_ec > 1024_u32 then 1024_u32 else raw_ec end
+    if ec > 0_u32
+      abi.put_u32!(mut ec_buf, 0, ec)
+      mut ebuf = Array[UInt8].filled(ec.to_u64 * abi.VK_EXT_PROP_STRIDE, 0_u8)
+      rc_ee = trusted(reason: "enumerating VkExtensionProperties on chosen GPU") do
+        vkinit.enum_dev_exts(pdev_ptr, Ffi.null, ec_buf.as_mut_ptr, ebuf.as_mut_ptr)
+      end
+      if rc_ee == abi.VK_SUCCESS || rc_ee == abi.VK_INCOMPLETE
+        got = endian.read_le_u32(ec_buf.as_bytes, 0_u64)
+        el = if got < ec then got else ec end
+        eb = ebuf.as_bytes
+        for ei in 0_u32...el
+          available_exts.push!(abi.read_cstr(eb, ei.to_u64 * abi.VK_EXT_PROP_STRIDE, 256_u64))
+        end
+      end
+    end
+  end
+  mut req_exts = Array[String].new
+  req_exts.push!("VK_EXT_external_memory_host")
+  req_exts.push!("VK_KHR_external_memory")
+  req_exts.push!("VK_KHR_external_memory_fd")
+  req_exts.push!("VK_EXT_device_fault")
+  req_exts.push!("VK_EXT_robustness2")
+  gpu.filter_host_device_extensions(available_exts, req_exts, bda_allowed)
+end
+
+# Step 6: Probe real `coherent_shm_mem_type_index` via `vkGetMemoryHostPointerPropertiesEXT`.
+def probe_coherent_shm_mem_type(
+  dev_ptr: RawPtr,
+  ext_mem_host_on: Bool,
+  pfn_hp: UInt64,
+  mt_props: FixedArray[UInt32, 32],
+  mtc: UInt32
+) -> UInt32
+  cached_props = abi.VK_MEM_PROP_HOST_VISIBLE | abi.VK_MEM_PROP_HOST_COHERENT | abi.VK_MEM_PROP_HOST_CACHED
+  coh_props = abi.VK_MEM_PROP_HOST_VISIBLE | abi.VK_MEM_PROP_HOST_COHERENT
+  mut coh_idx: UInt32 = 0_u32
+  match abi.vk_select_memory_type(0xFFFF_FFFF_u32, mt_props, mtc.to_u64, cached_props)
+    when Some(ci) then coh_idx = ci.to_u32
+    when None
+      match abi.vk_select_memory_type(0xFFFF_FFFF_u32, mt_props, mtc.to_u64, coh_props)
+        when Some(ci2) then coh_idx = ci2.to_u32
+        when None      then ()
+      end
+  end
+  return coh_idx if !ext_mem_host_on || pfn_hp == 0_u64
+  probe_buf = Array[UInt8].filled(8192_u64, 0_u8)
+  aligned_addr = (ffi.ptr_to_u64(probe_buf.as_ptr) + 4095_u64) & 0xFFFF_FFFF_FFFF_F000_u64
+  mut hp_props = Array[UInt8].filled(24_u64, 0_u8)
+  abi.put_u32!(mut hp_props, abi.VK_OFF_STYPE, abi.VK_STYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT)
+  rc_hp = trusted(reason: "probing compatible COHERENT_SHM memoryTypeBits via vkGetMemoryHostPointerPropertiesEXT") do
+    Ffi.call[Int32](abi.u64_to_raw(pfn_hp), dev_ptr, abi.VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, abi.u64_to_raw(aligned_addr), hp_props.as_mut_ptr)
+  end
+  return coh_idx if rc_hp != abi.VK_SUCCESS
+  hp_bits = endian.read_le_u32(hp_props.as_bytes, 16_u64)
+  match abi.vk_select_memory_type(hp_bits, mt_props, mtc.to_u64, cached_props)
+    when Some(hi) then hi.to_u32
+    when None
+      match abi.vk_select_memory_type(hp_bits, mt_props, mtc.to_u64, coh_props)
+        when Some(hi2) then hi2.to_u32
+        when None
+          match abi.vk_select_memory_type(hp_bits, mt_props, mtc.to_u64, 0_u32)
+            when Some(hi3) then hi3.to_u32
+            when None      then coh_idx
+          end
+      end
+  end
+end
+
+def create_vk_logical_device(
+  pdev_ptr: RawPtr,
+  api_version: UInt32,
+  chosen_qfi: UInt32,
+  enabled_exts: Array[String]
+) -> Result[UInt64, Int32]
+  mut ext_ptrs = Array[UInt8].filled(enabled_exts.size.to_u64 * 8_u64 + 8_u64, 0_u8)
+  for exi in 0_u64...enabled_exts.size.to_u64
+    abi.put_u64!(mut ext_ptrs, exi.to_int * 8, ffi.ptr_to_u64(enabled_exts[exi].as_bytes.as_ptr))
+  end
+  mut prio_buf = Array[UInt8].filled(4_u64, 0_u8)
+  abi.put_u32!(mut prio_buf, 0, abi.F32_ONE_BITS)
+  mut qci = Array[UInt8].filled(40_u64, 0_u8)
+  abi.put_u32!(mut qci, abi.VK_OFF_STYPE, abi.VK_STYPE_DEVICE_QUEUE_CREATE_INFO)
+  abi.put_u32!(mut qci, 20, chosen_qfi)
+  abi.put_u32!(mut qci, 24, 1_u32)
+  abi.put_u64!(mut qci, 32, ffi.ptr_to_u64(prio_buf.as_ptr))
+
+  mut sync2_feat = Array[UInt8].filled(24_u64, 0_u8)
+  abi.put_u32!(mut sync2_feat, abi.VK_OFF_STYPE, abi.VK_STYPE_SYNCHRONIZATION2_FEATURES)
+  abi.put_u32!(mut sync2_feat, 16, 1_u32)
+
+  mut dci = Array[UInt8].filled(72_u64, 0_u8)
+  abi.put_u32!(mut dci, abi.VK_OFF_STYPE, abi.VK_STYPE_DEVICE_CREATE_INFO)
+  if api_version >= gpu.VK_API_VERSION_1_3 then abi.put_u64!(mut dci, abi.VK_OFF_PNEXT, ffi.ptr_to_u64(sync2_feat.as_ptr)) end
+  abi.put_u32!(mut dci, 20, 1_u32)
+  abi.put_u64!(mut dci, 24, ffi.ptr_to_u64(qci.as_ptr))
+  abi.put_u32!(mut dci, 48, enabled_exts.size.to_u32)
+  if enabled_exts.size > 0 then abi.put_u64!(mut dci, 56, ffi.ptr_to_u64(ext_ptrs.as_ptr)) end
+
+  mut dev_out = Array[UInt8].filled(8_u64, 0_u8)
+  rc_dev = trusted(reason: "creating headless VkDevice with filtered non-swapchain extensions") do
+    vkinit.create_device(pdev_ptr, dci.as_ptr, Ffi.null, dev_out.as_mut_ptr)
+  end
+  if rc_dev != abi.VK_SUCCESS
+    dt.log_error_line(dt.format_vk_error("helios-host/vk-init", 0_u64, "vkCreateDevice", rc_dev, "headless device init failed"))
+    return Err(rc_dev)
+  end
+  Ok(endian.read_le_u64(dev_out.as_bytes, 0_u64))
+end
+
+# Orchestrates all 6 steps of headless Vulkan 1.3 logical device initialization.
+pub def open_headless_vk_device(requested_gpu_index: Option[UInt32], bda_allowed: Bool) -> Result[VkDeviceInitResult, Int32]
+  inst_u64 = match create_vk_instance when Ok(i) then i when Err(rc) then return Err(rc) end
+  inst_ptr = abi.u64_to_raw(inst_u64)
+  sel = match select_vk_physical_device(inst_ptr, requested_gpu_index)
+    when Ok(s) then s
+    when Err(rc)
+      trusted(reason: "destroying VkInstance after physical device selection failure") do vkinit.destroy_instance(inst_ptr, Ffi.null) end
+      return Err(rc)
+  end
+  pdev_ptr = abi.u64_to_raw(sel.phys_dev_raw)
+  mprops = read_vk_memory_props(pdev_ptr)
+  qsnap = match select_vk_queue_family(pdev_ptr)
+    when Ok(q) then q
+    when Err(rc)
+      trusted(reason: "destroying VkInstance when chosen GPU has no compute/graphics queue") do vkinit.destroy_instance(inst_ptr, Ffi.null) end
+      return Err(rc)
+  end
+
+  enabled_exts = enumerate_host_device_extensions(pdev_ptr, bda_allowed)
+  mut ext_mem_host_on = false
+  mut ext_mem_fd_on = false
+  mut dev_fault_on = false
+  mut robust2_on = false
+  for exi in 0_u64...enabled_exts.size.to_u64
+    en = enabled_exts[exi]
+    if en == "VK_EXT_external_memory_host" then ext_mem_host_on = true end
+    if en == "VK_KHR_external_memory_fd" then ext_mem_fd_on = true end
+    if en == "VK_EXT_device_fault" then dev_fault_on = true end
+    if en == "VK_EXT_robustness2" then robust2_on = true end
+  end
+
+  dev_u64 = match create_vk_logical_device(pdev_ptr, sel.api_version, qsnap.chosen_qfi, enabled_exts)
+    when Ok(d) then d
+    when Err(rc)
+      trusted(reason: "destroying VkInstance after failed vkCreateDevice") do vkinit.destroy_instance(inst_ptr, Ffi.null) end
+      return Err(rc)
+  end
+  dev_ptr = abi.u64_to_raw(dev_u64)
+
+  mut q_out = Array[UInt8].filled(8_u64, 0_u8)
+  trusted(reason: "fetching primary VkQueue from live VkDevice") do vkinit.get_device_queue(dev_ptr, qsnap.chosen_qfi, 0_u32, q_out.as_mut_ptr) end
+  queue_u64 = endian.read_le_u64(q_out.as_bytes, 0_u64)
+
+  mut cp_ci = Array[UInt8].filled(24_u64, 0_u8)
+  abi.put_u32!(mut cp_ci, abi.VK_OFF_STYPE, abi.VK_STYPE_COMMAND_POOL_CREATE_INFO)
+  abi.put_u32!(mut cp_ci, abi.VK_OFF_FLAGS, abi.VK_CMD_POOL_CREATE_RESET_CB_BIT)
+  abi.put_u32!(mut cp_ci, 20, qsnap.chosen_qfi)
+  mut cp_out = Array[UInt8].filled(8_u64, 0_u8)
+  rc_cp = trusted(reason: "creating primary VkCommandPool for execution engine") do vkinit.create_cmd_pool(dev_ptr, cp_ci.as_ptr, Ffi.null, cp_out.as_mut_ptr) end
+  if rc_cp != abi.VK_SUCCESS
+    trusted(reason: "destroying VkDevice and VkInstance after failed vkCreateCommandPool") do
+      vkinit.destroy_device(dev_ptr, Ffi.null)
+      vkinit.destroy_instance(inst_ptr, Ffi.null)
+    end
+    return Err(rc_cp)
+  end
+  cmd_pool = endian.read_le_u64(cp_out.as_bytes, 0_u64)
+
+  s_df = "vkGetDeviceFaultInfoEXT"
+  pfn_df = if dev_fault_on then trusted(reason: "resolving vkGetDeviceFaultInfoEXT") do ffi.ptr_to_u64(vkinit.get_dev_proc_addr(dev_ptr, s_df.as_cstr)) end else 0_u64 end
+  s_hp = "vkGetMemoryHostPointerPropertiesEXT"
+  pfn_hp = if ext_mem_host_on then trusted(reason: "resolving vkGetMemoryHostPointerPropertiesEXT") do ffi.ptr_to_u64(vkinit.get_dev_proc_addr(dev_ptr, s_hp.as_cstr)) end else 0_u64 end
+  s_fd = "vkGetMemoryFdKHR"
+  pfn_fd = if ext_mem_fd_on then trusted(reason: "resolving vkGetMemoryFdKHR") do ffi.ptr_to_u64(vkinit.get_dev_proc_addr(dev_ptr, s_fd.as_cstr)) end else 0_u64 end
+  coh_shm_idx = probe_coherent_shm_mem_type(dev_ptr, ext_mem_host_on, pfn_hp, mprops.mem_type_props, mprops.mem_type_count)
+
+  Ok(VkDeviceInitResult.new(
+    gpu_index: sel.gpu_index, device_name: sel.device_name, vendor_id: sel.vendor_id,
+    device_id: sel.device_id, device_type: sel.device_type, driver_version: sel.driver_version,
+    api_version: sel.api_version, pipeline_cache_uuid: sel.pipeline_cache_uuid,
+    instance_raw: inst_u64, phys_dev_raw: sel.phys_dev_raw, device_raw: dev_u64, queue_raw: queue_u64,
+    queue_family_index: qsnap.chosen_qfi, queue_flags: qsnap.chosen_qflags, timestamp_valid_bits: qsnap.chosen_ts_bits,
+    queue_family_count: qsnap.queue_family_count, queue_family_flags: qsnap.queue_family_flags,
+    queue_family_counts: qsnap.queue_family_counts, queue_family_ts_bits: qsnap.queue_family_ts_bits,
+    cmd_pool: cmd_pool, mem_type_count: mprops.mem_type_count, mem_type_props: mprops.mem_type_props,
+    mem_type_heaps: mprops.mem_type_heaps, mem_heap_count: mprops.mem_heap_count,
+    mem_heap_sizes: mprops.mem_heap_sizes, mem_heap_flags: mprops.mem_heap_flags,
+    ext_memory_host_enabled: ext_mem_host_on, ext_memory_fd_enabled: ext_mem_fd_on,
+    device_fault_enabled: dev_fault_on, robustness2_enabled: robust2_on,
+    pfn_get_device_fault_info: pfn_df, pfn_get_mem_host_ptr_props: pfn_hp, pfn_get_mem_fd_khr: pfn_fd,
+    coherent_shm_mem_type_index: coh_shm_idx
+  ))
+end
+
+def encode_snapshot_queues_and_memory(
+  mut w: codec.BinWriter,
+  alive: Bool,
+  queue_family_count: UInt32,
+  queue_family_flags: FixedArray[UInt32, 16],
+  queue_family_counts: FixedArray[UInt32, 16],
+  queue_family_ts_bits: FixedArray[UInt32, 16],
+  mem_type_count: UInt32,
+  mem_type_props: FixedArray[UInt32, 32],
+  mem_type_heaps: FixedArray[UInt32, 32],
+  mem_heap_count: UInt32,
+  mem_heap_sizes: FixedArray[UInt64, 16],
+  mem_heap_flags: FixedArray[UInt32, 16]
+)
+  if alive && queue_family_count > 0_u32
+    qcnt = if queue_family_count > 16_u32 then 16_u32 else queue_family_count end
+    w.write_u32!(qcnt)
+    for qi in 0_u32...qcnt
+      w.write_u32!(queue_family_flags[qi.to_int])
+      w.write_u32!(queue_family_counts[qi.to_int])
+      w.write_u32!(queue_family_ts_bits[qi.to_int])
+      w.write_u32!(1_u32)
+      w.write_u32!(1_u32)
+      w.write_u32!(1_u32)
+    end
+  else
+    w.write_u32!(1_u32)
+    w.write_u32!(gpu.VK_QUEUE_GRAPHICS_BIT | gpu.VK_QUEUE_COMPUTE_BIT | gpu.VK_QUEUE_TRANSFER_BIT)
+    w.write_u32!(1_u32)
+    w.write_u32!(64_u32)
+    w.write_u32!(1_u32)
+    w.write_u32!(1_u32)
+    w.write_u32!(1_u32)
+  end
+
+  if alive && mem_type_count > 0_u32
+    mtc = if mem_type_count > 32_u32 then 32_u32 else mem_type_count end
+    w.write_u32!(mtc)
+    for mti in 0_u32...mtc
+      w.write_u32!(mem_type_props[mti.to_int])
+      w.write_u32!(mem_type_heaps[mti.to_int])
+    end
+  else
+    w.write_u32!(2_u32)
+    w.write_u32!(abi.VK_MEM_PROP_DEVICE_LOCAL)
+    w.write_u32!(0_u32)
+    w.write_u32!(abi.VK_MEM_PROP_HOST_VISIBLE | abi.VK_MEM_PROP_HOST_COHERENT)
+    w.write_u32!(1_u32)
+  end
+
+  if alive && mem_heap_count > 0_u32
+    mhc = if mem_heap_count > 16_u32 then 16_u32 else mem_heap_count end
+    w.write_u32!(mhc)
+    for mhi in 0_u32...mhc
+      w.write_u64!(mem_heap_sizes[mhi.to_int])
+      w.write_u32!(mem_heap_flags[mhi.to_int])
+    end
+  else
+    w.write_u32!(2_u32)
+    w.write_u64!(8_589_934_592_u64)
+    w.write_u32!(gpu.VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+    w.write_u64!(4_294_967_296_u64)
+    w.write_u32!(0_u32)
+  end
+  w.write_u32!(0_u32)
+  w.write_u32!(0_u32)
+  w.write_u32!(0_u32)
+end
+
+# Encodes the canonical wire `PhysicalDeviceSnapshot` payload (compatible with `helios-vk-icd`).
+pub def encode_physical_device_snapshot(
+  mut w: codec.BinWriter,
+  alive: Bool,
+  api_version: UInt32,
+  driver_version: UInt32,
+  vendor_id: UInt32,
+  device_id: UInt32,
+  device_type: Int32,
+  device_name: StrView,
+  pipeline_cache_uuid: FixedArray[UInt8, 16],
+  coherent_shm_enabled: Bool,
+  ext_memory_host_enabled: Bool,
+  coherent_shm_mem_type_index: UInt32,
+  bda_allowed: Bool,
+  robustness2_enabled: Bool,
+  queue_family_count: UInt32,
+  queue_family_flags: FixedArray[UInt32, 16],
+  queue_family_counts: FixedArray[UInt32, 16],
+  queue_family_ts_bits: FixedArray[UInt32, 16],
+  mem_type_count: UInt32,
+  mem_type_props: FixedArray[UInt32, 32],
+  mem_type_heaps: FixedArray[UInt32, 32],
+  mem_heap_count: UInt32,
+  mem_heap_sizes: FixedArray[UInt64, 16],
+  mem_heap_flags: FixedArray[UInt32, 16]
+)
+  eff_vid = if alive && vendor_id != 0_u32 then vendor_id else 0x10DE_u32 end
+  w.write_u32!(if alive && api_version != 0_u32 then api_version else gpu.VK_API_VERSION_1_3 end)
+  w.write_u32!(if alive then driver_version else 1_u32 end)
+  w.write_u32!(eff_vid)
+  w.write_u32!(if alive then device_id else 0x0001_u32 end)
+  w.write_i32!(if alive then device_type else gpu.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU.to_i32 end)
+  _ = w.write_str!(if alive && device_name.size > 0 then device_name else "Helios Virtual Vulkan GPU" end)
+  mut uuid16 = Array[UInt8].with_capacity(16_u64)
+  for ui in 0...16
+    uuid16.push!(pipeline_cache_uuid[ui])
+  end
+  w.write_raw_bytes!(uuid16.as_bytes)
+  w.write_raw_bytes!(uuid16.as_bytes)
+  w.write_i32!(abi.vk_driver_id_for_vendor(eff_vid))
+  _ = w.write_str!("Helios Host Vulkan")
+  _ = w.write_str!("helios-host-dm")
+  mut conf4 = Array[UInt8].with_capacity(4_u64)
+  conf4.push!(1_u8)
+  conf4.push!(3_u8)
+  conf4.push!(0_u8)
+  conf4.push!(0_u8)
+  w.write_raw_bytes!(conf4.as_bytes)
+  w.write_u32!(32_u32)
+  w.write_f32_bits!(abi.F32_ONE_BITS)
+  w.write_u32!(4096_u32)
+  w.write_u64!(64_u64)
+  w.write_u64!(256_u64)
+  w.write_u64!(64_u64)
+  w.write_u64!(4096_u64)
+  w.write_u64!(16_u64)
+  w.write_u64!(4_u64)
+  w.write_bool!(coherent_shm_enabled && ext_memory_host_enabled)
+  w.write_u32!(coherent_shm_mem_type_index)
+  w.write_bool!(bda_allowed)
+  w.write_bool!(robustness2_enabled)
+  encode_snapshot_queues_and_memory(
+    mut w, alive, queue_family_count, queue_family_flags, queue_family_counts, queue_family_ts_bits,
+    mem_type_count, mem_type_props, mem_type_heaps, mem_heap_count, mem_heap_sizes, mem_heap_flags
+  )
+end

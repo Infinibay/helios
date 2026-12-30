@@ -1,11 +1,8 @@
 # Helios Host — Bounded Chunked Generational Handle Slab (`GenSlab`)
-#
-# Exact parity with `helios/crates/helios-host/src/slab.rs`:
-# - Chunked backing (`CHUNK_SIZE = 1024`) so empty/lightly-used devices never pre-allocate huge tables
-# - Strict per-type handle cap (`max_live_cap` / `MAX_SLAB_CAP`)
-# - Generational ABA prevention (generation increments on free/poison, skips 0 on wrap)
-# - `poison!` prevents ABA reuse while allowing immediate resource release on error/destroy
-# - Deterministic `drain_live!` for device teardown without leaks
+# Owns:    Chunked 1024-entry generational handle table, ABA prevention, poison!, deterministic drain_live!
+# Flow:    session_{resources,vk_mem,vk_objs,wsi} -> slab.GenSlab[T] -> HeliosHandle validation
+# Failure: stale/mismatched/capped handles return explicit SlabError mapped to VkResult without panicking
+# Debug:   HELIOS_DEBUG=gpu traces invalid handle lookups and handle-cap rejections via helios_proto.debug_trace
 
 module HeliosHostSlab
 

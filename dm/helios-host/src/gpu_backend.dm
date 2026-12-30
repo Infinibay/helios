@@ -1,23 +1,8 @@
-# Helios Host — Multi-Vendor GPU Backend (Vulkan Loader FFI + Dynamic CUDA Probe +
-# Formally Verified `helios-ops` Safety Invariants).
-#
-# Multi-vendor & `helios-ops` safety invariants enforced here:
-# 1. ZERO NVIDIA-only link dependencies: Vulkan uses vendor-neutral `libvulkan.so.1`
-#    (works identically on NVIDIA, AMD RADV, Intel ANV, and Lavapipe); CUDA is probed
-#    strictly via dynamic `dlopen("libcuda.so.1")` + `dlsym` with clean fallback when absent.
-# 2. Headless host device extension filter (`filter_host_device_extensions`):
-#    NEVER enables `VK_KHR_swapchain` or `VK_KHR_swapchain_mutable_format` on headless host.
-# 3. Buffer usage sanitizer (`sanitize_buffer_usage`):
-#    Masks `VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT` unless `VK_EXT_conditional_rendering`
-#    is enabled, and masks `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT` when BDA is disallowed.
-# 4. Timestamp query queue gating (`queue_supports_timestamps?`):
-#    ONLY queues with `GRAPHICS` or `COMPUTE` capability and `timestampValidBits > 0`
-#    (NEVER pure `TRANSFER` queues).
-# 5. Fallback `HOST_VISIBLE` memory zero-init policy (`memory_requires_zero_init?`):
-#    Always zero-initializes non-SHM `HOST_VISIBLE` allocations to prevent stale VRAM leakage.
-# 6. Safe `VK_EXT_device_fault` two-call allocation clamping (`clamp_device_fault_count`).
-# 7. Multi-GPU auto-selection (`select_best_gpu_index`): explicit index if provided, else
-#    discrete > integrated > virtual > cpu, then largest `device_local` VRAM, then lowest index.
+# Helios Host — Multi-Vendor GPU Discovery & Verified `helios-ops` Safety Invariants
+# Owns:    Vendor-neutral libvulkan GPU enumeration, dynamic libcuda probe, verified extension/usage/timestamp/zero-init/fault invariants
+# Flow:    main / vk_device_init / vk_exec / cuda_exec -> gpu_backend -> libvulkan.so.1 + dlopen(libcuda.so.1)
+# Failure: returns empty GPU list or cuda_available=false cleanly when drivers are absent; never links NVIDIA-only libraries
+# Debug:   --probe-gpus / --self-test prints discovered GPUs, VRAM, and Vulkan/CUDA capabilities
 
 module HeliosHostGpuBackend
 
@@ -395,51 +380,141 @@ def write_u64_le_into!(mut buf: Array[UInt8], off: Int64, val: UInt64)
   end
 end
 
+struct ProbedDevExts
+  ext_mem_host: Bool
+  robust2: Bool
+  dev_fault: Bool
+end
+
+def probe_phys_dev_extensions(pdev_ptr: RawPtr) -> ProbedDevExts
+  mut ext_cnt_buf = Array[UInt8].filled(4_u64, 0_u8)
+  mut sup_ext_mem_host = false
+  mut sup_robust2 = false
+  mut sup_dev_fault = false
+  rc_ec = trusted(reason: "valid VkPhysicalDevice and 4-byte count pointer for vkEnumerateDeviceExtensionProperties") do
+    vulkan.vk_enumerate_device_extension_properties(pdev_ptr, Ffi.null, ext_cnt_buf.as_mut_ptr, Ffi.null)
+  end
+  if rc_ec == VK_SUCCESS || rc_ec == VK_INCOMPLETE
+    raw_ec = endian.read_le_u32(ext_cnt_buf.as_bytes, 0_u64)
+    ec = if raw_ec > 1024_u32 then 1024_u32 else raw_ec end
+    if ec > 0_u32
+      write_u32_le_into!(mut ext_cnt_buf, 0, ec)
+      mut ext_buf = Array[UInt8].filled(ec.to_u64 * 260_u64, 0_u8)
+      rc_ee = trusted(reason: "ext_buf sized to ec*260 matches VkExtensionProperties array") do
+        vulkan.vk_enumerate_device_extension_properties(pdev_ptr, Ffi.null, ext_cnt_buf.as_mut_ptr, ext_buf.as_mut_ptr)
+      end
+      if rc_ee == VK_SUCCESS || rc_ee == VK_INCOMPLETE
+        got_ec = endian.read_le_u32(ext_cnt_buf.as_bytes, 0_u64)
+        el = if got_ec < ec then got_ec else ec end
+        eb = ext_buf.as_bytes
+        for ei in 0_u32...el
+          ename = read_cstr_from_array(eb, ei.to_u64 * 260_u64, 256_u64)
+          if ename == "VK_EXT_external_memory_host" then sup_ext_mem_host = true
+          elsif ename == "VK_EXT_robustness2" then sup_robust2 = true
+          elsif ename == "VK_EXT_device_fault" then sup_dev_fault = true
+          end
+        end
+      end
+    end
+  end
+  ProbedDevExts.new(ext_mem_host: sup_ext_mem_host, robust2: sup_robust2, dev_fault: sup_dev_fault)
+end
+
+def probe_single_physical_gpu(idx: UInt32, pdev_u64: UInt64, cuda_ok: Bool) -> HostGpuInfo
+  pdev_ptr = trusted(reason: "non-null VkPhysicalDevice handle from vkEnumeratePhysicalDevices") do dm_rt_ptr_from_u64(pdev_u64) end
+  mut props_buf = Array[UInt8].filled(824_u64, 0_u8)
+  mut mem_buf = Array[UInt8].filled(520_u64, 0_u8)
+  mut qcnt_buf = Array[UInt8].filled(4_u64, 0_u8)
+  trusted(reason: "props_buf (824B) and mem_buf (520B) match Vulkan x86_64 struct layouts") do
+    vulkan.vk_get_physical_device_properties(pdev_ptr, props_buf.as_mut_ptr)
+    vulkan.vk_get_physical_device_memory_properties(pdev_ptr, mem_buf.as_mut_ptr)
+    vulkan.vk_get_physical_device_queue_family_properties(pdev_ptr, qcnt_buf.as_mut_ptr, Ffi.null)
+  end
+  pb = props_buf.as_bytes
+  vid = endian.read_le_u32(pb, 8_u64)
+  mut uuid: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  for u in 0...16
+    uuid[u] = pb[276_u64 + u.to_u64]
+  end
+
+  mb = mem_buf.as_bytes
+  raw_hcnt = endian.read_le_u32(mb, 260_u64)
+  hcnt = if raw_hcnt > 16_u32 then 16_u32 else raw_hcnt end
+  mut vram_total: UInt64 = 0_u64
+  for hi in 0_u32...hcnt
+    hoff = 264_u64 + hi.to_u64 * 16_u64
+    if (endian.read_le_u32(mb, hoff + 8_u64) & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0_u32
+      vram_total += endian.read_le_u64(mb, hoff)
+    end
+  end
+
+  raw_qcnt = endian.read_le_u32(qcnt_buf.as_bytes, 0_u64)
+  qcnt = if raw_qcnt > 16_u32 then 16_u32 else raw_qcnt end
+  mut has_gfx = false
+  mut has_cmp = false
+  mut has_ts = false
+  if qcnt > 0_u32
+    write_u32_le_into!(mut qcnt_buf, 0, qcnt)
+    mut qprops_buf = Array[UInt8].filled(qcnt.to_u64 * 24_u64, 0_u8)
+    trusted(reason: "qprops_buf sized to qcnt*24 matches VkQueueFamilyProperties array") do
+      vulkan.vk_get_physical_device_queue_family_properties(pdev_ptr, qcnt_buf.as_mut_ptr, qprops_buf.as_mut_ptr)
+    end
+    qb = qprops_buf.as_bytes
+    for qi in 0_u32...qcnt
+      qoff = qi.to_u64 * 24_u64
+      qflags = endian.read_le_u32(qb, qoff)
+      if (qflags & VK_QUEUE_GRAPHICS_BIT) != 0_u32 then has_gfx = true end
+      if (qflags & VK_QUEUE_COMPUTE_BIT) != 0_u32 then has_cmp = true end
+      if queue_supports_timestamps?(qflags, endian.read_le_u32(qb, qoff + 8_u64)) then has_ts = true end
+    end
+  end
+
+  exts = probe_phys_dev_extensions(pdev_ptr)
+  HostGpuInfo.new(
+    index: idx,
+    name: read_cstr_from_array(pb, 20_u64, 256_u64),
+    vendor: cfg.gpu_vendor_from_id(vid),
+    vendor_id: vid,
+    device_id: endian.read_le_u32(pb, 12_u64),
+    device_type: endian.read_le_u32(pb, 16_u64),
+    api_version: endian.read_le_u32(pb, 0_u64),
+    driver_version: endian.read_le_u32(pb, 4_u64),
+    vram_total_bytes: vram_total,
+    pipeline_cache_uuid: uuid,
+    has_graphics_queue: has_gfx,
+    has_compute_queue: has_cmp,
+    has_timestamps: has_ts,
+    supports_external_memory_host: exts.ext_mem_host,
+    supports_robustness2: exts.robust2,
+    supports_device_fault: exts.dev_fault,
+    cuda_available: (vid == cfg.VENDOR_ID_NVIDIA) && cuda_ok
+  )
+end
+
 # Probes real host GPUs via vendor-neutral `libvulkan.so.1` + dynamic CUDA availability check.
 pub def probe_host_gpus -> Array[HostGpuInfo]
-  cuda_probe = probe_cuda_driver
-  cuda_ok = cuda_probe.ready?
-
-  # VkApplicationInfo (48 bytes on x86_64 LP64):
-  #   0: sType (0), 8: pNext (0), 16: pApplicationName, 24: appVersion,
-  #   32: pEngineName, 40: engineVersion, 44: apiVersion
+  cuda_ok = probe_cuda_driver.ready?
   mut app_info = Array[UInt8].filled(48_u64, 0_u8)
   write_u32_le_into!(mut app_info, 0, VK_STRUCTURE_TYPE_APPLICATION_INFO)
   write_u32_le_into!(mut app_info, 44, VK_API_VERSION_1_3)
-
-  # VkInstanceCreateInfo (64 bytes on x86_64 LP64):
-  #   0: sType (1), 8: pNext (0), 16: flags (0), 24: pApplicationInfo
   mut inst_info = Array[UInt8].filled(64_u64, 0_u8)
   write_u32_le_into!(mut inst_info, 0, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO)
-  app_ptr_u64 = ffi.ptr_to_u64(app_info.as_ptr)
-  write_u64_le_into!(mut inst_info, 24, app_ptr_u64)
+  write_u64_le_into!(mut inst_info, 24, ffi.ptr_to_u64(app_info.as_ptr))
 
   mut inst_out = Array[UInt8].filled(8_u64, 0_u8)
   rc = trusted(reason: "inst_info and inst_out are properly sized C ABI structs for vkCreateInstance") do
     vulkan.vk_create_instance(inst_info.as_ptr, Ffi.null, inst_out.as_mut_ptr)
   end
-  if rc != VK_SUCCESS
-    return Array[HostGpuInfo].new
-  end
-
+  return Array[HostGpuInfo].new if rc != VK_SUCCESS
   inst_u64 = endian.read_le_u64(inst_out.as_bytes, 0_u64)
-  if inst_u64 == 0_u64
-    return Array[HostGpuInfo].new
-  end
-  inst_ptr = trusted(reason: "reconstructing non-null VkInstance handle returned by vkCreateInstance") do
-    dm_rt_ptr_from_u64(inst_u64)
-  end
+  return Array[HostGpuInfo].new if inst_u64 == 0_u64
+  inst_ptr = trusted(reason: "reconstructing non-null VkInstance handle returned by vkCreateInstance") do dm_rt_ptr_from_u64(inst_u64) end
 
-  # Query physical device count
   mut cnt_buf = Array[UInt8].filled(4_u64, 0_u8)
   rc_cnt = trusted(reason: "valid VkInstance and 4-byte count out-pointer for vkEnumeratePhysicalDevices") do
     vulkan.vk_enumerate_physical_devices(inst_ptr, cnt_buf.as_mut_ptr, Ffi.null)
   end
-  mut dev_count = if rc_cnt == VK_SUCCESS || rc_cnt == VK_INCOMPLETE
-    endian.read_le_u32(cnt_buf.as_bytes, 0_u64)
-  else
-    0_u32
-  end
+  mut dev_count = if rc_cnt == VK_SUCCESS || rc_cnt == VK_INCOMPLETE then endian.read_le_u32(cnt_buf.as_bytes, 0_u64) else 0_u32 end
   if dev_count > MAX_ENUMERATED_GPUS
     dev_count = MAX_ENUMERATED_GPUS
     write_u32_le_into!(mut cnt_buf, 0, dev_count)
@@ -453,137 +528,14 @@ pub def probe_host_gpus -> Array[HostGpuInfo]
     end
     actual_count = endian.read_le_u32(cnt_buf.as_bytes, 0_u64)
     limit = if actual_count < dev_count then actual_count else dev_count end
-
     if rc_enum == VK_SUCCESS || rc_enum == VK_INCOMPLETE
-      mut props_buf = Array[UInt8].filled(824_u64, 0_u8)
-      mut mem_buf = Array[UInt8].filled(520_u64, 0_u8)
-      mut qcnt_buf = Array[UInt8].filled(4_u64, 0_u8)
       for idx in 0_u32...limit
         pdev_u64 = endian.read_le_u64(devs_buf.as_bytes, idx.to_u64 * 8_u64)
-        if pdev_u64 != 0_u64
-          pdev_ptr = trusted(reason: "non-null VkPhysicalDevice handle from vkEnumeratePhysicalDevices") do
-            dm_rt_ptr_from_u64(pdev_u64)
-          end
-          trusted(reason: "props_buf (824B) and mem_buf (520B) match Vulkan x86_64 struct layouts") do
-            vulkan.vk_get_physical_device_properties(pdev_ptr, props_buf.as_mut_ptr)
-            vulkan.vk_get_physical_device_memory_properties(pdev_ptr, mem_buf.as_mut_ptr)
-            vulkan.vk_get_physical_device_queue_family_properties(pdev_ptr, qcnt_buf.as_mut_ptr, Ffi.null)
-          end
-
-          pb = props_buf.as_bytes
-          api_ver = endian.read_le_u32(pb, 0_u64)
-          drv_ver = endian.read_le_u32(pb, 4_u64)
-          vid     = endian.read_le_u32(pb, 8_u64)
-          did     = endian.read_le_u32(pb, 12_u64)
-          dtype   = endian.read_le_u32(pb, 16_u64)
-          name    = read_cstr_from_array(pb, 20_u64, 256_u64)
-
-          mut uuid: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
-          for u in 0...16
-            uuid[u] = pb[276_u64 + u.to_u64]
-          end
-
-          # Sum DEVICE_LOCAL memory heaps (`memoryHeapCount` at offset 260, `memoryHeaps[16]` at 264, stride 16)
-          mb = mem_buf.as_bytes
-          raw_hcnt = endian.read_le_u32(mb, 260_u64)
-          hcnt = if raw_hcnt > 16_u32 then 16_u32 else raw_hcnt end
-          mut vram_total: UInt64 = 0_u64
-          for hi in 0_u32...hcnt
-            hoff = 264_u64 + hi.to_u64 * 16_u64
-            hsize = endian.read_le_u64(mb, hoff)
-            hflags = endian.read_le_u32(mb, hoff + 8_u64)
-            if (hflags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0_u32
-              vram_total += hsize
-            end
-          end
-
-          # Inspect queue families (`VkQueueFamilyProperties` = 24 bytes: flags@0, count@4, tsBits@8)
-          raw_qcnt = endian.read_le_u32(qcnt_buf.as_bytes, 0_u64)
-          qcnt = if raw_qcnt > 16_u32 then 16_u32 else raw_qcnt end
-          mut has_gfx = false
-          mut has_cmp = false
-          mut has_ts  = false
-          if qcnt > 0_u32
-            write_u32_le_into!(mut qcnt_buf, 0, qcnt)
-            mut qprops_buf = Array[UInt8].filled(qcnt.to_u64 * 24_u64, 0_u8)
-            trusted(reason: "qprops_buf sized to qcnt*24 matches VkQueueFamilyProperties array") do
-              vulkan.vk_get_physical_device_queue_family_properties(pdev_ptr, qcnt_buf.as_mut_ptr, qprops_buf.as_mut_ptr)
-            end
-            qb = qprops_buf.as_bytes
-            for qi in 0_u32...qcnt
-              qoff = qi.to_u64 * 24_u64
-              qflags = endian.read_le_u32(qb, qoff)
-              tsbits = endian.read_le_u32(qb, qoff + 8_u64)
-              if (qflags & VK_QUEUE_GRAPHICS_BIT) != 0_u32 then has_gfx = true end
-              if (qflags & VK_QUEUE_COMPUTE_BIT) != 0_u32 then has_cmp = true end
-              if queue_supports_timestamps?(qflags, tsbits) then has_ts = true end
-            end
-          end
-
-          # Query real Vulkan device extensions (`VkExtensionProperties` = 260 bytes: char[256] + u32 specVersion)
-          mut ext_cnt_buf = Array[UInt8].filled(4_u64, 0_u8)
-          mut sup_ext_mem_host = false
-          mut sup_robust2 = false
-          mut sup_dev_fault = false
-          rc_ec = trusted(reason: "valid VkPhysicalDevice and 4-byte count pointer for vkEnumerateDeviceExtensionProperties") do
-            vulkan.vk_enumerate_device_extension_properties(pdev_ptr, Ffi.null, ext_cnt_buf.as_mut_ptr, Ffi.null)
-          end
-          if rc_ec == VK_SUCCESS || rc_ec == VK_INCOMPLETE
-            raw_ec = endian.read_le_u32(ext_cnt_buf.as_bytes, 0_u64)
-            ec = if raw_ec > 1024_u32 then 1024_u32 else raw_ec end
-            if ec > 0_u32
-              write_u32_le_into!(mut ext_cnt_buf, 0, ec)
-              mut ext_buf = Array[UInt8].filled(ec.to_u64 * 260_u64, 0_u8)
-              rc_ee = trusted(reason: "ext_buf sized to ec*260 matches VkExtensionProperties array") do
-                vulkan.vk_enumerate_device_extension_properties(pdev_ptr, Ffi.null, ext_cnt_buf.as_mut_ptr, ext_buf.as_mut_ptr)
-              end
-              if rc_ee == VK_SUCCESS || rc_ee == VK_INCOMPLETE
-                got_ec = endian.read_le_u32(ext_cnt_buf.as_bytes, 0_u64)
-                el = if got_ec < ec then got_ec else ec end
-                eb = ext_buf.as_bytes
-                for ei in 0_u32...el
-                  ename = read_cstr_from_array(eb, ei.to_u64 * 260_u64, 256_u64)
-                  if ename == "VK_EXT_external_memory_host"
-                    sup_ext_mem_host = true
-                  elsif ename == "VK_EXT_robustness2"
-                    sup_robust2 = true
-                  elsif ename == "VK_EXT_device_fault"
-                    sup_dev_fault = true
-                  end
-                end
-              end
-            end
-          end
-
-          vendor = cfg.gpu_vendor_from_id(vid)
-          is_nvidia = vid == cfg.VENDOR_ID_NVIDIA
-          out.push!(HostGpuInfo.new(
-            index: idx,
-            name: take name,
-            vendor: vendor,
-            vendor_id: vid,
-            device_id: did,
-            device_type: dtype,
-            api_version: api_ver,
-            driver_version: drv_ver,
-            vram_total_bytes: vram_total,
-            pipeline_cache_uuid: uuid,
-            has_graphics_queue: has_gfx,
-            has_compute_queue: has_cmp,
-            has_timestamps: has_ts,
-            supports_external_memory_host: sup_ext_mem_host,
-            supports_robustness2: sup_robust2,
-            supports_device_fault: sup_dev_fault,
-            cuda_available: is_nvidia && cuda_ok
-          ))
-        end
+        if pdev_u64 != 0_u64 then out.push!(probe_single_physical_gpu(idx, pdev_u64, cuda_ok)) end
       end
     end
   end
-
-  trusted(reason: "destroying temporary VkInstance after GPU enumeration") do
-    vulkan.vk_destroy_instance(inst_ptr, Ffi.null)
-  end
+  trusted(reason: "destroying temporary VkInstance after GPU enumeration") do vulkan.vk_destroy_instance(inst_ptr, Ffi.null) end
   out
 end
 

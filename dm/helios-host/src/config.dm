@@ -1,5 +1,8 @@
-# Helios Host — Configuration, Sandbox Mode, Multi-Vendor GPU Vendor Classification,
-# CLI/Env Parsing, and Formally Verified Config Bounds & VM-ID Validation.
+# Helios Host — Configuration, Sandbox Mode, Multi-Vendor GPU Classification & CLI/Env Parsing
+# Owns:    HostConfig defaults/env/CLI parsing, SandboxMode, GpuVendor, verified VM-ID & SHM/queue clamping contracts
+# Flow:    main -> config.HostConfig.from_env_and_args -> control_api / transport / session
+# Failure: malformed numeric env/CLI flags fall back safely to clamped defaults; invalid vm_id rejected before path join
+# Debug:   HELIOS_DEBUG=rpc,shm,gpu,wsi controls runtime tracing; --help prints CLI options
 
 module HeliosHostConfig
 
@@ -365,151 +368,118 @@ impl HostConfig
     )
   end
 
-  pub def from_env_and_args(args: Array[String]) -> HostConfig
-    mut cfg = HostConfig.defaults
-
-    if os.env_has?("HELIOS_TCP_BIND")
-      cfg.tcp_bind = os.env_or("HELIOS_TCP_BIND", DEFAULT_TCP_BIND)
-    end
+  def apply_env_overrides!(mut cfg: HostConfig)
+    if os.env_has?("HELIOS_TCP_BIND") then cfg.tcp_bind = os.env_or("HELIOS_TCP_BIND", DEFAULT_TCP_BIND) end
     if os.env_has?("HELIOS_VSOCK_PORT")
-      vp = os.env_or("HELIOS_VSOCK_PORT", "")
-      match parse_u64_decimal(vp)
+      match parse_u64_decimal(os.env_or("HELIOS_VSOCK_PORT", ""))
         when Some(p)
-          if p <= 4294967295_u64
-            cfg.vsock_port = p.to_u32
-          end
+          if p <= 4294967295_u64 then cfg.vsock_port = p.to_u32 end
         when None then ()
       end
     end
-    if os.env_has?("HELIOS_CONTROL_BIND")
-      cfg.control_bind = os.env_or("HELIOS_CONTROL_BIND", DEFAULT_CONTROL_BIND)
-    end
-    if os.env_has?("HELIOS_AUTH_SECRET")
-      cfg.auth_secret = os.env_or("HELIOS_AUTH_SECRET", "")
-    end
+    if os.env_has?("HELIOS_CONTROL_BIND") then cfg.control_bind = os.env_or("HELIOS_CONTROL_BIND", DEFAULT_CONTROL_BIND) end
+    if os.env_has?("HELIOS_AUTH_SECRET") then cfg.auth_secret = os.env_or("HELIOS_AUTH_SECRET", "") end
     if os.env_has?("HELIOS_SECRET")
       cfg.control_secret = os.env_or("HELIOS_SECRET", "")
     elsif cfg.auth_secret.size > 0
       cfg.control_secret = cfg.auth_secret.clone
     end
-    if os.env_has?("HELIOS_SANDBOX_MODE")
-      sm = os.env_or("HELIOS_SANDBOX_MODE", "")
-      cfg.sandbox_mode = sandbox_mode_parse(sm)
-    end
-    if os.env_has?("HELIOS_MULTI_TENANT")
-      mt = os.env_or("HELIOS_MULTI_TENANT", "")
-      cfg.multi_tenant = env_truthy?(mt)
-    end
+    if os.env_has?("HELIOS_SANDBOX_MODE") then cfg.sandbox_mode = sandbox_mode_parse(os.env_or("HELIOS_SANDBOX_MODE", "")) end
+    if os.env_has?("HELIOS_MULTI_TENANT") then cfg.multi_tenant = env_truthy?(os.env_or("HELIOS_MULTI_TENANT", "")) end
     if os.env_has?("HELIOS_GPU_INDEX")
-      gi = os.env_or("HELIOS_GPU_INDEX", "")
-      match parse_u64_decimal(gi)
+      match parse_u64_decimal(os.env_or("HELIOS_GPU_INDEX", ""))
         when Some(idx)
-          if idx <= 64_u64
-            cfg.gpu_index = Some(idx.to_u32)
-          end
+          if idx <= 64_u64 then cfg.gpu_index = Some(idx.to_u32) end
         when None then ()
       end
     end
     if os.env_has?("HELIOS_PRESENT_SOCK")
       ps_env = os.env_or("HELIOS_PRESENT_SOCK", "")
-      if env_is_none?(ps_env)
-        cfg.present_sock = None
-      else
-        cfg.present_sock = Some(ps_env)
-      end
+      cfg.present_sock = if env_is_none?(ps_env) then None else Some(ps_env) end
     end
     if os.env_has?("HELIOS_SHM_DIR")
       sd = os.env_or("HELIOS_SHM_DIR", "")
-      if !sd.empty?
-        cfg.shm_dir = sd
-      end
+      if !sd.empty? then cfg.shm_dir = sd end
     end
     if os.env_has?("HELIOS_PIPELINE_CACHE_DIR")
       cd = os.env_or("HELIOS_PIPELINE_CACHE_DIR", "")
-      if env_is_none?(cd)
-        cfg.cache_dir = None
-      else
-        cfg.cache_dir = Some(cd)
-      end
+      cfg.cache_dir = if env_is_none?(cd) then None else Some(cd) end
     end
+  end
 
-    # Parse CLI flags
+  def apply_cli_args!(mut cfg: HostConfig, args: Array[String])
     mut i: Int64 = 0
     n = args.size.to_i64
     while i < n
       arg = args[i]
-      if arg == "--help" || arg == "-h"
-        cfg.show_help = true
-      elsif arg == "--probe-gpus" || arg == "--self-test"
-        cfg.probe_only = true
-      elsif arg == "--multi-tenant"
-        cfg.multi_tenant = true
-      elsif arg == "--tcp-bind" && (i + 1) < n
-        i += 1
-        cfg.tcp_bind = args[i].clone
-      elsif arg == "--control-bind" && (i + 1) < n
-        i += 1
-        cfg.control_bind = args[i].clone
-      elsif arg == "--sandbox-mode" && (i + 1) < n
-        i += 1
-        cfg.sandbox_mode = sandbox_mode_parse(args[i])
-      elsif arg == "--shm-path" && (i + 1) < n
-        i += 1
-        cfg.shm_path = Some(args[i].clone)
-      elsif arg == "--vm-id" && (i + 1) < n
-        i += 1
-        cfg.vm_id = args[i].clone
-      elsif arg == "--worker-vm" && (i + 1) < n
-        i += 1
-        cfg.worker_vm_id = Some(args[i].clone)
-      elsif arg == "--shm-size-mib" && (i + 1) < n
-        i += 1
-        match parse_u64_decimal(args[i])
-          when Some(num_mib) then cfg.shm_size_mib = clamp_shm_size_mib(num_mib)
-          when None then ()
-        end
-      elsif arg == "--queues" && (i + 1) < n
-        i += 1
-        match parse_u64_decimal(args[i])
-          when Some(num_q)
-            if num_q <= 4294967295_u64
-              cfg.queue_count = clamp_queue_count(num_q.to_u32)
-            end
-          when None then ()
-        end
-      elsif arg == "--gpu-index" && (i + 1) < n
-        i += 1
-        match parse_u64_decimal(args[i])
-          when Some(num_gpu)
-            if num_gpu <= 64_u64
-              cfg.gpu_index = Some(num_gpu.to_u32)
-            end
-          when None then ()
-        end
-      elsif arg == "--vram-hard-mib" && (i + 1) < n
-        i += 1
-        match parse_u64_decimal(args[i])
-          when Some(num_hard) then cfg.vram_hard_mib = num_hard
-          when None then ()
-        end
-      elsif arg == "--vram-soft-mib" && (i + 1) < n
-        i += 1
-        match parse_u64_decimal(args[i])
-          when Some(num_soft) then cfg.vram_soft_mib = num_soft
-          when None then ()
-        end
-      elsif arg == "--present-sock" && (i + 1) < n
-        i += 1
-        ps = args[i].clone
-        if ps == "none" || ps.empty?
-          cfg.present_sock = None
-        else
-          cfg.present_sock = Some(ps)
+      if arg == "--help" || arg == "-h" then cfg.show_help = true
+      elsif arg == "--probe-gpus" || arg == "--self-test" then cfg.probe_only = true
+      elsif arg == "--multi-tenant" then cfg.multi_tenant = true
+      elsif (i + 1) < n
+        if arg == "--tcp-bind"
+          i += 1
+          cfg.tcp_bind = args[i].clone
+        elsif arg == "--control-bind"
+          i += 1
+          cfg.control_bind = args[i].clone
+        elsif arg == "--sandbox-mode"
+          i += 1
+          cfg.sandbox_mode = sandbox_mode_parse(args[i])
+        elsif arg == "--shm-path"
+          i += 1
+          cfg.shm_path = Some(args[i].clone)
+        elsif arg == "--vm-id"
+          i += 1
+          cfg.vm_id = args[i].clone
+        elsif arg == "--worker-vm"
+          i += 1
+          cfg.worker_vm_id = Some(args[i].clone)
+        elsif arg == "--shm-size-mib"
+          i += 1
+          match parse_u64_decimal(args[i])
+            when Some(num_mib) then cfg.shm_size_mib = clamp_shm_size_mib(num_mib)
+            when None then ()
+          end
+        elsif arg == "--queues"
+          i += 1
+          match parse_u64_decimal(args[i])
+            when Some(num_q)
+              if num_q <= 4294967295_u64 then cfg.queue_count = clamp_queue_count(num_q.to_u32) end
+            when None then ()
+          end
+        elsif arg == "--gpu-index"
+          i += 1
+          match parse_u64_decimal(args[i])
+            when Some(num_gpu)
+              if num_gpu <= 64_u64 then cfg.gpu_index = Some(num_gpu.to_u32) end
+            when None then ()
+          end
+        elsif arg == "--vram-hard-mib"
+          i += 1
+          match parse_u64_decimal(args[i])
+            when Some(num_hard) then cfg.vram_hard_mib = num_hard
+            when None then ()
+          end
+        elsif arg == "--vram-soft-mib"
+          i += 1
+          match parse_u64_decimal(args[i])
+            when Some(num_soft) then cfg.vram_soft_mib = num_soft
+            when None then ()
+          end
+        elsif arg == "--present-sock"
+          i += 1
+          ps = args[i].clone
+          cfg.present_sock = if ps == "none" || ps.empty? then None else Some(ps) end
         end
       end
       i += 1
     end
+  end
 
+  pub def from_env_and_args(args: Array[String]) -> HostConfig
+    mut cfg = HostConfig.defaults
+    apply_env_overrides!(mut cfg)
+    apply_cli_args!(mut cfg, args)
     cfg.shm_size_mib = clamp_shm_size_mib(cfg.shm_size_mib)
     cfg.queue_count = clamp_queue_count(cfg.queue_count)
     cfg

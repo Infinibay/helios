@@ -1,49 +1,46 @@
-# Helios Host — VM Registry, SHM Diagnostics (`ShmDiagSnapshot`), & HTTP/1.1 JSON Control Plane
-#
-# Exact parity with `helios/crates/helios-host/src/control_api.rs` and `server/shm_diag.rs`:
-# - `GET  /v1/health`
-# - `GET  /v1/gpus`
-# - `GET  /v1/vms`
-# - `GET  /v1/vms/<id>/shm-diag`
-# - `POST /v1/vms/<id>/register` (idempotent re-register preserving `vsock_cid` and existing worker)
-# - `POST /v1/vms/<id>/vram-policy`
-# - `DELETE /v1/vms/<id>`
-# - Strict `64 KiB` HTTP request cap
-# - Constant-time `X-Helios-Secret` verification (`std.crypto.ct_eq?`) on mutating routes
+# Helios Host — VM Registry, SHM Diagnostics (`ShmDiagSnapshot`) & HTTP/1.1 Control-Plane Routes
+# Owns:    VmRegistry lifecycle (register/unregister/vram-policy/shm-diag), live SHM worker queue, JSON route dispatch
+# Flow:    TCP control listener -> control_http.read_http_request_bounded! -> control_api.handle_http_request! -> VmRegistry
+# Failure: invalid vm_id/body returns HTTP 400; missing X-Helios-Secret returns 401; unknown VM/route returns 404; >64 KiB returns 413
+# Debug:   HELIOS_DEBUG=shm|rpc logs VM registration, SHM formatting errors, and route failures via helios_proto.debug_trace
 
 module HeliosHostControlApi
 
-import std.crypto as crypto
 import std.data.json as json
 import std.io.fs as fs
 import std.net as net
 import std.os as os
 import std.sync.mutex as sync_mu
 import config as cfg
+import control_http as chttp
 import vram_ledger as ledger
 import scheduler as sched
 import cache as cache
 import gpu_backend as gpu
 import session as sess
+import helios_proto.debug_trace as dt
 import helios_shm.constants as shm_c
 import helios_shm.geometry as shm_geom
 import helios_shm.layout as shm_layout
 import helios_shm.region as shm_region
 
 # ============================================================================
-# 1. Constants & Verified HTTP / Secret / Route Kernels
+# 1. Constants, Re-Exports & Verified Registry Kernels
 # ============================================================================
 
-pub const MAX_HTTP_REQUEST_BYTES: UInt64 = 65536_u64   # 64 KiB
+pub const MAX_HTTP_REQUEST_BYTES: UInt64 = chttp.MAX_HTTP_REQUEST_BYTES
 pub const MAX_REGISTERED_VMS: UInt64 = 256_u64
 pub const MAX_VRAM_POLICY_MIB: UInt64 = 1048576_u64    # 1 TiB cap (prevents mib * 1 MiB overflow)
 pub const MAX_CONCURRENT_STREAM_CONNS: UInt64 = 64_u64
 
-pub verified total def http_request_len_allowed?(len: UInt64) -> res: Bool
-  ensures res == (len > 0_u64 && len <= 65536_u64)
+pub type HttpRequest = chttp.HttpRequest
+pub type HttpResponse = chttp.HttpResponse
 
-  len > 0_u64 && len <= MAX_HTTP_REQUEST_BYTES
-end
+pub def http_request_len_allowed?(len: UInt64) -> Bool = chttp.http_request_len_allowed?(len)
+pub def control_status_is_success?(status: UInt16) -> Bool = chttp.control_status_is_success?(status)
+pub def mutating_http_method_requires_secret?(is_mutating: Bool, secret_configured: Bool) -> Bool = chttp.mutating_http_method_requires_secret?(is_mutating, secret_configured)
+pub def parse_http_request(raw: StrView) -> Result[HttpRequest, String] = chttp.parse_http_request(raw)
+pub def verify_control_secret?(expected_secret: StrView, provided_header: Option[String]) -> Bool = chttp.verify_control_secret?(expected_secret, provided_header)
 
 pub verified total def vram_mib_to_bytes_capped(mib: UInt64) -> res: UInt64
   ensures res <= 1099511627776_u64
@@ -59,20 +56,6 @@ pub verified total def vm_registry_can_add?(current_vms: UInt64) -> res: Bool
   ensures res == (current_vms < 256_u64)
 
   current_vms < MAX_REGISTERED_VMS
-end
-
-pub verified total def control_status_is_success?(status: UInt16) -> res: Bool
-  ensures res == (status >= 200_u16 && status < 300_u16)
-
-  status >= 200_u16 && status < 300_u16
-end
-
-pub verified total def mutating_http_method_requires_secret?(is_mutating: Bool, secret_configured: Bool) -> res: Bool
-  ensures (!is_mutating ==> res == false)
-  ensures (!secret_configured ==> res == false)
-  ensures (is_mutating && secret_configured ==> res == true)
-
-  is_mutating && secret_configured
 end
 
 # ============================================================================
@@ -713,167 +696,8 @@ impl VmRegistry
 end
 
 # ============================================================================
-# 4. HTTP/1.1 Request Parser, Constant-Time Auth & JSON Route Dispatcher
+# 4. JSON Serializers & Focused Route Handlers
 # ============================================================================
-
-pub struct HttpRequest
-  method: String
-  path: String
-  secret_header: Option[String]
-  body: String
-end
-
-pub struct HttpResponse
-  status: UInt16
-  reason: String
-  body_json: String
-end
-
-impl HttpResponse
-  pub def json(status: UInt16, reason: StrView, body: StrView) -> HttpResponse
-    HttpResponse.new(status: status, reason: reason.to_string, body_json: body.to_string)
-  end
-
-  pub def error(status: UInt16, reason: StrView, msg: StrView) -> HttpResponse
-    mut jb = json.JsonBuilder.object
-    jb.kv_str!("error", msg)
-    HttpResponse.new(status: status, reason: reason.to_string, body_json: jb.finish_object!)
-  end
-
-  pub def to_http_wire -> String
-    body_len = @body_json.size
-    "HTTP/1.1 #{@status} #{@reason}\r\nContent-Type: application/json\r\nContent-Length: #{body_len}\r\nConnection: close\r\n\r\n#{@body_json}"
-  end
-end
-
-def ascii_lower_byte(b: UInt8) -> UInt8
-  if b >= 65_u8 && b <= 90_u8 then b + 32_u8 else b end
-end
-
-def ascii_eq_ignore_case?(a: StrView, b: StrView) -> Bool
-  return false if a.size != b.size
-  for i in 0...a.size
-    return false if ascii_lower_byte(a.byte_at(i)) != ascii_lower_byte(b.byte_at(i))
-  end
-  true
-end
-
-def trim_ascii(s: StrView) -> StrView
-  mut lo: Int64 = 0
-  mut hi: Int64 = s.size
-  while lo < hi && (s.byte_at(lo) == 32_u8 || s.byte_at(lo) == 9_u8 || s.byte_at(lo) == 13_u8 || s.byte_at(lo) == 10_u8)
-    lo += 1
-  end
-  while hi > lo && (s.byte_at(hi - 1) == 32_u8 || s.byte_at(hi - 1) == 9_u8 || s.byte_at(hi - 1) == 13_u8 || s.byte_at(hi - 1) == 10_u8)
-    hi -= 1
-  end
-  s.slice(lo, hi)
-end
-
-def find_header_body_split(raw: StrView) -> Int64
-  n = raw.size
-  mut i: Int64 = 0
-  while i + 3 < n
-    if raw.byte_at(i) == 13_u8 && raw.byte_at(i + 1) == 10_u8 && raw.byte_at(i + 2) == 13_u8 && raw.byte_at(i + 3) == 10_u8
-      return i
-    end
-    i += 1
-  end
-  -1
-end
-
-pub def parse_http_request(raw: StrView) -> Result[HttpRequest, String]
-  if !http_request_len_allowed?(raw.size.to_u64)
-    return Err("HTTP request size out of bounds (max 64 KiB)")
-  end
-  split = find_header_body_split(raw)
-  head = if split >= 0 then raw.slice(0, split) else raw end
-  body = if split >= 0 && split + 4 <= raw.size then raw.slice(split + 4, raw.size).to_string else "" end
-
-  # Split request line
-  mut first_nl: Int64 = head.size
-  for i in 0...head.size
-    if head.byte_at(i) == 10_u8
-      first_nl = i
-      break
-    end
-  end
-  req_line = trim_ascii(head.slice(0, first_nl))
-
-  # Parse METHOD SP PATH SP HTTP/...
-  mut sp1: Int64 = -1
-  mut sp2: Int64 = -1
-  for k in 0...req_line.size
-    if req_line.byte_at(k) == 32_u8
-      if sp1 < 0
-        sp1 = k
-      elsif sp2 < 0
-        sp2 = k
-        break
-      end
-    end
-  end
-  if sp1 <= 0
-    return Err("malformed HTTP request line")
-  end
-  method = req_line.slice(0, sp1).to_string
-  raw_path = if sp2 > sp1 then req_line.slice(sp1 + 1, sp2) else req_line.slice(sp1 + 1, req_line.size) end
-  # Strip query string if any
-  mut q_pos: Int64 = raw_path.size
-  for qi in 0...raw_path.size
-    if raw_path.byte_at(qi) == 63_u8
-      q_pos = qi
-      break
-    end
-  end
-  path_str = raw_path.slice(0, q_pos).to_string
-
-  # Scan headers for X-Helios-Secret
-  mut secret_hdr: Option[String] = None
-  mut pos: Int64 = first_nl + 1
-  while pos < head.size
-    mut nl: Int64 = head.size
-    mut p: Int64 = pos
-    while p < head.size
-      if head.byte_at(p) == 10_u8
-        nl = p
-        break
-      end
-      p += 1
-    end
-    line = trim_ascii(head.slice(pos, nl))
-    mut colon: Int64 = -1
-    for c in 0...line.size
-      if line.byte_at(c) == 58_u8
-        colon = c
-        break
-      end
-    end
-    if colon > 0
-      h_name = trim_ascii(line.slice(0, colon))
-      h_val = trim_ascii(line.slice(colon + 1, line.size))
-      if ascii_eq_ignore_case?(h_name, "x-helios-secret")
-        secret_hdr = Some(h_val.to_string)
-      end
-    end
-    pos = nl + 1
-  end
-
-  Ok(HttpRequest.new(
-    method: take method,
-    path: take path_str,
-    secret_header: take secret_hdr,
-    body: take body
-  ))
-end
-
-pub def verify_control_secret?(expected_secret: StrView, provided_header: Option[String]) -> Bool
-  return true if expected_secret.empty?
-  match provided_header
-    when None      then false
-    when Some(val) then crypto.ct_eq?(expected_secret.as_bytes, val.as_bytes)
-  end
-end
 
 def render_health_json(reg: VmRegistry) -> String
   mut any_cuda = false
@@ -999,6 +823,104 @@ def render_shm_diag_json(d: ShmDiagRecord) -> String
   root.finish_object!
 end
 
+def json_pos_u64_fallback(body: StrView, k1: StrView, k2: StrView, def_val: UInt64) -> UInt64
+  match json.get_i64(body, k1)
+    when Some(v) then if v > 0 then v.to_u64 else def_val end
+    when None
+      match json.get_i64(body, k2)
+        when Some(v) then if v > 0 then v.to_u64 else def_val end
+        when None    then def_val
+      end
+  end
+end
+
+def parse_register_vm_params(body: StrView, host_cfg: cfg.HostConfig) -> RegisterVmParams
+  shm_path_opt = json.get_str(body, "shm_path")
+  shm_mib = match json.get_i64(body, "shm_size_mib")
+    when Some(v) then if v > 0 then v.to_u64 else host_cfg.shm_size_mib end
+    when None    then host_cfg.shm_size_mib
+  end
+  q_cnt_u64 = json_pos_u64_fallback(body, "queues", "queue_count", host_cfg.queue_count.to_u64)
+  q_cnt = if q_cnt_u64 > 0_u64 && q_cnt_u64 <= 32_u64 then q_cnt_u64.to_u32 else host_cfg.queue_count end
+  gpu_idx = match json.get_i64(body, "gpu_index")
+    when Some(v) then if v >= 0 && v <= 64 then Some(v.to_u32) else None end
+    when None    then None
+  end
+  cid = match json.get_i64(body, "vsock_cid")
+    when Some(v) then if v > 0 && v <= 4294967295 then Some(v.to_u32) else None end
+    when None    then None
+  end
+  hard_mib = json_pos_u64_fallback(body, "vram_hard_mb", "vram_hard_mib", host_cfg.vram_hard_mib)
+  soft_mib = json_pos_u64_fallback(body, "vram_soft_mb", "vram_soft_mib", host_cfg.vram_soft_mib)
+  weight = match json.get_i64(body, "drr_weight")
+    when Some(v) then if v >= 1 && v <= 16 then v.to_u32 else 1_u32 end
+    when None    then 1_u32
+  end
+  RegisterVmParams.new(
+    shm_path: take shm_path_opt, shm_size_mib: shm_mib, queue_count: q_cnt,
+    gpu_index: gpu_idx, vsock_cid: cid, vram_hard_mib: hard_mib,
+    vram_soft_mib: soft_mib, drr_weight: weight
+  )
+end
+
+def handle_vm_post_vram_policy!(mut reg: VmRegistry, vm_id: StrView, body: StrView) -> HttpResponse
+  hard_mib = json_pos_u64_fallback(body, "vram_hard_mb", "hard_limit_mib", 0_u64)
+  soft_mib = json_pos_u64_fallback(body, "vram_soft_mb", "soft_limit_mib", 0_u64)
+  return HttpResponse.error(400_u16, "Bad Request", "hard_limit_mib must be > 0") if hard_mib == 0_u64
+  match reg.update_vram_policy!(vm_id, hard_mib, soft_mib)
+    when Ok(snap)
+      mut jb = json.JsonBuilder.object
+      jb.kv_str!("vm_id", snap.vm_id)
+      jb.kv_i64!("used_bytes", snap.used_bytes.to_i64)
+      jb.kv_i64!("soft_limit_bytes", snap.soft_limit_bytes.to_i64)
+      jb.kv_i64!("hard_limit_bytes", snap.hard_limit_bytes.to_i64)
+      jb.kv_i64!("pressure_level", snap.pressure_level_u32.to_i64)
+      HttpResponse.json(200_u16, "OK", jb.finish_object!)
+    when Err(msg)
+      HttpResponse.error(404_u16, "Not Found", msg)
+  end
+end
+
+def handle_vm_route!(mut reg: VmRegistry, req: HttpRequest) -> HttpResponse
+  prefix = "/v1/vms/"
+  rest = req.path.slice(prefix.size, req.path.size)
+  mut slash: Int64 = -1
+  for i in 0...rest.size
+    if rest.byte_at(i) == 47_u8
+      slash = i
+      break
+    end
+  end
+  vm_id = if slash >= 0 then rest.slice(0, slash) else rest end
+  action = if slash >= 0 then rest.slice(slash + 1, rest.size) else "" end
+  return HttpResponse.error(400_u16, "Bad Request", "invalid vm_id") if !cfg.is_valid_vm_id?(vm_id)
+
+  if req.method == "GET" && action == "shm-diag"
+    return match reg.get_shm_diag(vm_id)
+      when Some(d) then HttpResponse.json(200_u16, "OK", render_shm_diag_json(d))
+      when None    then HttpResponse.error(404_u16, "Not Found", "no SHM diagnostics for vm")
+    end
+  elsif req.method == "POST" && action == "register"
+    params = parse_register_vm_params(req.body, reg.host_cfg)
+    return match reg.register_vm!(vm_id, take params)
+      when Ok(vm)   then HttpResponse.json(200_u16, "OK", render_vm_json(vm, reg))
+      when Err(msg)
+        dt.log_error_line("[ERROR] helios-host [control POST /v1/vms/#{vm_id}/register]: #{msg}")
+        HttpResponse.error(400_u16, "Bad Request", msg)
+    end
+  elsif req.method == "POST" && action == "vram-policy"
+    return handle_vm_post_vram_policy!(mut reg, vm_id, req.body)
+  elsif req.method == "DELETE" && action.empty?
+    if reg.unregister_vm!(vm_id)
+      mut jb = json.JsonBuilder.object
+      jb.kv_str!("deleted", vm_id)
+      return HttpResponse.json(200_u16, "OK", jb.finish_object!)
+    end
+    return HttpResponse.error(404_u16, "Not Found", "vm not found")
+  end
+  HttpResponse.error(404_u16, "Not Found", "unknown route")
+end
+
 pub def handle_http_request!(mut reg: VmRegistry, req: HttpRequest) -> HttpResponse
   is_mutating = req.method == "POST" || req.method == "DELETE" || req.method == "PUT"
   if mutating_http_method_requires_secret?(is_mutating, reg.host_cfg.control_secret.size > 0)
@@ -1006,234 +928,25 @@ pub def handle_http_request!(mut reg: VmRegistry, req: HttpRequest) -> HttpRespo
       return HttpResponse.error(401_u16, "Unauthorized", "missing or invalid X-Helios-Secret")
     end
   end
-
   if req.method == "GET" && req.path == "/v1/health"
     return HttpResponse.json(200_u16, "OK", render_health_json(reg))
-  end
-
-  if req.method == "GET" && req.path == "/v1/gpus"
+  elsif req.method == "GET" && req.path == "/v1/gpus"
     return HttpResponse.json(200_u16, "OK", render_gpus_json(reg))
-  end
-
-  if req.method == "GET" && req.path == "/v1/vms"
+  elsif req.method == "GET" && req.path == "/v1/vms"
     return HttpResponse.json(200_u16, "OK", render_vms_json(reg))
+  elsif req.path.starts_with?("/v1/vms/")
+    return handle_vm_route!(mut reg, req)
   end
-
-  # Routes under `/v1/vms/<id>[/<action>]`
-  prefix = "/v1/vms/"
-  if req.path.starts_with?(prefix)
-    rest = req.path.slice(prefix.size, req.path.size)
-    mut slash: Int64 = -1
-    for i in 0...rest.size
-      if rest.byte_at(i) == 47_u8
-        slash = i
-        break
-      end
-    end
-
-    vm_id = if slash >= 0 then rest.slice(0, slash) else rest end
-    action = if slash >= 0 then rest.slice(slash + 1, rest.size) else "" end
-
-    if !cfg.is_valid_vm_id?(vm_id)
-      return HttpResponse.error(400_u16, "Bad Request", "invalid vm_id")
-    end
-
-    if req.method == "GET" && action == "shm-diag"
-      match reg.get_shm_diag(vm_id)
-        when Some(d) then return HttpResponse.json(200_u16, "OK", render_shm_diag_json(d))
-        when None    then return HttpResponse.error(404_u16, "Not Found", "no SHM diagnostics for vm")
-      end
-    end
-
-    if req.method == "POST" && action == "register"
-      shm_path_opt = json.get_str(req.body, "shm_path")
-      shm_mib = match json.get_i64(req.body, "shm_size_mib")
-        when Some(v) then if v > 0 then v.to_u64 else reg.host_cfg.shm_size_mib end
-        when None    then reg.host_cfg.shm_size_mib
-      end
-      q_cnt = match json.get_i64(req.body, "queues")
-        when Some(v) then if v > 0 && v <= 32 then v.to_u32 else reg.host_cfg.queue_count end
-        when None
-          match json.get_i64(req.body, "queue_count")
-            when Some(v) then if v > 0 && v <= 32 then v.to_u32 else reg.host_cfg.queue_count end
-            when None    then reg.host_cfg.queue_count
-          end
-      end
-      gpu_idx = match json.get_i64(req.body, "gpu_index")
-        when Some(v) then if v >= 0 && v <= 64 then Some(v.to_u32) else None end
-        when None    then None
-      end
-      cid = match json.get_i64(req.body, "vsock_cid")
-        when Some(v) then if v > 0 && v <= 4294967295 then Some(v.to_u32) else None end
-        when None    then None
-      end
-      hard_mib = match json.get_i64(req.body, "vram_hard_mb")
-        when Some(v) then if v > 0 then v.to_u64 else reg.host_cfg.vram_hard_mib end
-        when None
-          match json.get_i64(req.body, "vram_hard_mib")
-            when Some(v) then if v > 0 then v.to_u64 else reg.host_cfg.vram_hard_mib end
-            when None    then reg.host_cfg.vram_hard_mib
-          end
-      end
-      soft_mib = match json.get_i64(req.body, "vram_soft_mb")
-        when Some(v) then if v > 0 then v.to_u64 else reg.host_cfg.vram_soft_mib end
-        when None
-          match json.get_i64(req.body, "vram_soft_mib")
-            when Some(v) then if v > 0 then v.to_u64 else reg.host_cfg.vram_soft_mib end
-            when None    then reg.host_cfg.vram_soft_mib
-          end
-      end
-      weight = match json.get_i64(req.body, "drr_weight")
-        when Some(v) then if v >= 1 && v <= 16 then v.to_u32 else 1_u32 end
-        when None    then 1_u32
-      end
-      params = RegisterVmParams.new(
-        shm_path: take shm_path_opt,
-        shm_size_mib: shm_mib,
-        queue_count: q_cnt,
-        gpu_index: gpu_idx,
-        vsock_cid: cid,
-        vram_hard_mib: hard_mib,
-        vram_soft_mib: soft_mib,
-        drr_weight: weight
-      )
-      match reg.register_vm!(vm_id, take params)
-        when Ok(vm)   then return HttpResponse.json(200_u16, "OK", render_vm_json(vm, reg))
-        when Err(msg) then return HttpResponse.error(400_u16, "Bad Request", msg)
-      end
-    end
-
-    if req.method == "POST" && action == "vram-policy"
-      hard_mib = match json.get_i64(req.body, "vram_hard_mb")
-        when Some(v) then if v > 0 then v.to_u64 else 0_u64 end
-        when None
-          match json.get_i64(req.body, "hard_limit_mib")
-            when Some(v) then if v > 0 then v.to_u64 else 0_u64 end
-            when None    then 0_u64
-          end
-      end
-      soft_mib = match json.get_i64(req.body, "vram_soft_mb")
-        when Some(v) then if v > 0 then v.to_u64 else 0_u64 end
-        when None
-          match json.get_i64(req.body, "soft_limit_mib")
-            when Some(v) then if v > 0 then v.to_u64 else 0_u64 end
-            when None    then 0_u64
-          end
-      end
-      if hard_mib == 0_u64
-        return HttpResponse.error(400_u16, "Bad Request", "hard_limit_mib must be > 0")
-      end
-      match reg.update_vram_policy!(vm_id, hard_mib, soft_mib)
-        when Ok(snap)
-          mut jb = json.JsonBuilder.object
-          jb.kv_str!("vm_id", snap.vm_id)
-          jb.kv_i64!("used_bytes", snap.used_bytes.to_i64)
-          jb.kv_i64!("soft_limit_bytes", snap.soft_limit_bytes.to_i64)
-          jb.kv_i64!("hard_limit_bytes", snap.hard_limit_bytes.to_i64)
-          jb.kv_i64!("pressure_level", snap.pressure_level_u32.to_i64)
-          return HttpResponse.json(200_u16, "OK", jb.finish_object!)
-        when Err(msg)
-          return HttpResponse.error(404_u16, "Not Found", msg)
-      end
-    end
-
-    if req.method == "DELETE" && action.empty?
-      if reg.unregister_vm!(vm_id)
-        mut jb = json.JsonBuilder.object
-        jb.kv_str!("deleted", vm_id)
-        return HttpResponse.json(200_u16, "OK", jb.finish_object!)
-      else
-        return HttpResponse.error(404_u16, "Not Found", "vm not found")
-      end
-    end
-  end
-
   HttpResponse.error(404_u16, "Not Found", "unknown route")
-end
-
-enum HttpReadOutcome =
-  | Raw(String)
-  | PayloadTooLarge
-
-def read_http_request_bounded!(mut stream: net.TcpStream) -> HttpReadOutcome
-  _ = stream.set_timeouts!(5000, 5000)
-  mut raw_buf = Array[UInt8].new
-  mut chunk = Array[UInt8].new
-  mut done = false
-  # Allow reading up to MAX_HTTP_REQUEST_BYTES + 1 so oversized payloads trigger 413 cleanly
-  max_read_bytes = MAX_HTTP_REQUEST_BYTES + 1_u64
-  while !done && raw_buf.size.to_u64 < max_read_bytes
-    rem = (max_read_bytes - raw_buf.size.to_u64).to_i64
-    want = if rem > 4096 then 4096 else rem end
-    n = match stream.read!(mut chunk, want)
-      when Ok(k)  then k
-      when Err(_) then break
-    end
-    break if n <= 0
-    for i in 0...n
-      raw_buf.push!(chunk[i])
-    end
-    if raw_buf.size.to_u64 > MAX_HTTP_REQUEST_BYTES
-      return HttpReadOutcome::PayloadTooLarge
-    end
-    mut cur_str = String.with_capacity(raw_buf.size.to_i64)
-    for s in 0_u64...raw_buf.size.to_u64
-      cur_str.push_byte!(raw_buf[s])
-    end
-    split = find_header_body_split(cur_str)
-    if split >= 0
-      mut expected_body: UInt64 = 0_u64
-      head_sv = cur_str.slice(0, split)
-      mut p: Int64 = 0
-      while p < head_sv.size
-        mut nl: Int64 = head_sv.size
-        mut q: Int64 = p
-        while q < head_sv.size
-          if head_sv.byte_at(q) == 10_u8
-            nl = q
-            break
-          end
-          q += 1
-        end
-        line = trim_ascii(head_sv.slice(p, nl))
-        if line.size > 15 && ascii_eq_ignore_case?(line.slice(0, 15), "content-length:")
-          val_sv = trim_ascii(line.slice(15, line.size))
-          match cfg.parse_u64_decimal(val_sv)
-            when Some(cl)
-              hdr_len = (split + 4).to_u64
-              if cl > MAX_HTTP_REQUEST_BYTES || hdr_len + cl > MAX_HTTP_REQUEST_BYTES
-                return HttpReadOutcome::PayloadTooLarge
-              end
-              expected_body = cl
-            when None
-              return HttpReadOutcome::PayloadTooLarge
-          end
-        end
-        p = nl + 1
-      end
-      have_body = (cur_str.size - (split + 4)).to_u64
-      if have_body >= expected_body
-        done = true
-      end
-    end
-  end
-  if raw_buf.size.to_u64 > MAX_HTTP_REQUEST_BYTES
-    return HttpReadOutcome::PayloadTooLarge
-  end
-  mut full = String.with_capacity(raw_buf.size.to_i64)
-  for k in 0_u64...raw_buf.size.to_u64
-    full.push_byte!(raw_buf[k])
-  end
-  HttpReadOutcome::Raw(take full)
 end
 
 # Serves a single accepted HTTP/1.1 connection cleanly (used by both daemon loop and live loopback tests).
 pub def serve_http_connection!(mut stream: net.TcpStream, mut reg: VmRegistry) -> Result[UInt16, String]
-  resp = match read_http_request_bounded!(mut stream)
-    when HttpReadOutcome::PayloadTooLarge
+  resp = match chttp.read_http_request_bounded!(mut stream)
+    when chttp.HttpReadOutcome::PayloadTooLarge
       HttpResponse.error(413_u16, "Payload Too Large", "HTTP request exceeds 64 KiB limit")
-    when HttpReadOutcome::Raw(full)
-      match parse_http_request(full)
+    when chttp.HttpReadOutcome::Raw(full)
+      match chttp.parse_http_request(full)
         when Ok(req)  then handle_http_request!(mut reg, take req)
         when Err(msg) then HttpResponse.error(400_u16, "Bad Request", msg)
       end
@@ -1251,11 +964,11 @@ pub def serve_http_connection_locked!(
   mut stream: net.TcpStream,
   mut locked_reg: sync_mu.Locked[VmRegistry]
 ) -> Result[UInt16, String]
-  resp = match read_http_request_bounded!(mut stream)
-    when HttpReadOutcome::PayloadTooLarge
+  resp = match chttp.read_http_request_bounded!(mut stream)
+    when chttp.HttpReadOutcome::PayloadTooLarge
       HttpResponse.error(413_u16, "Payload Too Large", "HTTP request exceeds 64 KiB limit")
-    when HttpReadOutcome::Raw(full)
-      match parse_http_request(full)
+    when chttp.HttpReadOutcome::Raw(full)
+      match chttp.parse_http_request(full)
         when Ok(req)
           locked_reg.lock! do |mut reg|
             handle_http_request!(mut reg, take req)

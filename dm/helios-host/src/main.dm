@@ -1,5 +1,8 @@
 # Helios Host — Standalone Multi-Vendor GPU Virtualization Daemon Entrypoint
-# & Cross-Module Formally Verified Proofs (locked in `specs.lock`).
+# Owns:    Cross-module verified theorems (specs.lock), --self-test harness, HTTP/TCP/SHM server supervisor
+# Flow:    main -> config -> gpu_backend -> control_api + transport + shm_poller -> session -> {vk_exec, cuda_exec}
+# Failure: validates bind addresses before starting threads and returns non-zero exit codes with explicit error messages
+# Debug:   HELIOS_DEBUG=rpc,shm,gpu,wsi | --self-test | --probe-gpus | --help
 
 module HeliosHostMain
 
@@ -15,9 +18,14 @@ import cache as cache
 import present_ipc as pipc
 import gpu_backend as gpu
 import session as sess
+import session_auth as sa
 import control_api as api
+import control_http as chttp
 import transport as xport
+import shm_poller as sp
+import vk_abi as vk_abi
 import vk_exec as vk_exec
+import cuda_abi as cuda_abi
 import cuda_exec as cuda_exec
 import helios_proto.opcodes as op
 import helios_proto.handle as handle
@@ -136,21 +144,21 @@ end
 pub verified total def host_shm_shutdown_blocked(authenticated: Bool) -> res: Bool
   ensures res == false
 
-  sess.shutdown_allowed_on_transport?(true, authenticated)
+  sa.shutdown_allowed_on_transport?(true, authenticated)
 end
 
 # End-to-end control API security proof: mutating routes with a configured secret ALWAYS require auth.
 pub verified total def host_control_mutation_guarded(secret_configured: Bool) -> res: Bool
   ensures res == secret_configured
 
-  api.mutating_http_method_requires_secret?(true, secret_configured)
+  chttp.mutating_http_method_requires_secret?(true, secret_configured)
 end
 
 # End-to-end queue barrier proof: self-referential OP_CTRL_WAIT_QUEUE_SEQ is ALWAYS rejected.
 pub verified total def host_wait_queue_self_rejected(qid: UInt16, queue_count: UInt32) -> res: Bool
   ensures res == false
 
-  xport.wait_queue_seq_target_valid?(qid, qid, queue_count)
+  sp.wait_queue_seq_target_valid?(qid, qid, queue_count)
 end
 
 # End-to-end WSI GPU readback staging proof: format bpp + readback buffer size never overflow.
@@ -160,14 +168,14 @@ pub verified total def host_wsi_readback_bytes(width: UInt32, height: UInt32, vk
   ensures  res >= 2_u64 && res <= 1073741824_u64
 
   bpp = pipc.vk_format_bpp(vk_format)
-  vk_exec.vk_readback_buffer_bytes(width, height, bpp)
+  vk_abi.vk_readback_buffer_bytes(width, height, bpp)
 end
 
 # End-to-end Vulkan compute dispatch bounds proof: zero-dimension dispatches are ALWAYS rejected.
 pub verified total def host_vk_zero_dispatch_rejected(gx: UInt32, gy: UInt32) -> res: Bool
   ensures res == false
 
-  vk_exec.vk_dispatch_groups_valid?(gx, gy, 0_u32)
+  vk_abi.vk_dispatch_groups_valid?(gx, gy, 0_u32)
 end
 
 # End-to-end CUDA kernel launch bounds proof: block threads > 1024 or zero grid is ALWAYS rejected.
@@ -175,7 +183,7 @@ pub verified total def host_cuda_oversized_block_rejected(gx: UInt32, bx: UInt32
   requires bx > 1024_u32
   ensures  res == false
 
-  cuda_exec.cuda_launch_dims_valid?(gx, 1_u32, 1_u32, bx, 1_u32, 1_u32)
+  cuda_abi.cuda_launch_dims_valid?(gx, 1_u32, 1_u32, bx, 1_u32, 1_u32)
 end
 
 # End-to-end CUDA response tag & memsetD32 byte sizing proof.
@@ -183,7 +191,7 @@ pub verified total def host_cuda_memset_d32_within_1gib(count: UInt64) -> res: U
   requires count <= 268435456_u64
   ensures  res == count * 4_u64 && res <= 1073741824_u64
 
-  cuda_exec.cuda_memset_d32_bytes(count)
+  cuda_abi.cuda_memset_d32_bytes(count)
 end
 
 # End-to-end verified loop composition: multi-round DRR fairness stays in [-16ms, +16ms].
@@ -277,7 +285,7 @@ pub verified total def host_vk_mem_type_select_matches(
   ensures match res
     when Some(idx)
       idx < 32_u64 && idx < type_count &&
-      vk_exec.vk_memory_type_matches?(type_bits, idx.to_u32, props[idx], req_flags)
+      vk_abi.vk_memory_type_matches?(type_bits, idx.to_u32, props[idx], req_flags)
     when None
       true
   end
@@ -290,7 +298,7 @@ pub verified total def host_vk_mem_type_select_matches(
     invariant limit <= type_count
     decreases limit - i
 
-    if vk_exec.vk_memory_type_matches?(type_bits, i.to_u32, props[i], req_flags)
+    if vk_abi.vk_memory_type_matches?(type_bits, i.to_u32, props[i], req_flags)
       return Some(i)
     end
     i += 1_u64
@@ -379,18 +387,50 @@ pub def run_self_test(host_cfg: cfg.HostConfig) -> Int32
 end
 
 #[cfg(not(test))]
-def main -> Int32
-  args = os.args
-  host_cfg = cfg.HostConfig.from_env_and_args(args)
+def run_shm_supervisor!(mut shared_reg: sync_mu.Locked[api.VmRegistry])
+  task_scope do |shm_scope|
+    while true
+      pending_opt = shared_reg.lock! do |mut reg|
+        reg.take_pending_shm_worker!
+      end
+      match take pending_opt
+        when Some(pw)
+          _w = shm_scope.spawn(take pw) do |w_job|
+            w_vm = w_job.vm_id.clone
+            w_gpu = w_job.gpu_index
+            _ = xport.serve_vm_shm_session_locked!(w_vm, take w_job.host_sess, w_gpu, mut shared_reg)
+          end
+        when None
+          sthread.sleep_ns(5_000_000)
+      end
+    end
+  end
+end
 
+#[cfg(not(test))]
+def run_tcp_accept_loop!(mut tl: net.TcpListener, mut shared_reg: sync_mu.Locked[api.VmRegistry])
+  task_scope do |tcp_scope|
+    while true
+      match tl.accept!
+        when Ok((conn0, _peer))
+          _c = tcp_scope.spawn(take conn0) do |mut s_tcp|
+            _ = xport.serve_tcp_stream_session_locked!(mut s_tcp, "tcp-client", true, mut shared_reg)
+            s_tcp.close!
+          end
+        when Err(_) then break
+      end
+    end
+  end
+end
+
+#[cfg(not(test))]
+def main -> Int32
+  host_cfg = cfg.HostConfig.from_env_and_args(os.args)
   if host_cfg.show_help
     print_usage
     return 0_i32
   end
-
-  if host_cfg.probe_only
-    return run_self_test(host_cfg)
-  end
+  return run_self_test(host_cfg) if host_cfg.probe_only
 
   gpus = gpu.probe_host_gpus
   gpu_n = gpus.size
@@ -407,7 +447,6 @@ def main -> Int32
   end
   bind_host = host_port.host.clone
   bind_port = host_port.port
-
   http_listener = match net.TcpListener.bind(bind_host, bind_port)
     when Ok(l) then l
     when Err(e)
@@ -423,7 +462,6 @@ def main -> Int32
   end
   tcp_host = tcp_hp.host.clone
   tcp_port = tcp_hp.port
-
   tcp_listener = match net.TcpListener.bind(tcp_host, tcp_port)
     when Ok(l) then l
     when Err(e)
@@ -433,49 +471,12 @@ def main -> Int32
 
   puts "helios-host listening on http://#{bind_host}:#{bind_port} and tcp://#{tcp_host}:#{tcp_port} (gpus=#{gpu_n})"
   task_scope do |scope|
-    # Background SHM supervisor: spawns one dedicated SHM poller thread per registered VM
     _t_shm = scope.spawn do
-      task_scope do |shm_scope|
-        while true
-          pending_opt = shared_reg.lock! do |mut reg|
-            reg.take_pending_shm_worker!
-          end
-          match take pending_opt
-            when Some(pw)
-              _w = shm_scope.spawn(take pw) do |w_job|
-                w_vm = w_job.vm_id.clone
-                w_gpu = w_job.gpu_index
-                _ = xport.serve_vm_shm_session_locked!(
-                  w_vm,
-                  take w_job.host_sess,
-                  w_gpu,
-                  mut shared_reg
-                )
-              end
-            when None
-              sthread.sleep_ns(5_000_000) # 5 ms
-          end
-        end
-      end
+      run_shm_supervisor!(mut shared_reg)
     end
-
     _t_tcp = scope.spawn(take tcp_listener) do |mut tl|
-      task_scope do |tcp_scope|
-        while true
-          match tl.accept!
-            when Ok((conn0, _peer))
-              _c = tcp_scope.spawn(take conn0) do |mut s_tcp|
-                _ = xport.serve_tcp_stream_session_locked!(mut s_tcp, "tcp-client", true, mut shared_reg)
-                s_tcp.close!
-              end
-            when Err(_)
-              break
-          end
-        end
-      end
+      run_tcp_accept_loop!(mut tl, mut shared_reg)
     end
-
-    # Concurrent HTTP control plane accept loop (never holds lock across socket I/O)
     while true
       match http_listener.accept!
         when Ok((stream0, _peer))
@@ -483,8 +484,7 @@ def main -> Int32
             _ = s_http.set_nodelay!(true)
             _ = api.serve_http_connection_locked!(mut s_http, mut shared_reg)
           end
-        when Err(_)
-          break
+        when Err(_) then break
       end
     end
   end

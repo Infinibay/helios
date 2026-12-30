@@ -1,7 +1,8 @@
-# Helios Host — WSI Sync Slot Pool, Host Swapchain State, Adaptive Readback SHM Delta
-# (`RLE4` + Dirty-Row Bounding + Full-Motion Bypass), and HPRS `SOCK_SEQPACKET` IPC Client.
-#
-# Exact parity with `helios/crates/helios-host/src/present.rs` and `device/types.rs`.
+# Helios Host — WSI Sync Slot Pool, Adaptive Readback Delta & HPRS `SOCK_SEQPACKET` Client
+# Owns:    WsiSyncSlotPool (slots 384..480), HostSwapchainEntry dirty-row/RLE4 delta, Unix SEQPACKET+SCM_RIGHTS PresentIpcClient
+# Flow:    session_wsi -> present_ipc -> infinigpu-host HPRS Unix socket (zero-copy DirectPresent or ReadbackShm)
+# Failure: disconnects cleanly on EPIPE/timeout and returns Err so session_wsi falls back to PCIe readback
+# Debug:   HELIOS_DEBUG=wsi traces HPRS registration, PresentSlot ACKs, and dirty-row/RLE4 compression
 
 module HeliosHostPresentIpc
 
@@ -276,124 +277,27 @@ impl HostSwapchainEntry
     id
   end
 
-  # Computes dirty-row vertical span and optional RLE4 compression for ReadbackShm frames.
-  # When RLE4 compresses to <= 2/3 of raw dirty bytes, writes the RLE4 stream into `frame_buf[0..rle_len]`.
-  pub def compute_readback_shm_delta!(mut frame_buf: Array[UInt8], allow_rle4: Bool) -> ReadbackShmDelta
-    if @width == 0_u32 || @height == 0_u32 || @width > 16384_u32 || @height > 16384_u32
-      return ReadbackShmDelta.new(
-        pixel_encoding: present.PIXEL_ENCODING_RAW,
-        dirty_y_start: 0_u32,
-        dirty_y_end: @height,
-        shm_payload_len: 0_u32
-      )
+  def snapshot_full_readback_frame!(frame_buf: Array[UInt8], total_bytes: UInt64)
+    @prev_readback_frame = Array[UInt8].filled(total_bytes, 0_u8)
+    if total_bytes > 0_u64
+      trusted(reason: "snapshotting full readback frame into identically sized prev_readback_frame") do
+        ffi.memmove!(@prev_readback_frame.as_mut_ptr, frame_buf.as_ptr, total_bytes)
+      end
     end
+    @consecutive_full_dirty = 0_u32
+  end
 
-    bpp = vk_format_bpp(@vk_format)
-    row_bytes = readback_row_bytes(@width, bpp)
-    h = @height.to_u64
-    total_bytes = row_bytes * h
-    if frame_buf.size.to_u64 < total_bytes
-      return ReadbackShmDelta.new(
-        pixel_encoding: present.PIXEL_ENCODING_RAW,
-        dirty_y_start: 0_u32,
-        dirty_y_end: @height,
-        shm_payload_len: 0_u32
-      )
-    end
-
-    # Full-motion bypass window: skip expensive row memcmp on active 3D gameplay
-    if @dirty_diff_bypass_countdown > 0_u32
-      @dirty_diff_bypass_countdown = @dirty_diff_bypass_countdown - 1_u32
-      return ReadbackShmDelta.new(
-        pixel_encoding: present.PIXEL_ENCODING_RAW,
-        dirty_y_start: 0_u32,
-        dirty_y_end: @height,
-        shm_payload_len: 0_u32
-      )
-    end
-
-    mut dirty_y_start: UInt64 = 0_u64
-    mut dirty_y_end: UInt64 = h
-
-    if @prev_readback_frame.size.to_u64 != total_bytes
-      # First frame or resize: snapshot entire frame via vectorized memmove
-      @prev_readback_frame = Array[UInt8].filled(total_bytes, 0_u8)
-      if total_bytes > 0_u64
-        trusted(reason: "snapshotting full readback frame into identically sized prev_readback_frame") do
-          ffi.memmove!(@prev_readback_frame.as_mut_ptr, frame_buf.as_ptr, total_bytes)
-        end
-      end
-      @consecutive_full_dirty = 0_u32
-    else
-      # Find first differing row from top
-      mut y0: UInt64 = h
-      for y in 0_u64...h
-        off = y * row_bytes
-        if !rows_equal?(frame_buf.as_bytes, @prev_readback_frame.as_bytes, off, row_bytes)
-          y0 = y
-          break
-        end
-      end
-
-      if y0 == h
-        # 100% byte-identical frame -> 0 BAR2 reads on guest!
-        @consecutive_full_dirty = 0_u32
-        return ReadbackShmDelta.new(
-          pixel_encoding: present.PIXEL_ENCODING_RAW,
-          dirty_y_start: 0_u32,
-          dirty_y_end: 0_u32,
-          shm_payload_len: 0_u32
-        )
-      end
-
-      # Find last differing row from bottom
-      mut y1: UInt64 = y0 + 1_u64
-      mut rev_y: UInt64 = h
-      while rev_y > y0 + 1_u64
-        rev_y -= 1_u64
-        off = rev_y * row_bytes
-        if !rows_equal?(frame_buf.as_bytes, @prev_readback_frame.as_bytes, off, row_bytes)
-          y1 = rev_y + 1_u64
-          break
-        end
-      end
-
-      dirty_rows = y1 - y0
-      if dirty_exceeds_80_percent?(dirty_rows, h)
-        @consecutive_full_dirty = @consecutive_full_dirty + 1_u32
-        if @consecutive_full_dirty >= 3_u32
-          @consecutive_full_dirty = 0_u32
-          @dirty_diff_bypass_countdown = FULL_DIRTY_BYPASS_FRAMES
-          @prev_readback_frame = Array[UInt8].new
-          return ReadbackShmDelta.new(
-            pixel_encoding: present.PIXEL_ENCODING_RAW,
-            dirty_y_start: 0_u32,
-            dirty_y_end: @height,
-            shm_payload_len: 0_u32
-          )
-        end
-      else
-        @consecutive_full_dirty = 0_u32
-      end
-
-      bs = y0 * row_bytes
-      be = y1 * row_bytes
-      if be > bs
-        span = be - bs
-        trusted(reason: "copying dirty row span [bs..be) into identically sized prev_readback_frame") do
-          dst_p = ffi.u64_to_ptr(ffi.ptr_to_u64(@prev_readback_frame.as_mut_ptr) + bs)
-          src_p = ffi.u64_to_ptr(ffi.ptr_to_u64(frame_buf.as_ptr) + bs)
-          ffi.memmove!(dst_p, src_p, span)
-        end
-      end
-      dirty_y_start = y0
-      dirty_y_end = y1
-    end
-
+  def try_encode_rle4_dirty_span!(
+    mut frame_buf: Array[UInt8],
+    bpp: UInt32,
+    dirty_y_start: UInt64,
+    dirty_y_end: UInt64,
+    row_bytes: UInt64,
+    allow_rle4: Bool
+  ) -> ReadbackShmDelta
     dirty_bs = dirty_y_start * row_bytes
     dirty_be = dirty_y_end * row_bytes
     dirty_bytes = dirty_be - dirty_bs
-
     if allow_rle4 && bpp == 4_u32 && dirty_bytes >= RLE4_MIN_DIRTY_BYTES
       if @rle_skip_countdown > 0_u32
         @rle_skip_countdown = @rle_skip_countdown - 1_u32
@@ -420,13 +324,77 @@ impl HostSwapchainEntry
         end
       end
     end
-
     ReadbackShmDelta.new(
       pixel_encoding: present.PIXEL_ENCODING_RAW,
       dirty_y_start: dirty_y_start.to_u32,
       dirty_y_end: dirty_y_end.to_u32,
       shm_payload_len: 0_u32
     )
+  end
+
+  # Computes dirty-row vertical span and optional RLE4 compression for ReadbackShm frames.
+  pub def compute_readback_shm_delta!(mut frame_buf: Array[UInt8], allow_rle4: Bool) -> ReadbackShmDelta
+    full_raw = ReadbackShmDelta.new(pixel_encoding: present.PIXEL_ENCODING_RAW, dirty_y_start: 0_u32, dirty_y_end: @height, shm_payload_len: 0_u32)
+    return full_raw if @width == 0_u32 || @height == 0_u32 || @width > 16384_u32 || @height > 16384_u32
+    bpp = vk_format_bpp(@vk_format)
+    row_bytes = readback_row_bytes(@width, bpp)
+    h = @height.to_u64
+    total_bytes = row_bytes * h
+    return full_raw if frame_buf.size.to_u64 < total_bytes
+    if @dirty_diff_bypass_countdown > 0_u32
+      @dirty_diff_bypass_countdown = @dirty_diff_bypass_countdown - 1_u32
+      return full_raw
+    end
+
+    mut dirty_y_start: UInt64 = 0_u64
+    mut dirty_y_end: UInt64 = h
+    if @prev_readback_frame.size.to_u64 != total_bytes
+      snapshot_full_readback_frame!(frame_buf, total_bytes)
+    else
+      mut y0: UInt64 = h
+      for y in 0_u64...h
+        if !rows_equal?(frame_buf.as_bytes, @prev_readback_frame.as_bytes, y * row_bytes, row_bytes)
+          y0 = y
+          break
+        end
+      end
+      if y0 == h
+        @consecutive_full_dirty = 0_u32
+        return ReadbackShmDelta.new(pixel_encoding: present.PIXEL_ENCODING_RAW, dirty_y_start: 0_u32, dirty_y_end: 0_u32, shm_payload_len: 0_u32)
+      end
+      mut y1: UInt64 = y0 + 1_u64
+      mut rev_y: UInt64 = h
+      while rev_y > y0 + 1_u64
+        rev_y -= 1_u64
+        if !rows_equal?(frame_buf.as_bytes, @prev_readback_frame.as_bytes, rev_y * row_bytes, row_bytes)
+          y1 = rev_y + 1_u64
+          break
+        end
+      end
+      if dirty_exceeds_80_percent?(y1 - y0, h)
+        @consecutive_full_dirty = @consecutive_full_dirty + 1_u32
+        if @consecutive_full_dirty >= 3_u32
+          @consecutive_full_dirty = 0_u32
+          @dirty_diff_bypass_countdown = FULL_DIRTY_BYPASS_FRAMES
+          @prev_readback_frame = Array[UInt8].new
+          return full_raw
+        end
+      else
+        @consecutive_full_dirty = 0_u32
+      end
+      bs = y0 * row_bytes
+      be = y1 * row_bytes
+      if be > bs
+        trusted(reason: "copying dirty row span [bs..be) into identically sized prev_readback_frame") do
+          dst_p = ffi.u64_to_ptr(ffi.ptr_to_u64(@prev_readback_frame.as_mut_ptr) + bs)
+          src_p = ffi.u64_to_ptr(ffi.ptr_to_u64(frame_buf.as_ptr) + bs)
+          ffi.memmove!(dst_p, src_p, be - bs)
+        end
+      end
+      dirty_y_start = y0
+      dirty_y_end = y1
+    end
+    try_encode_rle4_dirty_span!(mut frame_buf, bpp, dirty_y_start, dirty_y_end, row_bytes, allow_rle4)
   end
 end
 

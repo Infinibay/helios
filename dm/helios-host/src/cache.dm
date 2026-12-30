@@ -1,13 +1,8 @@
-# Helios Host — Pure-Demantoid BLAKE3, SPIR-V Validation (`SpirvCas`),
-# and Hardware-Partitioned Cross-VM Pipeline Cache (`PipelineCas`, 80B `HLPC`).
-#
-# Exact parity with `helios/crates/helios-host/src/cache.rs`:
-# - Pure Demantoid RFC/official BLAKE3 (zero unsafe/FFI, byte-identical to Rust)
-# - Structural SPIR-V validation (magic 0x07230203, version 1.0..1.6, bound > 0, schema == 0,
-#   complete instruction word-count framing walk so no truncated shader hits the host GPU driver)
-# - Claimed-hash verification rejecting forged guest hashes
-# - `PipelineCas` NEVER ingests untrusted guest `pInitialData`: only restores SHA-256-matched
-#   host-driver-generated blobs or hardware-partitioned `HLPC` disk blobs.
+# Helios Host — Pure-Demantoid BLAKE3, SPIR-V CAS (`SpirvCas`) & Pipeline Cache (`PipelineCas`)
+# Owns:    BLAKE3 hashing, structural SPIR-V validation/CAS, hardware-partitioned 80B HLPC pipeline cache
+# Flow:    session_vk_objs -> cache.SpirvCas / PipelineCas -> std.crypto + filesystem cache
+# Failure: rejects malformed/forged SPIR-V before reaching GPU driver; never ingests untrusted guest pipeline blobs
+# Debug:   HELIOS_DEBUG=gpu traces SPIR-V validation rejections and cache misses via helios_proto.debug_trace
 
 module HeliosHostCache
 
