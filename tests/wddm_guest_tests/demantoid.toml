@@ -1,0 +1,5 @@
+[package]
+name = "wddm-guest-tests"
+version = "0.1.0"
+edition = "2026"
+description = "Pure-Demantoid Windows WDDM 2.x Layer-D Guest Validation Binaries (TST-06..TST-09)"
