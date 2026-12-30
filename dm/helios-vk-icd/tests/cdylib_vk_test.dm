@@ -204,17 +204,66 @@ def test_cdylib_vk_exports_and_lifecycle!
   test.eq!(Ffi.null?(p_props2), false)
 
   mut props2_buf = Array[UInt8].filled(16 + 824, 0_u8)
-  mut vk12_buf = Array[UInt8].filled(16 + 528, 0_u8)
-  mut vk11_buf = Array[UInt8].filled(16 + 64, 0_u8)
+  mut vk12_buf = Array[UInt8].filled(736, 0_u8)
+  mut vk11_buf = Array[UInt8].filled(112, 0_u8)
+  mut vk13p_buf = Array[UInt8].filled(216, 0_u8)
+  mut rob2p_buf = Array[UInt8].filled(32, 0_u8)
+  mut m5p_buf = Array[UInt8].filled(40, 0_u8)
   Mem.volatile_write_u32(vk12_buf.as_ptr, 52_u32)
   Mem.volatile_write_u32(vk11_buf.as_ptr, 50_u32)
+  Mem.volatile_write_u32(vk13p_buf.as_ptr, 54_u32)
+  Mem.volatile_write_u32(rob2p_buf.as_ptr, vko.VK_STYPE_ROBUSTNESS_2_PROPS_EXT)
+  Mem.volatile_write_u32(m5p_buf.as_ptr, vko.VK_STYPE_MAINTENANCE5_PROPS_KHR)
   Mem.volatile_write_u64(Ffi.ptr_add(props2_buf.as_ptr, 8), ffi.ptr_to_u64(vk12_buf.as_ptr))
   Mem.volatile_write_u64(Ffi.ptr_add(vk12_buf.as_ptr, 8), ffi.ptr_to_u64(vk11_buf.as_ptr))
-  trusted(reason: "invoke vkGetPhysicalDeviceProperties2 with Vulkan12/11 pNext chain") do
+  Mem.volatile_write_u64(Ffi.ptr_add(vk11_buf.as_ptr, 8), ffi.ptr_to_u64(vk13p_buf.as_ptr))
+  Mem.volatile_write_u64(Ffi.ptr_add(vk13p_buf.as_ptr, 8), ffi.ptr_to_u64(rob2p_buf.as_ptr))
+  Mem.volatile_write_u64(Ffi.ptr_add(rob2p_buf.as_ptr, 8), ffi.ptr_to_u64(m5p_buf.as_ptr))
+  trusted(reason: "invoke vkGetPhysicalDeviceProperties2 with Vulkan12/11/13/Robustness2/Maintenance5 pNext chain") do
     Ffi.call[Int64](p_props2, phys_ptr, props2_buf.as_ptr)
   end
+  # Verify exact C offsetof(VkPhysicalDeviceProperties, limits.*) alignment (+16 header for Properties2)
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(props2_buf.as_ptr, 16 + 296)), 16384_u32)
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(props2_buf.as_ptr, 16 + 300)), 16384_u32)
+  test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(props2_buf.as_ptr, 16 + 344)), 1024_u64)
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(props2_buf.as_ptr, 16 + 360)), 8_u32)
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(props2_buf.as_ptr, 16 + 512)), 49152_u32)
+  test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(props2_buf.as_ptr, 16 + 600)), 64_u64)
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(props2_buf.as_ptr, 16 + 720)), vko.VK_F32_ONE_BITS)
+  test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(props2_buf.as_ptr, 16 + 792)), 256_u64)
   test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(vk12_buf.as_ptr, 16)), 4_u32)
   test.eq!(Mem.volatile_read_u8(Ffi.ptr_add(vk12_buf.as_ptr, 532)), 1_u8)
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(vk11_buf.as_ptr, 64)), 32_u32)
+  test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(rob2p_buf.as_ptr, 16)), 4_u64)
+  test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(rob2p_buf.as_ptr, 24)), 16_u64)
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(m5p_buf.as_ptr, 24)), 1_u32)
+
+  # Verify Mesa 26.2 Zink required Features2 pNext nodes (dynamicRendering, Robustness2.nullDescriptor, Maintenance5)
+  n_f2 = cstr_buf("vkGetPhysicalDeviceFeatures2")
+  p_feats2 = cvk.cdylib_vk_icd_get_physical_device_proc_addr(inst_ptr, n_f2.as_ptr)
+  mut feats2_buf = Array[UInt8].filled(16 + 220, 0_u8)
+  mut f13_buf = Array[UInt8].filled(80, 0_u8)
+  mut rob2f_buf = Array[UInt8].filled(32, 0_u8)
+  mut m5f_buf = Array[UInt8].filled(24, 0_u8)
+  Mem.volatile_write_u32(f13_buf.as_ptr, vko.VK_STYPE_PHYS_DEV_VULKAN_1_3_FEATURES)
+  Mem.volatile_write_u32(rob2f_buf.as_ptr, vko.VK_STYPE_ROBUSTNESS_2_FEATURES_EXT)
+  Mem.volatile_write_u32(m5f_buf.as_ptr, vko.VK_STYPE_MAINTENANCE5_FEATURES_KHR)
+  Mem.volatile_write_u64(Ffi.ptr_add(feats2_buf.as_ptr, 8), ffi.ptr_to_u64(f13_buf.as_ptr))
+  Mem.volatile_write_u64(Ffi.ptr_add(f13_buf.as_ptr, 8), ffi.ptr_to_u64(rob2f_buf.as_ptr))
+  Mem.volatile_write_u64(Ffi.ptr_add(rob2f_buf.as_ptr, 8), ffi.ptr_to_u64(m5f_buf.as_ptr))
+  trusted(reason: "invoke vkGetPhysicalDeviceFeatures2 for Mesa 26.2 Zink pNext chain") do
+    Ffi.call[Int64](p_feats2, phys_ptr, feats2_buf.as_ptr)
+  end
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(f13_buf.as_ptr, 16 + vko.VK_VK13_FEAT_OFF_DYNAMIC_RENDERING)), 1_u32)
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(rob2f_buf.as_ptr, 16 + vko.VK_ROB2_FEAT_OFF_NULL_DESC)), 1_u32)
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(m5f_buf.as_ptr, 16 + vko.VK_M5_FEAT_OFF_MAINTENANCE5)), 1_u32)
+
+  # Verify all 12 device extensions advertised (incl. dynamic_rendering, maintenance5, robustness2)
+  n_dext = cstr_buf("vkEnumerateDeviceExtensionProperties")
+  p_dext = cvk.cdylib_vk_icd_get_physical_device_proc_addr(inst_ptr, n_dext.as_ptr)
+  mut dext_cnt: UInt32 = 0_u32
+  test.eq!(trusted(reason: "enum dev ext count") do Ffi.call[Int32](p_dext, phys_ptr, Ffi.null, Mem.addr_of(dext_cnt), Ffi.null) end, sc.VK_SUCCESS)
+  test.eq!(dext_cnt, 12_u32)
 
   # Compat physical device queries
   n_tools = cstr_buf("vkGetPhysicalDeviceToolProperties")
@@ -961,7 +1010,19 @@ def test_wave2_five_vk_fixes_and_coverage!
   test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(f12.as_ptr, 16 + vko.VK_VK12_FEAT_OFF_TIMELINE_SEM)), 1_u32)
   test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(f12.as_ptr, 16 + vko.VK_VK12_FEAT_OFF_BDA)), 1_u32)
   test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(f13.as_ptr, 16 + vko.VK_VK13_FEAT_OFF_SYNC2)), 1_u32)
-  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(f13.as_ptr, 16 + vko.VK_VK13_FEAT_OFF_DYNAMIC_RENDERING)), 0_u32)
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(f13.as_ptr, 16 + vko.VK_VK13_FEAT_OFF_DYNAMIC_RENDERING)), 1_u32)
+
+  # FormatProperties2 + FormatProperties3 pNext chain
+  n_fmt2 = cstr_buf("vkGetPhysicalDeviceFormatProperties2")
+  p_fmt2 = cvk.cdylib_vk_icd_get_instance_proc_addr(inst, n_fmt2.as_ptr)
+  mut fp3_buf = Array[UInt8].filled(40, 0_u8)
+  Mem.volatile_write_u32(fp3_buf.as_ptr, vko.VK_STYPE_FORMAT_PROPERTIES_3)
+  mut fp2_buf = Array[UInt8].filled(32, 0_u8)
+  Mem.volatile_write_u64(Ffi.ptr_add(fp2_buf.as_ptr, 8), ffi.ptr_to_u64(fp3_buf.as_ptr))
+  trusted(reason: "invoke vkGetPhysicalDeviceFormatProperties2 + FormatProperties3") do
+    Ffi.call[Int64](p_fmt2, phys, 44_i32, fp2_buf.as_ptr)
+  end
+  test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(fp3_buf.as_ptr, 16 + vko.VK_FMT_PROPS3_OFF_OPTIMAL)), 0x1FFF_u64)
 
   # Bug #1: 1280x720 RGBA8 VkImage -> vkGetImageMemoryRequirements MUST be >= 3,686,400 (NOT 4096!)
   p_cd = cvk.cdylib_vk_icd_get_instance_proc_addr(inst, n_cd.as_ptr)

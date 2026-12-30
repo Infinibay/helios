@@ -228,21 +228,26 @@ end
 #[extern_c(no_unwind)]
 def live_vk_enumerate_device_extension_properties(_phys: RawPtr, _p_layer: RawPtr, p_count: RawPtr, p_props: RawPtr) -> Int32
   return sc.VK_ERROR_INITIALIZATION_FAILED if Ffi.null?(p_count)
-  # Only advertise extensions 100% wired end-to-end (prevents unbound-SSBO Xid 109 on unwired push_descriptor/EDS/dynrender).
-  total: UInt32 = 7_u32
+  # Advertise extensions wired end-to-end (incl. Mesa 26.2 Zink Vulkan 1.3 required=True set).
+  total: UInt32 = 12_u32
   if Ffi.null?(p_props)
     Mem.volatile_write_u32(p_count, total)
     return sc.VK_SUCCESS
   end
   cap = Mem.volatile_read_u32(p_count)
   to_w = if cap < total then cap else total end
-  if to_w > 0_u32 then st.write_ext_entry(p_props, 0_u32, "VK_KHR_swapchain", 70_u32) end
-  if to_w > 1_u32 then st.write_ext_entry(p_props, 1_u32, "VK_KHR_synchronization2", 1_u32) end
-  if to_w > 2_u32 then st.write_ext_entry(p_props, 2_u32, "VK_KHR_timeline_semaphore", 2_u32) end
-  if to_w > 3_u32 then st.write_ext_entry(p_props, 3_u32, "VK_KHR_buffer_device_address", 1_u32) end
-  if to_w > 4_u32 then st.write_ext_entry(p_props, 4_u32, "VK_KHR_maintenance4", 2_u32) end
-  if to_w > 5_u32 then st.write_ext_entry(p_props, 5_u32, "VK_KHR_copy_commands2", 1_u32) end
-  if to_w > 6_u32 then st.write_ext_entry(p_props, 6_u32, "VK_EXT_robustness2", 1_u32) end
+  if to_w > 0_u32  then st.write_ext_entry(p_props, 0_u32, "VK_KHR_swapchain", 70_u32) end
+  if to_w > 1_u32  then st.write_ext_entry(p_props, 1_u32, "VK_KHR_synchronization2", 1_u32) end
+  if to_w > 2_u32  then st.write_ext_entry(p_props, 2_u32, "VK_KHR_timeline_semaphore", 2_u32) end
+  if to_w > 3_u32  then st.write_ext_entry(p_props, 3_u32, "VK_KHR_buffer_device_address", 1_u32) end
+  if to_w > 4_u32  then st.write_ext_entry(p_props, 4_u32, "VK_KHR_maintenance1", 2_u32) end
+  if to_w > 5_u32  then st.write_ext_entry(p_props, 5_u32, "VK_KHR_maintenance4", 2_u32) end
+  if to_w > 6_u32  then st.write_ext_entry(p_props, 6_u32, "VK_KHR_maintenance5", 1_u32) end
+  if to_w > 7_u32  then st.write_ext_entry(p_props, 7_u32, "VK_KHR_copy_commands2", 1_u32) end
+  if to_w > 8_u32  then st.write_ext_entry(p_props, 8_u32, "VK_KHR_create_renderpass2", 1_u32) end
+  if to_w > 9_u32  then st.write_ext_entry(p_props, 9_u32, "VK_KHR_descriptor_update_template", 1_u32) end
+  if to_w > 10_u32 then st.write_ext_entry(p_props, 10_u32, "VK_KHR_dynamic_rendering", 1_u32) end
+  if to_w > 11_u32 then st.write_ext_entry(p_props, 11_u32, "VK_EXT_robustness2", 1_u32) end
   Mem.volatile_write_u32(p_count, to_w)
   if to_w < total then sc.VK_INCOMPLETE else sc.VK_SUCCESS end
 end

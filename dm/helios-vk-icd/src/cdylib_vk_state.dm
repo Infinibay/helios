@@ -137,6 +137,20 @@ static mut G_SNAP_MH_SIZES: FixedArray[UInt64, 16] = FixedArray.filled(0_u64)
 static mut G_SNAP_MH_FLAGS: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
 static mut G_SNAP_SUBGROUP_SIZE: UInt32 = 32_u32
 static mut G_SNAP_BDA_SUPPORTED: UInt32 = 1_u32
+static mut G_SNAP_ROBUST_UBO_ALIGN: UInt64 = 16_u64
+static mut G_SNAP_ROBUST_SSBO_ALIGN: UInt64 = 4_u64
+static mut G_SNAP_HAS_RAW_LIMITS: UInt32 = 0_u32
+static mut G_SNAP_RAW_LIMITS: FixedArray[UInt8, 504] = FixedArray.filled(0_u8)
+static mut G_SNAP_HAS_CORE_FEATS: UInt32 = 0_u32
+static mut G_SNAP_F10_BITS: UInt64 = 0_u64
+static mut G_SNAP_F11_BITS: UInt32 = 0_u32
+static mut G_SNAP_F12_BITS: UInt64 = 0_u64
+static mut G_SNAP_F13_BITS: UInt32 = 0_u32
+static mut G_SNAP_FMT_COUNT: UInt32 = 0_u32
+static mut G_SNAP_FMT_IDS: FixedArray[Int32, 256] = FixedArray.filled(0_i32)
+static mut G_SNAP_FMT_LIN: FixedArray[UInt64, 256] = FixedArray.filled(0_u64)
+static mut G_SNAP_FMT_OPT: FixedArray[UInt64, 256] = FixedArray.filled(0_u64)
+static mut G_SNAP_FMT_BUF: FixedArray[UInt64, 256] = FixedArray.filled(0_u64)
 static mut G_GPU_PENDING_READBACK: UInt32 = 0_u32
 
 # Shadow / COHERENT_SHM memory allocation table (up to 1024 live VkDeviceMemory handles)
@@ -509,6 +523,28 @@ pub def store_live_snapshot!(s: vks.VkContextSummary)
     Mem.volatile_write_u32(Mem.addr_of(G_COHERENT_SHM_MT), s.coherent_shm_memory_type_index)
     Mem.volatile_write_u32(Mem.addr_of(G_SNAP_SUBGROUP_SIZE), if s.subgroup_size == 0_u32 then 32_u32 else s.subgroup_size end)
     Mem.volatile_write_u32(Mem.addr_of(G_SNAP_BDA_SUPPORTED), if s.bda_supported then 1_u32 else 0_u32 end)
+    Mem.volatile_write_u64(Mem.addr_of(G_SNAP_ROBUST_UBO_ALIGN), if s.robust_ubo_align == 0_u64 then 16_u64 else s.robust_ubo_align end)
+    Mem.volatile_write_u64(Mem.addr_of(G_SNAP_ROBUST_SSBO_ALIGN), if s.robust_ssbo_align == 0_u64 then 4_u64 else s.robust_ssbo_align end)
+    if s.raw_limits_bytes.size == vko.VK_LIMITS_RAW_SIZE
+      ffi.memmove!(Mem.addr_of(G_SNAP_RAW_LIMITS), s.raw_limits_bytes.as_ptr, vko.VK_LIMITS_RAW_SIZE)
+      Mem.volatile_write_u32(Mem.addr_of(G_SNAP_HAS_RAW_LIMITS), 1_u32)
+    else
+      Mem.volatile_write_u32(Mem.addr_of(G_SNAP_HAS_RAW_LIMITS), 0_u32)
+    end
+    Mem.volatile_write_u32(Mem.addr_of(G_SNAP_HAS_CORE_FEATS), if s.has_core_feature_bits then 1_u32 else 0_u32 end)
+    Mem.volatile_write_u64(Mem.addr_of(G_SNAP_F10_BITS), s.features10_bits)
+    Mem.volatile_write_u32(Mem.addr_of(G_SNAP_F11_BITS), s.features11_bits)
+    Mem.volatile_write_u64(Mem.addr_of(G_SNAP_F12_BITS), s.features12_bits)
+    Mem.volatile_write_u32(Mem.addr_of(G_SNAP_F13_BITS), s.features13_bits)
+    f_cnt = if s.format_properties.size > 256_u64 then 256_u32 else s.format_properties.size.to_u32 end
+    Mem.volatile_write_u32(Mem.addr_of(G_SNAP_FMT_COUNT), f_cnt)
+    for fi in 0...f_cnt.to_i64
+      fp = s.format_properties[fi]
+      Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_SNAP_FMT_IDS), fi * 4), fp.format.to_u32)
+      Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_SNAP_FMT_LIN), fi * 8), fp.linear_features)
+      Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_SNAP_FMT_OPT), fi * 8), fp.optimal_features)
+      Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_SNAP_FMT_BUF), fi * 8), fp.buffer_features)
+    end
     write_cstr_to_ptr(Mem.addr_of(G_SNAP_DEV_NAME), 256, s.device_name)
     write_cstr_to_ptr(Mem.addr_of(G_SNAP_DRV_NAME), 256, if s.driver_name.empty? then "Helios" else s.driver_name end)
     write_cstr_to_ptr(Mem.addr_of(G_SNAP_DRV_INFO), 256, if s.driver_info.empty? then "Helios Demantoid Vulkan 1.3 ICD" else s.driver_info end)
@@ -574,32 +610,83 @@ pub def fill_snapshot_props(p_props: RawPtr)
     for ui in 0...16
       Mem.volatile_write_u8(Ffi.ptr_add(p_props, vko.VK_PHYS_PROPS_OFF_PIPELINE_CACHE_UUID + ui), Mem.volatile_read_u8(Ffi.ptr_add(Mem.addr_of(G_SNAP_PC_UUID), ui)))
     end
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_IMG_DIM_1D), 16384_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_IMG_DIM_2D), 16384_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_IMG_DIM_3D), 2048_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_IMG_DIM_CUBE), 16384_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_IMG_ARRAY_LAYERS), 2048_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_UBO_RANGE), 65536_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_SSBO_RANGE), 134217728_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_PUSH_CONSTANTS), 256_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_MEM_ALLOCS), 4096_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_SAMPLER_ALLOCS), 4000_u32)
-    Mem.volatile_write_u64(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_BUF_IMG_GRANULARITY), 1024_u64)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_BOUND_DESC_SETS), 8_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_COMPUTE_SHARED_MEM), 49152_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_COMPUTE_WG_COUNT_X), 65535_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_COMPUTE_WG_COUNT_Y), 65535_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_COMPUTE_WG_COUNT_Z), 65535_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_COMPUTE_WG_INVOC), 1024_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_COMPUTE_WG_SIZE_X), 1024_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_COMPUTE_WG_SIZE_Y), 1024_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_COMPUTE_WG_SIZE_Z), 64_u32)
-    Mem.volatile_write_u64(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MIN_MEM_MAP_ALIGN), 64_u64)
-    Mem.volatile_write_u64(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MIN_TEXEL_BUF_ALIGN), 256_u64)
-    Mem.volatile_write_u64(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MIN_UBO_ALIGN), 256_u64)
-    Mem.volatile_write_u64(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MIN_SSBO_ALIGN), 256_u64)
-    Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_TIMESTAMP_PERIOD), vko.VK_F32_ONE_BITS)
-    Mem.volatile_write_u64(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_NON_COHERENT_ATOM_SIZE), 256_u64)
+    if Mem.volatile_read_u32(Mem.addr_of(G_SNAP_HAS_RAW_LIMITS)) != 0_u32
+      ffi.memmove!(Ffi.ptr_add(p_props, vko.VK_PHYS_PROPS_OFF_LIMITS), Mem.addr_of(G_SNAP_RAW_LIMITS), vko.VK_LIMITS_RAW_SIZE)
+    else
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_IMG_DIM_1D), 16384_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_IMG_DIM_2D), 16384_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_IMG_DIM_3D), 2048_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_IMG_DIM_CUBE), 16384_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_IMG_ARRAY_LAYERS), 2048_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_UBO_RANGE), 65536_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_SSBO_RANGE), 134217728_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_PUSH_CONSTANTS), 256_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_MEM_ALLOCS), 4096_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_SAMPLER_ALLOCS), 4000_u32)
+      Mem.volatile_write_u64(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_BUF_IMG_GRANULARITY), 1024_u64)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_BOUND_DESC_SETS), 8_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_PER_STAGE_SAMPLERS), 1048576_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_PER_STAGE_UBOS), 1048576_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_PER_STAGE_SSBOS), 1048576_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_PER_STAGE_SAMPLED_IMGS), 1048576_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_PER_STAGE_STORAGE_IMGS), 1048576_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_PER_STAGE_INPUT_ATTS), 1048576_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_PER_STAGE_RES), 4294967295_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_DESC_SET_SAMPLERS), 1048576_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_DESC_SET_UBOS), 1048576_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_DESC_SET_UBOS_DYN), 15_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_DESC_SET_SSBOS), 1048576_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_DESC_SET_SSBOS_DYN), 16_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_DESC_SET_SAMPLED_IMGS), 1048576_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_DESC_SET_STORAGE_IMGS), 1048576_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_DESC_SET_INPUT_ATTS), 1048576_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_VTX_ATTRS), 32_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_VTX_BINDS), 32_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_VTX_ATTR_OFF), 2047_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_VTX_BIND_STRIDE), 2048_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_VTX_OUT_COMPS), 128_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_FRAG_IN_COMPS), 128_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_FRAG_OUT_ATTS), 8_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_FRAG_COMBINED_RES), 16_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_COMPUTE_SHARED_MEM), 49152_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_COMPUTE_WG_COUNT_X), 65535_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_COMPUTE_WG_COUNT_Y), 65535_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_COMPUTE_WG_COUNT_Z), 65535_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_COMPUTE_WG_INVOC), 1024_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_COMPUTE_WG_SIZE_X), 1024_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_COMPUTE_WG_SIZE_Y), 1024_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_COMPUTE_WG_SIZE_Z), 64_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_VIEWPORTS), 16_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_VP_DIM_X), 16384_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_VP_DIM_Y), 16384_u32)
+      Mem.volatile_write_u64(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MIN_MEM_MAP_ALIGN), 64_u64)
+      Mem.volatile_write_u64(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MIN_TEXEL_BUF_ALIGN), 256_u64)
+      Mem.volatile_write_u64(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MIN_UBO_ALIGN), 256_u64)
+      Mem.volatile_write_u64(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MIN_SSBO_ALIGN), 256_u64)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_FB_WIDTH), 16384_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_FB_HEIGHT), 16384_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_FB_LAYERS), 2048_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_FB_COLOR_SAMPLES), 0xF_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_FB_DEPTH_SAMPLES), 0xF_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_FB_STENCIL_SAMPLES), 0xF_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_FB_NO_ATT_SAMPLES), 0xF_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_COLOR_ATTS), 8_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_SAMPLED_COLOR_SAMPLES), 0xF_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_SAMPLED_INT_SAMPLES), 0xF_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_SAMPLED_DEPTH_SAMPLES), 0xF_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_SAMPLED_STENCIL_SAMPLES), 0xF_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_STORAGE_IMG_SAMPLES), 0xF_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_TS_COMPUTE_GFX), 1_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_TIMESTAMP_PERIOD), vko.VK_F32_ONE_BITS)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_CLIP_DISTS), 8_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_CULL_DISTS), 8_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_MAX_COMB_CLIP_CULL), 8_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_POINT_SIZE_MIN), vko.VK_F32_ONE_BITS)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_POINT_SIZE_MAX), 0x42800000_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_LINE_WIDTH_MIN), vko.VK_F32_ONE_BITS)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_LINE_WIDTH_MAX), 0x41000000_u32)
+      Mem.volatile_write_u64(Ffi.ptr_add(p_props, vko.VK_LIMITS_OFF_NON_COHERENT_ATOM_SIZE), 256_u64)
+    end
   end
 end
 
@@ -619,41 +706,83 @@ end
 
 pub def fill_snapshot_features(p_features: RawPtr)
   Mem.volatile_zero(p_features, vko.VK_PHYS_FEATURES_SIZE)
-  Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_ROBUST_BUFFER_ACCESS), 1_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_FULL_DRAW_INDEX_U32), 1_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_INDEPENDENT_BLEND), 1_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_DEPTH_CLAMP), 1_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_FILL_MODE_NON_SOLID), 1_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_WIDE_LINES), 1_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_SAMPLER_ANISOTROPY), 1_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_VERTEX_STORES_ATOMICS), 1_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_FRAGMENT_STORES_ATOMICS), 1_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_SHADER_INT64), 1_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_SHADER_INT16), 1_u32)
+  has_cf = trusted(reason: "read cached core feature bitmask presence flag") do Mem.volatile_read_u32(Mem.addr_of(G_SNAP_HAS_CORE_FEATS)) end
+  if has_cf != 0_u32
+    f10 = trusted(reason: "read cached host VkPhysicalDeviceFeatures bitmask") do Mem.volatile_read_u64(Mem.addr_of(G_SNAP_F10_BITS)) end
+    for bi in 0...55
+      v = if ((f10 >> bi.to_u64) & 1_u64) != 0_u64 then 1_u32 else 0_u32 end
+      Mem.volatile_write_u32(Ffi.ptr_add(p_features, bi * 4), v)
+    end
+  else
+    Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_ROBUST_BUFFER_ACCESS), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_FULL_DRAW_INDEX_U32), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_INDEPENDENT_BLEND), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_DEPTH_CLAMP), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_FILL_MODE_NON_SOLID), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_WIDE_LINES), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_SAMPLER_ANISOTROPY), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_VERTEX_STORES_ATOMICS), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_FRAGMENT_STORES_ATOMICS), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_SHADER_INT64), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(p_features, vko.VK_FEAT_OFF_SHADER_INT16), 1_u32)
+  end
 end
 
 pub def fill_snapshot_features_pnext_node(node: RawPtr, stype: UInt32, off: Int64)
-  if stype == vko.VK_STYPE_PHYS_DEV_VULKAN_1_2_FEATURES
+  has_cf = trusted(reason: "read cached core feature bitmask presence flag") do Mem.volatile_read_u32(Mem.addr_of(G_SNAP_HAS_CORE_FEATS)) end
+  if stype == vko.VK_STYPE_PHYS_DEV_VULKAN_1_1_FEATURES
+    if has_cf != 0_u32
+      f11 = trusted(reason: "read cached host Vulkan11Features bitmask") do Mem.volatile_read_u32(Mem.addr_of(G_SNAP_F11_BITS)) end
+      for bi in 0...12
+        v = if ((f11 >> bi.to_u32) & 1_u32) != 0_u32 then 1_u32 else 0_u32 end
+        Mem.volatile_write_u32(Ffi.ptr_add(node, off + bi * 4), v)
+      end
+    else
+      Mem.volatile_write_u32(Ffi.ptr_add(node, off), 1_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(node, off + 40), 1_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(node, off + 44), 1_u32)
+    end
+  elsif stype == vko.VK_STYPE_PHYS_DEV_VULKAN_1_2_FEATURES
+    bda_flag = trusted(reason: "read cached BDA support flag from live GPU snapshot") do Mem.volatile_read_u32(Mem.addr_of(G_SNAP_BDA_SUPPORTED)) end
+    if has_cf != 0_u32
+      f12 = trusted(reason: "read cached host Vulkan12Features bitmask") do Mem.volatile_read_u64(Mem.addr_of(G_SNAP_F12_BITS)) end
+      for bi in 0...47
+        v = if ((f12 >> bi.to_u64) & 1_u64) != 0_u64 then 1_u32 else 0_u32 end
+        Mem.volatile_write_u32(Ffi.ptr_add(node, off + bi * 4), v)
+      end
+    end
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK12_FEAT_OFF_DESC_INDEXING), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK12_FEAT_OFF_SCALAR_BLOCK), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK12_FEAT_OFF_IMAGELESS_FB), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK12_FEAT_OFF_UBO_STD_LAYOUT), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK12_FEAT_OFF_SEP_DS_LAYOUTS), 1_u32)
-    bda_flag = trusted(reason: "read cached BDA support flag from live GPU snapshot") do Mem.volatile_read_u32(Mem.addr_of(G_SNAP_BDA_SUPPORTED)) end
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK12_FEAT_OFF_HOST_QUERY_RESET), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK12_FEAT_OFF_TIMELINE_SEM), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK12_FEAT_OFF_BDA), bda_flag)
   elsif stype == vko.VK_STYPE_PHYS_DEV_VULKAN_1_3_FEATURES
+    if has_cf != 0_u32
+      f13 = trusted(reason: "read cached host Vulkan13Features bitmask") do Mem.volatile_read_u32(Mem.addr_of(G_SNAP_F13_BITS)) end
+      for bi in 0...15
+        v = if ((f13 >> bi.to_u32) & 1_u32) != 0_u32 then 1_u32 else 0_u32 end
+        Mem.volatile_write_u32(Ffi.ptr_add(node, off + bi * 4), v)
+      end
+    end
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_FEAT_OFF_INLINE_UBO), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_FEAT_OFF_DEMOTE_HELPER), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_FEAT_OFF_SYNC2), 1_u32)
-    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_FEAT_OFF_DYNAMIC_RENDERING), 0_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_FEAT_OFF_DYNAMIC_RENDERING), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_FEAT_OFF_MAINTENANCE4), 1_u32)
   elsif stype == vko.VK_STYPE_BDA_FEATURES
     bda_flag = trusted(reason: "read cached BDA support flag") do Mem.volatile_read_u32(Mem.addr_of(G_SNAP_BDA_SUPPORTED)) end
     Mem.volatile_write_u32(Ffi.ptr_add(node, off), bda_flag)
   elsif stype == vko.VK_STYPE_DYNAMIC_RENDERING_FEATURES
-    Mem.volatile_write_u32(Ffi.ptr_add(node, off), 0_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off), 1_u32)
+  elsif stype == vko.VK_STYPE_ROBUSTNESS_2_FEATURES_EXT
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_ROB2_FEAT_OFF_ROBUST_BUF2), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_ROB2_FEAT_OFF_ROBUST_IMG2), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_ROB2_FEAT_OFF_NULL_DESC), 1_u32)
+  elsif stype == vko.VK_STYPE_MAINTENANCE5_FEATURES_KHR
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_M5_FEAT_OFF_MAINTENANCE5), 1_u32)
   elsif stype == vko.VK_STYPE_TIMELINE_SEM_FEATURES ||
         stype == vko.VK_STYPE_SYNC2_FEATURES ||
         stype == vko.VK_STYPE_HOST_QUERY_RESET_FEATURES ||
@@ -685,12 +814,79 @@ pub def fill_snapshot_pnext_node(node: RawPtr, stype: UInt32, off: Int64)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_SUBGROUP_PROPS_OFF_SIZE), sg)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_SUBGROUP_PROPS_OFF_STAGES), 0x3F_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_SUBGROUP_PROPS_OFF_OPS), 0xFF_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_SUBGROUP_PROPS_OFF_QUAD_ALL), 1_u32)
   elsif stype == vko.VK_STYPE_PHYS_DEV_ID_PROPS || stype == vko.VK_STYPE_PHYS_DEV_VULKAN_1_1_PROPS
     trusted(reason: "populate VkPhysicalDeviceIDProperties / Vulkan11Properties from live snapshot") do
       for ui in 0...16
         Mem.volatile_write_u8(Ffi.ptr_add(node, off + vko.VK_ID_PROPS_OFF_DEVICE_UUID + ui), Mem.volatile_read_u8(Ffi.ptr_add(Mem.addr_of(G_SNAP_DEV_UUID), ui)))
         Mem.volatile_write_u8(Ffi.ptr_add(node, off + vko.VK_ID_PROPS_OFF_DRIVER_UUID + ui), Mem.volatile_read_u8(Ffi.ptr_add(Mem.addr_of(G_SNAP_PC_UUID), ui)))
       end
+      if stype == vko.VK_STYPE_PHYS_DEV_VULKAN_1_1_PROPS
+        sgv = Mem.volatile_read_u32(Mem.addr_of(G_SNAP_SUBGROUP_SIZE))
+        sg = if sgv == 0_u32 then 32_u32 else sgv end
+        Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK11_PROPS_OFF_SUBGROUP_SIZE), sg)
+        Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK11_PROPS_OFF_SUBGROUP_STAGES), 0x3F_u32)
+        Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK11_PROPS_OFF_SUBGROUP_OPS), 0xFF_u32)
+        Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK11_PROPS_OFF_SUBGROUP_QUAD), 1_u32)
+        Mem.volatile_write_u64(Ffi.ptr_add(node, off + vko.VK_VK11_PROPS_OFF_MAX_MEM_ALLOC_SZ), 4294967296_u64)
+      end
+    end
+  elsif stype == vko.VK_STYPE_PHYS_DEV_VULKAN_1_3_PROPS
+    sg = trusted(reason: "read subgroupSize for Vulkan13Properties") do
+      v = Mem.volatile_read_u32(Mem.addr_of(G_SNAP_SUBGROUP_SIZE))
+      if v == 0_u32 then 32_u32 else v end
+    end
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_PROPS_OFF_MIN_SG), sg)
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_PROPS_OFF_MAX_SG), sg)
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_PROPS_OFF_MAX_WG_SGS), 32_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_PROPS_OFF_REQ_SG_STAGES), 0x20_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_VK13_PROPS_OFF_MAX_INLINE_UBO), 256_u32)
+    Mem.volatile_write_u64(Ffi.ptr_add(node, off + vko.VK_VK13_PROPS_OFF_MAX_BUF_SZ), 4294967296_u64)
+  elsif stype == vko.VK_STYPE_ROBUSTNESS_2_PROPS_EXT
+    ssbo_a = trusted(reason: "read cached robustStorageBufferAccessSizeAlignment") do Mem.volatile_read_u64(Mem.addr_of(G_SNAP_ROBUST_SSBO_ALIGN)) end
+    ubo_a = trusted(reason: "read cached robustUniformBufferAccessSizeAlignment") do Mem.volatile_read_u64(Mem.addr_of(G_SNAP_ROBUST_UBO_ALIGN)) end
+    Mem.volatile_write_u64(Ffi.ptr_add(node, off + vko.VK_ROB2_PROPS_OFF_SSBO_ALIGN), if ssbo_a == 0_u64 then 4_u64 else ssbo_a end)
+    Mem.volatile_write_u64(Ffi.ptr_add(node, off + vko.VK_ROB2_PROPS_OFF_UBO_ALIGN), if ubo_a == 0_u64 then 16_u64 else ubo_a end)
+  elsif stype == vko.VK_STYPE_MAINTENANCE5_PROPS_KHR
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_M5_PROPS_OFF_EARLY_FRAG_COV), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_M5_PROPS_OFF_EARLY_FRAG_MASK), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_M5_PROPS_OFF_DS_SWIZZLE_ONE), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_M5_PROPS_OFF_POLY_POINT_SIZE), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_M5_PROPS_OFF_NON_STRICT_1PX), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(node, off + vko.VK_M5_PROPS_OFF_NON_STRICT_WIDE), 1_u32)
+  end
+end
+
+pub def fill_snapshot_format_props(fmt: Int32, p_props: RawPtr, p_props3: RawPtr, props3_off: Int64)
+  trusted(reason: "populate VkFormatProperties and optional VkFormatProperties3 from cached host snapshot") do
+    cnt = Mem.volatile_read_u32(Mem.addr_of(G_SNAP_FMT_COUNT))
+    mut lin: UInt64 = 0x1FFF_u64
+    mut opt: UInt64 = 0x1FFF_u64
+    mut buf: UInt64 = 0x1FFF_u64
+    if cnt > 0_u32
+      lin = 0_u64
+      opt = 0_u64
+      buf = 0_u64
+      safe_c = if cnt > 256_u32 then 256_u32 else cnt end
+      for fi in 0...safe_c.to_i64
+        fid = Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_SNAP_FMT_IDS), fi * 4)).to_i32
+        if fid == fmt
+          lin = Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_SNAP_FMT_LIN), fi * 8))
+          opt = Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_SNAP_FMT_OPT), fi * 8))
+          buf = Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_SNAP_FMT_BUF), fi * 8))
+          break
+        end
+      end
+    end
+    if !Ffi.null?(p_props)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_FMT_PROPS_OFF_LINEAR), (lin & 0xFFFF_FFFF_u64).to_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_FMT_PROPS_OFF_OPTIMAL), (opt & 0xFFFF_FFFF_u64).to_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_props, vko.VK_FMT_PROPS_OFF_BUFFER), (buf & 0xFFFF_FFFF_u64).to_u32)
+    end
+    if !Ffi.null?(p_props3)
+      Mem.volatile_write_u64(Ffi.ptr_add(p_props3, props3_off + vko.VK_FMT_PROPS3_OFF_LINEAR), lin)
+      Mem.volatile_write_u64(Ffi.ptr_add(p_props3, props3_off + vko.VK_FMT_PROPS3_OFF_OPTIMAL), opt)
+      Mem.volatile_write_u64(Ffi.ptr_add(p_props3, props3_off + vko.VK_FMT_PROPS3_OFF_BUFFER), buf)
     end
   end
 end
@@ -1332,6 +1528,9 @@ pub def close_live_transport_and_shadows!
     Mem.volatile_write_u32(Mem.addr_of(G_SHM_BAR2_FD), (-1_i32).to_u32)
     Mem.volatile_write_u64(Mem.addr_of(G_SHM_BASE), 0_u64)
     Mem.volatile_write_u64(Mem.addr_of(G_SHM_LEN), 0_u64)
+    Mem.volatile_write_u32(Mem.addr_of(G_SNAP_HAS_RAW_LIMITS), 0_u32)
+    Mem.volatile_write_u32(Mem.addr_of(G_SNAP_HAS_CORE_FEATS), 0_u32)
+    Mem.volatile_write_u32(Mem.addr_of(G_SNAP_FMT_COUNT), 0_u32)
     Mem.volatile_write_u64(Mem.addr_of(G_INST_CTX_ID), 0_u64)
     Mem.volatile_write_u64(Mem.addr_of(G_DEV_CTX_ID), 0_u64)
     Mem.volatile_write_u32(Mem.addr_of(G_LIVE_VK_DEV_SLOT), 0_u32)

@@ -83,6 +83,13 @@ pub struct VkMemoryHeapInfo
   flags: UInt32
 end
 
+pub struct VkFormatPropInfo
+  format: Int32
+  linear_features: UInt64
+  optimal_features: UInt64
+  buffer_features: UInt64
+end
+
 pub struct VkContextSummary
   context_id: UInt64
   api_version: UInt32
@@ -101,12 +108,21 @@ pub struct VkContextSummary
   coherent_shm_memory_type_index: UInt32
   bda_supported: Bool
   subgroup_size: UInt32
+  robust_ubo_align: UInt64
+  robust_ssbo_align: UInt64
   queue_family_count: UInt32
   memory_type_count: UInt32
   host_visible_memory_type_index: UInt32
   queue_families: Array[VkQueueFamilyInfo]
   memory_types: Array[VkMemoryTypeInfo]
   memory_heaps: Array[VkMemoryHeapInfo]
+  format_properties: Array[VkFormatPropInfo]
+  raw_limits_bytes: Array[UInt8]
+  has_core_feature_bits: Bool
+  features10_bits: UInt64
+  features11_bits: UInt32
+  features12_bits: UInt64
+  features13_bits: UInt32
 end
 
 pub struct VkCreateDeviceSummary
@@ -249,6 +265,10 @@ pub def decode_create_context_resp_summary(payload: Bytes) -> Result[VkContextSu
   end
   raw_sg_sz = endian.read_le_u32(scalars_raw, 4_u64)
   sg_sz = if raw_sg_sz == 0_u32 then 32_u32 else raw_sg_sz end
+  raw_rubo = endian.read_le_u64(scalars_raw, 48_u64)
+  raw_rssbo = endian.read_le_u64(scalars_raw, 56_u64)
+  rubo_align = if raw_rubo == 0_u64 then 16_u64 else raw_rubo end
+  rssbo_align = if raw_rssbo == 0_u64 then 4_u64 else raw_rssbo end
   coh_en = match br.read_bool! when Ok(v) then v when Err(_) then return Err("truncated snapshot.coherent_shm_enabled") end
   coh_idx = match br.read_u32! when Ok(v) then v when Err(_) then return Err("truncated snapshot.coherent_shm_memory_type_index") end
   bda = match br.read_bool! when Ok(v) then v when Err(_) then return Err("truncated snapshot.bda_supported") end
@@ -260,6 +280,76 @@ pub def decode_create_context_resp_summary(payload: Bytes) -> Result[VkContextSu
   mem_tbl = match decode_snapshot_mem_tables!(mut br)
     when Ok(v)  then v
     when Err(e) then return Err(e)
+  end
+  mut fmts = Array[VkFormatPropInfo].new
+  mut raw_lim = Array[UInt8].new
+  mut has_cf = false
+  mut f10: UInt64 = 0_u64
+  mut f11: UInt32 = 0_u32
+  mut f12: UInt64 = 0_u64
+  mut f13: UInt32 = 0_u32
+  if br.remaining >= 4_u64
+    mut ok_trail = true
+    fmt_cnt = match br.read_u32! when Ok(v) then v when Err(_) then ok_trail = false; 0_u32 end
+    if ok_trail && fmt_cnt <= 512_u32
+      for _fi in 0...fmt_cnt.to_i64
+        ff = match br.read_i32! when Ok(v) then v when Err(_) then ok_trail = false; 0_i32 end
+        fl = match br.read_u64! when Ok(v) then v when Err(_) then ok_trail = false; 0_u64 end
+        fo = match br.read_u64! when Ok(v) then v when Err(_) then ok_trail = false; 0_u64 end
+        fb = match br.read_u64! when Ok(v) then v when Err(_) then ok_trail = false; 0_u64 end
+        break if !ok_trail
+        if fmts.size < 256_u64
+          fmts.push!(VkFormatPropInfo.new(format: ff, linear_features: fl, optimal_features: fo, buffer_features: fb))
+        end
+      end
+    else
+      ok_trail = false
+    end
+    if ok_trail
+      ext_cnt = match br.read_u32! when Ok(v) then v when Err(_) then ok_trail = false; 0_u32 end
+      if ok_trail && ext_cnt <= 512_u32
+        for _ei in 0...ext_cnt.to_i64
+          match br.read_str_capped!(256_u64)
+            when Ok(_)  then
+            when Err(_) then ok_trail = false; break
+          end
+          match br.read_u32!
+            when Ok(_)  then
+            when Err(_) then ok_trail = false; break
+          end
+        end
+      else
+        ok_trail = false
+      end
+    end
+    if ok_trail
+      match br.read_bytes_capped!(1024_u64)
+        when Ok(lb) then
+          if lb.size == 504_u64
+            mut larr = Array[UInt8].with_capacity(504_u64)
+            for li in 0_u64...504_u64
+              larr.push!(lb.byte_at(li.to_size))
+            end
+            raw_lim = take larr
+          end
+        when Err(_) then ok_trail = false
+      end
+    end
+    if ok_trail && br.remaining >= 101_u64
+      # Skip descriptor_indexing_limits(64B) + ext_features(20B) + driver_uuid(16B) = 100B
+      match br.read_exact!(100_u64)
+        when Ok(_) then
+          hc = match br.read_bool! when Ok(v) then v when Err(_) then ok_trail = false; false end
+          if ok_trail && br.remaining >= 24_u64
+            f10 = match br.read_u64! when Ok(v) then v when Err(_) then ok_trail = false; 0_u64 end
+            f11 = match br.read_u32! when Ok(v) then v when Err(_) then ok_trail = false; 0_u32 end
+            f12 = match br.read_u64! when Ok(v) then v when Err(_) then ok_trail = false; 0_u64 end
+            f13 = match br.read_u32! when Ok(v) then v when Err(_) then ok_trail = false; 0_u32 end
+            if ok_trail then has_cf = hc end
+          end
+        when Err(_) then
+      end
+    end
   end
   Ok(VkContextSummary.new(
     context_id: ctx_id,
@@ -279,12 +369,21 @@ pub def decode_create_context_resp_summary(payload: Bytes) -> Result[VkContextSu
     coherent_shm_memory_type_index: coh_idx,
     bda_supported: bda,
     subgroup_size: sg_sz,
+    robust_ubo_align: rubo_align,
+    robust_ssbo_align: rssbo_align,
     queue_family_count: qf_list.size.to_u32,
     memory_type_count: mem_tbl.memory_types.size.to_u32,
     host_visible_memory_type_index: mem_tbl.host_vis_idx,
     queue_families: qf_list,
     memory_types: mem_tbl.memory_types,
-    memory_heaps: mem_tbl.memory_heaps
+    memory_heaps: mem_tbl.memory_heaps,
+    format_properties: fmts,
+    raw_limits_bytes: raw_lim,
+    has_core_feature_bits: has_cf,
+    features10_bits: f10,
+    features11_bits: f11,
+    features12_bits: f12,
+    features13_bits: f13
   ))
 end
 
