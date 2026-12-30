@@ -1,0 +1,14 @@
+[package]
+name = "helios-ogl"
+version = "0.1.0"
+edition = "2026"
+description = "Pure-Demantoid Windows OpenGL 4.6 Core + Compatibility WGL ICD (helios_ogl.dll / helios_ogl_32.dll) presenting via WDDM 2.x"
+authors = ["Infinibay Contributors"]
+license = "AGPL-3.0-or-later"
+
+[build]
+entry = "src/main.dm"
+
+[verify]
+verify_gate = true
+specs_lock = "specs.lock"

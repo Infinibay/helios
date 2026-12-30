@@ -1,0 +1,21 @@
+EXPORTS
+  DrvValidateVersion
+  DrvSetCallbackProcs
+  DrvDescribePixelFormat
+  DrvSetPixelFormat
+  DrvCreateContext
+  DrvCreateLayerContext
+  DrvDeleteContext
+  DrvSetContext
+  DrvReleaseContext
+  DrvCopyContext
+  DrvShareLists
+  DrvGetProcAddress
+  DrvSwapBuffers
+  DrvSwapLayerBuffers
+  DrvPresentBuffers
+  DrvDescribeLayerPlane
+  DrvSetLayerPaletteEntries
+  DrvGetLayerPaletteEntries
+  DrvRealizeLayerPalette
+  DrvNotify
