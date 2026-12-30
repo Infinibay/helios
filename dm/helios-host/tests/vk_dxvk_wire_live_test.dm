@@ -14,6 +14,7 @@ import helios_proto.handle as handle
 import helios_proto.codec as codec
 import helios_proto.present as present
 import helios_proto.cmd_stream as cmd_stream
+import helios_shm.layout as shm_layout
 import gpu_backend as gpu
 import vram_ledger as ledger
 import scheduler as sched
@@ -132,6 +133,13 @@ def call_pkt!(
   vm.dispatch_packet!(opc, ctx_id, 1_u64, true, payload, 1700000000_u64, 1000_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
 end
 
+def read_slot(sb: shm_layout.StatusBlockView, slot: UInt16) -> UInt64
+  match sb.read_sync_slot(slot)
+    when Some(v) then v
+    when None    then assert(false); 0_u64
+  end
+end
+
 def assert_vk_ok(step: StrView, out: sa.DispatchOutcome)
   if out.reply_flags != 0_u16 || out.reply_payload.size < 4_u64
     puts "FAIL #{step}: reply_flags=#{out.reply_flags} len=#{out.reply_payload.size}"
@@ -247,6 +255,10 @@ def test_live_dxvk_wire_compute_graphics_wsi_end_to_end
   base_delta = aligned_base - raw_p
   _ = vm.register_pinned_shm!(abi.u64_to_raw(aligned_base), 16_777_216_u64)
   vm.set_shm_coherent_heap_offset!(0_u64)
+  # Allocate a 4 KiB page simulating HostStatusBlock so we verify atomic sync_slots[0..479] live!
+  mut sb_backing = Array[UInt8].filled(4096_u64, 0_u8)
+  sb_view = shm_layout.StatusBlockView.from_addr(ffi.ptr_to_u64(sb_backing.as_mut_ptr))
+  vm.set_status_block_addr!(sb_view.addr)
 
   mut auth_mgr = sa.AuthManager.create("")
   mut vram = ledger.HeliosVramLedger.create(2_147_483_648_u64, 1_073_741_824_u64)
@@ -535,17 +547,29 @@ def test_live_dxvk_wire_compute_graphics_wsi_end_to_end
   w_gp.write_bool!(false); w_gp.write_u32!(0_u32); w_gp.write_bool!(false); w_gp.write_u32!(0_u32); w_gp.write_bool!(false); w_gp.write_bool!(false)
   assert_vk_ok("s27", call_pkt!(mut vm, op.OP_VK_CREATE_GRAPHICS_PIPELINES, dev_ctx, w_gp.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
 
-  # 6. Sync: Timeline Semaphore (19B: handle + is_timeline + initial_value + sync_slot), Event (12B), QueryPool (24B), Calibrated Timestamps
+  # 6. Sync: Timeline Semaphore (sync_slot=11), Binary Acquire Semaphore, Guest Fence (sync_slot=10), Event, QueryPool, Calibrated Timestamps
   sem_h: UInt64 = 0x16020001_00000001_u64
-  mut w_sem = codec.BinWriter.create; w_sem.write_u64!(sem_h); w_sem.write_bool!(true); w_sem.write_u64!(5_u64); w_sem.write_u16!(0xFFFF_u16)
+  mut w_sem = codec.BinWriter.create; w_sem.write_u64!(sem_h); w_sem.write_bool!(true); w_sem.write_u64!(5_u64); w_sem.write_u16!(11_u16)
   assert_vk_ok("s28", call_pkt!(mut vm, op.OP_VK_CREATE_SEMAPHORE, dev_ctx, w_sem.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
+  t.eq!(read_slot(sb_view, 11_u16), 5_u64)
   mut w_ss = codec.BinWriter.create; w_ss.write_u64!(sem_h); w_ss.write_u64!(9_u64)
   assert_vk_ok("s29", call_pkt!(mut vm, op.OP_VK_SIGNAL_SEMAPHORE, dev_ctx, w_ss.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
+  t.eq!(read_slot(sb_view, 11_u16), 9_u64)
   mut w_gc = codec.BinWriter.create; w_gc.write_u64!(sem_h)
   r_gc = call_pkt!(mut vm, op.OP_VK_GET_SEMAPHORE_COUNTER, dev_ctx, w_gc.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
   assert_vk_ok("s30", r_gc); t.eq!(endian.read_le_u64(r_gc.reply_payload.as_bytes, 4_u64), 9_u64)
   mut w_ws = codec.BinWriter.create; w_ws.write_u32!(0_u32); w_ws.write_u32!(1_u32); w_ws.write_u64!(sem_h); w_ws.write_u32!(1_u32); w_ws.write_u64!(9_u64); w_ws.write_u64!(5_000_000_u64)
   assert_vk_ok("s31", call_pkt!(mut vm, op.OP_VK_WAIT_SEMAPHORES, dev_ctx, w_ws.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
+
+  # Binary semaphore for OP_WSI_ACQUIRE_SYNC + guest fence wired to HostStatusBlock.sync_slots[10]
+  acq_sem_h: UInt64 = 0x16020001_00000002_u64
+  mut w_asem = codec.BinWriter.create; w_asem.write_u64!(acq_sem_h); w_asem.write_bool!(false); w_asem.write_u64!(0_u64); w_asem.write_u16!(0xFFFF_u16)
+  assert_vk_ok("s31b", call_pkt!(mut vm, op.OP_VK_CREATE_SEMAPHORE, dev_ctx, w_asem.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
+
+  fence_h: UInt64 = 0x15020001_00000010_u64
+  mut w_fn = codec.BinWriter.create; w_fn.write_u64!(fence_h); w_fn.write_bool!(false); w_fn.write_u16!(10_u16)
+  assert_vk_ok("s31c", call_pkt!(mut vm, op.OP_VK_CREATE_FENCE, dev_ctx, w_fn.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
+  t.eq!(read_slot(sb_view, 10_u16), 0_u64)
 
   ev_h: UInt64 = 0x17020001_00000001_u64
   mut w_ev = codec.BinWriter.create; w_ev.write_u64!(ev_h); w_ev.write_u32!(0_u32)
@@ -655,6 +679,8 @@ def test_live_dxvk_wire_compute_graphics_wsi_end_to_end
   t.eq!(sc_resp.image_count, 2_u32)
   assert(!sc_resp.direct_present_capable) # Honest: no HPRS connected!
   assert(vram.total_allocated > vram_before_sc) # CRIT-6: VRAM ledger accounted!
+  t.eq!(read_slot(sb_view, sc_resp.timeline_sync_slot), 0_u64)
+  t.eq!(read_slot(sb_view, sc_resp.present_id_sync_slot), 0_u64)
 
   # Create ImageView on swapchain image 0!
   sc_iv0: UInt64 = 0x0A020001_00000100_u64
@@ -716,15 +742,57 @@ def test_live_dxvk_wire_compute_graphics_wsi_end_to_end
   push_hcmd_rec!(mut gsb, cmd_stream.CMD_OP_PIPELINE_BARRIER2, 0_u16, b_to_pres.to_array.as_bytes)
   gfx_bytes = hcmd_finish(gsb)
 
+  # 8.0 OP_WSI_ACQUIRE_SYNC signals binary acquire semaphore on RTX queue (exact Frame-1 DXVK path!)
+  acq_req1 = present.WsiAcquireSyncReq.new(
+    swapchain_handle: handle.HeliosHandle.from_raw(sc_h),
+    image_index: 0_u32,
+    semaphore_handle: handle.HeliosHandle.from_raw(acq_sem_h),
+    fence_handle: handle.HeliosHandle.null,
+    fence_epoch: 0_u64
+  )
+  mut w_acq1 = codec.BinWriter.create; acq_req1.encode(mut w_acq1)
+  assert_vk_ok("s42b", call_pkt!(mut vm, op.OP_WSI_ACQUIRE_SYNC, dev_ctx, w_acq1.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
+
+  # Submit waiting on acq_sem_h, signaling guest fence_h (epoch=1, sync_slot=10) AND timeline sem_h (val=11, sync_slot=11)!
   mut w_gsub = codec.BinWriter.create
   w_gsub.write_u32!(0_u32); w_gsub.write_u32!(0_u32) # qfi=0, qi=0
-  w_gsub.write_u64!(0_u64); w_gsub.write_u64!(0_u64) # fence=0, fence_epoch=0
-  w_gsub.write_u32!(0_u32) # wait_semaphores len=0
+  w_gsub.write_u64!(fence_h); w_gsub.write_u64!(1_u64) # fence=fence_h, fence_epoch=1
+  w_gsub.write_u32!(1_u32); w_gsub.write_u64!(acq_sem_h); w_gsub.write_u64!(0_u64); w_gsub.write_u64!(0x0000_0400_u64)
   w_gsub.write_u32!(1_u32); w_gsub.write_u64!(sem_h); w_gsub.write_u64!(11_u64); w_gsub.write_u64!(0x0001_0000_u64)
   w_gsub.write_u32!(1_u32); w_gsub.write_bytes!(gfx_bytes.as_bytes)
   assert_vk_ok("s43", call_pkt!(mut vm, op.OP_VK_QUEUE_SUBMIT2, dev_ctx, w_gsub.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
-  mut w_ws11 = codec.BinWriter.create; w_ws11.write_u32!(0_u32); w_ws11.write_u32!(1_u32); w_ws11.write_u64!(sem_h); w_ws11.write_u32!(1_u32); w_ws11.write_u64!(11_u64); w_ws11.write_u64!(5_000_000_000_u64)
-  assert_vk_ok("s44", call_pkt!(mut vm, op.OP_VK_WAIT_SEMAPHORES, dev_ctx, w_ws11.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
+
+  # Poll HostStatusBlock.sync_slots WITHOUT OP_VK_WAIT_FOR_FENCES — proves lock-free guest polling unblocks!
+  mut spins: UInt64 = 0_u64
+  while spins < 5000_u64
+    vm.poll_pending_sync_slots!(Some(sb_view))
+    if read_slot(sb_view, 10_u16) == 1_u64 && read_slot(sb_view, 11_u16) == 11_u64
+      break
+    end
+    spins += 1_u64
+  end
+  t.eq!(read_slot(sb_view, 10_u16), 1_u64)
+  t.eq!(read_slot(sb_view, 11_u16), 11_u64)
+
+  # ResetFences (DXVK ResetFencesReq vec format: u32 count=1 + u64 fence_h) resets VkFence while keeping monotonic sync_slot==1!
+  mut w_rf = codec.BinWriter.create; w_rf.write_u32!(1_u32); w_rf.write_u64!(fence_h)
+  assert_vk_ok("s44a", call_pkt!(mut vm, op.OP_VK_RESET_FENCES, dev_ctx, w_rf.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
+  mut w_gfs = codec.BinWriter.create; w_gfs.write_u64!(fence_h)
+  r_gfs = call_pkt!(mut vm, op.OP_VK_GET_FENCE_STATUS, dev_ctx, w_gfs.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
+  t.eq!(endian.read_le_i32(r_gfs.reply_payload.as_bytes, 0_u64), 1_i32) # VK_NOT_READY
+  t.eq!(read_slot(sb_view, 10_u16), 1_u64)
+
+  # OP_WSI_ACQUIRE_SYNC with fence_handle advances HostStatusBlock.sync_slots[10] to epoch 2!
+  acq_req2 = present.WsiAcquireSyncReq.new(
+    swapchain_handle: handle.HeliosHandle.from_raw(sc_h),
+    image_index: 1_u32,
+    semaphore_handle: handle.HeliosHandle.null,
+    fence_handle: handle.HeliosHandle.from_raw(fence_h),
+    fence_epoch: 2_u64
+  )
+  mut w_acq2 = codec.BinWriter.create; acq_req2.encode(mut w_acq2)
+  assert_vk_ok("s44b", call_pkt!(mut vm, op.OP_WSI_ACQUIRE_SYNC, dev_ctx, w_acq2.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
+  t.eq!(read_slot(sb_view, 10_u16), 2_u64)
 
   # 8a. WsiPresent (ReadbackStream) -> verify real rendered solid green pixels (0, 255, 0, 255)!
   pr_req = present.WsiPresentReq.new(
@@ -772,15 +840,26 @@ def test_live_dxvk_wire_compute_graphics_wsi_end_to_end
   t.eq!(shm_backing[shm_px_off + 2_u64], 0_u8)
   t.eq!(shm_backing[shm_px_off + 3_u64], 255_u8)
 
-  # 9. WSI sync/destroy + explicit destroys + full context teardown -> assert vram == 0!
-  assert_vk_ok("s47", call_pkt!(mut vm, op.OP_WSI_ACQUIRE_SYNC, dev_ctx, Array[UInt8].new.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
-  assert_vk_ok("s48", call_pkt!(mut vm, op.OP_WSI_WAIT_FOR_PRESENT, dev_ctx, Array[UInt8].new.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
+  # 9. Verify WSI present sync_slots advanced, WsiWaitForPresent, destroy + full context teardown -> assert vram == 0!
+  t.eq!(read_slot(sb_view, sc_resp.timeline_sync_slot), 2_u64)
+  t.eq!(read_slot(sb_view, sc_resp.present_id_sync_slot), 2_u64)
+  wfp_ok = present.WsiWaitForPresentReq.new(swapchain_handle: handle.HeliosHandle.from_raw(sc_h), present_id: 2_u64, timeout_ns: 1_000_000_u64)
+  mut w_wfp1 = codec.BinWriter.create; wfp_ok.encode(mut w_wfp1)
+  assert_vk_ok("s47", call_pkt!(mut vm, op.OP_WSI_WAIT_FOR_PRESENT, dev_ctx, w_wfp1.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
+  wfp_to = present.WsiWaitForPresentReq.new(swapchain_handle: handle.HeliosHandle.from_raw(sc_h), present_id: 99_u64, timeout_ns: 1_000_000_u64)
+  mut w_wfp2 = codec.BinWriter.create; wfp_to.encode(mut w_wfp2)
+  r_wfp2 = call_pkt!(mut vm, op.OP_WSI_WAIT_FOR_PRESENT, dev_ctx, w_wfp2.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
+  t.eq!(endian.read_le_i32(r_wfp2.reply_payload.as_bytes, 0_u64), 2_i32) # VK_TIMEOUT
   assert_vk_ok("s49", call_pkt!(mut vm, op.OP_WSI_SET_CURSOR, dev_ctx, Array[UInt8].new.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
   mut w_dsc = codec.BinWriter.create; w_dsc.write_u64!(sc_h)
   assert_vk_ok("s50", call_pkt!(mut vm, op.OP_WSI_DESTROY_SWAPCHAIN, dev_ctx, w_dsc.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
   t.eq!(vram.total_allocated, vram_before_sc)
 
-  # Exercise explicit free/reset/destroy opcodes before full context teardown
+  # Exercise explicit fence/semaphore/descriptor destroys before full context teardown
+  mut w_dfn = codec.BinWriter.create; w_dfn.write_u64!(fence_h)
+  assert_vk_ok("s50b", call_pkt!(mut vm, op.OP_VK_DESTROY_FENCE, dev_ctx, w_dfn.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
+  mut w_dsm = codec.BinWriter.create; w_dsm.write_u64!(acq_sem_h)
+  assert_vk_ok("s50c", call_pkt!(mut vm, op.OP_VK_DESTROY_SEMAPHORE, dev_ctx, w_dsm.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
   mut w_fds = codec.BinWriter.create; w_fds.write_u64!(dp_h); w_fds.write_u32!(1_u32); w_fds.write_u64!(ds_h)
   assert_vk_ok("s51", call_pkt!(mut vm, op.OP_VK_FREE_DESC_SETS, dev_ctx, w_fds.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
   mut w_rdp = codec.BinWriter.create; w_rdp.write_u64!(dp_h); w_rdp.write_u32!(0_u32)

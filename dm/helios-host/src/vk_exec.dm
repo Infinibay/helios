@@ -1017,6 +1017,16 @@ impl VkExecDevice
     replay_hcmd_batch_async_on_queue!(0_u32, streams, table, Array[abi.VkSemSubmitEntry].new, Array[abi.VkSemSubmitEntry].new, guest_fence_vk)
   end
 
+  pub def signal_acquire_sync!(vk_sem: UInt64, vk_fence: UInt64) -> Int32
+    return abi.VK_ERROR_DEVICE_LOST if !@alive
+    return abi.VK_SUCCESS if vk_sem == 0_u64 && vk_fence == 0_u64
+    mut sigs = Array[abi.VkSemSubmitEntry].new
+    if vk_sem != 0_u64
+      sigs.push!(abi.VkSemSubmitEntry.new(semaphore: vk_sem, value: 0_u64, stage_mask: abi.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT.to_u64))
+    end
+    vsync.submit_cbs_with_semaphores_on_queue_raw!(@api_version, queue_ptr, Array[UInt64].new, Array[abi.VkSemSubmitEntry].new, sigs, vk_fence)
+  end
+
   pub def replay_hcmd_and_submit!(hcmd_bytes: Bytes, table: replay.VkReplayTable) -> abi.HcmdReplayStats
     replay_hcmd_and_submit_with_fence!(hcmd_bytes, table, 0_u64)
   end

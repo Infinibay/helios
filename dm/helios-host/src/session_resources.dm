@@ -140,6 +140,8 @@ pub struct IcdFenceEntry
   guest_handle: UInt64
   alive: Bool
   signaled: Bool
+  sync_slot: UInt16
+  pending_epoch: UInt64
   vk_handle: UInt64
 end
 

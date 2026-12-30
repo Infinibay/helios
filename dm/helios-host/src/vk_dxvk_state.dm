@@ -29,6 +29,7 @@ pub struct DxvkSwapchainEntry
   acquire_sync_slot: UInt16
   present_sync_slot: UInt16
   last_present_id: UInt64
+  encode_done_val: UInt64
   image_handles: Array[UInt64]
   vk_images: Array[UInt64]
   vk_mems: Array[UInt64]
@@ -36,6 +37,15 @@ pub struct DxvkSwapchainEntry
   direct_exported: Bool
   export_buf: UInt64
   export_mem: UInt64
+end
+
+pub struct DxvkPendingSyncRetire
+  vk_fence: UInt64
+  fence_slot: UInt16
+  fence_epoch: UInt64
+  sem_vk: Array[UInt64]
+  sem_slots: Array[UInt16]
+  sem_vals: Array[UInt64]
 end
 
 pub struct DxvkHandleTables
@@ -55,11 +65,14 @@ pub struct DxvkHandleTables
   render_passes: replay.VkHandleMap
   framebuffers: replay.VkHandleMap
   semaphores: replay.VkHandleMap
+  sem_sync_slots: replay.VkHandleMap
+  sem_is_timeline: replay.VkHandleMap
   events: replay.VkHandleMap
   query_pools: replay.VkHandleMap
   query_counts: replay.VkHandleMap
   shm_slabs: Array[DxvkShmSlabEntry]
   swapchains: Array[DxvkSwapchainEntry]
+  pending_retires: Array[DxvkPendingSyncRetire]
 end
 
 impl DxvkHandleTables
@@ -81,11 +94,14 @@ impl DxvkHandleTables
       render_passes: replay.VkHandleMap.create,
       framebuffers: replay.VkHandleMap.create,
       semaphores: replay.VkHandleMap.create,
+      sem_sync_slots: replay.VkHandleMap.create,
+      sem_is_timeline: replay.VkHandleMap.create,
       events: replay.VkHandleMap.create,
       query_pools: replay.VkHandleMap.create,
       query_counts: replay.VkHandleMap.create,
       shm_slabs: Array[DxvkShmSlabEntry].new,
-      swapchains: Array[DxvkSwapchainEntry].new
+      swapchains: Array[DxvkSwapchainEntry].new,
+      pending_retires: Array[DxvkPendingSyncRetire].new
     )
   end
 
@@ -105,6 +121,54 @@ impl DxvkHandleTables
       end
     end
     None
+  end
+
+  pub def scrub_pending_fence!(vk_fence: UInt64)
+    return if vk_fence == 0_u64 || @pending_retires.size == 0_u64
+    mut keep = Array[DxvkPendingSyncRetire].new
+    for i in 0_u64...@pending_retires.size
+      e = @pending_retires[i]
+      nf = if e.vk_fence == vk_fence then 0_u64 else e.vk_fence end
+      ns = if e.vk_fence == vk_fence then 0xFFFF_u16 else e.fence_slot end
+      if nf != 0_u64 || e.sem_vk.size > 0_u64
+        keep.push!(DxvkPendingSyncRetire.new(vk_fence: nf, fence_slot: ns, fence_epoch: e.fence_epoch, sem_vk: e.sem_vk, sem_slots: e.sem_slots, sem_vals: e.sem_vals))
+      end
+    end
+    @pending_retires = take keep
+  end
+
+  pub def scrub_pending_semaphore!(vk_sem: UInt64)
+    return if vk_sem == 0_u64 || @pending_retires.size == 0_u64
+    mut keep = Array[DxvkPendingSyncRetire].new
+    for i in 0_u64...@pending_retires.size
+      e = @pending_retires[i]
+      mut svk = Array[UInt64].new; mut ssl = Array[UInt16].new; mut sva = Array[UInt64].new
+      for j in 0_u64...e.sem_vk.size
+        if e.sem_vk[j] != vk_sem
+          svk.push!(e.sem_vk[j]); ssl.push!(e.sem_slots[j]); sva.push!(e.sem_vals[j])
+        end
+      end
+      if e.vk_fence != 0_u64 || svk.size > 0_u64
+        keep.push!(DxvkPendingSyncRetire.new(vk_fence: e.vk_fence, fence_slot: e.fence_slot, fence_epoch: e.fence_epoch, sem_vk: take svk, sem_slots: take ssl, sem_vals: take sva))
+      end
+    end
+    @pending_retires = take keep
+  end
+end
+
+pub def sb_reset_slot!(sb: Option[shm_layout.StatusBlockView], slot: UInt16, val: UInt64)
+  return if slot >= 480_u16
+  match sb
+    when Some(sv) then mut s = sv; _ = s.reset_sync_slot!(slot, val)
+    when None     then ()
+  end
+end
+
+pub def sb_write_slot!(sb: Option[shm_layout.StatusBlockView], slot: UInt16, val: UInt64)
+  return if slot >= 480_u16
+  match sb
+    when Some(sv) then mut s = sv; _ = s.write_sync_slot!(slot, val)
+    when None     then ()
   end
 end
 

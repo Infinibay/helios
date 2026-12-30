@@ -35,12 +35,12 @@ def log_err(ctx_id: UInt64, label: StrView, rc: Int32, detail: StrView)
   dt.log_error_line(dt.format_vk_error("helios-host/dxvk-sync", ctx_id, label, rc, detail))
 end
 
-def dispatch_dxvk_create_semaphore!(mut contexts: Array[res.VmContextEntry], ctx_idx: UInt64, mut vk_dev: vk_exec.VkExecDevice, payload: Bytes) -> sa.DispatchOutcome
+def dispatch_dxvk_create_semaphore!(mut contexts: Array[res.VmContextEntry], ctx_idx: UInt64, mut vk_dev: vk_exec.VkExecDevice, sb: Option[shm_layout.StatusBlockView], payload: Bytes) -> sa.DispatchOutcome
   mut r = codec.BinReader.from_bytes(payload)
   sh = match r.read_u64! when Ok(v) then v when Err(_) then return vk_res_reply(slab.VK_ERROR_UNKNOWN) end
   is_tl = match r.read_bool! when Ok(v) then v when Err(_) then false end
   init_v = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
-  _slot = match r.read_u16! when Ok(v) then v when Err(_) then 0xFFFF_u16 end
+  sync_slot = match r.read_u16! when Ok(v) then v when Err(_) then 0xFFFF_u16 end
   mut vk_s: UInt64 = 0_u64
   if vk_dev.alive?
     vk_s = match vk_dev.create_semaphore_typed!(is_tl, init_v)
@@ -51,17 +51,24 @@ def dispatch_dxvk_create_semaphore!(mut contexts: Array[res.VmContextEntry], ctx
     end
   end
   contexts[ctx_idx].dxvk.semaphores.put!(sh, vk_s)
+  contexts[ctx_idx].dxvk.sem_is_timeline.put!(sh, if is_tl then 1_u64 else 0_u64 end)
+  if sync_slot < 480_u16
+    contexts[ctx_idx].dxvk.sem_sync_slots.put!(sh, sync_slot.to_u64 + 1_u64)
+    if is_tl then dxstate.sb_reset_slot!(sb, sync_slot, init_v) end
+  end
   vk_res_reply(gpu.VK_SUCCESS)
 end
 
-def dispatch_dxvk_wait_semaphores!(mut contexts: Array[res.VmContextEntry], ctx_idx: UInt64, mut vk_dev: vk_exec.VkExecDevice, payload: Bytes) -> sa.DispatchOutcome
+def dispatch_dxvk_wait_semaphores!(mut contexts: Array[res.VmContextEntry], ctx_idx: UInt64, mut vk_dev: vk_exec.VkExecDevice, sb: Option[shm_layout.StatusBlockView], payload: Bytes) -> sa.DispatchOutcome
   mut r = codec.BinReader.from_bytes(payload)
   flags = match r.read_u32! when Ok(v) then v when Err(_) then return vk_res_reply(slab.VK_ERROR_UNKNOWN) end
   scnt = match r.read_u32! when Ok(v) then v when Err(_) then return vk_res_reply(slab.VK_ERROR_UNKNOWN) end
   return vk_res_reply(slab.VK_ERROR_UNKNOWN) if scnt > 1024_u32
+  mut guest_sems = Array[UInt64].with_capacity(scnt.to_u64)
   mut host_sems = Array[UInt64].with_capacity(scnt.to_u64)
   for _i in 0_u32...scnt
     sh = match r.read_u64! when Ok(v) then v when Err(_) then return vk_res_reply(slab.VK_ERROR_UNKNOWN) end
+    guest_sems.push!(sh)
     host_sems.push!(contexts[ctx_idx].dxvk.semaphores.get(sh))
   end
   vcnt = match r.read_u32! when Ok(v) then v when Err(_) then return vk_res_reply(slab.VK_ERROR_UNKNOWN) end
@@ -81,17 +88,31 @@ def dispatch_dxvk_wait_semaphores!(mut contexts: Array[res.VmContextEntry], ctx_
   end
   if vk_dev.alive? then _ = vk_dev.flush_ready_deferred_submits! end
   rc = if vk_dev.alive? && live_s.size > 0_u64 then vk_dev.wait_semaphores!(live_s, live_v, flags, eff_to) else gpu.VK_SUCCESS end
+  if vk_dev.alive?
+    for i in 0_u64...guest_sems.size
+      enc_s = contexts[ctx_idx].dxvk.sem_sync_slots.get(guest_sems[i])
+      if enc_s > 0_u64 && host_sems[i] != 0_u64
+        match vk_dev.get_semaphore_counter_value(host_sems[i])
+          when Ok(cur_v) then dxstate.sb_write_slot!(sb, (enc_s - 1_u64).to_u16, cur_v)
+          when Err(_)    then ()
+        end
+      end
+    end
+  end
   vk_res_reply(rc)
 end
 
-def dispatch_dxvk_get_sem_counter(contexts: Array[res.VmContextEntry], ctx_idx: UInt64, vk_dev: vk_exec.VkExecDevice, payload: Bytes) -> sa.DispatchOutcome
+def dispatch_dxvk_get_sem_counter(contexts: Array[res.VmContextEntry], ctx_idx: UInt64, vk_dev: vk_exec.VkExecDevice, sb: Option[shm_layout.StatusBlockView], payload: Bytes) -> sa.DispatchOutcome
   mut r = codec.BinReader.from_bytes(payload)
   sh = match r.read_u64! when Ok(v) then v when Err(_) then return vk_res_reply(slab.VK_ERROR_UNKNOWN) end
   vk_s = contexts[ctx_idx].dxvk.semaphores.get(sh)
+  enc_s = contexts[ctx_idx].dxvk.sem_sync_slots.get(sh)
   mut w = codec.BinWriter.create
   if vk_dev.alive? && vk_s != 0_u64
     match vk_dev.get_semaphore_counter_value(vk_s)
-      when Ok(v) then w.write_i32!(gpu.VK_SUCCESS); w.write_u64!(v)
+      when Ok(v)
+        if enc_s > 0_u64 then dxstate.sb_write_slot!(sb, (enc_s - 1_u64).to_u16, v) end
+        w.write_i32!(gpu.VK_SUCCESS); w.write_u64!(v)
       when Err(rc) then w.write_i32!(rc); w.write_u64!(0_u64)
     end
   else
@@ -167,14 +188,18 @@ pub def dispatch_dxvk_sync_op!(
   mut contexts: Array[res.VmContextEntry],
   ctx_idx: UInt64,
   mut vk_dev: vk_exec.VkExecDevice,
+  sb: Option[shm_layout.StatusBlockView],
   payload: Bytes
 ) -> Option[sa.DispatchOutcome]
   if opcode == op.OP_VK_CREATE_SEMAPHORE
-    Some(dispatch_dxvk_create_semaphore!(mut contexts, ctx_idx, mut vk_dev, payload))
+    Some(dispatch_dxvk_create_semaphore!(mut contexts, ctx_idx, mut vk_dev, sb, payload))
   elsif opcode == op.OP_VK_DESTROY_SEMAPHORE
     mut r = codec.BinReader.from_bytes(payload)
     h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
     old = contexts[ctx_idx].dxvk.semaphores.remove_val!(h)
+    _ = contexts[ctx_idx].dxvk.sem_sync_slots.remove_val!(h)
+    _ = contexts[ctx_idx].dxvk.sem_is_timeline.remove_val!(h)
+    contexts[ctx_idx].dxvk.scrub_pending_semaphore!(old)
     if vk_dev.alive? && old != 0_u64 then vk_dev.destroy_semaphore!(old) end
     Some(vk_res_reply(gpu.VK_SUCCESS))
   elsif opcode == op.OP_VK_SIGNAL_SEMAPHORE
@@ -183,11 +208,15 @@ pub def dispatch_dxvk_sync_op!(
     val = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
     vk_s = contexts[ctx_idx].dxvk.semaphores.get(sh)
     rc = if vk_dev.alive? && vk_s != 0_u64 then vk_dev.signal_semaphore!(vk_s, val) else gpu.VK_SUCCESS end
+    if rc == gpu.VK_SUCCESS
+      enc_s = contexts[ctx_idx].dxvk.sem_sync_slots.get(sh)
+      if enc_s > 0_u64 then dxstate.sb_write_slot!(sb, (enc_s - 1_u64).to_u16, val) end
+    end
     Some(vk_res_reply(rc))
   elsif opcode == op.OP_VK_WAIT_SEMAPHORES
-    Some(dispatch_dxvk_wait_semaphores!(mut contexts, ctx_idx, mut vk_dev, payload))
+    Some(dispatch_dxvk_wait_semaphores!(mut contexts, ctx_idx, mut vk_dev, sb, payload))
   elsif opcode == op.OP_VK_GET_SEMAPHORE_COUNTER
-    Some(dispatch_dxvk_get_sem_counter(contexts, ctx_idx, vk_dev, payload))
+    Some(dispatch_dxvk_get_sem_counter(contexts, ctx_idx, vk_dev, sb, payload))
   elsif opcode == op.OP_VK_CREATE_EVENT
     Some(dispatch_dxvk_create_event!(mut contexts, ctx_idx, mut vk_dev, payload))
   elsif opcode == op.OP_VK_DESTROY_EVENT
@@ -395,24 +424,22 @@ def create_dxvk_swapchain!(
   eff_code = pipc.effective_present_mode_code(req_mode_u32, present_ipc.connected?, has_shm_heap)
   (direct_exported, exp_buf, exp_mem) = if eff_code == 0_u32
     try_export_dxvk_hprs_surface!(vm_id, contexts[ctx_idx].context_id, mut vk_dev, mut present_ipc, surface_id, req.width, req.height, req.vk_format)
-  else
-    (false, 0_u64, 0_u64)
-  end
+  else (false, 0_u64, 0_u64) end
   contexts[ctx_idx].dxvk.swapchains.push!(dxstate.DxvkSwapchainEntry.new(
     alive: true, guest_handle: req.swapchain_handle.raw, surface_id: surface_id,
     width: req.width, height: req.height, vk_format: req.vk_format,
     acquire_sync_slot: sync_pair.acquire_slot, present_sync_slot: sync_pair.present_slot,
-    last_present_id: 0_u64, image_handles: take img_hs, vk_images: take vk_imgs,
+    last_present_id: 0_u64, encode_done_val: 0_u64, image_handles: take img_hs, vk_images: take vk_imgs,
     vk_mems: take vk_mems, mem_sizes: take mem_szs, direct_exported: direct_exported,
     export_buf: exp_buf, export_mem: exp_mem
   ))
+  dxstate.sb_reset_slot!(sb, sync_pair.acquire_slot, 0_u64)
+  dxstate.sb_reset_slot!(sb, sync_pair.present_slot, 0_u64)
   resp = present.WsiCreateSwapchainResp.new(
     vk_result: 0_i32, timeline_sync_slot: sync_pair.acquire_slot,
-    present_id_sync_slot: sync_pair.present_slot, image_count: img_cnt,
-    direct_present_capable: direct_exported
+    present_id_sync_slot: sync_pair.present_slot, image_count: img_cnt, direct_present_capable: direct_exported
   )
-  mut w = codec.BinWriter.create
-  resp.encode(mut w)
+  mut w = codec.BinWriter.create; resp.encode(mut w)
   sa.DispatchOutcome.ok_reply(w.to_array)
 end
 
@@ -431,6 +458,7 @@ def present_dxvk_swapchain!(
   ctx_idx: UInt64,
   mut vk_dev: vk_exec.VkExecDevice,
   mut present_ipc: pipc.PresentIpcClient,
+  sb: Option[shm_layout.StatusBlockView],
   payload: Bytes
 ) -> sa.DispatchOutcome
   mut r = codec.BinReader.from_bytes(payload)
@@ -448,12 +476,16 @@ def present_dxvk_swapchain!(
   surface_id = contexts[ctx_idx].dxvk.swapchains[si].surface_id
   direct_exp = contexts[ctx_idx].dxvk.swapchains[si].direct_exported
   exp_buf = contexts[ctx_idx].dxvk.swapchains[si].export_buf
+  acq_slot = contexts[ctx_idx].dxvk.swapchains[si].acquire_sync_slot
+  pres_slot = contexts[ctx_idx].dxvk.swapchains[si].present_sync_slot
   bpp = pipc.vk_format_bpp(fmt)
   stride = w_px * bpp
   img_idx = req.image_index.to_u64
   vk_img = if img_idx < contexts[ctx_idx].dxvk.swapchains[si].vk_images.size then contexts[ctx_idx].dxvk.swapchains[si].vk_images[img_idx] else 0_u64 end
   pid = if req.present_id > 0_u64 then req.present_id else contexts[ctx_idx].dxvk.swapchains[si].last_present_id + 1_u64 end
   contexts[ctx_idx].dxvk.swapchains[si].last_present_id = pid
+  enc_val = contexts[ctx_idx].dxvk.swapchains[si].encode_done_val + 1_u64
+  contexts[ctx_idx].dxvk.swapchains[si].encode_done_val = enc_val
   mut wait_sems = Array[abi.VkSemSubmitEntry].new
   for wi in 0_u64...req.wait_semaphores.size
     vh = contexts[ctx_idx].dxvk.semaphores.get(req.wait_semaphores[wi].raw)
@@ -483,6 +515,8 @@ def present_dxvk_swapchain!(
       end
     end
   end
+  dxstate.sb_write_slot!(sb, acq_slot, enc_val)
+  if pid > 0_u64 then dxstate.sb_write_slot!(sb, pres_slot, pid) end
   resp = present.WsiPresentResp.new(
     vk_result: 0_i32, width: w_px, height: h_px, stride: stride,
     stream_pixels: take pixels, pixel_encoding: present.PIXEL_ENCODING_RAW,
@@ -491,6 +525,68 @@ def present_dxvk_swapchain!(
   mut w = codec.BinWriter.create
   _ = resp.encode(mut w)
   sa.DispatchOutcome.ok_reply(w.to_array)
+end
+
+def acquire_dxvk_sync!(
+  mut contexts: Array[res.VmContextEntry],
+  ctx_idx: UInt64,
+  mut vk_dev: vk_exec.VkExecDevice,
+  sb: Option[shm_layout.StatusBlockView],
+  payload: Bytes
+) -> sa.DispatchOutcome
+  mut r = codec.BinReader.from_bytes(payload)
+  req = match present.WsiAcquireSyncReq.decode(mut r)
+    when Ok(v)  then v
+    when Err(_) then return vk_res_reply(slab.VK_ERROR_UNKNOWN)
+  end
+  vk_sem = if req.semaphore_handle.raw != 0_u64 then contexts[ctx_idx].dxvk.semaphores.get(req.semaphore_handle.raw) else 0_u64 end
+  mut vk_fence: UInt64 = 0_u64
+  mut fence_slot: UInt16 = 0xFFFF_u16
+  if req.fence_handle.raw != 0_u64
+    for fi in 0_u64...contexts[ctx_idx].icd_fences.size.to_u64
+      if contexts[ctx_idx].icd_fences[fi].alive && contexts[ctx_idx].icd_fences[fi].guest_handle == req.fence_handle.raw
+        vk_fence = contexts[ctx_idx].icd_fences[fi].vk_handle
+        fence_slot = contexts[ctx_idx].icd_fences[fi].sync_slot
+        contexts[ctx_idx].icd_fences[fi].pending_epoch = req.fence_epoch
+        contexts[ctx_idx].icd_fences[fi].signaled = true
+        break
+      end
+    end
+  end
+  if vk_dev.alive? && (vk_sem != 0_u64 || vk_fence != 0_u64)
+    rc_sig = vk_dev.signal_acquire_sync!(vk_sem, vk_fence)
+    if rc_sig != gpu.VK_SUCCESS
+      log_err(contexts[ctx_idx].context_id, "WsiAcquireSync(DXVK)", rc_sig, "acquire semaphore/fence signal failed")
+      return vk_res_reply(rc_sig)
+    end
+    if vk_fence != 0_u64
+      if vk_dev.wait_for_fence!(vk_fence, 1_000_000_000_u64) == gpu.VK_SUCCESS
+        dxstate.sb_write_slot!(sb, fence_slot, req.fence_epoch)
+      elsif fence_slot < 480_u16
+        contexts[ctx_idx].dxvk.pending_retires.push!(dxstate.DxvkPendingSyncRetire.new(
+          vk_fence: vk_fence, fence_slot: fence_slot, fence_epoch: req.fence_epoch,
+          sem_vk: Array[UInt64].new, sem_slots: Array[UInt16].new, sem_vals: Array[UInt64].new
+        ))
+      end
+    end
+  elsif fence_slot < 480_u16
+    dxstate.sb_write_slot!(sb, fence_slot, req.fence_epoch)
+  end
+  vk_res_reply(gpu.VK_SUCCESS)
+end
+
+def wait_dxvk_present(contexts: Array[res.VmContextEntry], ctx_idx: UInt64, payload: Bytes) -> sa.DispatchOutcome
+  mut r = codec.BinReader.from_bytes(payload)
+  req = match present.WsiWaitForPresentReq.decode(mut r)
+    when Ok(v)  then v
+    when Err(_) then return vk_res_reply(gpu.VK_SUCCESS)
+  end
+  rc = match contexts[ctx_idx].dxvk.find_swapchain_idx(req.swapchain_handle.raw)
+    when Some(si)
+      if contexts[ctx_idx].dxvk.swapchains[si].last_present_id >= req.present_id then gpu.VK_SUCCESS else vk_exec.VK_TIMEOUT end
+    when None then -1000001004_i32
+  end
+  vk_res_reply(rc)
 end
 
 pub def dispatch_dxvk_wsi_service_op!(
@@ -535,12 +631,17 @@ pub def dispatch_dxvk_wsi_op!(
   ctx_idx: UInt64,
   mut vk_dev: vk_exec.VkExecDevice,
   mut present_ipc: pipc.PresentIpcClient,
+  sb: Option[shm_layout.StatusBlockView],
   payload: Bytes
 ) -> Option[sa.DispatchOutcome]
-  if opcode == op.OP_WSI_ACQUIRE_SYNC || opcode == op.OP_WSI_WAIT_FOR_PRESENT || opcode == op.OP_WSI_SET_CURSOR
+  if opcode == op.OP_WSI_ACQUIRE_SYNC
+    Some(acquire_dxvk_sync!(mut contexts, ctx_idx, mut vk_dev, sb, payload))
+  elsif opcode == op.OP_WSI_WAIT_FOR_PRESENT
+    Some(wait_dxvk_present(contexts, ctx_idx, payload))
+  elsif opcode == op.OP_WSI_SET_CURSOR
     Some(vk_res_reply(gpu.VK_SUCCESS))
   elsif opcode == op.OP_WSI_PRESENT
-    Some(present_dxvk_swapchain!(mut contexts, ctx_idx, mut vk_dev, mut present_ipc, payload))
+    Some(present_dxvk_swapchain!(mut contexts, ctx_idx, mut vk_dev, mut present_ipc, sb, payload))
   else
     None
   end

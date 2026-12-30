@@ -94,6 +94,7 @@ pub struct VmSession
   shm_base_addr: UInt64
   shm_coherent_heap_off: UInt64
   shm_region_len: UInt64
+  status_block_addr: UInt64
   cuda_available: Bool
   debug_mask: UInt32
   next_context_id: UInt64
@@ -120,6 +121,7 @@ impl VmSession
       shm_base_addr: 0_u64,
       shm_coherent_heap_off: 0_u64,
       shm_region_len: 0_u64,
+      status_block_addr: 0_u64,
       cuda_available: cuda_available,
       debug_mask: dt.debug_mask_from_env,
       next_context_id: 1_u64,
@@ -160,10 +162,31 @@ impl VmSession
     @shm_coherent_heap_off = min_off
   end
 
+  pub def set_status_block_addr!(sb_addr: UInt64)
+    @status_block_addr = sb_addr
+  end
+
+  def resolve_sb(sb: Option[shm_layout.StatusBlockView]) -> Option[shm_layout.StatusBlockView]
+    match sb
+      when Some(v) then Some(v)
+      when None    then if @status_block_addr != 0_u64 then Some(shm_layout.StatusBlockView.from_addr(@status_block_addr)) else None end
+    end
+  end
+
+  pub def poll_pending_sync_slots!(sb: Option[shm_layout.StatusBlockView])
+    eff_sb = resolve_sb(sb)
+    for i in 0_u64...@contexts.size.to_u64
+      if @contexts[i].alive && @contexts[i].dxvk.pending_retires.size > 0_u64
+        vk_sync.poll_context_sync_slots!(mut @contexts, i, mut @vk_dev, eff_sb)
+      end
+    end
+  end
+
   pub def unregister_pinned_shm!
     @shm_base_addr = 0_u64
     @shm_coherent_heap_off = 0_u64
     @shm_region_len = 0_u64
+    @status_block_addr = 0_u64
     @cuda_engine.unregister_pinned_shm!
   end
 
@@ -527,7 +550,8 @@ impl VmSession
     end
   end
 
-  def dispatch_context_vk_local_op!(ctx_idx: UInt64, opcode: UInt16, payload: Bytes) -> sa.DispatchOutcome
+  def dispatch_context_vk_local_op!(ctx_idx: UInt64, opcode: UInt16, sb: Option[shm_layout.StatusBlockView], payload: Bytes) -> sa.DispatchOutcome
+    eff_sb = resolve_sb(sb)
     if @contexts[ctx_idx].dxvk_proto_mode
       match dxres.dispatch_dxvk_res_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, @bda_allowed, @shm_base_addr, @shm_coherent_heap_off, @shm_region_len, payload)
         when Some(out) then return out
@@ -541,11 +565,11 @@ impl VmSession
         when Some(out) then return out
         when None      then ()
       end
-      match dxsync.dispatch_dxvk_sync_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, payload)
+      match dxsync.dispatch_dxvk_sync_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, eff_sb, payload)
         when Some(out) then return out
         when None      then ()
       end
-      match dxsync.dispatch_dxvk_wsi_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, mut @present_ipc, payload)
+      match dxsync.dispatch_dxvk_wsi_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, mut @present_ipc, eff_sb, payload)
         when Some(out) then return out
         when None      then ()
       end
@@ -558,7 +582,7 @@ impl VmSession
       when Some(out) then return out
       when None      then ()
     end
-    match vk_sync.dispatch_vk_sync_local_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, payload)
+    match vk_sync.dispatch_vk_sync_local_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, eff_sb, payload)
       when Some(out) then return out
       when None      then ()
     end
@@ -615,7 +639,7 @@ impl VmSession
     if @contexts[ctx_idx].owner_group_id != owner_group_id
       return Some(sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::AuthRejected, "cross-queue context access denied"))
     end
-    Some(dispatch_context_vk_local_op!(ctx_idx, opcode, payload))
+    Some(dispatch_context_vk_local_op!(ctx_idx, opcode, None, payload))
   end
 
   pub def dispatch_vk_queue_submit_with_throttle!(
@@ -631,7 +655,7 @@ impl VmSession
       when None      then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::InvalidHandle, "unknown Vulkan context_id")
     end
     return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::AuthRejected, "cross-queue context access denied") if @contexts[ctx_idx].owner_group_id != owner_group_id
-    vk_sync.dispatch_vk_queue_submit_inner!(mut @contexts, ctx_idx, mut @vk_dev, payload, throttle_ns)
+    vk_sync.dispatch_vk_queue_submit_inner!(mut @contexts, ctx_idx, mut @vk_dev, resolve_sb(None), payload, throttle_ns)
   end
 
   def dispatch_cuda!(
@@ -705,9 +729,9 @@ impl VmSession
       end
     elsif opcode == op.OP_VK_QUEUE_SUBMIT2
       decision = svc.drr.admit_submission!(@vm_id, now_mono_ns)
-      vk_sync.dispatch_vk_queue_submit_inner!(mut @contexts, ctx_idx, mut @vk_dev, payload, decision.throttle_ns)
+      vk_sync.dispatch_vk_queue_submit_inner!(mut @contexts, ctx_idx, mut @vk_dev, resolve_sb(sb), payload, decision.throttle_ns)
     else
-      dispatch_context_vk_local_op!(ctx_idx, opcode, payload)
+      dispatch_context_vk_local_op!(ctx_idx, opcode, sb, payload)
     end
   end
 
@@ -758,9 +782,9 @@ impl VmSession
       end
     elsif opcode == op.OP_VK_QUEUE_SUBMIT2
       decision = drr.admit_submission!(@vm_id, now_mono_ns)
-      vk_sync.dispatch_vk_queue_submit_inner!(mut @contexts, ctx_idx, mut @vk_dev, payload, decision.throttle_ns)
+      vk_sync.dispatch_vk_queue_submit_inner!(mut @contexts, ctx_idx, mut @vk_dev, resolve_sb(sb), payload, decision.throttle_ns)
     else
-      dispatch_context_vk_local_op!(ctx_idx, opcode, payload)
+      dispatch_context_vk_local_op!(ctx_idx, opcode, sb, payload)
     end
   end
 end

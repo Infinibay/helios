@@ -527,6 +527,7 @@ def create_worker_vm_session!(
   end
   if region.len > 0_u64
     vm_sess.set_shm_coherent_heap_offset!(coherent_heap_off)
+    vm_sess.set_status_block_addr!(region.status_block.addr)
     _ = vm_sess.register_pinned_shm!(region.base_ptr, region.len)
   end
   vm_sess
@@ -625,6 +626,7 @@ pub def serve_vm_shm_session_locked!(
         when Err(err_msg) then dt.log_error_line(err_msg)
       end
     end
+    vm_sess.poll_pending_sync_slots!(Some(sb_view))
 
     if state_changed || (now_ns - last_diag_ns) >= DIAG_THROTTLE_NS
       last_diag_ns = now_ns
