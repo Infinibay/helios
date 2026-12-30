@@ -321,7 +321,7 @@ Each queue `q` (`0 <= q < queue_count`) owns an 8-cache-line (512-byte) control 
 | CL6 | `+0x180` | Telemetry | `+0x180 comp_doorbell_kicks(u64)` |
 | CL7 | `+0x1C0` | Reserved | 64 bytes zero-filled |
 
-Queue `0` carries `queue_role = CONTROL (2)` and is reserved for the guest broker's administrative operations (such as disconnect queue reclamation). Guest client processes are leased queues `1..queue_count-1` (`queue_role = GENERAL (0)` or `TRANSFER (1)`).
+Queue `0` is tagged `queue_role = CONTROL (2)` while queues `1..queue_count-1` are tagged `queue_role = GENERAL (0)` (or `TRANSFER (1)`). All queues `0..queue_count-1` are leasable to guest client processes by the guest broker; the host scopes per-queue context ownership as `owner_group_id = queue_id + 1`.
 
 ### 1.5 SPSC Ring Buffer Protocol
 
@@ -383,7 +383,7 @@ A ring packet MUST NEVER be split across the physical end of the ring buffer. Be
 
 ### 1.6 BulkArena FIFO Slab Protocol
 
-Payloads larger than a ring's `max_inline_packet_bytes - 32` spill into the queue's lock-free `BulkArena` and are referenced inline by a 16-byte `BulkArenaRef` with `FLAG_BULK_REF (0x0002)` set in the ring packet header.
+Payloads larger than a ring's `max_inline_packet_bytes - 32` spill into the queue's lock-free `BulkArena` and are referenced inline by a 16-byte `BulkArenaRef` with `FLAG_BULK_REF (0x0002)` set in the ring packet header. For Host -> Guest (`H2G`) replies, the host **MUST** compare `payload_len` against `comp_tx.max_inline_packet_bytes - 32` (derived from `comp_ring_capacity`, **NEVER** `cmd_rx.max_inline_packet_bytes`) before deciding whether to inline or spill into the H2G `BulkArena`.
 
 #### BulkArenaHeader (`20 KiB = 0x5000` Bytes at `bulk_arena_offset`)
 
@@ -401,7 +401,7 @@ Offset      Size     Field
 ```
 
 Each `BulkSubArenaControl` (`128 B` = 2 cache lines):
-- **CL0 (`+0x00`) — Producer**: `+0x00 offset(u64, relative to BAR2 base)`, `+0x08 capacity(u64, power-of-two)`, `+0x10 head(atomic u64)`, `+0x18..+0x3F reserved`.
+- **CL0 (`+0x00`) — Producer**: `+0x00 offset(u64, relative to BAR2 base)`, `+0x08 capacity(u64, multiple of 4096 in [8192, 4 GiB])`, `+0x10 head(atomic u64)`, `+0x18..+0x3F reserved`.
 - **CL1 (`+0x40`) — Consumer**: `+0x40 tail(atomic u64)`, `+0x48..+0x7F reserved`.
 
 #### `BulkArenaRef` (16 Bytes, Little-Endian)
@@ -424,12 +424,12 @@ Each `BulkSubArenaControl` (`128 B` = 2 cache lines):
 
 1. **Maximum Single Slice**: `max_slice_len = capacity / max_slice_divisor` (`capacity / 2`). A slice MUST satisfy `1 <= len <= max_slice_len`.
 2. **64-Byte Granularity**: `alloc_len = align_up(len, 64)`.
-3. **Wrap-Linearization**: Let `off = head & (capacity - 1)`. If `off + alloc_len > capacity`, the producer MUST NOT split the payload; instead it skips the tail gap `skip = capacity - off`, writes the payload contiguously at offset `0`, sets `ref.offset = 0`, and advances `head` by `skip + alloc_len`. Otherwise `ref.offset = off` and `head` advances by `alloc_len`.
+3. **Wrap-Linearization**: Let `off = head % capacity`. If `off + alloc_len > capacity`, the producer MUST NOT split the payload; instead it skips the tail gap `skip = capacity - off`, writes the payload contiguously at offset `0`, sets `ref.offset = 0`, and advances `head` by `skip + alloc_len`. Otherwise `ref.offset = off` and `head` advances by `alloc_len`.
 4. **Epoch Tagging**: `ref.arena_epoch = ((new_head / capacity) & 0xFFFF)` (u16). `ref.flags` MUST be `0`.
 5. **Consumer Validation & Strict FIFO Advance**:
    - Validate `ref.flags == 0`, `ref.len > 0`, `ref.offset % 64 == 0`, `ref.offset <= capacity`, `align_up(ref.len, 64) <= capacity - ref.offset`.
    - Validate `used = head - tail <= capacity`.
-   - Compute FIFO advancement `advance_bytes` from `tail & (capacity - 1)` to `ref.offset + align_up(ref.len, 64)` (including any wrap skip if `ref.offset == 0` and `(tail & (capacity - 1)) != 0`).
+   - Compute FIFO advancement `advance_bytes` from `tail_off = tail % capacity` to `ref.offset + alloc_len` (including wrap skip `capacity - tail_off` if and only if `ref.offset == 0` and `tail_off + alloc_len > capacity`).
    - Validate `advance_bytes <= used` (prevents underflow/spoofed tail rewind) and verify `(tail + advance_bytes) / capacity` matches `ref.arena_epoch` modulo `65536`.
    - Copy or consume slice bytes, then publish `tail = tail + advance_bytes` with Release ordering.
 
@@ -446,7 +446,7 @@ The `COHERENT_SHM` heap begins at `coherent_heap_offset` with size `coherent_hea
   ```
 
 > **MANDATORY SECURITY INVARIANT (`OP_VK_REGISTER_SHM_MEMORY` Lower-Bound Check):**
-> When a guest submits `OP_VK_REGISTER_SHM_MEMORY (0x0121)` with `(offset, size)`, the host **MUST** reject the request with `VK_ERROR_INVALID_EXTERNAL_HANDLE` / `HeliosErrorCode::InvalidArenaRef` if **ANY** of the following hold:
+> When a guest submits `OP_VK_REGISTER_SHM_MEMORY (0x0121)` with `(offset, size)`, the host **MUST** reject the request with `FLAG_ERROR` — returning `MalformedPayload (2)` (or `InvalidArenaRef (8)`) with `vk_result = VK_ERROR_UNKNOWN (-13)` for bounds/alignment violations, and `InternalError (12)` with `vk_result = VK_ERROR_INVALID_EXTERNAL_HANDLE (-1000072003)` for incompatible `memoryTypeBits` — if **ANY** of the following hold:
 > 1. `size == 0`
 > 2. `offset < coherent_heap_offset`
 > 3. `offset >= total_shm_size`
@@ -565,7 +565,7 @@ After the initial `BrokerLeaseReply`, the persistent broker connection accepts s
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
-- **`opcode = 1` (`ACQUIRE`)**: `arg0 = min_bytes` (clamped to `u32::MAX`), `arg1 = 0`. Requests contiguous 8 MiB chunks covering at least `min_bytes`.
+- **`opcode = 1` (`ACQUIRE`)**: `arg0 = min_bytes` (clamped to `0xFFFFFFFF`), `arg1 = 0`. Requests contiguous 8 MiB chunks covering at least `min_bytes`.
 - **`opcode = 2` (`RELEASE`)**: `arg0 = (chunk_count << 16) | slab_id`, `arg1 = base_offset` (offset within `slab_id`).
 
 #### `BrokerChunkResp` (16 Bytes, Broker -> Client)
@@ -591,7 +591,7 @@ After the initial `BrokerLeaseReply`, the persistent broker connection accepts s
 
 1. **Client Disconnect (Same Host Epoch)**: When a client's broker socket/pipe closes (gracefully or via crash), the broker MUST:
    - Reclaim all leased 8 MiB sub-slab chunks owned by that client.
-   - Send a synchronous `OP_CTRL_DESTROY_CONTEXT (0x0005)` packet over administrative queue 0 (or the leased queue) with sentinel `context_id = 0xFFFF_FFFF_FFFF_FFFF` (`u64::MAX`) instructing the host to destroy all GPU objects belonging to the orphaned queue and drain in-flight work.
+   - Send a synchronous `OP_CTRL_DESTROY_CONTEXT (0x0005)` packet directly on each leased queue (required because the host scopes `owner_group_id = queue_id + 1` per queue) with sentinel `context_id = 0xFFFFFFFFFFFFFFFF` instructing the host to destroy all GPU objects belonging to that orphaned queue and drain in-flight work.
    - Only return the queue pair to the free lease pool after host confirmation. If reclamation fails or times out, the broker MUST **quarantine** that queue pair until the next host epoch reset so a subsequent client cannot observe half-consumed ring packets.
 2. **Host Restart Detection**: The broker periodically monitors `Superblock.host_state` and `Superblock.session_epoch`. If `host_state == HOST_STATE_READY` or `session_epoch != active_epoch`, the broker increments its internal generation counter, forcefully closes all active client broker connections, resets all queue and sub-slab lease tables, and executes a fresh Superblock handshake (Section 1.2).
 
@@ -633,12 +633,12 @@ Every packet transmitted over SHM rings, TCP, or VSOCK begins with an identical 
   - `0x0004` `FLAG_INLINE_CMD_BATCH`: Payload contains batched command records.
   - `0x0008` `FLAG_ERROR`: Reply payload is an `ErrorReplyPayload` (Section 3.8).
   - `0x0010` `FLAG_ASYNC_EVENT`: Unsolicited Host -> Guest asynchronous notification (`seq_id` independent of guest RPCs).
-  - `0x0020` `FLAG_COMPRESSED`: Stream-only (MUST NOT be set on SHM). Payload is compressed as `u32 uncompressed_len` followed by a raw **LZ4 block** (standard token/literal/match-offset format). Receivers MUST reject any frame whose `uncompressed_len` exceeds the active post-auth stream limit (`64 MiB`).
+  - `0x0020` `FLAG_COMPRESSED`: Stream-only (MUST NOT be set on SHM). Payload is compressed as `u32 uncompressed_len` followed by a raw **LZ4 block** (standard token/literal/match-offset format). Stream receivers supporting compression MUST reject any frame whose `uncompressed_len` exceeds the active post-auth stream limit (`64 MiB`). Guest stream clients decode `FLAG_COMPRESSED` host replies; hosts are not required to decode incoming guest `FLAG_COMPRESSED` requests unless explicitly negotiated.
   - `0x0040` `FLAG_END_OF_FRAME`: Frame-boundary hint for host pacing and telemetry.
   - `0x0080` `FLAG_MORE_FRAGMENTS`: Multi-fragment transfer continuation hint.
 - **`seq_id`**: Monotonic per-queue sequence identifier assigned by the sender.
-- **`context_id`**: Logical Vulkan/CUDA session context handle (`0` for transport/auth/CUDA device-level operations; `0xFFFF_FFFF_FFFF_FFFF` for queue-wide reclaim on `OP_CTRL_DESTROY_CONTEXT`).
-- **`crc32c`**: Castagnoli CRC-32C (`0x1EDC6F41` reflected `0x82F63B78`) computed over header bytes `[0..28]` (excluding the `crc32c` field itself) concatenated with payload bytes `[32..32+payload_len]`. A value of `0` disables verification unless the transport requires mandatory CRC enforcement.
+- **`context_id`**: Logical Vulkan/CUDA session context handle (`0` for transport/auth/CUDA device-level operations; `0xFFFFFFFFFFFFFFFF` for queue-wide reclaim on `OP_CTRL_DESTROY_CONTEXT`).
+- **`crc32c`**: Castagnoli CRC-32C (`0x1EDC6F41`, reflected `0x82F63B78`) computed strictly over the payload bytes `[32..32+payload_len]` (`0` when `payload_len == 0` or when CRC verification is disabled).
 
 ### 3.2 Inline vs. `BulkArena` Spill & Bidirectional Chunking Limit
 
@@ -652,7 +652,7 @@ Every packet transmitted over SHM rings, TCP, or VSOCK begins with an identical 
   ```text
   max_chunk = clamp((min(g2h_cap, h2g_cap) / 2) - 256, 4096, 4_194_304)
   ```
-  (On SHM without `BulkArena`, fallback to `max(cmd_max_inline - 128, 4096)` for Vulkan or `240 KiB` for CUDA; on TCP/VSOCK stream transport, default chunk cap is `4 MiB`.)
+  (On SHM without `BulkArena`, fallback to `max(cmd_max_inline - 128, 4096)` for Vulkan or `240 KiB` for CUDA; on TCP/VSOCK stream transport, default chunk cap is `1 MiB` [`1,048,576` bytes] for Vulkan and `4 MiB` [`4,194,304` bytes] for CUDA.)
   > **Rationale / Failure Modes Prevented:** Because `BulkArena` enforces `max_slice_len = capacity / 2` and every RPC prepends a 16–32 byte transfer header, capping chunks at `min(g2h_cap, h2g_cap) / 2 - 256` guarantees that every single transfer chunk and its corresponding reply fit in both G2H and H2G arenas without ever triggering `PacketTooLarge`.
 
 ### 3.3 Stream Transport (TCP / VSOCK) Framing & Limits
@@ -661,7 +661,7 @@ On byte-stream transports (TCP default port `9456`, or AF_VSOCK):
 - `OP_NOP_PAD (0x0000)` and `FLAG_BULK_REF (0x0002)` are **FORBIDDEN**; receiving either MUST immediately terminate the connection.
 - `total_len` MUST equal `32 + payload_len` exactly.
 - **Pre-Authentication Packet Cap**: `16 KiB` (`16,384` bytes). Any frame exceeding `16 KiB` before `OP_CTRL_AUTH_ACK` succeeds MUST be rejected and the connection closed.
-- **Post-Authentication Packet Cap**: Default `16 MiB` (`16,777,216` bytes), hard upper cap `64 MiB` (`67,108,864` bytes).
+- **Post-Authentication Packet Cap**: Default and hard upper cap `64 MiB` (`67,108,864` bytes). Individual SPIR-V shader uploads are further bounded to `16 MiB` (`16,777,216` bytes).
 - **Concurrent Connection Cap**: Hosts SHOULD enforce a maximum of `64` concurrent stream connections.
 
 ### 3.4 Stream Authentication Handshake (`0x0001` / `0x0002`)
@@ -673,7 +673,7 @@ Before issuing any non-auth opcode on a stream transport, the client MUST send `
 | Field | Type | Description |
 | :--- | :--- | :--- |
 | `client_kind` | `u8` | `1 = GpuGuest`, `2 = Viewer` (Host MUST reject `Viewer` with `ViewerClientRejected = 7`) |
-| `protocol_version` | `u32` | MUST match major version `1` (`0x00010000`) |
+| `protocol_version` | `u32` | MUST equal `0x00010000` (exact v1.0 wire version match) |
 | `vm_id` | `str` | Registered VM identifier |
 | `jti` | `str` | Unique single-use token nonce for replay prevention |
 | `expires_unix_s` | `u64` | Token expiry timestamp (Unix epoch seconds) |
@@ -688,8 +688,8 @@ transcript = utf8(vm_id) || 0x7C ("|") || utf8(jti) || 0x7C ("|") || le_u64(expi
 ticket_hmac_hex = lowercase_hex(HMAC-SHA256(key = auth_secret, msg = transcript))
 ```
 The host MUST:
-1. Verify `client_kind == GpuGuest (1)` (rejecting `Viewer (2)` with `HeliosErrorCode::ViewerClientRejected`).
-2. Verify `now_unix_s <= expires_unix_s`.
+1. Verify `client_kind == GpuGuest (1)` (rejecting `Viewer (2)` with `ViewerClientRejected (7)`).
+2. Verify `expires_unix_s > now_unix_s` (strictly greater, rejecting `now_unix_s >= expires_unix_s`).
 3. Verify `jti` has not been previously redeemed within its expiry window (replay rejection).
 4. Compare `ticket_hmac_hex` in **constant time** against the computed digest.
 
@@ -707,11 +707,11 @@ String field caps on `AuthHelloReq`: `vm_id <= 256` bytes, `jti <= 128` bytes, `
 #### Control Operations (`0x0003..0x0007`)
 
 - `OP_CTRL_PING (0x0003)`: Echoes request payload (`u64 client_timestamp_ns` or empty) to verify liveness and measure RTT.
-- `OP_CTRL_CREATE_CONTEXT (0x0004)`: Allocates a new logical session context; returns `u64 context_id` (or `PhysicalDeviceSnapshot` when paired with Vulkan bootstrap).
-- `OP_CTRL_DESTROY_CONTEXT (0x0005)`: Destroys `header.context_id` and all GPU objects owned by it. When `header.context_id == 0xFFFF_FFFF_FFFF_FFFF`, destroys all contexts owned by the receiving queue (broker disconnect reclamation).
+- `OP_CTRL_CREATE_CONTEXT (0x0004)`: Allocates a new logical session context using the same `CreateContextReq` request (`app_name(str)`, `api_version(u32)`) and `context_id(u64) | PhysicalDeviceSnapshot` reply as `OP_VK_CREATE_INSTANCE (0x0100)`, but initializes legacy wire mode (`icd_wire_mode = false`); Vulkan ICDs use `OP_VK_CREATE_INSTANCE (0x0100)` / `OP_VK_CREATE_DEVICE (0x0105)` to enable ICD wire mode (`icd_wire_mode = true`, documented in Section 4).
+- `OP_CTRL_DESTROY_CONTEXT (0x0005)`: Destroys `header.context_id` and all GPU objects owned by it. When `header.context_id == 0xFFFFFFFFFFFFFFFF`, destroys all contexts owned by the receiving queue (`owner_group_id = queue_id + 1`, broker disconnect reclamation).
 - `OP_CTRL_WAIT_QUEUE_SEQ (0x0006)`: Cross-queue barrier. Payload is 16-byte `WaitQueueSeqPayload`:
   - `+0x00 target_queue(u16)`, `+0x02 pad(bytes[6])`, `+0x08 target_seq(u64)`.
-  - Host MUST reject `target_queue == self_queue` or `target_queue >= queue_count` (prevents self-deadlock), and MUST bound the wait to at most `500 ms` (`500,000,000 ns`).
+  - Host MUST ignore (no-op without waiting, advancing `consumed_cmd_seq`) if `target_queue == self_queue` or `target_queue >= queue_count` (prevents self-deadlock), and MUST bound valid waits to at most `500 ms` (`500,000,000 ns`).
 - `OP_CTRL_SHUTDOWN (0x0007)`: **FORBIDDEN on shared SHM queues** (host MUST reject with `AuthRejected` / `UnsupportedFeature` so an unprivileged guest process cannot terminate the host daemon for other VMs or processes).
 
 ### 3.5 Async Fire-and-Forget vs. Synchronous Barrier Semantics
@@ -734,7 +734,7 @@ All remoted Vulkan object handles use a uniform 64-bit generational encoding (`0
 - `generation` starts at `1` and wraps `65535 -> 1` (**NEVER `0`**), ensuring no valid handle ever equals `0` and preventing use-after-free aliasing across handle reuse.
 - **Canonical Type Tags (`0x00..0x20`)**:
   `0x00 Null`, `0x01 Instance`, `0x02 PhysicalDevice`, `0x03 Device`, `0x04 Queue`, `0x05 CommandBuffer`, `0x06 DeviceMemory`, `0x07 Buffer`, `0x08 BufferView`, `0x09 Image`, `0x0A ImageView`, `0x0B Sampler`, `0x0C SamplerYcbcrConversion`, `0x0D ShaderModule`, `0x0E DescriptorSetLayout`, `0x0F DescriptorPool`, `0x10 DescriptorSet`, `0x11 PipelineLayout`, `0x12 Pipeline`, `0x13 PipelineCache`, `0x14 RenderPass`, `0x15 Framebuffer`, `0x16 Fence`, `0x17 Semaphore`, `0x18 Event`, `0x19 QueryPool`, `0x1A Swapchain`, `0x1B Surface`, `0x1C CommandPool`, `0x1D DescriptorUpdateTemplate`, `0x1E PrivateDataSlot`, `0x1F AccelerationStructure`, `0x20 DeferredOperation`. (CUDA handles in Section 5 use opaque host-assigned 64-bit IDs independent of Vulkan `HeliosHandle` tags.)
-- **Mandatory Per-VM Hard Handle Caps** (host returns `HeliosErrorCode::HandleCapExceeded = 4` if exceeded):
+- **Mandatory Per-VM Hard Handle Caps** (host returns `HandleCapExceeded (4)` if exceeded):
   `MAX_DEVICE_MEMORY = 16,384` (`MAX_HOST_DEVICE_MEMORY = 4,096`, `MAX_SHM_SUBALLOC_HANDLES = 16,384`), `MAX_BUFFERS = 131,072`, `MAX_BUFFER_VIEWS = 65,536`, `MAX_IMAGES = 65,536`, `MAX_IMAGE_VIEWS = 131,072`, `MAX_DESCRIPTOR_SETS = 131,072`, `MAX_DESCRIPTOR_SET_LAYOUTS = 16,384`, `MAX_DESCRIPTOR_POOLS = 4,096`, `MAX_PIPELINES = 65,536`, `MAX_PIPELINE_LAYOUTS = 16,384`, `MAX_PIPELINE_CACHES = 256`, `MAX_SHADER_MODULES = 65,536`, `MAX_SAMPLERS = 4,096`, `MAX_RENDER_PASSES = 16,384`, `MAX_FRAMEBUFFERS = 32,768`, `MAX_FENCES = 16,384`, `MAX_SEMAPHORES = 32,768`, `MAX_EVENTS = 4,096`, `MAX_QUERY_POOLS = 4,096`, `MAX_SWAPCHAINS = 64`, `MAX_COMMAND_POOLS = 512`, `MAX_COMMAND_BUFFERS = 8,192`, `MAX_ACCELERATION_STRUCTURES = 65,536`, `MAX_DEFERRED_OPERATIONS = 4,096`.
 
 ### 3.7 Opcode Domain Partitioning
@@ -763,7 +763,7 @@ When a synchronous RPC fails at the protocol or host-validation layer, the host 
 | `4` | `HandleCapExceeded` | Per-VM object limit reached |
 | `5` | `VramQuotaExceeded` | VM hard VRAM limit exceeded (`VK_ERROR_OUT_OF_DEVICE_MEMORY`) |
 | `6` | `AuthRejected` | Bad HMAC, expired ticket, replayed JTI, or forbidden op |
-| `7` | `ViewerClientRejected` | `ClientKind::Viewer` attempted connection to GPU host |
+| `7` | `ViewerClientRejected` | Client kind `Viewer (2)` attempted connection to GPU host |
 | `8` | `InvalidArenaRef` | Invalid `BulkArenaRef` or out-of-bounds `COHERENT_SHM` offset |
 | `9` | `DeviceLost` | Host physical `VkDevice` entered sticky `VK_ERROR_DEVICE_LOST` |
 | `10` | `SpirvValidationFailed` | Shader SPIR-V failed structural/security validation |
@@ -790,15 +790,19 @@ All async events carry `FLAG_ASYNC_EVENT (0x0010)`:
 
 ### 4.1 Instance, Physical Device Snapshot & Logical Device (`0x0100..0x0106`)
 
+All wire layouts in Section 4 specify canonical **ICD wire mode** (`icd_wire_mode = true`), activated when a guest bootstraps via `OP_VK_CREATE_INSTANCE (0x0100)` or `OP_VK_CREATE_DEVICE (0x0105)`.
+
 | Opcode | Name | Sync | Request Payload | Reply Payload |
 | :--- | :--- | :--- | :--- | :--- |
 | `0x0100` | `OP_VK_CREATE_INSTANCE` | Sync | `app_name(str, max 256 B)` \| `api_version(u32)` *(identical to `OP_CTRL_CREATE_CONTEXT`)* | `context_id(u64)` \| `PhysicalDeviceSnapshot` |
-| `0x0101` | `OP_VK_DESTROY_INSTANCE` | Async/Sync | `instance_handle(u64)` | `vk_result(i32)` (if sync) |
+| `0x0101` | `OP_VK_DESTROY_INSTANCE` | Async/Sync | `empty (0 B)` *(routed via `header.context_id`; optional `instance_handle(u64)` ignored)* | `vk_result(i32)` (if sync) |
 | `0x0102` | `OP_VK_GET_FORMAT_PROPS` | Sync | `format(u32)` | `linear_tiling(u32)` \| `optimal_tiling(u32)` \| `buffer_features(u32)` |
 | `0x0103` | `OP_VK_GET_IMAGE_FORMAT_PROPS` | Sync | `format(u32)` \| `type(u32)` \| `tiling(u32)` \| `usage(u32)` \| `flags(u32)` | `vk_result(i32)` \| `max_extent(3xu32)` \| `max_mip_levels(u32)` \| `max_array_layers(u32)` \| `sample_counts(u32)` \| `max_resource_size(u64)` |
 | `0x0104` | `OP_VK_GET_DESC_SET_LAYOUT_SUPPORT` | Sync | `binding_count(u32)` \| `bindings[...]` | `supported(u8)` |
-| `0x0105` | `OP_VK_CREATE_DEVICE` | Sync | `device_handle(u64)` \| `phys_dev_idx(u32)` \| `ext_count(u32)` \| `exts[str]` \| `qf_count(u32)` \| `qfs[qf_idx(u32), q_cnt(u32)]` \| `request_bda(u8)` | `vk_result(i32)` \| `coherent_shm_active(u8)` \| `super_slab_size(u64)` \| `super_slab_count(u32)` \| `bda_active(u8)` \| `BufferMemoryReqTable` (`max_coh_align(u64)` \| `min_map_align(u64)` \| `entries[...]`) |
-| `0x0106` | `OP_VK_DESTROY_DEVICE` | Sync | `device_handle(u64)` | `vk_result(i32)` |
+| `0x0105` | `OP_VK_CREATE_DEVICE` | Sync | `device_handle(u64)` \| `phys_dev_idx(u32)` \| `ext_count(u32)` \| `exts[str]` \| `qf_count(u32)` \| `qfs[qf_idx(u32), q_cnt(u32)]` \| `request_bda(u8)` | `vk_result(i32)` \| `coherent_shm_active(u8)` \| `super_slab_size(u64)` \| `super_slab_count(u32)` \| `bda_active(u8)` \| `BufferMemoryReqTable` (`20 B+`: `max_coherent_align(u64=256)` \| `min_map_align(u64=64)` \| `entry_count(u32=0)` \| `entries[...]`) |
+| `0x0106` | `OP_VK_DESTROY_DEVICE` | Sync | `empty (0 B)` *(routed via `header.context_id`; optional `device_handle(u64)` ignored)* | `vk_result(i32)` |
+
+- **Logical Device Context Routing (MUST)**: `OP_VK_CREATE_DEVICE` MUST reject `device_slot == 0` (the `dev_slot` byte `[55:48]` of `device_handle` MUST be in `1..=255`). All subsequent device-scoped Vulkan and WSI RPCs MUST address the logical device by setting `header.context_id = (inst_ctx_id << 8) | device_slot`.
 
 #### `PhysicalDeviceSnapshot` Wire Layout
 
@@ -812,8 +816,11 @@ Returned directly inside `OP_VK_CREATE_INSTANCE` / `OP_CTRL_CREATE_CONTEXT` foll
   - `raw_limits_bytes(blob)` (`504`-byte verbatim LP64 `VkPhysicalDeviceLimits` slice from `VkPhysicalDeviceProperties + 296..800`).
 - **Optional Trailing Capability Sections** (clients with prefix decoders MAY stop after `memory_heaps`; full DXVK/VKD3D clients decode sequentially while remaining bytes exist):
   - `descriptor_indexing_limits(16 x u32 = 64 B)` | `ext_features(flags1: u64, eds3_mask: u32, flags2: u64 = 20 B)` | `driver_uuid(bytes[16])`
+    - **`ext_features.flags1` (`u64`) bit assignments**: `0..2` = `VK_EXT_extended_dynamic_state2` (`extendedDynamicState2`, `LogicOp`, `PatchControlPoints`); `3` = `maintenance5`; `4` = `maintenance6`; `5..6` = `vertexAttributeInstanceRateDivisor`, `ZeroDivisor`; `7..12` = `lineRasterization` (`rectangular`, `bresenham`, `smooth`, `stippledRectangular`, `stippledBresenham`, `stippledSmooth`); `13` = `depthClipEnable`; `14` = `depthClipControl`; `15..16` = `provokingVertexLast`, `transformFeedbackPreservesProvokingVertex`; `17` = reserved (`0`); `18` = `colorWriteEnable`; `19..20` = `transformFeedback`, `geometryStreams`; `21..22` = `customBorderColors`, `customBorderColorWithoutFormat`; `23..24` = `borderColorSwizzle`, `borderColorSwizzleFromImage`; `25..26` = `image2DViewOf3D`, `sampler2DViewOf3D`; `27` = `imageViewMinLod`; `28` = `attachmentFeedbackLoopLayout`; `29` = `dynamicRenderingLocalRead`; `30` = `primitiveTopologyListRestart`; `31..32` = `formatA4R4G4B4`, `formatA4B4G4R4`; `33` = `mutableDescriptorType`; `34..38` = mirrored core Vulkan 1.1/1.3 bits (`34` = `computeFullSubgroups` from `f13` bit 8, `35` = `multiviewGeometryShader` from `f11` bit 5, `36` = `multiviewTessellationShader` from `f11` bit 6, `37` = `uniformAndStorageBuffer16BitAccess` from `f11` bit 1, `38` = `storagePushConstant16` from `f11` bit 2).
+    - **`ext_features.eds3_mask` (`u32`)**: 31-bit packed `VkBool32` mask corresponding sequentially to the 31 feature fields of `VkPhysicalDeviceExtendedDynamicState3FeaturesEXT` (bits `0..30`).
+    - **`ext_features.flags2` (`u64`)**: Reserved for future extension feature bits (`0` in v1.0).
   - `has_core_feature_bits(u8)` | `features10_bits(u64, 55 bits)` | `features11_bits(u32, 12 bits)` | `features12_bits(u64, 47 bits)` | `features13_bits(u32, 15 bits)`
-  - `sparse_properties(u8, 5 bits)` | `subgroup_properties(29 B)` | `float_controls_properties(12 B)` | `conservative_rasterization_properties(16 B)` | `fragment_shading_rate_properties(44 B + rates[])` | `mesh_shader_properties(32 x u32 + u8 = 129 B)` | `ray_tracing(84 B)` | `sparse_image_format_properties[]` | `calibrateable_time_domains[i32]` | `dynamic_primitive_topology_unrestricted(u8)`.
+  - `sparse_properties(u8, 5 bits)` | `subgroup_properties(29 B)` | `float_controls_properties(12 B)` | `conservative_rasterization_properties(16 B)` | `fragment_shading_rate_properties(44 B + rates_count(u32) + rates[]; 48 B when rates_count == 0)` | `mesh_shader_properties(32 x u32 + u8 = 129 B)` | `ray_tracing(84 B)` | `sparse_image_format_properties[]` | `calibrateable_time_domains[i32]` | `dynamic_primitive_topology_unrestricted(u8)`.
 
 ### 4.2 Memory Allocation, `COHERENT_SHM` & `HostShadow` (`0x0120..0x0125`)
 
@@ -847,11 +854,11 @@ Returned directly inside `OP_VK_CREATE_INSTANCE` / `OP_CTRL_CREATE_CONTEXT` foll
 
 | Opcode | Name | Sync | Request Payload | Reply Payload |
 | :--- | :--- | :--- | :--- | :--- |
-| `0x0128` | `OP_VK_CREATE_BUFFER` | Sync | `buf_handle(u64)` \| `flags(u32)` \| `size(u64)` \| `usage(u32)` \| `sharing_mode(u32)` \| `qfi_count(u32)` \| `qfis[u32]` \| `[optional usage2(u64)]` | `vk_result(i32)` *(mem reqs queried via `0x012A`)* |
+| `0x0128` | `OP_VK_CREATE_BUFFER` | Async/Sync | `buf_handle(u64)` \| `flags(u32)` \| `size(u64)` \| `usage(u32)` \| `sharing_mode(u32)` \| `qfi_count(u32)` \| `qfis[u32]` \| `[optional usage2(u64)]` | `vk_result(i32)` (if sync; *mem reqs queried via `0x012A`*) |
 | `0x0129` | `OP_VK_DESTROY_BUFFER` | Async/Sync | `buffer_handle(u64)` | `vk_result(i32)` (if sync) |
 | `0x012A` | `OP_VK_GET_BUFFER_MEM_REQS` | Sync | `buffer_handle(u64)` | `size(u64)` \| `alignment(u64)` \| `memory_type_bits(u32)` |
 | `0x012B` | `OP_VK_BIND_BUFFER_MEMORY2` | Async/Sync | `bind_count(u32)` \| `binds[buffer(u64), memory(u64), offset(u64)]` | `vk_result(i32)` (if sync) |
-| `0x012C` | `OP_VK_GET_BUFFER_DEVICE_ADDRESS` | Sync | `buffer_handle(u64)` | `vk_result(i32)` \| `device_address(u64)` |
+| `0x012C` | `OP_VK_GET_BUFFER_DEVICE_ADDRESS` | Sync | `buffer_handle(u64)` | `device_address(u64)` (`8 B`; `0` if BDA disabled/unavailable) |
 | `0x012D` | `OP_VK_CREATE_BUFFER_VIEW` | Sync | `buffer(u64)` \| `format(u32)` \| `offset(u64)` \| `range(u64)` | `vk_result(i32)` \| `view_handle(u64)` |
 | `0x012E` | `OP_VK_DESTROY_BUFFER_VIEW` | Async/Sync | `view_handle(u64)` | `vk_result(i32)` (if sync) |
 | `0x012F` | `OP_VK_GET_BUFFER_OPAQUE_CAPTURE_ADDRESS` | Sync | `buffer_handle(u64)` | `vk_result(i32)` \| `address(u64)` |
@@ -866,15 +873,15 @@ Returned directly inside `OP_VK_CREATE_INSTANCE` / `OP_CTRL_CREATE_CONTEXT` foll
 
 | Opcode | Name | Sync | Request Payload | Reply Payload |
 | :--- | :--- | :--- | :--- | :--- |
-| `0x0150` | `OP_VK_CREATE_IMAGE` | Sync | `40 B` (`10 x u32`): `width` \| `height` \| `format` \| `usage` \| `depth` \| `image_type` \| `mip_levels` \| `array_layers` \| `samples` \| `flags` | `image_handle(u64)` *(mem reqs queried via `0x0152`)* |
-| `0x0151` | `OP_VK_DESTROY_IMAGE` | Async/Sync | `image_handle(u64)` | `vk_result(i32)` (if sync) |
+| `0x0150` | `OP_VK_CREATE_IMAGE` | Sync | `16 B` compact (`width` \| `height` \| `format` \| `usage`) or `40 B` extended (`10 x u32`: `+ depth` \| `image_type` \| `mip_levels` \| `array_layers` \| `samples` \| `flags`) | `image_handle(u64)` *(mem reqs queried via `0x0152`)* |
+| `0x0151` | `OP_VK_DESTROY_IMAGE` | Async/Sync | `image_handle(u64)` | `empty (0 B)` on success |
 | `0x0152` | `OP_VK_GET_IMAGE_MEM_REQS` | Sync | `image_handle(u64)` | `size(u64)` \| `alignment(u64)` \| `memory_type_bits(u32)` |
 | `0x0153` | `OP_VK_GET_IMAGE_SUBRESOURCE_LAYOUT` | Sync | `image_handle(u64)` \| `aspect_mask(u32)` \| `mip_level(u32)` \| `array_layer(u32)` | `offset(u64)` \| `size(u64)` \| `row_pitch(u64)` \| `array_pitch(u64)` \| `depth_pitch(u64)` |
-| `0x0154` | `OP_VK_BIND_IMAGE_MEMORY2` | Async/Sync | `24 B`: `image(u64)` \| `memory(u64)` \| `offset(u64)` | `vk_result(i32)` (if sync) |
+| `0x0154` | `OP_VK_BIND_IMAGE_MEMORY2` | Async/Sync | `24 B`: `image(u64)` \| `memory(u64)` \| `offset(u64)` | `empty (0 B)` on success |
 | `0x0155` | `OP_VK_CREATE_IMAGE_VIEW` | Sync | `52 B`: `image(u64)` \| `format(u32)` \| `aspect_mask(u32)` \| `view_type(u32)` \| `base_mip(u32)` \| `level_count(u32)` \| `base_layer(u32)` \| `layer_count(u32)` \| `swizzle[4 x u32]` | `view_handle(u64)` |
-| `0x0156` | `OP_VK_DESTROY_IMAGE_VIEW` | Async/Sync | `view_handle(u64)` | `vk_result(i32)` (if sync) |
+| `0x0156` | `OP_VK_DESTROY_IMAGE_VIEW` | Async/Sync | `view_handle(u64)` | `empty (0 B)` on success |
 | `0x0157` | `OP_VK_CREATE_SAMPLER` | Sync | `12 B` compact: `mag_filter(u32)` \| `min_filter(u32)` \| `addr_u(u32)` + optional `12 B`: `mipmap_mode(u32)` \| `min_lod(f32)` \| `max_lod(f32)` | `sampler_handle(u64)` |
-| `0x0158` | `OP_VK_DESTROY_SAMPLER` | Async/Sync | `sampler_handle(u64)` | `vk_result(i32)` (if sync) |
+| `0x0158` | `OP_VK_DESTROY_SAMPLER` | Async/Sync | `sampler_handle(u64)` | `empty (0 B)` on success |
 | `0x0159`–`0x015A` | `OP_VK_CREATE/DESTROY_SAMPLER_YCBCR` | Sync/Async | YCbCr conversion descriptor / handle | `vk_result(i32)` \| `handle(u64)` |
 | `0x015B`–`0x015C` | `OP_VK_GET_DEVICE_IMAGE_MEM_REQS / SUBRESOURCE_LAYOUT` | Sync | Maintenance4 image create info | Memory reqs / subresource layout |
 
@@ -884,19 +891,19 @@ Returned directly inside `OP_VK_CREATE_INSTANCE` / `OP_CTRL_CREATE_CONTEXT` foll
 
 | Opcode | Name | Sync | Request Payload | Reply Payload |
 | :--- | :--- | :--- | :--- | :--- |
-| `0x0180` | `OP_VK_CREATE_SHADER_MODULE` | Sync | `spirv(blob)` (`u32 byte_len` + SPIR-V bytes) | `shader_handle(u64)` |
-| `0x0181` | `OP_VK_CREATE_SHADER_MODULE_BY_HASH` | Sync | `sha256(bytes[32])` | `vk_result(i32)` \| `shader_handle(u64)` (`VK_ERROR_INITIALIZATION_FAILED` on CAS miss) |
-| `0x0182` | `OP_VK_DESTROY_SHADER_MODULE` | Async/Sync | `shader_handle(u64)` | `vk_result(i32)` (if sync) |
+| `0x0180` | `OP_VK_CREATE_SHADER_MODULE` | Sync | `spirv(blob)` (`u32 byte_len` + SPIR-V bytes) | `16 B`: `shader_handle(u64)` \| `word_count(u64)` |
+| `0x0181` | `OP_VK_CREATE_SHADER_MODULE_BY_HASH` | Sync | `blake3(bytes[32])` *(reserved CAS lookup opcode)* | `vk_result(i32)` \| `shader_handle(u64)` (`VK_ERROR_INITIALIZATION_FAILED` on CAS miss) |
+| `0x0182` | `OP_VK_DESTROY_SHADER_MODULE` | Async/Sync | `shader_handle(u64)` | `empty (0 B)` on success |
 | `0x0184` | `OP_VK_CREATE_DESC_SET_LAYOUT` | Sync | `binding_count(u32)` \| `bindings[binding(u32), desc_type(u32), desc_count(u32), stage_flags(u32)]` | `layout_handle(u64)` |
-| `0x0185` | `OP_VK_DESTROY_DESC_SET_LAYOUT` | Async/Sync | `layout_handle(u64)` | `vk_result(i32)` (if sync) |
+| `0x0185` | `OP_VK_DESTROY_DESC_SET_LAYOUT` | Async/Sync | `layout_handle(u64)` | `empty (0 B)` on success |
 | `0x0186` | `OP_VK_CREATE_DESC_POOL` | Sync | `12 B`: `max_sets(u32)` \| `desc_type(u32)` \| `desc_count(u32)` | `pool_handle(u64)` |
-| `0x0187` | `OP_VK_DESTROY_DESC_POOL` | Async/Sync | `pool_handle(u64)` | `vk_result(i32)` (if sync) |
+| `0x0187` | `OP_VK_DESTROY_DESC_POOL` | Async/Sync | `pool_handle(u64)` | `empty (0 B)` on success |
 | `0x0188` | `OP_VK_RESET_DESC_POOL` | Async/Sync | `pool_handle(u64)` \| `flags(u32)` | `vk_result(i32)` (if sync) |
 | `0x0189` | `OP_VK_ALLOCATE_DESC_SETS` | Sync | `16 B`: `pool_handle(u64)` \| `dsl_handle(u64)` | `set_handle(u64)` |
 | `0x018A` | `OP_VK_FREE_DESC_SETS` | Async/Sync | `pool_handle(u64)` \| `set_count(u32)` \| `set_handles[u64]` | `vk_result(i32)` (if sync) |
-| `0x018B` | `OP_VK_UPDATE_DESC_SETS` | Async/Sync | `40 B`: `dst_set(u64)` \| `binding(u32)` \| `desc_type(u32)` \| `obj_handle(u64)` \| `offset_or_sampler(u64)` \| `range_or_layout(u64)` | `vk_result(i32)` (if sync) |
+| `0x018B` | `OP_VK_UPDATE_DESC_SETS` | Async/Sync | `40 B`: `dst_set(u64)` \| `binding(u32)` \| `desc_type(u32)` \| `obj_handle(u64)` \| `offset_or_sampler(u64)` \| `range_or_layout(u64)` | `empty (0 B)` on success |
 
-- **SPIR-V Validation Gate (MUST)**: Before passing untrusted guest SPIR-V bytecode to physical `vkCreateShaderModule`, the host MUST validate: (a) byte length is a multiple of 4 and `>= 20`, (b) magic word equals `0x07230203`, (c) all instruction word counts are `>= 1` and strictly in-bounds, and (d) disallowed capabilities (e.g., `PhysicalStorageBufferAddresses` when `!bda_allowed`) are rejected with `HeliosErrorCode::SpirvValidationFailed (10)`. Validated modules MAY be deduplicated in a host Content-Addressable Store (CAS) keyed by SHA-256 for `OP_VK_CREATE_SHADER_MODULE_BY_HASH`.
+- **SPIR-V Validation Gate (MUST)**: Before passing untrusted guest SPIR-V bytecode to physical `vkCreateShaderModule`, the host MUST validate: (a) byte length is a multiple of 4 and `>= 20`, (b) magic word equals `0x07230203`, (c) all instruction word counts are `>= 1` and strictly in-bounds, and (d) disallowed capabilities (e.g., `PhysicalStorageBufferAddresses` when `!bda_allowed`) are rejected with `SpirvValidationFailed (10)`. Validated modules MAY be deduplicated in a host Content-Addressable Store (CAS) keyed by **BLAKE3** (`32`-byte digest) for `OP_VK_CREATE_SHADER_MODULE_BY_HASH`.
 - **Dynamic Descriptor Types**: Descriptor updates MUST preserve `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC (8)` and `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC (9)` cleanly alongside static buffer/image/texel-buffer descriptors; dynamic offsets are supplied per-draw in `CMD_OP_BIND_DESCRIPTOR_SETS (0x0011)`.
 
 ### 4.6 Pipelines, Extended `"GPIP"` State & Render Passes (`0x0190..0x01C3`)
@@ -904,17 +911,17 @@ Returned directly inside `OP_VK_CREATE_INSTANCE` / `OP_CTRL_CREATE_CONTEXT` foll
 | Opcode | Name | Sync | Request Payload | Reply Payload |
 | :--- | :--- | :--- | :--- | :--- |
 | `0x0190` | `OP_VK_CREATE_PIPELINE_LAYOUT` | Sync | `dsl_count(u32)` \| `dsls[u64]` \| `push_stages(u32)` \| `push_size(u32)` | `pl_handle(u64)` |
-| `0x0191` | `OP_VK_DESTROY_PIPELINE_LAYOUT` | Async/Sync | `layout_handle(u64)` | `vk_result(i32)` (if sync) |
+| `0x0191` | `OP_VK_DESTROY_PIPELINE_LAYOUT` | Async/Sync | `layout_handle(u64)` | `empty (0 B)` on success |
 | `0x0192`–`0x0195` | `OP_VK_CREATE/DESTROY/MERGE/GET_DATA_PIPELINE_CACHE` | Sync/Async | Initial blob / cache handles | `vk_result(i32)` \| handle or `"HLPC"` blob |
 | `0x0196` | `OP_VK_CREATE_GRAPHICS_PIPELINES` | Sync | `vs(u64)` \| `fs(u64)` \| `layout(u64)` \| `render_pass(u64)` \| `entry(str)` \| optional `[0x47504950 \| fixed_state[38 x u32] \| vertex_bindings \| vertex_attribs \| dynamic_states \| spec_entries + spec_data]` | `pipeline_handle(u64)` |
 | `0x0197` | `OP_VK_CREATE_COMPUTE_PIPELINES` | Sync | `shader(u64)` \| `layout(u64)` \| `entry(str)` \| optional `[spec_entries + spec_data]` | `pipeline_handle(u64)` |
-| `0x0198` | `OP_VK_DESTROY_PIPELINE` | Async/Sync | `pipeline_handle(u64)` | `vk_result(i32)` (if sync) |
+| `0x0198` | `OP_VK_DESTROY_PIPELINE` | Async/Sync | `pipeline_handle(u64)` | `empty (0 B)` on success |
 | `0x01C0` | `OP_VK_CREATE_RENDER_PASS2` | Sync | `8 B` compact (`color_fmt(u32)` \| `final_layout(u32)`) or `48 B` extended fixed attachment/depth/load/store/layout fields | `rp_handle(u64)` |
-| `0x01C1` | `OP_VK_DESTROY_RENDER_PASS` | Async/Sync | `rp_handle(u64)` | `vk_result(i32)` (if sync) |
+| `0x01C1` | `OP_VK_DESTROY_RENDER_PASS` | Async/Sync | `rp_handle(u64)` | `empty (0 B)` on success |
 | `0x01C2` | `OP_VK_CREATE_FRAMEBUFFER` | Sync | `rp(u64)` \| `iv0(u64)` \| `width(u32)` \| `height(u32)` \| optional `[extra_iv_count(u32), extra_ivs[u64], layers(u32)]` | `fb_handle(u64)` |
-| `0x01C3` | `OP_VK_DESTROY_FRAMEBUFFER` | Async/Sync | `fb_handle(u64)` | `vk_result(i32)` (if sync) |
+| `0x01C3` | `OP_VK_DESTROY_FRAMEBUFFER` | Async/Sync | `fb_handle(u64)` | `empty (0 B)` on success |
 
-- **Extended Graphics Pipeline State (`0x47504950`, LE bytes `"PIPG"`)**: Each graphics pipeline creation request MAY append the `u32` marker `0x47504950` followed by `38 x u32` fixed-function state words (input assembly `topology`/`primitiveRestartEnable`, rasterization `polygonMode`/`cullMode`/`frontFace`/`depthClamp`/`depthBias`/`lineWidth`, multisampling `rasterizationSamples`/`sampleShading`, depth/stencil enable/write/compare/stencil ops, color blend enable/factors/ops/`colorWriteMask`), vertex input bindings/attributes arrays, dynamic state list, and per-stage `VkSpecializationInfo` (`mapEntries` + raw `data`).
+- **Extended Graphics Pipeline State (`0x47504950`, LE bytes `"PIPG"`)**: Each graphics pipeline creation request MAY append the `u32` marker `0x47504950` followed by exactly `38 x u32` fixed-function state words: `[0] topology`, `[1..6] polygon_mode, cull_mode, front_face, depth_bias_enable, depth_bias_const(f32), depth_bias_slope(f32)`, `[7..10] depth_test_enable, depth_write_enable, depth_compare_op, stencil_test_enable`, `[11..17] front_stencil(7 words: fail_op, pass_op, depth_fail_op, compare_op, compare_mask, write_mask, reference)`, `[18..24] back_stencil(7 words)`, `[25..32] blend_enable, src_color, dst_color, color_op, src_alpha, dst_alpha, alpha_op, color_write_mask`, `[33..36] blend_const_rgba[4 x f32]`, `[37] samples` (`1+6+4+7+7+8+4+1 = 38`). Following the 38 words are vertex input bindings/attributes arrays, dynamic state list, and a single shared specialization block (`spec_entries[]` + raw `spec_data`).
 - **Depth-Only Render Passes**: `OP_VK_CREATE_RENDER_PASS2` MUST support depth-only render passes (`color_attachment_count == 0` with an active depth/stencil attachment, required for shadow maps and Z-prepasses).
 
 ### 4.7 Synchronization, Events, Queries & Bounded Non-Blocking Host Waits (`0x01E0..0x01FB`)
@@ -922,9 +929,18 @@ Returned directly inside `OP_VK_CREATE_INSTANCE` / `OP_CTRL_CREATE_CONTEXT` foll
 | Opcode | Name | Sync | Request Payload | Reply Payload |
 | :--- | :--- | :--- | :--- | :--- |
 | `0x01E0`–`0x01E4` | `OP_VK_CREATE/DESTROY/RESET/WAIT_FOR/GET_STATUS_FENCE` | Sync/Async | `CREATE`: `11 B` `fence_handle(u64)` \| `signaled(u8)` \| `sync_slot_idx(u16)`; `WAIT`: fence handle(s), `wait_all(u8)`, `timeout_ns(u64)` | `vk_result(i32)` |
-| `0x01E8`–`0x01EC` | `OP_VK_CREATE/DESTROY/SIGNAL/WAIT/GET_COUNTER_SEMAPHORE` | Sync/Async | `sem_type(u32: 0=BINARY, 1=TIMELINE)`, `init_value(u64)` / wait arrays + `timeout_ns(u64)` | `vk_result(i32)` \| `sem_handle(u64)` \| `sync_slot(u16)` or `counter(u64)` |
-| `0x01F0`–`0x01F4` | `OP_VK_CREATE/DESTROY/SET/RESET/GET_STATUS_EVENT` | Sync/Async | `event_handle(u64)` / `flags(u32)` | `vk_result(i32)` \| `event_handle(u64)` |
-| `0x01F8`–`0x01FB` | `OP_VK_CREATE/DESTROY/RESET/GET_RESULTS_QUERY_POOL` | Sync/Async | `query_type(u32)`, `query_count(u32)`, `pipeline_stats(u32)` / `first(u32)`, `count(u32)`, `stride(u64)`, `flags(u32)` | `vk_result(i32)` \| `pool_handle(u64)` or `result_bytes[blob]` |
+| `0x01E8` | `OP_VK_CREATE_SEMAPHORE` | Sync | `12 B`: `sem_type(u32: 0=BINARY, 1=TIMELINE)` \| `initial_value(u64)` | `sem_handle(u64)` (`8 B`, no `vk_result`) |
+| `0x01E9` | `OP_VK_DESTROY_SEMAPHORE` | Async/Sync | `sem_handle(u64)` | `empty (0 B)` on success |
+| `0x01EA` | `OP_VK_SIGNAL_SEMAPHORE` | Sync | `16 B`: `sem_handle(u64)` \| `value(u64)` | `vk_result(i32)` |
+| `0x01EB` | `OP_VK_WAIT_SEMAPHORES` | Sync | `count(u32 <= 64)` \| `pairs[count x (sem_handle(u64), wait_value(u64))]` \| `flags(u32)` \| `timeout_ns(u64)` | `vk_result(i32)` |
+| `0x01EC` | `OP_VK_GET_SEMAPHORE_COUNTER` | Sync | `sem_handle(u64)` | `12 B`: `vk_result(i32)` \| `counter(u64)` |
+| `0x01F0` | `OP_VK_CREATE_EVENT` | Sync | *(empty, 0 B)* | `event_handle(u64)` (`8 B`, no `vk_result`) |
+| `0x01F1` | `OP_VK_DESTROY_EVENT` | Async/Sync | `event_handle(u64)` | `empty (0 B)` on success |
+| `0x01F2`–`0x01F4` | `OP_VK_SET/RESET/GET_STATUS_EVENT` | Sync | `event_handle(u64)` | `vk_result(i32)` |
+| `0x01F8` | `OP_VK_CREATE_QUERY_POOL` | Sync | `8 B`: `query_count(u32)` \| `query_type(u32)` | `pool_handle(u64)` (`8 B`, no `vk_result`) |
+| `0x01F9` | `OP_VK_DESTROY_QUERY_POOL` | Async/Sync | `pool_handle(u64)` | `empty (0 B)` on success |
+| `0x01FA` | `OP_VK_RESET_QUERY_POOL` | Sync | `16 B`: `pool_handle(u64)` \| `first(u32)` \| `count(u32)` | `vk_result(i32)` |
+| `0x01FB` | `OP_VK_GET_QUERY_POOL_RESULTS` | Sync | `36 B`: `pool_handle(u64)` \| `first(u32)` \| `count(u32)` \| `data_size(u64)` \| `stride(u64)` \| `flags(u32)` | `vk_result(i32)` \| `result_bytes[blob]` |
 
 #### MANDATORY Non-Blocking Host Synchronization Invariants
 
@@ -947,8 +963,8 @@ Because a single host poller thread may multiplex multiple queues and VMs concur
 | Opcode | Name | Sync | Request Payload | Reply Payload |
 | :--- | :--- | :--- | :--- | :--- |
 | `0x0200` | `OP_VK_QUEUE_SUBMIT2` | Async/Sync | `qf_idx(u32)` \| `q_idx(u32)` \| `fence_handle(u64)` \| `fence_signal_epoch(u64)` \| `wait_sems[sem(u64), val(u64), stage(u64)]` \| `sig_sems[sem(u64), val(u64), stage(u64)]` \| `cmd_streams[blob]` | `vk_result(i32)` (if sync) |
-| `0x0201` | `OP_VK_QUEUE_WAIT_IDLE` | Sync | `queue_handle(u64)` | `vk_result(i32)` |
-| `0x0202` | `OP_VK_DEVICE_WAIT_IDLE` | Sync | `device_handle(u64)` | `vk_result(i32)` |
+| `0x0201` | `OP_VK_QUEUE_WAIT_IDLE` | Sync | `empty (0 B)` *(routed via `header.context_id`; optional `queue_handle(u64)` ignored)* | `vk_result(i32)` |
+| `0x0202` | `OP_VK_DEVICE_WAIT_IDLE` | Sync | `empty (0 B)` *(routed via `header.context_id`; optional `device_handle(u64)` ignored)* | `vk_result(i32)` |
 | `0x0203`–`0x0206` | `OP_VK_GET_SPARSE_* / QUEUE_BIND_SPARSE` | Sync | Sparse image format / memory reqs / bind info | `vk_result(i32)` \| sparse reqs |
 | `0x0207`–`0x0208` | `OP_VK_GET_CALIBRATEABLE_TIME_DOMAINS / TIMESTAMPS` | Sync | Time domain queries | `vk_result(i32)` \| timestamps |
 | `0x0220`–`0x022B` | `OP_VK_*_AS* / RT_PIPELINES / SHADER_GROUP_*` | Sync/Async | KHR Acceleration Structure & Ray Tracing Pipeline descriptors | `vk_result(i32)` \| handles / sizes |
@@ -1010,7 +1026,7 @@ Immediately following the 16-byte stream header are `cmd_count` sequential recor
 | `0x0003`–`0x0006` | `CMD_OP_DRAW[_INDEXED]_INDIRECT[_COUNT]` | `buffer(u64)` \| `offset(u64)` \| [`count_buf(u64)` \| `count_off(u64)`] \| `draw_count(u32)` \| `stride(u32)` |
 | `0x0007` | `CMD_OP_DISPATCH` | `group_x(u32)` \| `group_y(u32)` \| `group_z(u32)` |
 | `0x0008`–`0x0009` | `CMD_OP_DISPATCH_INDIRECT / BASE` | `buffer(u64)` \| `offset(u64)` / `base(3xu32)` \| `group(3xu32)` |
-| `0x0010` | `CMD_OP_BIND_PIPELINE` | `bind_point(u32: 0=GFX, 1=COMPUTE, 1000165000=RT)` \| `pad(u32)` \| `pipeline(u64)` |
+| `0x0010` | `CMD_OP_BIND_PIPELINE` | `16 B`: `pipeline(u64)` \| `bind_point(u32: 0=GFX, 1=COMPUTE, 1000165000=RT)` \| `pad(u32=0)` |
 | `0x0011` | `CMD_OP_BIND_DESCRIPTOR_SETS` | `bind_point(u32)` \| `first_set(u32)` \| `layout(u64)` \| `set_count(u32)` \| `dyn_off_count(u32)` \| `sets[u64]` \| `dyn_offsets[u32]` |
 | `0x0012` | `CMD_OP_PUSH_CONSTANTS` | `layout(u64)` \| `stage_flags(u32)` \| `offset(u32)` \| `size(u32)` \| `pad(u32=0)` \| `data[size]` *(`data` starts at `+24`)* |
 | `0x0013` | `CMD_OP_PUSH_DESCRIPTOR_SET` | `bind_point(u32)` \| `set(u32)` \| `layout(u64)` \| `writes[...]` |
@@ -1022,12 +1038,14 @@ Immediately following the 16-byte stream header are `cmd_count` sequential recor
 | `0x0026`–`0x0028` | `CMD_OP_BEGIN/NEXT/END_RENDER_PASS2` | `40 B`/`52 B`: `rp(u64)` \| `fb(u64)` \| `width(u32)` \| `height(u32)` \| `clear_rgba[4 x f32]` \| `[has_depth(u32), depth_bits(f32), stencil(u32)]` / `contents(u32)` / empty |
 | `0x0029` | `CMD_OP_CLEAR_ATTACHMENTS` | `att_cnt(u32)` \| `rect_cnt(u32)` \| `atts[...]` \| `rects[...]` |
 | `0x0030` | `CMD_OP_COPY_BUFFER2` | `src(u64)` \| `dst(u64)` \| `region_cnt(u32)` \| `pad(u32=0)` \| `regions[src_off(u64), dst_off(u64), size(u64)]` |
-| `0x0031`, `0x0034`–`0x0035` | `CMD_OP_COPY_IMAGE2 / BLIT_IMAGE2 / RESOLVE_IMAGE2` | `src(u64)` \| `dst(u64)` \| [layouts] \| `region_cnt(u32)` \| `regions[...]` |
-| `0x0032`–`0x0033` | `CMD_OP_COPY_BUFFER_TO_IMAGE2 / IMAGE_TO_BUFFER2` | `32 B` compact or `76 B` extended (`buffer(u64)`, `image(u64)`, layout, buffer offset/row_len/img_height, subresource, image offset/extent) |
+| `0x0031` | `CMD_OP_COPY_IMAGE2` | Single region (no `region_cnt`): `32 B` compact `src(u64)` \| `dst(u64)` \| `src_layout(u32)` \| `dst_layout(u32)` \| `w(u32)` \| `h(u32)` + optional `+32 aspect(u32)` \| `+36 depth(u32)` (`40 B`); or `88 B` extended appending `src_mip(u32)` \| `src_base_layer(u32)` \| `src_layer_cnt(u32)` \| `sx(i32)` \| `sy(i32)` \| `sz(i32)` \| `dst_mip(u32)` \| `dst_base_layer(u32)` \| `dst_layer_cnt(u32)` \| `dx(i32)` \| `dy(i32)` \| `dz(i32)` |
+| `0x0032`–`0x0033` | `CMD_OP_COPY_BUFFER_TO_IMAGE2 / IMAGE_TO_BUFFER2` | `32 B` compact: `src(u64)` \| `dst(u64)` \| `layout(u32)` \| `width(u32)` \| `height(u32)` \| `aspect(u32)` (`src` is buffer for `0x0032`, image for `0x0033`); or `76 B` extended appending `+32 buf_off(u64)` \| `+40 row_len(u32)` \| `+44 img_height(u32)` \| `+48 mip(u32)` \| `+52 base_layer(u32)` \| `+56 layer_cnt(u32)` \| `+60 off_x(i32)` \| `+64 off_y(i32)` \| `+68 off_z(i32)` \| `+72 depth(u32)` |
+| `0x0034` | `CMD_OP_BLIT_IMAGE2` | Single region (no `region_cnt`): `40 B` compact `src(u64)` \| `dst(u64)` \| `src_layout(u32)` \| `dst_layout(u32)` \| `sw(u32)` \| `sh(u32)` \| `dw(u32)` \| `dh(u32)` + optional `+40 aspect(u32)` \| `+44 filter(u32)` (`48 B`); or `96..116 B` extended appending `src_offsets[6 x i32]` \| `dst_offsets[6 x i32]` \| `[src_mip(u32), dst_mip(u32), src_layer(u32), dst_layer(u32), layer_cnt(u32)]` |
+| `0x0035` | `CMD_OP_RESOLVE_IMAGE2` | `src(u64)` \| `dst(u64)` \| `src_layout(u32)` \| `dst_layout(u32)` \| resolve region descriptor |
 | `0x0036`–`0x0037` | `CMD_OP_FILL_BUFFER / UPDATE_BUFFER` | `FILL`: `dst(u64)` \| `offset(u64)` \| `size(u64)` \| `data(u32)`; `UPDATE`: `dst(u64)` \| `offset(u64)` \| `size(u32)` \| `pad(u32=0)` \| `data[size]` |
 | `0x0038`–`0x0039` | `CMD_OP_CLEAR_COLOR / DEPTH_STENCIL_IMAGE` | `CLEAR_COLOR`: `32 B`/`48 B` `img(u64)` \| `layout(u32)` \| `clear_rgba[4 x f32]` \| `aspect(u32)` \| `[base_mip, levels, base_layer, layers]`; `CLEAR_DS`: depth/stencil clear + ranges |
-| `0x003A`–`0x0043` | Dynamic State & EDS1/EDS2 (`VIEWPORT`, `SCISSOR`, `BLEND_CONSTANTS`, `LINE_WIDTH`, `DEPTH_BIAS`, `DEPTH_BOUNDS`, `STENCIL_MASK_REF`, `CULL_FRONT_TOPOLOGY`, `DEPTH_STENCIL_OPS`, `EDS2`) | Typed little-endian dynamic state values (`0x0040 STENCIL_MASK_REF` is `12 B`: `kind(u32: 0..2)` \| `face(u32)` \| `value(u32)`) |
-| `0x0044`–`0x0047` | Queries (`RESET`, `BEGIN_END`, `WRITE_TIMESTAMP2`, `COPY_RESULTS`) | `0x0045 BEGIN_END_QUERY`: `16 B` `pool(u64)` \| `query(u32)` \| `flags_or_end(u32; bit 31 = end)`; `RESET`/`TIMESTAMP2`/`COPY`: `pool(u64)`, `first/query(u32)`, `count/stage`, `[dst_buf, stride]` |
+| `0x003A`–`0x0043` | Dynamic State & EDS1/EDS2 (`VIEWPORT`, `SCISSOR`, `BLEND_CONSTANTS`, `LINE_WIDTH`, `DEPTH_BIAS`, `DEPTH_BOUNDS`, `STENCIL_MASK_REF`, `CULL_FRONT_TOPOLOGY`, `DEPTH_STENCIL_OPS`, `EDS2`) | Typed little-endian dynamic state values: `0x003A VIEWPORT_WITH_COUNT` is `count(u32)` \| `pad(u32=0)` \| `viewports[count x 24 B]`; `0x003B SCISSOR_WITH_COUNT` is `count(u32)` \| `pad(u32=0)` \| `scissors[count x 16 B]`; `0x0040 STENCIL_MASK_REF` is `12 B`: `kind(u32: 0..2)` \| `face(u32)` \| `value(u32)` |
+| `0x0044`–`0x0047` | Queries (`RESET`, `BEGIN_END`, `WRITE_TIMESTAMP2`, `COPY_RESULTS`) | `0x0045 BEGIN_END_QUERY`: `16 B` `pool(u64)` \| `query(u32)` \| `flags_or_end(u32; bit 31 = end)`; `0x0046 WRITE_TIMESTAMP2`: `16 B` `query_pool(u64)` \| `stage(u32)` \| `query(u32)`; `RESET`/`COPY`: `pool(u64)`, `first(u32)`, `count(u32)`, `[dst_buf, stride]` |
 | `0x004A`–`0x004F` | Transform Feedback & Indexed Queries | XFB buffer bindings, begin/end, indexed queries, draw indirect byte count |
 | `0x0050`–`0x005F` | EDS3 (`0x0050..0x005D`) & Conditional Rendering (`0x005E..0x005F`) | Extended Dynamic State 3 toggles/equations/masks & conditional rendering bounds |
 | `0x0060`–`0x006F` | Debug Utils Labels, Additional Dynamic States, Mesh Shaders (`0x006B..0x006D`), Dynamic Rendering Attachment Locations (`0x006E..0x006F`) | UTF-8 label + color, line stipple / FSR / mesh task counts / attachment maps |
@@ -1100,7 +1118,7 @@ Every CUDA reply payload begins with a 1-byte variant tag followed immediately b
 | `5` | `RESP_TAG_DATA` | `9 + N B` | `tag(u8=5)` \| `cu_result(u32)` \| `len(u32)` \| `raw_bytes[len]` |
 | `6` | `RESP_TAG_F32` | `9 B` | `tag(u8=6)` \| `cu_result(u32)` \| `value_bits(f32)` |
 | `7` | `RESP_TAG_I32_PAIR` | `13 B` | `tag(u8=7)` \| `cu_result(u32)` \| `first(i32)` \| `second(i32)` |
-| `8` | `RESP_TAG_PARAM_INFO` | `9 + 8*K B` | `tag(u8=8)` \| `cu_result(u32)` \| `count(u32)` \| `offsets[count x u32]` \| `sizes[count x u32]` |
+| `8` | `RESP_TAG_PARAM_INFO` | `13 + 4*(N+M) B` (`13 + 8*K B` when `N=M=K`) | `tag(u8=8)` \| `cu_result(u32)` \| `offset_count(u32 <= 256)` \| `offsets[offset_count x u32]` \| `size_count(u32 <= 256)` \| `sizes[size_count x u32]` |
 
 ### 5.3 CUDA Protocol Semantics & Fast Paths
 
@@ -1125,12 +1143,15 @@ Every CUDA reply payload begins with a 1-byte variant tag followed immediately b
 
 | Opcode | Name | Sync | Request Payload | Reply Payload |
 | :--- | :--- | :--- | :--- | :--- |
-| `0x0801` | `OP_WSI_CREATE_SWAPCHAIN` | Sync | `swapchain_handle(u64)` \| `old_swapchain(u64)` \| `image_handles[u64]` \| `width(u32)` \| `height(u32)` \| `vk_format(i32)` \| `image_usage(u32)` \| `present_mode_vk(i32)` \| `helios_present_mode(u8)` \| optional `[view_formats[i32], allow_direct_export(u8)]` | `vk_result(i32)` \| `timeline_sync_slot(u16)` \| `present_id_sync_slot(u16)` \| `image_count(u32)` \| optional `direct_present_capable(u8)` |
-| `0x0802` | `OP_WSI_DESTROY_SWAPCHAIN` | Sync | `swapchain_handle(u64)` | `vk_result(i32)` |
+| `0x0801` | `OP_WSI_CREATE_SWAPCHAIN` | Sync | `swapchain_handle(u64)` \| `old_swapchain(u64)` \| `image_handles[u64]` \| `width(u32)` \| `height(u32)` \| `vk_format(i32)` \| `image_usage(u32)` \| `present_mode_vk(i32)` \| `helios_present_mode(u8)` \| optional `[view_formats[i32], allow_direct_export(u8)]` | `21 B`: `vk_result(i32)` \| `timeline_sync_slot(u16)` \| `present_id_sync_slot(u16)` \| `image_count(u32)` \| `direct_present_capable(u8)` \| `swapchain_handle(u64)` *(legacy `12 B` prefix omits trailing fields; `direct_present_capable` defaults to `0`)* |
+| `0x0802` | `OP_WSI_DESTROY_SWAPCHAIN` | Sync | `swapchain_handle(u64)` | `empty (0 B)` on success |
 | `0x0803` | `OP_WSI_ACQUIRE_SYNC` | Sync | `36 B`: `swapchain_handle(u64)` \| `image_index(u32)` \| `semaphore_handle(u64)` \| `fence_handle(u64)` \| `fence_epoch(u64)` | `vk_result(i32)` |
 | `0x0804` | `OP_WSI_PRESENT` | Async/Sync | `swapchain_handle(u64)` \| `qf_idx(u32)` \| `q_idx(u32)` \| `image_index(u32)` \| `mode(u8)` \| `flags(u16)` \| `present_id(u64)` \| `guest_submit_ns(u64)` \| `readback_buffer_handle(u64)` \| `wait_semaphores[u64]` | `vk_result(i32)` \| `width(u32)` \| `height(u32)` \| `stride(u32)` \| `stream_pixels(blob)` \| optional `[pixel_encoding(u8), [dirty_y_start(u32), dirty_y_end(u32), shm_payload_len(u32)]]` |
 | `0x0805` | `OP_WSI_WAIT_FOR_PRESENT` | Sync | `swapchain_handle(u64)` \| `present_id(u64)` \| `timeout_ns(u64)` | `vk_result(i32)` |
-| `0x0806` | `OP_WSI_SET_CURSOR` | Async | `18 B` hdr: `swapchain_handle(u64)` \| `visible(u8)` \| `pad0(u8)` \| `width(u16)` \| `height(u16)` \| `hotspot_x(u16)` \| `hotspot_y(u16)` \| `pad1(u16)` + `rgba(blob)` | *(none)* |
+| `0x0806` | `OP_WSI_SET_CURSOR` | Async | `20 B` hdr: `swapchain_handle(u64)` \| `visible(u8)` \| `pad0(u8)` \| `width(u16)` \| `height(u16)` \| `hotspot_x(u16)` \| `hotspot_y(u16)` \| `pad1(u16)` + `rgba(blob)` | *(none)* |
+
+- **`OP_WSI_PRESENT` `flags` (`u16`) Constants**: `WSI_PRESENT_FLAG_ASYNC_READBACK = 0x1000`, `WSI_PRESENT_FLAG_ALLOW_SHM_DELTA = 0x2000`, `WSI_PRESENT_FLAG_FULL_FRAME = 0x4000`, `WSI_PRESENT_FLAG_ALLOW_RLE4 = 0x8000`.
+- **`pixel_encoding` (`u8`) Constants**: `PIXEL_ENCODING_RAW = 0`, `PIXEL_ENCODING_RLE4 = 1`.
 
 #### Presentation Mode State Machine (`PresentMode`)
 
@@ -1308,8 +1329,8 @@ An independent guest, broker, host, or display-streamer implementation MUST pass
 | **C2** | SPSC Ring Wrap & TOCTOU | Packets spanning ring wrap emit 8-byte `OP_NOP_PAD (0x0000)` sentinel and resume at offset `0`; consumer copies header before validation, rejects `FLAG_COMPRESSED` on SHM, and rejects `used > cap`. |
 | **C3** | `BulkArena` & H2G Spill | Payloads exceeding `comp_tx.max_inline_packet_bytes - 32` spill to H2G `BulkArena` (not checked against `cmd_rx`); wrap-linearized slices verify 64B alignment, `arena_epoch`, `flags == 0`, and non-underflowing FIFO tail advance. |
 | **C4** | `COHERENT_SHM` Security | `OP_VK_REGISTER_SHM_MEMORY` rejects `offset < coherent_heap_offset`, `size == 0`, `offset + size > total_shm_size`, and misaligned host pointers; does NOT zero-fill imported `COHERENT_SHM` bytes while zero-filling `HostShadow` `HOST_VISIBLE` allocations. |
-| **C5** | Guest Broker Leases | Linux `SCM_RIGHTS` + Windows Named Pipe deliver 32B `"HLBR"` reply; 16B `"HLBC"` `ACQUIRE`/`RELEASE` manages 8 MiB sub-slabs; client crash triggers `OP_CTRL_DESTROY_CONTEXT` with `context_id = u64::MAX` or queue quarantine. |
-| **C6** | Stream Auth & Framing | Rejects frames `> 16 KiB` pre-auth, `OP_NOP_PAD`, `FLAG_BULK_REF`, `ClientKind::Viewer`, expired tickets, bad HMACs, and replayed JTIs; decodes `FLAG_COMPRESSED` LZ4 blocks up to `64 MiB`. |
+| **C5** | Guest Broker Leases | Linux `SCM_RIGHTS` + Windows Named Pipe deliver 32B `"HLBR"` reply; 16B `"HLBC"` `ACQUIRE`/`RELEASE` manages 8 MiB sub-slabs; client crash triggers `OP_CTRL_DESTROY_CONTEXT` on each leased queue with `context_id = 0xFFFFFFFFFFFFFFFF` or queue quarantine. |
+| **C6** | Stream Auth & Framing | Rejects frames `> 16 KiB` pre-auth, `OP_NOP_PAD`, `FLAG_BULK_REF`, `Viewer (2)`, expired tickets (`now_unix_s >= expires_unix_s`), non-`0x00010000` versions, bad HMACs, and replayed JTIs; guest stream clients decode `FLAG_COMPRESSED` LZ4 replies up to `64 MiB`. |
 | **C7** | Vulkan Sync & Non-Blocking | Unmet timeline-semaphore waits in `OP_VK_QUEUE_SUBMIT2` defer unconditionally regardless of hardware queue count and resume when signaled; fence/semaphore/query waits are bounded to `<= 25 ms`; `vkGetQueryPoolResults` strips `WAIT_BIT`; `vkCmdWaitEvents` attaches a global L2 barrier. |
 | **C8** | `HostShadow` Coherency | 256-byte dirty-block readback preserves concurrent unflushed CPU writes (`preserve_cpu_dirty`), forces merge gap `0` when GPU readbacks are pending, and clears OS write-watch bits only on fully covered 4 KiB pages. |
 | **C9** | `HCMD` Stream & Compute/Gfx | `"HCMD"` v1 16B header + 8B-aligned records splice secondary CBs cleanly, execute real compute/graphics shaders with `"GPIP"` state, dynamic UBO offsets, depth-only render passes, and authentic hardware memory requirements. |
