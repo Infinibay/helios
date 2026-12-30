@@ -21,7 +21,7 @@ def id_ptr(id: UInt32) -> RawPtr
   if id == 0_u32 then Ffi.null else Ffi.ptr_add(Ffi.null, id.to_i64) end
 end
 
-pub def copy_sv_cstr(dst: RawPtr, cap: Int64, sv: StrView)
+pub trusted def copy_sv_cstr(dst: RawPtr, cap: Int64, sv: StrView)
   return if Ffi.null?(dst) || cap <= 1
   n = if sv.size < cap - 1 then sv.size else cap - 1 end
   i: Int64 = 0
@@ -36,7 +36,7 @@ pub def copy_sv_cstr(dst: RawPtr, cap: Int64, sv: StrView)
   end
 end
 
-pub def get_wgl_ext_cstr_ptr -> RawPtr
+pub trusted def get_wgl_ext_cstr_ptr -> RawPtr
   trusted(reason: "initialize and return static WGL extensions string") do
     if Mem.volatile_read_u32(Mem.addr_of(G_WGL_EXT_INIT)) == 0_u32
       copy_sv_cstr(Mem.addr_of(G_WGL_EXT_BUF), 512, wgl.WGL_EXTENSIONS_STR)
@@ -55,18 +55,18 @@ pub def int32_to_f32_bits(val: Int32) -> UInt32
 end
 
 #[extern_c(no_unwind, system)]
-pub def wgl_get_extensions_string_arb(hdc: RawPtr) -> RawPtr
+pub trusted def wgl_get_extensions_string_arb(hdc: RawPtr) -> RawPtr
   _ = hdc
   get_wgl_ext_cstr_ptr
 end
 
 #[extern_c(no_unwind, system)]
-pub def wgl_get_extensions_string_ext -> RawPtr
+pub trusted def wgl_get_extensions_string_ext -> RawPtr
   get_wgl_ext_cstr_ptr
 end
 
 #[extern_c(no_unwind, system)]
-pub def wgl_get_pixel_format_attrib_iv_arb(
+pub trusted def wgl_get_pixel_format_attrib_iv_arb(
   hdc: RawPtr,
   i_pixel_format: Int32,
   i_layer_plane: Int32,
@@ -91,7 +91,7 @@ end
 
 # Dedicated float-output thunk for wglGetPixelFormatAttribfvARB (writes IEEE 754 f32 values to pfValues).
 #[extern_c(no_unwind, system)]
-pub def wgl_get_pixel_format_attrib_fv_arb(
+pub trusted def wgl_get_pixel_format_attrib_fv_arb(
   hdc: RawPtr,
   i_pixel_format: Int32,
   i_layer_plane: Int32,
@@ -116,7 +116,7 @@ pub def wgl_get_pixel_format_attrib_fv_arb(
 end
 
 #[extern_c(no_unwind, system)]
-pub def wgl_choose_pixel_format_arb(
+pub trusted def wgl_choose_pixel_format_arb(
   hdc: RawPtr,
   pi_attrib_ilist: RawPtr,
   pf_attrib_flist: RawPtr,
@@ -149,7 +149,7 @@ pub def wgl_get_swap_interval_ext -> Int32
 end
 
 #[extern_c(no_unwind, system)]
-pub def wgl_create_pbuffer_arb(hdc: RawPtr, pf: Int32, width: Int32, height: Int32, attribs: RawPtr) -> RawPtr
+pub trusted def wgl_create_pbuffer_arb(hdc: RawPtr, pf: Int32, width: Int32, height: Int32, attribs: RawPtr) -> RawPtr
   _ = (hdc, attribs)
   return Ffi.null if !oabi.wgl_pfd_index_valid?(pf, wgl.TOTAL_PIXEL_FORMATS) || width <= 0_i32 || height <= 0_i32
   trusted(reason: "allocate pbuffer handle") do
@@ -160,20 +160,20 @@ pub def wgl_create_pbuffer_arb(hdc: RawPtr, pf: Int32, width: Int32, height: Int
 end
 
 #[extern_c(no_unwind, system)]
-pub def wgl_get_pbuffer_dc_arb(hpbuf: RawPtr) -> RawPtr = hpbuf
+pub trusted def wgl_get_pbuffer_dc_arb(hpbuf: RawPtr) -> RawPtr = hpbuf
 
 #[extern_c(no_unwind, system)]
-pub def wgl_release_pbuffer_dc_arb(hpbuf: RawPtr, hdc: RawPtr) -> Int32
+pub trusted def wgl_release_pbuffer_dc_arb(hpbuf: RawPtr, hdc: RawPtr) -> Int32
   if Ffi.null?(hpbuf) || Ffi.null?(hdc) then 0_i32 else 1_i32 end
 end
 
 #[extern_c(no_unwind, system)]
-pub def wgl_destroy_pbuffer_arb(hpbuf: RawPtr) -> Int32
+pub trusted def wgl_destroy_pbuffer_arb(hpbuf: RawPtr) -> Int32
   if Ffi.null?(hpbuf) then 0_i32 else 1_i32 end
 end
 
 #[extern_c(no_unwind, system)]
-pub def wgl_query_pbuffer_arb(hpbuf: RawPtr, attrib: Int32, pi_value: RawPtr) -> Int32
+pub trusted def wgl_query_pbuffer_arb(hpbuf: RawPtr, attrib: Int32, pi_value: RawPtr) -> Int32
   return 0_i32 if Ffi.null?(hpbuf) || Ffi.null?(pi_value)
   val: Int32 = if attrib == gl.WGL_PBUFFER_WIDTH_ARB then 1280_i32 elsif attrib == gl.WGL_PBUFFER_HEIGHT_ARB then 720_i32 else 0_i32 end
   trusted(reason: "write pbuffer attribute") do
@@ -182,14 +182,14 @@ pub def wgl_query_pbuffer_arb(hpbuf: RawPtr, attrib: Int32, pi_value: RawPtr) ->
   1_i32
 end
 
-pub def set_current_read_dc!(read_hdc: RawPtr)
+pub trusted def set_current_read_dc!(read_hdc: RawPtr)
   trusted(reason: "record read DC for WGL_ARB_make_current_read") do
     G_CUR_READ_HDC = read_hdc
   end
 end
 
 #[extern_c(no_unwind, system)]
-pub def wgl_get_current_read_dc_arb -> RawPtr
+pub trusted def wgl_get_current_read_dc_arb -> RawPtr
   trusted(reason: "return current read DC") do
     G_CUR_READ_HDC
   end
@@ -197,7 +197,7 @@ end
 
 # WGL_NV_DX_interop2 thunks (aliases identical SharedResourceTable global_surf_id)
 #[extern_c(no_unwind, system)]
-pub def wgl_dx_open_device_nv(dx_device: RawPtr) -> RawPtr
+pub trusted def wgl_dx_open_device_nv(dx_device: RawPtr) -> RawPtr
   return Ffi.null if Ffi.null?(dx_device)
   trusted(reason: "allocate WGL_NV_DX_interop2 device handle") do
     id = Mem.volatile_read_u32(Mem.addr_of(G_DX_DEV_SEQ))
@@ -207,12 +207,12 @@ pub def wgl_dx_open_device_nv(dx_device: RawPtr) -> RawPtr
 end
 
 #[extern_c(no_unwind, system)]
-pub def wgl_dx_close_device_nv(h_device: RawPtr) -> Int32
+pub trusted def wgl_dx_close_device_nv(h_device: RawPtr) -> Int32
   if Ffi.null?(h_device) then 0_i32 else 1_i32 end
 end
 
 #[extern_c(no_unwind, system)]
-pub def wgl_dx_register_object_nv(
+pub trusted def wgl_dx_register_object_nv(
   h_device: RawPtr,
   dx_object: RawPtr,
   gl_name: UInt32,
@@ -229,22 +229,22 @@ pub def wgl_dx_register_object_nv(
 end
 
 #[extern_c(no_unwind, system)]
-pub def wgl_dx_unregister_object_nv(h_device: RawPtr, h_object: RawPtr) -> Int32
+pub trusted def wgl_dx_unregister_object_nv(h_device: RawPtr, h_object: RawPtr) -> Int32
   if Ffi.null?(h_device) || Ffi.null?(h_object) then 0_i32 else 1_i32 end
 end
 
 #[extern_c(no_unwind, system)]
-pub def wgl_dx_lock_unlock_objects_nv(h_device: RawPtr, count: Int32, h_objects: RawPtr) -> Int32
+pub trusted def wgl_dx_lock_unlock_objects_nv(h_device: RawPtr, count: Int32, h_objects: RawPtr) -> Int32
   if Ffi.null?(h_device) || count <= 0_i32 || Ffi.null?(h_objects) then 0_i32 else 1_i32 end
 end
 
 #[extern_c(no_unwind, system)]
-pub def wgl_dx_set_share_handle_nv(dx_object: RawPtr, share_handle: RawPtr) -> Int32
+pub trusted def wgl_dx_set_share_handle_nv(dx_object: RawPtr, share_handle: RawPtr) -> Int32
   if Ffi.null?(dx_object) || Ffi.null?(share_handle) then 0_i32 else 1_i32 end
 end
 
 #[extern_c(no_unwind, system)]
-pub def wgl_dx_object_access_nv(h_object: RawPtr, access: UInt32) -> Int32
+pub trusted def wgl_dx_object_access_nv(h_object: RawPtr, access: UInt32) -> Int32
   _ = access
   if Ffi.null?(h_object) then 0_i32 else 1_i32 end
 end

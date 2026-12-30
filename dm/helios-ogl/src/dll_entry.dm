@@ -309,7 +309,7 @@ def gl_draw_elements_thunk(mode: UInt32, count: Int32, idx_type: UInt32, indices
 end
 
 #[extern_c(no_unwind, system)]
-def wgl_create_context_attribs_arb(hdc: RawPtr, h_share_ctx: RawPtr, attrib_list: RawPtr) -> RawPtr
+trusted def wgl_create_context_attribs_arb(hdc: RawPtr, h_share_ctx: RawPtr, attrib_list: RawPtr) -> RawPtr
   _ = attrib_list
   ctx = drv_create_context(hdc)
   if !Ffi.null?(ctx) && !Ffi.null?(h_share_ctx)
@@ -319,7 +319,7 @@ def wgl_create_context_attribs_arb(hdc: RawPtr, h_share_ctx: RawPtr, attrib_list
 end
 
 #[extern_c(no_unwind, system)]
-def wgl_make_context_current_arb(draw_hdc: RawPtr, read_hdc: RawPtr, hglrc: RawPtr) -> Int32
+trusted def wgl_make_context_current_arb(draw_hdc: RawPtr, read_hdc: RawPtr, hglrc: RawPtr) -> Int32
   ext.set_current_read_dc!(read_hdc)
   if Ffi.null?(hglrc)
     drv_release_context(hglrc)
@@ -363,8 +363,7 @@ end
 # ============================================================================
 
 #[export("DllMain", cc: "system")]
-pub def dll_main(hinst: RawPtr, reason: UInt32, reserved: RawPtr) -> Int32
-  _ = reserved
+pub trusted def dll_main(hinst: RawPtr, reason: UInt32, reserved: RawPtr) -> Int32
   if reason == DLL_PROCESS_ATTACH
     trusted(reason: "DllMain loader-lock-safe attach: DisableThreadLibraryCalls + TlsAlloc only") do
       _ = kernel32.disable_thread_library_calls(hinst)
@@ -372,8 +371,8 @@ pub def dll_main(hinst: RawPtr, reason: UInt32, reserved: RawPtr) -> Int32
       Mem.volatile_write_u32(Mem.addr_of(G_TLS_CTX_SLOT), slot)
     end
   elsif reason == DLL_PROCESS_DETACH
-    trusted(reason: "DllMain detach: detach live SHM session and release TLS slot") do
-      if !Ffi.null?(G_SHM_SESSION_PTR)
+    trusted(reason: "DllMain detach: loader-lock-safe teardown (SHM escape only on FreeLibrary; KMD reclaims on ExitProcess)") do
+      if Ffi.null?(reserved) && !Ffi.null?(G_SHM_SESSION_PTR)
         shmb.detach_ogl_shm_session!(G_SHM_SESSION_PTR)
         G_SHM_SESSION_PTR = Ffi.null
       end
@@ -393,7 +392,7 @@ pub def drv_validate_version(ul_version: UInt32) -> Int32
 end
 
 #[export("DrvSetCallbackProcs", cc: "system")]
-pub def drv_set_callback_procs(n_procs: Int32, p_procs: RawPtr)
+pub trusted def drv_set_callback_procs(n_procs: Int32, p_procs: RawPtr)
   _ = p_procs
   if n_procs >= 0_i32
     trusted(reason: "record opengl32.dll callback proc count") do
@@ -403,7 +402,7 @@ pub def drv_set_callback_procs(n_procs: Int32, p_procs: RawPtr)
 end
 
 #[export("DrvDescribePixelFormat", cc: "system")]
-pub def drv_describe_pixel_format(hdc: RawPtr, i_pixel_format: Int32, n_bytes: UInt32, ppfd: RawPtr) -> Int32
+pub trusted def drv_describe_pixel_format(hdc: RawPtr, i_pixel_format: Int32, n_bytes: UInt32, ppfd: RawPtr) -> Int32
   _ = hdc
   if !Ffi.null?(ppfd) && n_bytes >= 40_u32 && oabi.wgl_pfd_index_valid?(i_pixel_format, wgl.TOTAL_PIXEL_FORMATS)
     pfd = wgl.fill_pfd(i_pixel_format)
@@ -420,7 +419,7 @@ pub def drv_describe_pixel_format(hdc: RawPtr, i_pixel_format: Int32, n_bytes: U
 end
 
 #[export("DrvSetPixelFormat", cc: "system")]
-pub def drv_set_pixel_format(hdc: RawPtr, i_pixel_format: Int32) -> Int32
+pub trusted def drv_set_pixel_format(hdc: RawPtr, i_pixel_format: Int32) -> Int32
   return 0_i32 if Ffi.null?(hdc) || !oabi.wgl_pfd_index_valid?(i_pixel_format, wgl.TOTAL_PIXEL_FORMATS)
   trusted(reason: "record active pixel format") do
     Mem.volatile_write_u32(Mem.addr_of(G_CURRENT_PF), i_pixel_format.to_u32)
@@ -429,10 +428,10 @@ pub def drv_set_pixel_format(hdc: RawPtr, i_pixel_format: Int32) -> Int32
 end
 
 #[export("DrvCreateContext", cc: "system")]
-pub def drv_create_context(hdc: RawPtr) -> RawPtr = drv_create_layer_context(hdc, 0_i32)
+pub trusted def drv_create_context(hdc: RawPtr) -> RawPtr = drv_create_layer_context(hdc, 0_i32)
 
 #[export("DrvCreateLayerContext", cc: "system")]
-pub def drv_create_layer_context(hdc: RawPtr, i_layer_plane: Int32) -> RawPtr
+pub trusted def drv_create_layer_context(hdc: RawPtr, i_layer_plane: Int32) -> RawPtr
   return Ffi.null if Ffi.null?(hdc) || i_layer_plane != 0_i32
   ensure_shm_session!(hdc)
   trusted(reason: "allocate OpenGL ICD context slot in static table") do
@@ -454,7 +453,7 @@ pub def drv_create_layer_context(hdc: RawPtr, i_layer_plane: Int32) -> RawPtr
 end
 
 #[export("DrvDeleteContext", cc: "system")]
-pub def drv_delete_context(dhglrc: RawPtr) -> Int32
+pub trusted def drv_delete_context(dhglrc: RawPtr) -> Int32
   cid = rawptr_to_u32_id(dhglrc)
   return 0_i32 if cid == 0_u32 || cid > 64_u32
   idx = (cid - 1_u32).to_i64
@@ -465,7 +464,7 @@ pub def drv_delete_context(dhglrc: RawPtr) -> Int32
 end
 
 #[export("DrvSetContext", cc: "system")]
-pub def drv_set_context(hdc: RawPtr, dhglrc: RawPtr, pfn_set_proc_table: RawPtr) -> RawPtr
+pub trusted def drv_set_context(hdc: RawPtr, dhglrc: RawPtr, pfn_set_proc_table: RawPtr) -> RawPtr
   ensure_proc_table!
   cid = rawptr_to_u32_id(dhglrc)
   return Ffi.null if cid == 0_u32 || cid > 64_u32
@@ -506,7 +505,7 @@ pub def drv_set_context(hdc: RawPtr, dhglrc: RawPtr, pfn_set_proc_table: RawPtr)
 end
 
 #[export("DrvReleaseContext", cc: "system")]
-pub def drv_release_context(dhglrc: RawPtr) -> Int32
+pub trusted def drv_release_context(dhglrc: RawPtr) -> Int32
   cid = rawptr_to_u32_id(dhglrc)
   trusted(reason: "clear TLS slot and complete deferred delete") do
     slot = Mem.volatile_read_u32(Mem.addr_of(G_TLS_CTX_SLOT))
@@ -523,7 +522,7 @@ pub def drv_release_context(dhglrc: RawPtr) -> Int32
 end
 
 #[export("DrvCopyContext", cc: "system")]
-pub def drv_copy_context(src: RawPtr, dst: RawPtr, mask: UInt32) -> Int32
+pub trusted def drv_copy_context(src: RawPtr, dst: RawPtr, mask: UInt32) -> Int32
   _ = mask
   s = rawptr_to_u32_id(src)
   d = rawptr_to_u32_id(dst)
@@ -537,7 +536,7 @@ pub def drv_copy_context(src: RawPtr, dst: RawPtr, mask: UInt32) -> Int32
 end
 
 #[export("DrvShareLists", cc: "system")]
-pub def drv_share_lists(dhglrc1: RawPtr, dhglrc2: RawPtr) -> Int32
+pub trusted def drv_share_lists(dhglrc1: RawPtr, dhglrc2: RawPtr) -> Int32
   c1 = rawptr_to_u32_id(dhglrc1)
   c2 = rawptr_to_u32_id(dhglrc2)
   return 0_i32 if c1 == 0_u32 || c1 > 64_u32 || c2 == 0_u32 || c2 > 64_u32
@@ -549,7 +548,7 @@ pub def drv_share_lists(dhglrc1: RawPtr, dhglrc2: RawPtr) -> Int32
 end
 
 #[export("DrvGetProcAddress", cc: "system")]
-pub def drv_get_proc_address(lpsz_proc: RawPtr) -> RawPtr
+pub trusted def drv_get_proc_address(lpsz_proc: RawPtr) -> RawPtr
   return Ffi.null if Ffi.null?(lpsz_proc)
   if cstr_eq_sv?(lpsz_proc, "wglGetExtensionsStringARB") then Ffi.fn_addr(ext.wgl_get_extensions_string_arb)
   elsif cstr_eq_sv?(lpsz_proc, "wglGetExtensionsStringEXT") then Ffi.fn_addr(ext.wgl_get_extensions_string_ext)
@@ -580,7 +579,7 @@ pub def drv_get_proc_address(lpsz_proc: RawPtr) -> RawPtr
 end
 
 #[export("DrvSwapBuffers", cc: "system")]
-pub def drv_swap_buffers(hdc: RawPtr) -> Int32
+pub trusted def drv_swap_buffers(hdc: RawPtr) -> Int32
   return 0_i32 if Ffi.null?(hdc)
   trusted(reason: "flush HCMD on live SHM CmdRing, emit 48B WDDM sync token, and flush GDI") do
     seq = Mem.volatile_read_u64(Mem.addr_of(G_PRESENT_SEQ))
@@ -594,42 +593,42 @@ pub def drv_swap_buffers(hdc: RawPtr) -> Int32
 end
 
 #[export("DrvSwapLayerBuffers", cc: "system")]
-pub def drv_swap_layer_buffers(hdc: RawPtr, fu_planes: UInt32) -> Int32
+pub trusted def drv_swap_layer_buffers(hdc: RawPtr, fu_planes: UInt32) -> Int32
   _ = fu_planes
   drv_swap_buffers(hdc)
 end
 
 #[export("DrvPresentBuffers", cc: "system")]
-pub def drv_present_buffers(hdc: RawPtr, p_present_data: RawPtr) -> Int32
+pub trusted def drv_present_buffers(hdc: RawPtr, p_present_data: RawPtr) -> Int32
   return 0_i32 if Ffi.null?(hdc) || Ffi.null?(p_present_data)
   drv_swap_buffers(hdc)
 end
 
 #[export("DrvDescribeLayerPlane", cc: "system")]
-pub def drv_describe_layer_plane(hdc: RawPtr, i_pf: Int32, i_plane: Int32, n_bytes: UInt32, plpd: RawPtr) -> Int32
+pub trusted def drv_describe_layer_plane(hdc: RawPtr, i_pf: Int32, i_plane: Int32, n_bytes: UInt32, plpd: RawPtr) -> Int32
   _ = (hdc, i_pf, i_plane, n_bytes, plpd)
   0_i32
 end
 
 #[export("DrvSetLayerPaletteEntries", cc: "system")]
-pub def drv_set_layer_palette_entries(hdc: RawPtr, i_plane: Int32, i_start: Int32, c_entries: Int32, pcr: RawPtr) -> Int32
+pub trusted def drv_set_layer_palette_entries(hdc: RawPtr, i_plane: Int32, i_start: Int32, c_entries: Int32, pcr: RawPtr) -> Int32
   _ = (hdc, i_plane, i_start, c_entries, pcr)
   0_i32
 end
 
 #[export("DrvGetLayerPaletteEntries", cc: "system")]
-pub def drv_get_layer_palette_entries(hdc: RawPtr, i_plane: Int32, i_start: Int32, c_entries: Int32, pcr: RawPtr) -> Int32
+pub trusted def drv_get_layer_palette_entries(hdc: RawPtr, i_plane: Int32, i_start: Int32, c_entries: Int32, pcr: RawPtr) -> Int32
   _ = (hdc, i_plane, i_start, c_entries, pcr)
   0_i32
 end
 
 #[export("DrvRealizeLayerPalette", cc: "system")]
-pub def drv_realize_layer_palette(hdc: RawPtr, i_plane: Int32, b_realize: Int32) -> Int32
+pub trusted def drv_realize_layer_palette(hdc: RawPtr, i_plane: Int32, b_realize: Int32) -> Int32
   _ = (hdc, i_plane, b_realize)
   0_i32
 end
 
 #[export("DrvNotify", cc: "system")]
-pub def drv_notify(hdc: RawPtr, ul_event: UInt32, p_data: RawPtr)
+pub trusted def drv_notify(hdc: RawPtr, ul_event: UInt32, p_data: RawPtr)
   _ = (hdc, ul_event, p_data)
 end
