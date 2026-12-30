@@ -1,0 +1,408 @@
+# Helios UMD11 — DXGI 1.5 Base DDI Functions & Dual-Queue Cross-Process Sync (`no_alloc`)
+# Owns:    All 23 DXGI1_5_DDI_BASE_FUNCTIONS callbacks + 48B HeliosDmaPrivateData dual-queue sync
+# Flow:    DXGI runtime -> ddi_dxgi -> pDXGIBaseCallbacks->pfnPresentCb (NEVER OP_WSI_PRESENT!) -> KMD
+# Safety:  100% no_alloc; KMD is SOLE HPRS scanout owner; ZERO direct OP_WSI_PRESENT calls
+
+module HeliosUmd11DdiDxgi
+no_alloc
+
+import ddi_abi as u_ddi
+import dynamic_ring as u_ring
+import hcmd_bridge as u_hcmd
+import state_machine as u_sm
+
+# ============================================================================
+# 1. DXGI DDI Arg Structs (`#[repr(C)]`)
+# ============================================================================
+
+#[repr(C)]
+pub struct DxgiDdiArgPresent
+  hDevice: RawPtr
+  hSurfaceToPresent: RawPtr
+  SrcSubResourceIndex: UInt32
+  hDstResource: RawPtr
+  DstSubResourceIndex: UInt32
+  pDXGIContext: RawPtr
+  Flags: UInt32
+  FlipInterval: UInt32
+end
+
+#[repr(C)]
+pub struct DxgiDdiArgRotateResourceIdentities
+  hDevice: RawPtr
+  pResources: RawPtr
+  Resources: UInt32
+end
+
+#[repr(C)]
+pub struct DxgiDdiArgBlt
+  hDevice: RawPtr
+  hDstResource: RawPtr
+  DstSubresource: UInt32
+  DstLeft: UInt32
+  DstTop: UInt32
+  DstRight: UInt32
+  DstBottom: UInt32
+  hSrcResource: RawPtr
+  SrcSubresource: UInt32
+  Flags: UInt32
+  Rotate: UInt32
+end
+
+#[repr(C)]
+pub struct DxgiDdiArgResolveSharedResource
+  hDevice: RawPtr
+  hResource: RawPtr
+end
+
+#[repr(C)]
+pub struct DxgiDdiArgOfferResources
+  hDevice: RawPtr
+  pResources: RawPtr
+  Resources: UInt32
+  Priority: UInt32
+end
+
+#[repr(C)]
+pub struct DxgiDdiArgReclaimResources
+  hDevice: RawPtr
+  pResources: RawPtr
+  pDiscarded: RawPtr
+  Resources: UInt32
+end
+
+#[repr(C)]
+pub struct DxgiDdiArgQueryResourceResidency
+  hDevice: RawPtr
+  pResources: RawPtr
+  pStatus: RawPtr
+  Resources: UInt32
+end
+
+#[repr(C)]
+pub struct DxgiDdiArgSetResourcePriority
+  hDevice: RawPtr
+  hResource: RawPtr
+  Priority: UInt32
+end
+
+#[repr(C)]
+pub struct DxgiDdiArgGetGammaCaps
+  hDevice: RawPtr
+  pGammaCapabilities: RawPtr
+end
+
+#[repr(C)]
+pub struct DxgiDdiArgTrimResidencySet
+  hDevice: RawPtr
+  TrimFlags: UInt32
+  NumBytesToTrim: UInt64
+end
+
+pub const DXGI_DDI_RESIDENCY_FULLY_RESIDENT: UInt32 = 1_u32
+
+# ============================================================================
+# 2. Internal Dual-Queue Present Helper (48B HeliosDmaPrivateData, NEVER OP_WSI_PRESENT!)
+# ============================================================================
+
+trusted def emit_wddm_present_token!(h_device: RawPtr, h_src: RawPtr, flags: UInt32, flip_interval: UInt32) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(h_device)
+  mut global_surf_id: UInt64 = 0_u64
+  if !Ffi.null?(h_src)
+    gid = u_hcmd.read_u64_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :global_surf_id]())
+    hh = u_hcmd.read_u64_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :host_handle]())
+    global_surf_id = if gid != 0_u64 then gid else hh end
+  end
+  sync_mode = if flip_interval == 0_u32 || (flags & 0x10_u32) != 0_u32
+    u_ddi.HLDT_FLAG_FLIP_IMMEDIATE
+  else
+    u_ddi.HLDT_FLAG_VSYNC
+  end
+  u_sm.device_flush_timeline_and_token!(
+    h_device,
+    u_ddi.HLDT_OP_PRESENT_PRIMARY,
+    u_ddi.HLDT_FLAG_WAIT_SEM | sync_mode,
+    global_surf_id,
+    true
+  )
+  u_ddi.S_OK
+end
+
+# ============================================================================
+# 3. All 23 DXGI1_5_DDI_BASE_FUNCTIONS Callbacks (`#[extern_c(no_unwind, system)]`)
+# ============================================================================
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_present(p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  h_dev = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgPresent, :hDevice]())
+  h_src = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgPresent, :hSurfaceToPresent]())
+  fl = u_hcmd.read_u32_at(p_arg, Mem.offset_of[DxgiDdiArgPresent, :Flags]())
+  fi = u_hcmd.read_u32_at(p_arg, Mem.offset_of[DxgiDdiArgPresent, :FlipInterval]())
+  emit_wddm_present_token!(h_dev, h_src, fl, fi)
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_present1(p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  h_dev = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[u_ddi.DxgiDdiArgPresent1, :hDevice]())
+  ph_s = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[u_ddi.DxgiDdiArgPresent1, :phSurfacesToPresent]())
+  cnt = u_hcmd.read_u32_at(p_arg, Mem.offset_of[u_ddi.DxgiDdiArgPresent1, :SurfacesToPresent]())
+  fl = u_hcmd.read_u32_at(p_arg, Mem.offset_of[u_ddi.DxgiDdiArgPresent1, :Flags]())
+  fi = u_hcmd.read_u32_at(p_arg, Mem.offset_of[u_ddi.DxgiDdiArgPresent1, :FlipInterval]())
+  h_src = if !Ffi.null?(ph_s) && cnt > 0_u32 then u_hcmd.read_vtable_slot(ph_s, 0_u32) else Ffi.null end
+  emit_wddm_present_token!(h_dev, h_src, fl, fi)
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_get_gamma_caps(p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  p_gc = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgGetGammaCaps, :pGammaCapabilities]())
+  if !Ffi.null?(p_gc)
+    u_hcmd.write_u32_at!(p_gc, 0_u64, 0_u32)
+    u_hcmd.write_u32_at!(p_gc, 12_u64, 0_u32)
+  end
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_set_display_mode(p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_set_resource_priority(p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  h_res = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgSetResourcePriority, :hResource]())
+  prio = u_hcmd.read_u32_at(p_arg, Mem.offset_of[DxgiDdiArgSetResourcePriority, :Priority]())
+  if !Ffi.null?(h_res)
+    u_hcmd.write_u32_at!(h_res, Mem.offset_of[u_sm.Umd11Resource, :priority](), prio)
+  end
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_query_resource_residency(p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  p_st = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgQueryResourceResidency, :pStatus]())
+  cnt = u_hcmd.read_u32_at(p_arg, Mem.offset_of[DxgiDdiArgQueryResourceResidency, :Resources]())
+  return u_ddi.S_OK if Ffi.null?(p_st)
+  n = if cnt <= 1024_u32 then cnt else 1024_u32 end
+  mut i: UInt32 = 0_u32
+  while i < n
+    u_hcmd.write_u32_at!(p_st, i.to_u64 * 4_u64, DXGI_DDI_RESIDENCY_FULLY_RESIDENT)
+    i += 1_u32
+  end
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_rotate_resource_identities(p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  p_res = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgRotateResourceIdentities, :pResources]())
+  cnt = u_hcmd.read_u32_at(p_arg, Mem.offset_of[DxgiDdiArgRotateResourceIdentities, :Resources]())
+  return u_ddi.S_OK if cnt < 2_u32 || Ffi.null?(p_res)
+  return u_ddi.E_INVALIDARG if cnt > 16_u32
+  p0 = u_hcmd.read_vtable_slot(p_res, 0_u32)
+  return u_ddi.E_INVALIDARG if Ffi.null?(p0)
+  hh_off = Mem.offset_of[u_sm.Umd11Resource, :host_handle]()
+  gid_off = Mem.offset_of[u_sm.Umd11Resource, :global_surf_id]()
+  kmt_off = Mem.offset_of[u_sm.Umd11Resource, :d3dkmt_alloc_handle]()
+  saved_hh = u_hcmd.read_u64_at(p0, hh_off)
+  saved_gid = u_hcmd.read_u64_at(p0, gid_off)
+  saved_kmt = u_hcmd.read_u32_at(p0, kmt_off)
+  mut i: UInt32 = 0_u32
+  while i < cnt
+    nxt = u_sm.rotate_next_index(i, cnt)
+    pi = u_hcmd.read_vtable_slot(p_res, i)
+    pn = u_hcmd.read_vtable_slot(p_res, nxt)
+    return u_ddi.E_INVALIDARG if Ffi.null?(pi) || Ffi.null?(pn)
+    if nxt == 0_u32
+      u_hcmd.write_u64_at!(pi, hh_off, saved_hh)
+      u_hcmd.write_u64_at!(pi, gid_off, saved_gid)
+      u_hcmd.write_u32_at!(pi, kmt_off, saved_kmt)
+    else
+      u_hcmd.write_u64_at!(pi, hh_off, u_hcmd.read_u64_at(pn, hh_off))
+      u_hcmd.write_u64_at!(pi, gid_off, u_hcmd.read_u64_at(pn, gid_off))
+      u_hcmd.write_u32_at!(pi, kmt_off, u_hcmd.read_u32_at(pn, kmt_off))
+    end
+    i += 1_u32
+  end
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_blt(p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  h_dev = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgBlt, :hDevice]())
+  h_dst = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgBlt, :hDstResource]())
+  h_src = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgBlt, :hSrcResource]())
+  return u_ddi.E_INVALIDARG if Ffi.null?(h_dev)
+  src_h = if !Ffi.null?(h_src) then u_hcmd.read_u64_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :host_handle]()) else 0_u64 end
+  dst_h = if !Ffi.null?(h_dst) then u_hcmd.read_u64_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :host_handle]()) else 0_u64 end
+  u_sm.device_record_hcmd_u64_2!(h_dev, u_hcmd.HCMD_BLIT_IMAGE, src_h, dst_h)
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_blt1(p_arg: RawPtr) -> Int32
+  dxgi_blt(p_arg)
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_resolve_shared_resource(p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  h_dev = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgResolveSharedResource, :hDevice]())
+  h_res = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgResolveSharedResource, :hResource]())
+  return u_ddi.E_INVALIDARG if Ffi.null?(h_dev) || Ffi.null?(h_res)
+  gid_raw = u_hcmd.read_u64_at(h_res, Mem.offset_of[u_sm.Umd11Resource, :global_surf_id]())
+  hh = u_hcmd.read_u64_at(h_res, Mem.offset_of[u_sm.Umd11Resource, :host_handle]())
+  gid = if gid_raw != 0_u64 then gid_raw else hh end
+  sem_id = u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :host_timeline_sem_id]())
+  tv = u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :timeline_value]()) + 1_u64
+  mut sync_pkt = u_hcmd.encode_sync_shared_surface_req(gid, sem_id, tv)
+  _ = u_sm.device_push_wire_packet!(h_dev, u_hcmd.OP_VK_SYNC_SHARED_SURFACE, Mem.addr_of(sync_pkt.payload), 24_u64)
+  u_sm.device_flush_timeline_and_token!(h_dev, u_ddi.HLDT_OP_SUBMIT_DMA_BATCH, u_ddi.HLDT_FLAG_WAIT_SEM, gid, false)
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_offer_resources(p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  p_res = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgOfferResources, :pResources]())
+  cnt = u_hcmd.read_u32_at(p_arg, Mem.offset_of[DxgiDdiArgOfferResources, :Resources]())
+  return u_ddi.S_OK if Ffi.null?(p_res)
+  n = if cnt <= 1024_u32 then cnt else 1024_u32 end
+  mut i: UInt32 = 0_u32
+  while i < n
+    rp = u_hcmd.read_vtable_slot(p_res, i)
+    if !Ffi.null?(rp)
+      u_hcmd.write_u32_at!(rp, Mem.offset_of[u_sm.Umd11Resource, :offered](), 1_u32)
+    end
+    i += 1_u32
+  end
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_reclaim_resources(p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  p_res = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgReclaimResources, :pResources]())
+  p_disc = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgReclaimResources, :pDiscarded]())
+  cnt = u_hcmd.read_u32_at(p_arg, Mem.offset_of[DxgiDdiArgReclaimResources, :Resources]())
+  return u_ddi.S_OK if Ffi.null?(p_res)
+  n = if cnt <= 1024_u32 then cnt else 1024_u32 end
+  mut i: UInt32 = 0_u32
+  while i < n
+    rp = u_hcmd.read_vtable_slot(p_res, i)
+    if !Ffi.null?(rp)
+      u_hcmd.write_u32_at!(rp, Mem.offset_of[u_sm.Umd11Resource, :offered](), 0_u32)
+    end
+    if !Ffi.null?(p_disc)
+      u_hcmd.write_u32_at!(p_disc, i.to_u64 * 4_u64, 0_u32)
+    end
+    i += 1_u32
+  end
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_get_mpo_caps(p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  u_hcmd.write_u32_at!(p_arg, Mem.size_of[RawPtr]() + 4_u64, 1_u32)
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_get_mpo_group_caps(p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_reserved_stub(p_arg: RawPtr) -> Int32
+  _ = p_arg
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_present_mpo(p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  h_dev = u_hcmd.read_vtable_slot(p_arg, 0_u32)
+  emit_wddm_present_token!(h_dev, Ffi.null, 0_u32, 1_u32)
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_present_mpo1(p_arg: RawPtr) -> Int32
+  dxgi_present_mpo(p_arg)
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_check_present_duration_support(p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_trim_residency_set(p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  h_dev = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgTrimResidencySet, :hDevice]())
+  if !Ffi.null?(h_dev)
+    rptr = Ffi.ptr_add(h_dev, Mem.offset_of[u_sm.Umd11Device, :dyn_ring]())
+    cf = u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :completed_fence]())
+    mut dr = u_ring.DynamicStagingRing.create(0x0010_0000_u64, u_ring.RING_DEFAULT_CAPACITY)
+    u_hcmd.mem_copy!(Mem.addr_of(dr), rptr, Mem.size_of[u_ring.DynamicStagingRing]())
+    _ = dr.reclaim_completed!(cf)
+    u_hcmd.mem_copy!(rptr, Mem.addr_of(dr), Mem.size_of[u_ring.DynamicStagingRing]())
+  end
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_check_mpo_colorspace_support(p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_offer_resources1(p_arg: RawPtr) -> Int32
+  dxgi_offer_resources(p_arg)
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def dxgi_reclaim_resources1(p_arg: RawPtr) -> Int32
+  dxgi_reclaim_resources(p_arg)
+end
+
+# ============================================================================
+# 4. Complete Non-NULL 23-Slot DXGI1_5_DDI_BASE_FUNCTIONS Populator
+# ============================================================================
+
+#[extern_c(no_unwind, system)]
+pub trusted def fill_dxgi1_5_base_funcs!(p_funcs: RawPtr)
+  return if Ffi.null?(p_funcs)
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_PRESENT, Ffi.fn_addr(dxgi_present))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_GET_GAMMA_CAPS, Ffi.fn_addr(dxgi_get_gamma_caps))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_SET_DISPLAY_MODE, Ffi.fn_addr(dxgi_set_display_mode))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_SET_RESOURCE_PRIORITY, Ffi.fn_addr(dxgi_set_resource_priority))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_QUERY_RESOURCE_RESIDENCY, Ffi.fn_addr(dxgi_query_resource_residency))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_ROTATE_RESOURCE_IDENTITIES, Ffi.fn_addr(dxgi_rotate_resource_identities))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_BLT, Ffi.fn_addr(dxgi_blt))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_RESOLVE_SHARED_RESOURCE, Ffi.fn_addr(dxgi_resolve_shared_resource))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_BLT1, Ffi.fn_addr(dxgi_blt1))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_OFFER_RESOURCES, Ffi.fn_addr(dxgi_offer_resources))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_RECLAIM_RESOURCES, Ffi.fn_addr(dxgi_reclaim_resources))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_GET_MPO_CAPS, Ffi.fn_addr(dxgi_get_mpo_caps))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_GET_MPO_GROUP_CAPS, Ffi.fn_addr(dxgi_get_mpo_group_caps))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_RESERVED1, Ffi.fn_addr(dxgi_reserved_stub))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_PRESENT_MPO, Ffi.fn_addr(dxgi_present_mpo))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_RESERVED2, Ffi.fn_addr(dxgi_reserved_stub))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_PRESENT1, Ffi.fn_addr(dxgi_present1))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_CHECK_PRESENT_DURATION, Ffi.fn_addr(dxgi_check_present_duration_support))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_TRIM_RESIDENCY_SET, Ffi.fn_addr(dxgi_trim_residency_set))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_CHECK_MPO_COLORSPACE, Ffi.fn_addr(dxgi_check_mpo_colorspace_support))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_PRESENT_MPO1, Ffi.fn_addr(dxgi_present_mpo1))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_OFFER_RESOURCES1, Ffi.fn_addr(dxgi_offer_resources1))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_RECLAIM_RESOURCES1, Ffi.fn_addr(dxgi_reclaim_resources1))
+end
