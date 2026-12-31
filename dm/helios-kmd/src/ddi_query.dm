@@ -84,13 +84,17 @@ def fill_segment4(adp_addr: UInt64, out_addr: UInt64, out_size: UInt32) -> Int32
 
   desc_stride = Mem.size_of[abi.DXGK_SEGMENTDESCRIPTOR4]()
   desc_ptr = Mem.volatile_read_u64(out_addr + Mem.offset_of[abi.DxgkQuerySegmentOut4, :p_segment_descriptor]())
+  # Win11 dxgmms2.sys passes SegmentDescriptorStride (0x68 = 104 B) IN before Pass 2!
+  # Honor incoming stride when valid (>= sizeof(DXGK_SEGMENTDESCRIPTOR4), 8B-aligned, <= 4096 B).
+  in_stride = Mem.volatile_read_u64(out_addr + Mem.offset_of[abi.DxgkQuerySegmentOut4, :segment_descriptor_stride]())
+  eff_stride = gpuva.effective_segment_descriptor_stride(in_stride, desc_stride)
 
   # Pass 1 & Pass 2 metadata fields
   Mem.volatile_write_u32(out_addr + Mem.offset_of[abi.DxgkQuerySegmentOut4, :nb_segment](), 2_u32)
   Mem.volatile_write_u32(out_addr + Mem.offset_of[abi.DxgkQuerySegmentOut4, :paging_buffer_segment_id](), gpuva.SEG_ID_APERTURE)
   Mem.volatile_write_u32(out_addr + Mem.offset_of[abi.DxgkQuerySegmentOut4, :paging_buffer_size](), 65536_u32)
   Mem.volatile_write_u32(out_addr + Mem.offset_of[abi.DxgkQuerySegmentOut4, :paging_buffer_private_data_size](), 1024_u32)
-  Mem.volatile_write_u64(out_addr + Mem.offset_of[abi.DxgkQuerySegmentOut4, :segment_descriptor_stride](), desc_stride)
+  Mem.volatile_write_u64(out_addr + Mem.offset_of[abi.DxgkQuerySegmentOut4, :segment_descriptor_stride](), eff_stride)
 
   return abi.STATUS_SUCCESS if desc_ptr == 0_u64
 
@@ -99,7 +103,7 @@ def fill_segment4(adp_addr: UInt64, out_addr: UInt64, out_size: UInt32) -> Int32
 
   # Segment 1 (index 0): Local Host VRAM (>= 2 GiB, Aperture=0, DirectFlip=1, CpuHostAperture.SizeInPages=0!)
   s0 = desc_ptr
-  nt.zero_mem(s0, desc_stride)
+  nt.zero_mem(s0, eff_stride)
   s0_flags = abi.SEG_FLAG_DIRECT_FLIP | abi.SEG_FLAG_PRESERVED_STANDBY | abi.SEG_FLAG_LOCAL_BUDGET
   Mem.volatile_write_u32(s0 + Mem.offset_of[abi.DXGK_SEGMENTDESCRIPTOR4, :Flags](), s0_flags)
   Mem.volatile_write_u64(s0 + Mem.offset_of[abi.DXGK_SEGMENTDESCRIPTOR4, :BaseAddress](), 0x0000000100000000_u64)
@@ -108,8 +112,8 @@ def fill_segment4(adp_addr: UInt64, out_addr: UInt64, out_size: UInt32) -> Int32
   # CpuHostAperture.PhysicalAddress = 0, SizeInPages = 0 (strictly per RFC-0003!)
 
   # Segment 2 (index 1): System Aperture (4 GiB, Aperture=1, CpuVisible=1, CacheCoherent=1, PagingBufferSegmentId=2)
-  s1 = desc_ptr + desc_stride
-  nt.zero_mem(s1, desc_stride)
+  s1 = desc_ptr + eff_stride
+  nt.zero_mem(s1, eff_stride)
   s1_flags = abi.SEG_FLAG_APERTURE | abi.SEG_FLAG_CPU_VISIBLE | abi.SEG_FLAG_CACHE_COHERENT | abi.SEG_FLAG_NON_LOCAL_BUDGET
   Mem.volatile_write_u32(s1 + Mem.offset_of[abi.DXGK_SEGMENTDESCRIPTOR4, :Flags](), s1_flags)
   Mem.volatile_write_u64(s1 + Mem.offset_of[abi.DXGK_SEGMENTDESCRIPTOR4, :BaseAddress](), 0x0000001000000000_u64)

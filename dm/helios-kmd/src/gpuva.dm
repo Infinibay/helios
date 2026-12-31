@@ -370,3 +370,18 @@ impl ShadowPageTable
     @flush_gen += 1_u64
   end
 end
+
+# Honors Win11 dxgmms2.sys incoming SegmentDescriptorStride (0x68 = 104 B) while staying
+# compatible with Win10 (0x60 = 96 B) and Pass 1 zeroed queries.
+pub verified total def effective_segment_descriptor_stride(in_stride: UInt64, min_stride: UInt64) -> res: UInt64
+  requires min_stride >= 96_u64 && min_stride <= 4096_u64 && (min_stride % 8_u64) == 0_u64
+  ensures  res >= min_stride && res <= 4096_u64 && (res % 8_u64) == 0_u64
+  ensures  (in_stride >= min_stride && in_stride <= 4096_u64 && (in_stride % 8_u64) == 0_u64) ==> res == in_stride
+  ensures  (in_stride < min_stride || in_stride > 4096_u64 || (in_stride % 8_u64) != 0_u64) ==> res == min_stride
+
+  if in_stride >= min_stride && in_stride <= 4096_u64 && (in_stride % 8_u64) == 0_u64
+    in_stride
+  else
+    min_stride
+  end
+end

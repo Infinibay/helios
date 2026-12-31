@@ -266,9 +266,26 @@ def test_driver_init_data_wddm20_layout!
   test.eq!(Mem.offset_of[abi.DriverInitializationData, :dxgk_ddi_set_video_protected_region](), 0x338_u64)
 end
 
+def test_segment4_stride_win10_and_win11!
+  desc_sz = Mem.size_of[abi.DXGK_SEGMENTDESCRIPTOR4]()
+  test.eq!(desc_sz, 0x60_u64)
+  # Pass 1 zeroed input -> falls back to 0x60 (96 B)
+  test.eq!(gpuva.effective_segment_descriptor_stride(0_u64, desc_sz), 0x60_u64)
+  # Win10 dxgmms2.sys incoming stride (0x60 = 96 B)
+  test.eq!(gpuva.effective_segment_descriptor_stride(0x60_u64, desc_sz), 0x60_u64)
+  # Win11 26100/26300 dxgmms2.sys incoming stride (0x68 = 104 B): Segment 2 sits at desc_ptr + 0x68!
+  s11 = gpuva.effective_segment_descriptor_stride(0x68_u64, desc_sz)
+  test.eq!(s11, 0x68_u64)
+  # Malformed / unaligned / too-small / huge stack garbage -> safely clamped to 0x60
+  test.eq!(gpuva.effective_segment_descriptor_stride(0x58_u64, desc_sz), 0x60_u64)
+  test.eq!(gpuva.effective_segment_descriptor_stride(0x64_u64, desc_sz), 0x60_u64)
+  test.eq!(gpuva.effective_segment_descriptor_stride(0xFFFFFFFF_u64, desc_sz), 0x60_u64)
+end
+
 def main
   test_abi_and_bar2_isolation!
   test_driver_init_data_wddm20_layout!
+  test_segment4_stride_win10_and_win11!
   test_gpuva_and_shadow_page_table!
   test_shm_ring_slots_and_wire_encoders!
   test_sync_irq_coalescing_and_tdr!
