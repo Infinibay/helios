@@ -1168,7 +1168,7 @@ pub trusted def init_device_in_place!(
       else
         Ffi.null
       end
-      wow64_cap = if Mem.size_of[RawPtr]() == 4_u64 then 33554432_u64 else 0_u64 end
+      wow64_cap = if Mem.size_of[RawPtr]() == 4_u64 then cc_tr.WOW64_MAX_VIEW_BYTES else 0_u64 end
       match cc_tr.WinShmTransport.attach_via_escape!(pfn_esc, h_rt_adp, h_rt_device, Ffi.null, wow64_cap)
         when Some(tr0)
           mut tr = tr0
