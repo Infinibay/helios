@@ -556,6 +556,11 @@ trusted def test_shader_hook_input_layout_and_map_unmap!
   u_t0.ddi_create_pixel_shader(h_dev, Mem.addr_of(ps_code), ps_mem.as_ptr, Ffi.null, Mem.addr_of(ps_sigs))
   ps_spv_len = u_hcmd.read_u32_at(ps_mem.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :spirv_len]())
   assert(ps_spv_len >= 120_u32 && (ps_spv_len % 4_u32) == 0_u32)
+  # Offline (non-GPU-ready) or uncompiled shader MUST leave host_module_handle == 0 (never a fake local counter!)
+  assert(u_hcmd.read_u64_at(ps_mem.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :host_module_handle]()) == 0_u64)
+  mut bad_ps_mem = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Shader](), 0_u8)
+  u_t0.ddi_create_pixel_shader(h_dev, Ffi.null, bad_ps_mem.as_ptr, Ffi.null, Ffi.null)
+  assert(u_hcmd.read_u64_at(bad_ps_mem.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :host_module_handle]()) == 0_u64)
 
   # 3. Create 2-element D3D10DDIARG_CREATEELEMENTLAYOUT (POSITION@0 + COLOR@16, 32B stride)
   mut ieds: FixedArray[u_ddi.D3d10DdiArgInputElementDesc, 2] = FixedArray.filled(

@@ -845,7 +845,7 @@ trusted def create_view_common!(h_device: RawPtr, h_view: RawPtr, kind: UInt32, 
   else
     u_fmts.dxgi_format_to_vk(fmt)
   end
-  mut hh = u_sm.device_alloc_host_handle!(h_device)
+  mut hh: UInt64 = 0_u64
   if u_sm.device_gpu_ready?(h_device) && !Ffi.null?(res_ptr)
     img_h = u_hcmd.read_u64_at(res_ptr, Mem.offset_of[u_sm.Umd11Resource, :vk_img_h]())
     if img_h != 0_u64
@@ -932,7 +932,7 @@ pub trusted def create_shader_stage!(
 )
   return if Ffi.null?(h_device) || Ffi.null?(h_shader)
   set_idx = u_sm.umd11_stage_descriptor_set(stage)
-  mut hh = u_sm.device_alloc_host_handle!(h_device)
+  mut hh: UInt64 = 0_u64
   mut spv_len_u32: UInt32 = 0_u32
   mut hash32: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
 
@@ -1174,7 +1174,7 @@ end
 pub trusted def ddi_create_sampler(h_device: RawPtr, p_desc: RawPtr, h_sampler: RawPtr, h_rt_sampler: RawPtr)
   _ = p_desc; _ = h_rt_sampler
   return if Ffi.null?(h_device) || Ffi.null?(h_sampler)
-  mut hh = u_sm.device_alloc_host_handle!(h_device)
+  mut hh: UInt64 = 0_u64
   if u_sm.device_gpu_ready?(h_device)
     mut sh: UInt64 = 0_u64
     mut cli = u_sm.device_load_gpu_cli(h_device)
@@ -1498,7 +1498,7 @@ trusted def emit_real_gpu_draw!(
   return if Ffi.null?(vs_obj)
   vs_vk_h = u_hcmd.read_u64_at(vs_obj, Mem.offset_of[u_sm.Umd11Shader, :host_module_handle]())
   ps_vk_h = if !Ffi.null?(ps_obj) then u_hcmd.read_u64_at(ps_obj, Mem.offset_of[u_sm.Umd11Shader, :host_module_handle]()) else 0_u64 end
-  return if vs_vk_h == 0_u64
+  return if vs_vk_h == 0_u64 || (!Ffi.null?(ps_obj) && ps_vk_h == 0_u64)
 
   pipe_h = u_sm.device_get_or_create_gfx_pipeline!(h_device, vs_vk_h, ps_vk_h, eff_rt_fmt, dsv_vk_fmt)
   return if pipe_h == 0_u64
