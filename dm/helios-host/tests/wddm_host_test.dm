@@ -74,9 +74,10 @@ def test_verified_shared_refcount_and_hirq_kernels
 end
 
 def test_control_api_wddm_mode_and_irq_sock_path
-  t.eq!(cfg.DEFAULT_QUEUE_COUNT, 16_u32)
+  t.eq!(cfg.MAX_QUEUE_COUNT, 64_u32)
+  t.eq!(cfg.DEFAULT_QUEUE_COUNT, 48_u32)
   mut host_cfg = cfg.HostConfig.defaults
-  t.eq!(host_cfg.queue_count, 16_u32)
+  t.eq!(host_cfg.queue_count, 48_u32)
   pid_v = os.pid
   tmp_shm = "/tmp/helios-wddm-ctrl-test-#{pid_v}.shm"
   mut reg = api.VmRegistry.create(take host_cfg, Array[gpu.HostGpuInfo].new)

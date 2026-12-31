@@ -201,7 +201,7 @@ pub def read_shm_diag_from_views(
   q_stride = sb_view.queue_ctrl_stride.to_u64
   base = sb_view.addr
   mut q_list = Array[QueueDiagRecord].new
-  max_q = if q_cnt > 32_u32 then 32_u32 else q_cnt end
+  max_q = if q_cnt > 64_u32 then 64_u32 else q_cnt end
   if q_stride >= 512_u64
     for q in 0_u32...max_q
       ctrl = base + q_off + q.to_u64 * q_stride
@@ -885,7 +885,7 @@ def parse_register_vm_params(body: StrView, host_cfg: cfg.HostConfig) -> Registe
     when None    then host_cfg.shm_size_mib
   end
   q_cnt_u64 = json_pos_u64_fallback(body, "queues", "queue_count", host_cfg.queue_count.to_u64)
-  q_cnt = if q_cnt_u64 > 0_u64 && q_cnt_u64 <= 32_u64 then q_cnt_u64.to_u32 else host_cfg.queue_count end
+  q_cnt = if q_cnt_u64 > 0_u64 && q_cnt_u64 <= 64_u64 then q_cnt_u64.to_u32 else host_cfg.queue_count end
   gpu_idx = match json.get_i64(body, "gpu_index")
     when Some(v) then if v >= 0 && v <= 64 then Some(v.to_u32) else None end
     when None    then None

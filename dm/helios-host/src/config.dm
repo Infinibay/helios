@@ -26,8 +26,8 @@ pub const MAX_SHM_SIZE_MIB: UInt64 = 4096_u64
 pub const DEFAULT_SHM_SIZE_MIB: UInt64 = 256_u64
 
 pub const MIN_QUEUE_COUNT: UInt32 = 1_u32
-pub const MAX_QUEUE_COUNT: UInt32 = 32_u32
-pub const DEFAULT_QUEUE_COUNT: UInt32 = 16_u32
+pub const MAX_QUEUE_COUNT: UInt32 = 64_u32
+pub const DEFAULT_QUEUE_COUNT: UInt32 = 48_u32
 
 pub const DEFAULT_VRAM_HARD_MIB: UInt64 = 4096_u64
 pub const DEFAULT_VRAM_SOFT_MIB: UInt64 = 3072_u64
@@ -58,10 +58,10 @@ pub verified total def clamp_shm_size_mib(mib: UInt64) -> res: UInt64
 end
 
 pub verified total def clamp_queue_count(q: UInt32) -> res: UInt32
-  ensures res >= 1_u32 && res <= 32_u32
-  ensures (q >= 1_u32 && q <= 32_u32 ==> res == q)
+  ensures res >= 1_u32 && res <= 64_u32
+  ensures (q >= 1_u32 && q <= 64_u32 ==> res == q)
   ensures (q < 1_u32 ==> res == 1_u32)
-  ensures (q > 32_u32 ==> res == 32_u32)
+  ensures (q > 64_u32 ==> res == 64_u32)
 
   if q < MIN_QUEUE_COUNT
     MIN_QUEUE_COUNT

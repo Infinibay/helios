@@ -14,7 +14,8 @@ def test_config_clamping_and_validation
 
   t.eq!(cfg.clamp_queue_count(0_u32), 1_u32)
   t.eq!(cfg.clamp_queue_count(4_u32), 4_u32)
-  t.eq!(cfg.clamp_queue_count(99_u32), 32_u32)
+  t.eq!(cfg.clamp_queue_count(48_u32), 48_u32)
+  t.eq!(cfg.clamp_queue_count(99_u32), 64_u32)
 
   t.eq!(cfg.shm_mib_to_bytes(64_u64), 67108864_u64)
   t.eq!(cfg.shm_mib_to_bytes(256_u64), 268435456_u64)
