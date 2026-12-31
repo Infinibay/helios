@@ -194,6 +194,20 @@ pub verified total def shm_ring_valid_nop_pad?(
   step >= 8_u64 && step <= rem && step <= used && (step % 8_u64) == 0_u64
 end
 
+# Proves strictly monotonic non-zero SHM sequence allocation across value-copied transports.
+pub verified total def next_monotonic_seq(shm_last: UInt64, local_next: UInt64) -> res: UInt64
+  ensures res >= 1_u64
+  ensures shm_last < UInt64::MAX ==> res > shm_last
+
+  if shm_last == UInt64::MAX
+    1_u64
+  elsif local_next > shm_last
+    local_next
+  else
+    shm_last + 1_u64
+  end
+end
+
 # Proves BulkArena 64-byte aligned slice length and max slice invariant (`<= cap / 2 - 64`).
 pub verified total def bulk_slice_aligned_len(byte_len: UInt64) -> res: UInt64
   requires byte_len > 0_u64 && byte_len <= 67108864_u64
@@ -397,6 +411,7 @@ pub struct WinShmTransport
   next_timeline_val: UInt64
   last_submitted_val: UInt64
   kmd_sync_slot: UInt32
+  rpc_lock_addr: UInt64
 end
 
 def read_shm_u32(addr: UInt64) -> UInt32
@@ -553,8 +568,22 @@ impl WinShmTransport
       coh_heap_off: coh_off, coh_heap_sz: coh_sz, slab_size: slab_sz, slab_count: slab_cnt,
       active_features: feats, context_id: 0_u32, next_seq_id: 1_u64,
       host_sem_id: 0_u64, next_timeline_val: 1_u64, last_submitted_val: 0_u64,
-      kmd_sync_slot: wabi.DMA_SYNC_SLOT_NONE
+      kmd_sync_slot: wabi.DMA_SYNC_SLOT_NONE, rpc_lock_addr: 0_u64
     ))
+  end
+
+  # Returns a zero-initialized detached `WinShmTransport` placeholder.
+  pub def empty -> WinShmTransport
+    WinShmTransport.new(
+      shm_base: 0_u64, shm_len: 0_u64, queue_id: 0_u32, max_inline: 4096_u32,
+      status_off: 0_u64, qt_off: 0_u64, cmd_off: 0_u64, cmd_cap: 0_u64,
+      comp_off: 0_u64, comp_cap: 0_u64, ba_off: 0_u64, ba_sz: 0_u64,
+      g2h_off: 0_u64, g2h_cap: 0_u64, h2g_off: 0_u64, h2g_cap: 0_u64,
+      coh_heap_off: 0_u64, coh_heap_sz: 0_u64, slab_size: 0_u64, slab_count: 0_u32,
+      active_features: 0_u64, context_id: 0_u32, next_seq_id: 1_u64,
+      host_sem_id: 0_u64, next_timeline_val: 1_u64, last_submitted_val: 0_u64,
+      kmd_sync_slot: wabi.DMA_SYNC_SLOT_NONE, rpc_lock_addr: 0_u64
+    )
   end
 
   # Full Windows WDDM UMD attach via `ESC_QUERY_SHM_INFO` -> `ESC_LEASE_SHM_QUEUE` -> `ESC_MAP_SHM_USER`.
@@ -602,10 +631,51 @@ impl WinShmTransport
 
   pub def ctrl_addr -> UInt64 = @shm_base + @qt_off + @queue_id.to_u64 * SHM_QUEUE_PAIR_STRIDE
   pub def status_addr -> UInt64 = @shm_base + @status_off
+  pub def rpc_lock_addr -> UInt64 = @rpc_lock_addr
+  pub def set_rpc_lock_addr!(addr: UInt64)
+    @rpc_lock_addr = addr
+  end
+
+  # Acquires optional per-device 32-bit atomic TTAS spinlock (free-threaded ID3D11/ID3D12 safety).
+  pub def acquire_rpc_lock!
+    return if @rpc_lock_addr == 0_u64
+    mut spins: UInt32 = 0_u32
+    while !Atomic.cas_i32(@rpc_lock_addr, 0_i32, 1_i32)
+      while Atomic.load_i32_relaxed(@rpc_lock_addr) != 0_i32
+        if spins < 256_u32
+          Cpu.spin_hint
+        elsif spins < 512_u32
+          wheap.win_thread_yield!
+        else
+          wheap.win_sleep_ms!(1_u32)
+        end
+        spins += 1_u32
+      end
+    end
+  end
+
+  # Releases optional per-device 32-bit atomic spinlock with release memory ordering.
+  pub def release_rpc_lock!
+    return if @rpc_lock_addr == 0_u64
+    Atomic.store_i32_release(@rpc_lock_addr, 0_i32)
+  end
+
   pub def alloc_seq_id! -> UInt64
     s = @next_seq_id
     @next_seq_id += 1_u64
     s
+  end
+
+  # Allocates a collision-free monotonic seq_id under `rpc_lock` even across value-copied transports.
+  def alloc_seq_id_locked! -> UInt64
+    if @rpc_lock_addr != 0_u64
+      shm_last = atomic_load_shm_u64(ctrl_addr + QPC_OFF_PRODUCED_CMD_SEQ)
+      s = next_monotonic_seq(shm_last, @next_seq_id)
+      @next_seq_id = if s == UInt64::MAX then 1_u64 else s + 1_u64 end
+      s
+    else
+      alloc_seq_id!
+    end
   end
   pub def set_context_id!(ctx_id: UInt32)
     @context_id = ctx_id
@@ -836,9 +906,9 @@ impl WinShmTransport
     SHM_TR_OK
   end
 
-  # Sends an async (fire-and-forget) command, spilling to G2H BulkArena when exceeding inline cap.
-  pub trusted def send_async!(opcode: UInt16, ctx_id: UInt64, req_ptr: RawPtr, req_len: UInt64) -> Int32
-    seq = alloc_seq_id!
+  # Sends an async (fire-and-forget) command (inner unlocked body; callers use `send_async!`).
+  trusted def send_async_unlocked!(opcode: UInt16, ctx_id: UInt64, req_ptr: RawPtr, req_len: UInt64) -> Int32
+    seq = alloc_seq_id_locked!
     inline_cap = if @max_inline > 32_u32 then @max_inline.to_u64 - 32_u64 else 0_u64 end
     if req_len <= inline_cap
       return cmd_ring_push_blocking!(opcode, 0_u16, seq, ctx_id, req_ptr, req_len, 4096_u32)
@@ -861,8 +931,16 @@ impl WinShmTransport
     cmd_ring_push_blocking!(opcode, SHM_FLAG_BULK_REF, seq, ctx_id, Mem.addr_of(ref_buf), 16_u64, 4096_u32)
   end
 
-  # Sends a synchronous RPC and polls CompRing until matching `seq_id` arrives (handles H2G BulkArena spill).
-  pub trusted def call_rpc_sync!(
+  # Sends an async (fire-and-forget) command, serialized by `rpc_lock_addr` when configured.
+  pub trusted def send_async!(opcode: UInt16, ctx_id: UInt64, req_ptr: RawPtr, req_len: UInt64) -> Int32
+    acquire_rpc_lock!
+    rc = send_async_unlocked!(opcode, ctx_id, req_ptr, req_len)
+    release_rpc_lock!
+    rc
+  end
+
+  # Inner unlocked synchronous RPC body (guaranteed lock release via `call_rpc_sync!`).
+  trusted def call_rpc_sync_unlocked!(
     opcode: UInt16,
     ctx_id: UInt64,
     req_ptr: RawPtr,
@@ -872,7 +950,7 @@ impl WinShmTransport
     max_spins: UInt32,
     mut out_resp_len: UInt64
   ) -> Int32
-    seq = alloc_seq_id!
+    seq = alloc_seq_id_locked!
     inline_cap = if @max_inline > 32_u32 then @max_inline.to_u64 - 32_u64 else 0_u64 end
     push_rc = if req_len <= inline_cap
       cmd_ring_push_blocking!(opcode, SHM_FLAG_SYNC_REPLY, seq, ctx_id, req_ptr, req_len, max_spins)
@@ -922,6 +1000,23 @@ impl WinShmTransport
       spins += 1_u32
     end
     SHM_TR_ERR_TIMEOUT
+  end
+
+  # Sends a synchronous RPC and polls CompRing until matching `seq_id` arrives, serialized by `rpc_lock_addr`.
+  pub trusted def call_rpc_sync!(
+    opcode: UInt16,
+    ctx_id: UInt64,
+    req_ptr: RawPtr,
+    req_len: UInt64,
+    resp_buf_ptr: RawPtr,
+    resp_buf_cap: UInt64,
+    max_spins: UInt32,
+    mut out_resp_len: UInt64
+  ) -> Int32
+    acquire_rpc_lock!
+    rc = call_rpc_sync_unlocked!(opcode, ctx_id, req_ptr, req_len, resp_buf_ptr, resp_buf_cap, max_spins, mut out_resp_len)
+    release_rpc_lock!
+    rc
   end
 
   # Lock-free 2-part SPSC CmdRing push (`hdr` + `body`) with automatic `OP_NOP_PAD` wrap-around.
@@ -1003,8 +1098,8 @@ impl WinShmTransport
     SHM_TR_ERR_TIMEOUT
   end
 
-  # Sends a 2-part (`hdr` + `body`) synchronous RPC with single-copy G2H/H2G BulkArena spill.
-  pub trusted def call_rpc_sync_2part!(
+  # Inner unlocked 2-part synchronous RPC body (guaranteed lock release via `call_rpc_sync_2part!`).
+  trusted def call_rpc_sync_2part_unlocked!(
     opcode: UInt16,
     ctx_id: UInt64,
     hdr_ptr: RawPtr,
@@ -1016,7 +1111,7 @@ impl WinShmTransport
     max_spins: UInt32,
     mut out_resp_len: UInt64
   ) -> Int32
-    seq = alloc_seq_id!
+    seq = alloc_seq_id_locked!
     inline_cap = if @max_inline > 32_u32 then @max_inline.to_u64 - 32_u64 else 0_u64 end
     push_rc = if hdr_len <= inline_cap && body_len <= inline_cap - hdr_len
       cmd_ring_push_2part_blocking!(opcode, SHM_FLAG_SYNC_REPLY, seq, ctx_id, hdr_ptr, hdr_len, body_ptr, body_len, max_spins)
@@ -1066,6 +1161,25 @@ impl WinShmTransport
       spins += 1_u32
     end
     SHM_TR_ERR_TIMEOUT
+  end
+
+  # Sends a 2-part (`hdr` + `body`) synchronous RPC with single-copy G2H/H2G BulkArena spill, serialized by `rpc_lock_addr`.
+  pub trusted def call_rpc_sync_2part!(
+    opcode: UInt16,
+    ctx_id: UInt64,
+    hdr_ptr: RawPtr,
+    hdr_len: UInt64,
+    body_ptr: RawPtr,
+    body_len: UInt64,
+    resp_buf_ptr: RawPtr,
+    resp_buf_cap: UInt64,
+    max_spins: UInt32,
+    mut out_resp_len: UInt64
+  ) -> Int32
+    acquire_rpc_lock!
+    rc = call_rpc_sync_2part_unlocked!(opcode, ctx_id, hdr_ptr, hdr_len, body_ptr, body_len, resp_buf_ptr, resp_buf_cap, max_spins, mut out_resp_len)
+    release_rpc_lock!
+    rc
   end
 
   # ---- HostStatusBlock CL0..CL3 & `sync_slots[0..479]` Lock-Free Readers ----

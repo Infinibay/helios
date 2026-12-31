@@ -643,6 +643,65 @@ def test_win_shm_transport_escape_ring_bulk_and_cl3!
   test.eq!(tr_wow_sub.g2h_cap, 0_u64)
   test.eq!(tr_wow_sub.h2g_cap, 0_u64)
 
+  # Regression test (#859): Free-threaded atomic rpc_lock & monotonic seq_id across value-copied transports
+  test.eq!(tr.next_monotonic_seq(0_u64, 1_u64), 1_u64)
+  test.eq!(tr.next_monotonic_seq(43_u64, 42_u64), 44_u64)
+  test.eq!(tr.next_monotonic_seq(43_u64, 43_u64), 44_u64)
+  test.eq!(tr.next_monotonic_seq(43_u64, 45_u64), 45_u64)
+  test.eq!(tr.next_monotonic_seq(UInt64::MAX, 1_u64), 1_u64)
+  emp = tr.WinShmTransport.empty
+  test.eq!(emp.rpc_lock_addr, 0_u64)
+
+  mut dev_lock: FixedArray[Int32, 2] = FixedArray.filled(0_i32)
+  lock_va = trusted(reason: "get rpc_lock addr for multi-copy transport test") do wheap.fs_ptr_to_u64(Mem.addr_of(dev_lock)) end
+  Atomic.store_u64_release(trs.ctrl_addr + tr.QPC_OFF_CMD_HEAD, 0_u64)
+  Atomic.store_u64_release(trs.ctrl_addr + tr.QPC_OFF_CMD_TAIL, 0_u64)
+  Atomic.store_u64_release(trs.ctrl_addr + tr.QPC_OFF_PRODUCED_CMD_SEQ, 0_u64)
+  trs.set_rpc_lock_addr!(lock_va)
+  test.eq!(trs.rpc_lock_addr, lock_va)
+  # Verify explicit acquire/release transitions 0 -> 1 -> 0
+  trs.acquire_rpc_lock!
+  test.eq!(Atomic.load_i32_acquire(lock_va), 1_i32)
+  trs.release_rpc_lock!
+  test.eq!(Atomic.load_i32_acquire(lock_va), 0_i32)
+
+  # Two value-copied transports starting with identical stale next_seq_id=1 must produce distinct seqs (1, 2)
+  mut copy_a = tr_wow_oob
+  mut copy_b = tr_wow_oob
+  copy_a.set_rpc_lock_addr!(lock_va)
+  copy_b.set_rpc_lock_addr!(lock_va)
+  rc_sa = trusted(reason: "send_async! on value-copy A under rpc_lock") do
+    copy_a.send_async!(vkw.OP_VK_SYNC_SHARED_SURFACE, 9_u64, Mem.addr_of(req_bytes), 16_u64)
+  end
+  test.eq!(rc_sa, tr.SHM_TR_OK)
+  test.eq!(Atomic.load_i32_acquire(lock_va), 0_i32)
+  test.eq!(Atomic.load_u64_acquire(copy_a.ctrl_addr + tr.QPC_OFF_PRODUCED_CMD_SEQ), 1_u64)
+  rc_sb = trusted(reason: "send_async! on stale value-copy B under rpc_lock") do
+    copy_b.send_async!(vkw.OP_VK_SYNC_SHARED_SURFACE, 9_u64, Mem.addr_of(req_bytes), 16_u64)
+  end
+  test.eq!(rc_sb, tr.SHM_TR_OK)
+  test.eq!(Atomic.load_i32_acquire(lock_va), 0_i32)
+  test.eq!(Atomic.load_u64_acquire(copy_b.ctrl_addr + tr.QPC_OFF_PRODUCED_CMD_SEQ), 2_u64)
+
+  # Error paths (SHM_TR_ERR_TOO_LARGE on WoW64 unmapped BulkArena) MUST still release rpc_lock cleanly!
+  mut dummy_rlen: UInt64 = 0_u64
+  rc_err1 = trusted(reason: "verify send_async! releases rpc_lock on error") do
+    copy_a.send_async!(vkw.OP_VK_SYNC_SHARED_SURFACE, 9_u64, Mem.addr_of(req_bytes), 8192_u64)
+  end
+  test.eq!(rc_err1, tr.SHM_TR_ERR_TOO_LARGE)
+  test.eq!(Atomic.load_i32_acquire(lock_va), 0_i32)
+  rc_err2 = trusted(reason: "verify call_rpc_sync! releases rpc_lock on error") do
+    copy_a.call_rpc_sync!(vkw.OP_VK_SYNC_SHARED_SURFACE, 9_u64, Mem.addr_of(req_bytes), 8192_u64, Ffi.null, 0_u64, 10_u32, mut dummy_rlen)
+  end
+  test.eq!(rc_err2, tr.SHM_TR_ERR_TOO_LARGE)
+  test.eq!(Atomic.load_i32_acquire(lock_va), 0_i32)
+  rc_err3 = trusted(reason: "verify call_rpc_sync_2part! releases rpc_lock on error") do
+    copy_a.call_rpc_sync_2part!(vkw.OP_VK_SYNC_SHARED_SURFACE, 9_u64, Mem.addr_of(req_bytes), 4096_u64, Mem.addr_of(req_bytes), 4096_u64, Ffi.null, 0_u64, 10_u32, mut dummy_rlen)
+  end
+  test.eq!(rc_err3, tr.SHM_TR_ERR_TOO_LARGE)
+  test.eq!(Atomic.load_i32_acquire(lock_va), 0_i32)
+  trs.set_rpc_lock_addr!(0_u64)
+
   trusted(reason: "detach escape & free synthetic SHM") do
     trs.detach_via_escape!(pfn_esc, Ffi.null, Ffi.null, Ffi.null)
     wheap.win_heap_free(shm_ptr, shm_len, 4096_u64)
@@ -936,6 +995,30 @@ def test_dxvk_hcmd_exact_byte_layouts_and_blake3!
     test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(pbuf1), ms_off)), 1_u32)
     test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(pbuf4), ms_off)), 4_u32)
     test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(pbuf0), ms_off)), 1_u32)
+  end
+
+  # 7e. Atomic handle uniqueness across value-copied VkGpuClient instances (#859)
+  sb_ptr = trusted(reason: "alloc 64B sync block for atomic handle test") do
+    wheap.win_heap_alloc_zeroed(gpu_cli.VK_GPU_SYNC_BLK_SIZE, 64_u64)
+  end
+  test.eq!(Ffi.null?(sb_ptr), false)
+  trusted(reason: "init atomic handle slot counter") do
+    Atomic.store_i32_release(wheap.fs_ptr_to_u64(sb_ptr) + 8_u64, 1_i32)
+  end
+  mut c1 = gpu_cli.VkGpuClient.create(tr.WinShmTransport.empty, 1_u8)
+  c1.sync_blk_ptr = sb_ptr
+  mut c2 = c1
+  h1 = c1.alloc_handle!(ph.HANDLE_TYPE_SHADER_MODULE)
+  h2 = c2.alloc_handle!(ph.HANDLE_TYPE_SHADER_MODULE)
+  h3 = c1.alloc_handle!(ph.HANDLE_TYPE_IMAGE)
+  test.eq!(h1 != 0_u64, true)
+  test.eq!(h2 != 0_u64, true)
+  test.eq!(h1 != h2, true)
+  test.eq!(h1 & 0xFFFF_FFFF_u64, 1_u64)
+  test.eq!(h2 & 0xFFFF_FFFF_u64, 2_u64)
+  test.eq!(h3 & 0xFFFF_FFFF_u64, 3_u64)
+  trusted(reason: "free test sync block") do
+    wheap.win_heap_free(sb_ptr, gpu_cli.VK_GPU_SYNC_BLK_SIZE, 64_u64)
   end
 end
 

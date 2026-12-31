@@ -17,6 +17,7 @@ import vk_gpu_wire as wire
 pub const VK_GPU_DEFAULT_MAX_SPINS: UInt32 = 5000_u32
 pub const VK_GPU_SCRATCH_REQ_CAP: UInt64 = 65536_u64
 pub const VK_GPU_SCRATCH_RESP_CAP: UInt64 = 32768_u64
+pub const VK_GPU_SYNC_BLK_SIZE: UInt64 = 64_u64
 
 pub struct VkGpuClient
   tr: tr.WinShmTransport
@@ -33,10 +34,7 @@ pub struct VkGpuClient
   mem_type_count: UInt32
   mem_type_props: FixedArray[UInt32, 32]
   rpc_max_spins: UInt32
-  scratch_ptr: RawPtr
-  scratch_cap: UInt64
-  resp_scratch_ptr: RawPtr
-  resp_scratch_cap: UInt64
+  sync_blk_ptr: RawPtr
 end
 
 impl VkGpuClient
@@ -53,14 +51,31 @@ impl VkGpuClient
       shm_slab_size: 0_u64, shm_slab_count: 0_u32,
       mem_type_count: 2_u32, mem_type_props: props,
       rpc_max_spins: VK_GPU_DEFAULT_MAX_SPINS,
-      scratch_ptr: Ffi.null, scratch_cap: 0_u64,
-      resp_scratch_ptr: Ffi.null, resp_scratch_cap: 0_u64
+      sync_blk_ptr: Ffi.null
     )
   end
 
   pub def alive? -> Bool = @initialized && @dev_ctx_id != 0_u64
   pub def context_id -> UInt64 = @dev_ctx_id
-  pub def alloc_handle!(type_tag: UInt8) -> UInt64 = @halloc.alloc!(type_tag).raw
+
+  # Allocates a unique 64-bit HeliosHandle; atomic across value-copied clients once initialized.
+  pub def alloc_handle!(type_tag: UInt8) -> UInt64
+    if !Ffi.null?(@sync_blk_ptr)
+      slot_addr = trusted(reason: "atomic handle slot address in 64B sync block") do
+        wheap.fs_ptr_to_u64(@sync_blk_ptr) + 8_u64
+      end
+      mut cur = Atomic.load_i32_relaxed(slot_addr)
+      while true
+        eff = if cur <= 0_i32 then 1_i32 else cur end
+        nxt = if eff >= 0x7FFF_FFFE_i32 then 1_i32 else eff + 1_i32 end
+        if Atomic.cas_i32(slot_addr, cur, nxt)
+          return (type_tag.to_u64 << 56_u64) | (@device_slot.to_u64 << 48_u64) | (1_u64 << 32_u64) | eff.to_u32.to_u64
+        end
+        cur = Atomic.load_i32_relaxed(slot_addr)
+      end
+    end
+    @halloc.alloc!(type_tag).raw
+  end
 
   pub def set_rpc_max_spins!(spins: UInt32)
     @rpc_max_spins = if spins < 64_u32 then 64_u32 else spins end
@@ -135,15 +150,39 @@ impl VkGpuClient
 
   pub def init_vk_session!(app_tag: UInt32) -> Int32
     return wire.VK_SUCCESS if @initialized
-    if Ffi.null?(@scratch_ptr)
-      @scratch_ptr = trusted(reason: "alloc 64 KiB freestanding request scratch") do wheap.win_heap_alloc_zeroed(VK_GPU_SCRATCH_REQ_CAP, 64_u64) end
-      @scratch_cap = if Ffi.null?(@scratch_ptr) then 0_u64 else VK_GPU_SCRATCH_REQ_CAP end
+    # Allocate 64B cache-line-aligned shared atomic sync block:
+    #   +0 (i32): fallback rpc_lock (wired automatically if caller left rpc_lock_addr == 0)
+    #   +8 (i32): atomic handle slot counter (prevents handle collisions across value copies)
+    mut alloc_sync_here = false
+    mut own_lock_wired = false
+    if Ffi.null?(@sync_blk_ptr)
+      @sync_blk_ptr = trusted(reason: "alloc 64B freestanding atomic sync block") do
+        wheap.win_heap_alloc_zeroed(VK_GPU_SYNC_BLK_SIZE, 64_u64)
+      end
+      return wire.VK_ERROR_OUT_OF_HOST_MEMORY if Ffi.null?(@sync_blk_ptr)
+      alloc_sync_here = true
+      trusted(reason: "init atomic handle slot counter to 1") do
+        Atomic.store_i32_release(wheap.fs_ptr_to_u64(@sync_blk_ptr) + 8_u64, 1_i32)
+      end
     end
-    if Ffi.null?(@resp_scratch_ptr)
-      @resp_scratch_ptr = trusted(reason: "alloc 32 KiB freestanding reply scratch") do wheap.win_heap_alloc_zeroed(VK_GPU_SCRATCH_RESP_CAP, 64_u64) end
-      @resp_scratch_cap = if Ffi.null?(@resp_scratch_ptr) then 0_u64 else VK_GPU_SCRATCH_RESP_CAP end
+    if @tr.rpc_lock_addr == 0_u64
+      sync_va = trusted(reason: "wire fallback rpc_lock_addr from sync block") do
+        wheap.fs_ptr_to_u64(@sync_blk_ptr)
+      end
+      @tr.set_rpc_lock_addr!(sync_va)
+      own_lock_wired = true
     end
-    return wire.VK_ERROR_OUT_OF_HOST_MEMORY if Ffi.null?(@scratch_ptr) || Ffi.null?(@resp_scratch_ptr)
+    resp_buf = trusted(reason: "alloc temporary 32 KiB CreateContext reply buffer") do
+      wheap.win_heap_alloc_zeroed(VK_GPU_SCRATCH_RESP_CAP, 64_u64)
+    end
+    if Ffi.null?(resp_buf)
+      if own_lock_wired then @tr.set_rpc_lock_addr!(0_u64) end
+      if alloc_sync_here
+        trusted(reason: "free sync block on OOM") do wheap.win_heap_free(@sync_blk_ptr, VK_GPU_SYNC_BLK_SIZE, 64_u64) end
+        @sync_blk_ptr = Ffi.null
+      end
+      return wire.VK_ERROR_OUT_OF_HOST_MEMORY
+    end
 
     # Step 1: OP_CTRL_CREATE_CONTEXT (0x0004) with ctx_id = 0
     mut c_buf: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
@@ -154,22 +193,33 @@ impl VkGpuClient
     cw.write_u32!(wire.VK_API_VERSION_1_3)
     mut rlen: UInt64 = 0_u64
     rc0 = trusted(reason: "call OP_CTRL_CREATE_CONTEXT") do
-      @tr.call_rpc_sync!(wire.OP_CTRL_CREATE_CONTEXT, 0_u64, Mem.addr_of(c_buf), cw.byte_len, @resp_scratch_ptr, @resp_scratch_cap, @rpc_max_spins, mut rlen)
+      @tr.call_rpc_sync!(wire.OP_CTRL_CREATE_CONTEXT, 0_u64, Mem.addr_of(c_buf), cw.byte_len, resp_buf, VK_GPU_SCRATCH_RESP_CAP, @rpc_max_spins, mut rlen)
     end
-    return wire.VK_ERROR_INITIALIZATION_FAILED if rc0 != tr.SHM_TR_OK
     mut inst_cid: UInt64 = 0_u64
     mut mt_cnt: UInt32 = 2_u32
     mut mt_props = @mem_type_props
-    parsed = trusted(reason: "parse inst_ctx_id and memory types from CreateContextResp") do
-      wire.parse_create_context_reply(@resp_scratch_ptr, rlen, mut inst_cid, mut mt_cnt, mut mt_props)
+    parsed = if rc0 == tr.SHM_TR_OK
+      trusted(reason: "parse inst_ctx_id and memory types from CreateContextResp") do
+        wire.parse_create_context_reply(resp_buf, rlen, mut inst_cid, mut mt_cnt, mut mt_props)
+      end
+    else
+      false
     end
-    return wire.VK_ERROR_INITIALIZATION_FAILED if !parsed || inst_cid == 0_u64 || inst_cid > 0x00FF_FFFF_FFFF_FFFF_u64
+    if !parsed || inst_cid == 0_u64 || inst_cid > 0x00FF_FFFF_FFFF_FFFF_u64
+      trusted(reason: "free temp reply buffer on CreateContext failure") do wheap.win_heap_free(resp_buf, VK_GPU_SCRATCH_RESP_CAP, 64_u64) end
+      if own_lock_wired then @tr.set_rpc_lock_addr!(0_u64) end
+      if alloc_sync_here
+        trusted(reason: "free sync block on CreateContext failure") do wheap.win_heap_free(@sync_blk_ptr, VK_GPU_SYNC_BLK_SIZE, 64_u64) end
+        @sync_blk_ptr = Ffi.null
+      end
+      return wire.VK_ERROR_INITIALIZATION_FAILED
+    end
     @inst_ctx_id = inst_cid
     @mem_type_count = mt_cnt
     @mem_type_props = mt_props
 
     # Step 2: OP_VK_CREATE_DEVICE (0x0105) -> enables `dxvk_proto_mode = true` on host!
-    @device_h = @halloc.alloc!(ph.HANDLE_TYPE_DEVICE).raw
+    @device_h = alloc_handle!(ph.HANDLE_TYPE_DEVICE)
     @dev_ctx_id = wire.dxvk_device_context_id(@inst_ctx_id, @device_slot)
     _ = app_tag
     mut d_buf: FixedArray[UInt8, 48] = FixedArray.filled(0_u8)
@@ -181,18 +231,32 @@ impl VkGpuClient
     dw.write_bool!(true) # request_bda
     mut d_rlen: UInt64 = 0_u64
     rc1 = trusted(reason: "call OP_VK_CREATE_DEVICE (0x0105)") do
-      @tr.call_rpc_sync!(wire.OP_VK_CREATE_DEVICE, @dev_ctx_id, Mem.addr_of(d_buf), dw.byte_len, @resp_scratch_ptr, 64_u64, @rpc_max_spins, mut d_rlen)
+      @tr.call_rpc_sync!(wire.OP_VK_CREATE_DEVICE, @dev_ctx_id, Mem.addr_of(d_buf), dw.byte_len, resp_buf, 64_u64, @rpc_max_spins, mut d_rlen)
     end
-    return wire.VK_ERROR_INITIALIZATION_FAILED if rc1 != tr.SHM_TR_OK || d_rlen < 18_u64
-    vk_rc = trusted(reason: "read CreateDeviceResp vk_result") do Mem.volatile_read_u32(@resp_scratch_ptr).to_i32 end
-    return vk_rc if vk_rc != wire.VK_SUCCESS
-    @coherent_shm_active = trusted(reason: "read CreateDeviceResp coh_active") do Mem.volatile_read_u8(Ffi.ptr_add(@resp_scratch_ptr, 4)) != 0_u8 end
-    @shm_slab_size = trusted(reason: "read CreateDeviceResp slab_size") do Mem.volatile_read_u64(Ffi.ptr_add(@resp_scratch_ptr, 5)) end
-    @shm_slab_count = trusted(reason: "read CreateDeviceResp slab_count") do Mem.volatile_read_u32(Ffi.ptr_add(@resp_scratch_ptr, 13)) end
-    @bda_active = trusted(reason: "read CreateDeviceResp bda_active") do Mem.volatile_read_u8(Ffi.ptr_add(@resp_scratch_ptr, 17)) != 0_u8 end
-    @tr.set_context_id!(@dev_ctx_id.to_u32)
-    @initialized = true
-    wire.VK_SUCCESS
+    mut dev_rc = wire.VK_ERROR_INITIALIZATION_FAILED
+    if rc1 == tr.SHM_TR_OK && d_rlen >= 18_u64
+      vk_rc = trusted(reason: "read CreateDeviceResp vk_result") do Mem.volatile_read_u32(resp_buf).to_i32 end
+      dev_rc = vk_rc
+      if vk_rc == wire.VK_SUCCESS
+        @coherent_shm_active = trusted(reason: "read CreateDeviceResp coh_active") do Mem.volatile_read_u8(Ffi.ptr_add(resp_buf, 4)) != 0_u8 end
+        @shm_slab_size = trusted(reason: "read CreateDeviceResp slab_size") do Mem.volatile_read_u64(Ffi.ptr_add(resp_buf, 5)) end
+        @shm_slab_count = trusted(reason: "read CreateDeviceResp slab_count") do Mem.volatile_read_u32(Ffi.ptr_add(resp_buf, 13)) end
+        @bda_active = trusted(reason: "read CreateDeviceResp bda_active") do Mem.volatile_read_u8(Ffi.ptr_add(resp_buf, 17)) != 0_u8 end
+        @tr.set_context_id!(@dev_ctx_id.to_u32)
+        @initialized = true
+      end
+    end
+    trusted(reason: "free temporary CreateContext/CreateDevice reply buffer") do
+      wheap.win_heap_free(resp_buf, VK_GPU_SCRATCH_RESP_CAP, 64_u64)
+    end
+    if dev_rc != wire.VK_SUCCESS
+      if own_lock_wired then @tr.set_rpc_lock_addr!(0_u64) end
+      if alloc_sync_here
+        trusted(reason: "free sync block on CreateDevice failure") do wheap.win_heap_free(@sync_blk_ptr, VK_GPU_SYNC_BLK_SIZE, 64_u64) end
+        @sync_blk_ptr = Ffi.null
+      end
+    end
+    dev_rc
   end
 
   pub def destroy_vk_session! -> Int32
@@ -209,13 +273,17 @@ impl VkGpuClient
       @dev_ctx_id = 0_u64
       @inst_ctx_id = 0_u64
     end
-    if !Ffi.null?(@scratch_ptr)
-      trusted(reason: "free request scratch buffer") do wheap.win_heap_free(@scratch_ptr, @scratch_cap, 64_u64) end
-      @scratch_ptr = Ffi.null; @scratch_cap = 0_u64
-    end
-    if !Ffi.null?(@resp_scratch_ptr)
-      trusted(reason: "free reply scratch buffer") do wheap.win_heap_free(@resp_scratch_ptr, @resp_scratch_cap, 64_u64) end
-      @resp_scratch_ptr = Ffi.null; @resp_scratch_cap = 0_u64
+    if !Ffi.null?(@sync_blk_ptr)
+      sync_va = trusted(reason: "check if rpc_lock_addr points to sync_blk_ptr") do
+        wheap.fs_ptr_to_u64(@sync_blk_ptr)
+      end
+      if @tr.rpc_lock_addr == sync_va
+        @tr.set_rpc_lock_addr!(0_u64)
+      end
+      trusted(reason: "free 64B atomic sync block") do
+        wheap.win_heap_free(@sync_blk_ptr, VK_GPU_SYNC_BLK_SIZE, 64_u64)
+      end
+      @sync_blk_ptr = Ffi.null
     end
     wire.VK_SUCCESS
   end
@@ -288,8 +356,9 @@ impl VkGpuClient
     return wire.VK_ERROR_UNKNOWN if Ffi.null?(out_ptr) || byte_len > 67108856_u64
     mut req = vkw.encode_read_memory_range_req(mem_h, offset, byte_len)
     need_cap = wire.read_memory_icd_reply_bytes(byte_len)
-    use_temp = need_cap > @resp_scratch_cap
-    rbuf = if use_temp then wheap.win_heap_alloc(need_cap, 64_u64) else @resp_scratch_ptr end
+    mut stack_rbuf: FixedArray[UInt8, 2048] = FixedArray.filled(0_u8)
+    use_heap = need_cap > 2048_u64
+    rbuf = if use_heap then wheap.win_heap_alloc(need_cap, 64_u64) else Mem.addr_of(stack_rbuf) end
     return wire.VK_ERROR_OUT_OF_HOST_MEMORY if Ffi.null?(rbuf)
     mut rlen: UInt64 = 0_u64
     tr_rc = @tr.call_rpc_sync!(wire.OP_VK_READ_MEMORY_RANGE, @dev_ctx_id, Mem.addr_of(req), 24_u64, rbuf, need_cap, @rpc_max_spins, mut rlen)
@@ -303,7 +372,7 @@ impl VkGpuClient
         if copy_n > 0_u64 then wheap.fs_copy_bytes!(out_ptr, Ffi.ptr_add(rbuf, 8), copy_n) end
       end
     end
-    if use_temp then wheap.win_heap_free(rbuf, need_cap, 64_u64) end
+    if use_heap then wheap.win_heap_free(rbuf, need_cap, 64_u64) end
     res_rc
   end
 
@@ -459,7 +528,8 @@ impl VkGpuClient
     return wire.VK_ERROR_DEVICE_LOST if !@initialized
     return wire.VK_ERROR_UNKNOWN if binding_count > 64_u32 || (binding_count > 0_u32 && Ffi.null?(bindings_ptr))
     h = alloc_handle!(ph.HANDLE_TYPE_DESCRIPTOR_SET_LAYOUT)
-    mut w = wire.WireBuf.create(@scratch_ptr, @scratch_cap)
+    mut buf: FixedArray[UInt8, 1600] = FixedArray.filled(0_u8)
+    mut w = wire.WireBuf.create(Mem.addr_of(buf), 1600_u64)
     w.write_u64!(h); w.write_u32!(flags); w.write_u32!(binding_count)
     for i in 0_u32...binding_count
       off = (i.to_u64 * 16_u64).to_i64
@@ -471,7 +541,7 @@ impl VkGpuClient
     end
     w.write_u32!(0_u32) # mutable_descriptor_type_lists len=0
     return wire.VK_ERROR_OUT_OF_HOST_MEMORY if !w.ok?
-    rc = call_vk_rc!(wire.OP_VK_CREATE_DESC_SET_LAYOUT, @scratch_ptr, w.byte_len)
+    rc = call_vk_rc!(wire.OP_VK_CREATE_DESC_SET_LAYOUT, Mem.addr_of(buf), w.byte_len)
     if rc == wire.VK_SUCCESS then out_dsl_h = h end
     rc
   end
@@ -482,7 +552,8 @@ impl VkGpuClient
     return wire.VK_ERROR_DEVICE_LOST if !@initialized
     return wire.VK_ERROR_UNKNOWN if size_count > 64_u32 || (size_count > 0_u32 && Ffi.null?(sizes_ptr))
     h = alloc_handle!(ph.HANDLE_TYPE_DESCRIPTOR_POOL)
-    mut w = wire.WireBuf.create(@scratch_ptr, @scratch_cap)
+    mut buf: FixedArray[UInt8, 544] = FixedArray.filled(0_u8)
+    mut w = wire.WireBuf.create(Mem.addr_of(buf), 544_u64)
     w.write_u64!(h); w.write_u32!(flags); w.write_u32!(max_sets); w.write_u32!(size_count)
     for i in 0_u32...size_count
       off = (i.to_u64 * 8_u64).to_i64
@@ -491,7 +562,7 @@ impl VkGpuClient
     end
     w.write_u32!(0_u32) # mutable_descriptor_type_lists len=0
     return wire.VK_ERROR_OUT_OF_HOST_MEMORY if !w.ok?
-    rc = call_vk_rc!(wire.OP_VK_CREATE_DESC_POOL, @scratch_ptr, w.byte_len)
+    rc = call_vk_rc!(wire.OP_VK_CREATE_DESC_POOL, Mem.addr_of(buf), w.byte_len)
     if rc == wire.VK_SUCCESS then out_pool_h = h end
     rc
   end
@@ -501,7 +572,8 @@ impl VkGpuClient
   pub trusted def allocate_desc_sets!(pool_h: UInt64, dsl_ptr: RawPtr, set_count: UInt32, out_sets_ptr: RawPtr) -> Int32
     return wire.VK_ERROR_DEVICE_LOST if !@initialized
     return wire.VK_ERROR_UNKNOWN if set_count == 0_u32 || set_count > 64_u32 || Ffi.null?(dsl_ptr) || Ffi.null?(out_sets_ptr)
-    mut w = wire.WireBuf.create(@scratch_ptr, @scratch_cap)
+    mut buf: FixedArray[UInt8, 1088] = FixedArray.filled(0_u8)
+    mut w = wire.WireBuf.create(Mem.addr_of(buf), 1088_u64)
     w.write_u64!(pool_h); w.write_u32!(set_count)
     for i in 0_u32...set_count
       sh = alloc_handle!(ph.HANDLE_TYPE_DESCRIPTOR_SET)
@@ -514,7 +586,7 @@ impl VkGpuClient
     end
     w.write_u32!(0_u32) # variable_descriptor_counts len=0
     return wire.VK_ERROR_OUT_OF_HOST_MEMORY if !w.ok?
-    call_vk_rc!(wire.OP_VK_ALLOCATE_DESC_SETS, @scratch_ptr, w.byte_len)
+    call_vk_rc!(wire.OP_VK_ALLOCATE_DESC_SETS, Mem.addr_of(buf), w.byte_len)
   end
 
   pub def allocate_desc_set!(pool_h: UInt64, dsl_h: UInt64, mut out_set_h: UInt64) -> Int32
@@ -566,7 +638,8 @@ impl VkGpuClient
     return wire.VK_ERROR_DEVICE_LOST if !@initialized
     return wire.VK_ERROR_UNKNOWN if set_layout_count > 64_u32 || push_range_count > 64_u32
     h = alloc_handle!(ph.HANDLE_TYPE_PIPELINE_LAYOUT)
-    mut w = wire.WireBuf.create(@scratch_ptr, @scratch_cap)
+    mut buf: FixedArray[UInt8, 1344] = FixedArray.filled(0_u8)
+    mut w = wire.WireBuf.create(Mem.addr_of(buf), 1344_u64)
     w.write_u64!(h); w.write_u32!(flags); w.write_u32!(set_layout_count)
     if set_layout_count > 0_u32 && !Ffi.null?(set_layouts_ptr)
       for i in 0_u32...set_layout_count
@@ -583,7 +656,7 @@ impl VkGpuClient
       end
     end
     return wire.VK_ERROR_OUT_OF_HOST_MEMORY if !w.ok?
-    rc = call_vk_rc!(wire.OP_VK_CREATE_PIPELINE_LAYOUT, @scratch_ptr, w.byte_len)
+    rc = call_vk_rc!(wire.OP_VK_CREATE_PIPELINE_LAYOUT, Mem.addr_of(buf), w.byte_len)
     if rc == wire.VK_SUCCESS then out_layout_h = h end
     rc
   end
@@ -593,10 +666,11 @@ impl VkGpuClient
   pub def create_graphics_pipeline_dyn!(spec: wire.VkGfxPipelineDynSpec, mut out_pipe_h: UInt64) -> Int32
     return wire.VK_ERROR_DEVICE_LOST if !@initialized
     h = alloc_handle!(ph.HANDLE_TYPE_PIPELINE)
-    mut w = trusted(reason: "encode CreateGraphicsPipelines(DXVK dynamic rendering)") do wire.WireBuf.create(@scratch_ptr, @scratch_cap) end
+    mut buf: FixedArray[UInt8, 2048] = FixedArray.filled(0_u8)
+    mut w = trusted(reason: "encode CreateGraphicsPipelines(DXVK dynamic rendering)") do wire.WireBuf.create(Mem.addr_of(buf), 2048_u64) end
     wire.encode_create_gfx_pipeline_dyn!(mut w, h, spec)
     return wire.VK_ERROR_OUT_OF_HOST_MEMORY if !w.ok?
-    rc = trusted(reason: "call OP_VK_CREATE_GRAPHICS_PIPELINES") do call_vk_rc!(wire.OP_VK_CREATE_GRAPHICS_PIPELINES, @scratch_ptr, w.byte_len) end
+    rc = trusted(reason: "call OP_VK_CREATE_GRAPHICS_PIPELINES") do call_vk_rc!(wire.OP_VK_CREATE_GRAPHICS_PIPELINES, Mem.addr_of(buf), w.byte_len) end
     if rc == wire.VK_SUCCESS then out_pipe_h = h end
     rc
   end
@@ -631,12 +705,13 @@ impl VkGpuClient
   pub trusted def reset_fences!(fences_ptr: RawPtr, fence_count: UInt32) -> Int32
     return wire.VK_SUCCESS if fence_count == 0_u32
     return wire.VK_ERROR_UNKNOWN if fence_count > 64_u32 || Ffi.null?(fences_ptr)
-    mut w = wire.WireBuf.create(@scratch_ptr, @scratch_cap)
+    mut buf: FixedArray[UInt8, 528] = FixedArray.filled(0_u8)
+    mut w = wire.WireBuf.create(Mem.addr_of(buf), 528_u64)
     w.write_u32!(fence_count)
     for i in 0_u32...fence_count
       w.write_u64!(Mem.volatile_read_u64(Ffi.ptr_add(fences_ptr, (i.to_u64 * 8_u64).to_i64)))
     end
-    call_vk_rc!(wire.OP_VK_RESET_FENCES, @scratch_ptr, w.byte_len)
+    call_vk_rc!(wire.OP_VK_RESET_FENCES, Mem.addr_of(buf), w.byte_len)
   end
 
   pub def reset_fence!(fence_h: UInt64) -> Int32
@@ -648,7 +723,8 @@ impl VkGpuClient
   pub trusted def wait_for_fences!(fences_ptr: RawPtr, fence_count: UInt32, wait_all: Bool, timeout_ns: UInt64) -> Int32
     return wire.VK_SUCCESS if fence_count == 0_u32
     return wire.VK_ERROR_UNKNOWN if fence_count > 64_u32 || Ffi.null?(fences_ptr)
-    mut w = wire.WireBuf.create(@scratch_ptr, @scratch_cap)
+    mut buf: FixedArray[UInt8, 544] = FixedArray.filled(0_u8)
+    mut w = wire.WireBuf.create(Mem.addr_of(buf), 544_u64)
     w.write_u32!(fence_count)
     for i in 0_u32...fence_count
       w.write_u64!(Mem.volatile_read_u64(Ffi.ptr_add(fences_ptr, (i.to_u64 * 8_u64).to_i64)))
@@ -658,7 +734,7 @@ impl VkGpuClient
     max_iters = if timeout_ns == 0_u64 then 1_u32 elsif timeout_ns >= 10_000_000_000_u64 then 400_u32 else ((timeout_ns / 25_000_000_u64) + 2_u64).to_u32 end
     mut it: UInt32 = 0_u32
     while it < max_iters
-      rc = call_vk_rc!(wire.OP_VK_WAIT_FOR_FENCES, @scratch_ptr, w.byte_len)
+      rc = call_vk_rc!(wire.OP_VK_WAIT_FOR_FENCES, Mem.addr_of(buf), w.byte_len)
       return rc if rc != wire.VK_TIMEOUT
       it += 1_u32
     end
