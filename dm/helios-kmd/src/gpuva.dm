@@ -385,3 +385,30 @@ pub verified total def effective_segment_descriptor_stride(in_stride: UInt64, mi
     min_stride
   end
 end
+
+# WDDM 2.0 DXGK_ALLOCATIONINFO segment selection rules (verified against Win11 dxgmms2.sys):
+# - Staging / CpuVisible allocations: PreferredSegment = Seg 2 (Aperture, CpuVisible=1),
+#   SupportedRead/WriteSegmentSet = 0x2 (exclusively Aperture so CpuVisible+Shareable passes
+#   VIDMM_GLOBAL::VerifySupportedSegmentSetAndAdjustFlags).
+# - GPU VRAM allocations (!CpuVisible): PreferredSegment = Seg 1 (Local VRAM),
+#   SupportedRead/WriteSegmentSet = 0x3 (Seg 1 | Seg 2).
+# - EvictionSegmentSet = 0 (evict to system memory; never specify an aperture segment!).
+pub verified total def allocation_preferred_segment(is_staging: Bool) -> res: UInt32
+  ensures (is_staging ==> res == 2_u32)
+  ensures (!is_staging ==> res == 1_u32)
+
+  if is_staging then SEG_ID_APERTURE else SEG_ID_LOCAL_VRAM end
+end
+
+pub verified total def allocation_supported_segment_set(is_staging: Bool) -> res: UInt32
+  ensures (is_staging ==> res == 2_u32)
+  ensures (!is_staging ==> res == 3_u32)
+
+  if is_staging then 0x2_u32 else 0x3_u32 end
+end
+
+pub verified total def allocation_eviction_segment_set -> res: UInt32
+  ensures res == 0_u32
+
+  0_u32
+end

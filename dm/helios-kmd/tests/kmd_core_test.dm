@@ -402,10 +402,22 @@ def test_ring_wrap_8_16_24_guard_bytes!
   end
 end
 
+def test_allocation_segment_sets_wddm20!
+  # Staging / CpuVisible: Aperture-only (0x2), PreferredSegment = 2, EvictionSegmentSet = 0
+  test.eq!(gpuva.allocation_preferred_segment(true), gpuva.SEG_ID_APERTURE)
+  test.eq!(gpuva.allocation_supported_segment_set(true), 0x2_u32)
+  # Non-staging VRAM: PreferredSegment = 1, SupportedSegmentSet = 0x3, EvictionSegmentSet = 0
+  test.eq!(gpuva.allocation_preferred_segment(false), gpuva.SEG_ID_LOCAL_VRAM)
+  test.eq!(gpuva.allocation_supported_segment_set(false), 0x3_u32)
+  # EvictionSegmentSet must never specify an aperture segment (0 = system memory)
+  test.eq!(gpuva.allocation_eviction_segment_set(), 0_u32)
+end
+
 def main
   test_abi_and_bar2_isolation!
   test_driver_init_data_wddm20_layout!
   test_segment4_stride_win10_and_win11!
+  test_allocation_segment_sets_wddm20!
   test_kmd_compring_sync_reply_u64!
   test_ring_wrap_8_16_24_guard_bytes!
   test_gpuva_and_shadow_page_table!

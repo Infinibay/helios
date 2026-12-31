@@ -462,21 +462,28 @@ pub trusted def ddi_create_allocation(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> 
     Mem.volatile_write_u32(ref_off + Mem.offset_of[astate.AllocRefState, :kmd_refs](), 1_u32)
 
     is_staging = (alloc_flags & abi.HELIOS_ALLOC_FLAG_STAGING) != 0_u32
-    pref_seg = if is_staging then gpuva.SEG_ID_APERTURE else gpuva.SEG_ID_LOCAL_VRAM end
+    pref_seg = gpuva.allocation_preferred_segment(is_staging)
+    supp_segs = gpuva.allocation_supported_segment_set(is_staging)
+    evict_segs = gpuva.allocation_eviction_segment_set()
     Mem.volatile_write_u32(a_addr + Mem.offset_of[adp.HeliosKmdAllocation, :preferred_segment](), pref_seg)
 
-    # Populate DXGK_ALLOCATIONINFO outputs for VidMm
+    # Populate DXGK_ALLOCATIONINFO outputs for VidMm (WDK + Win11 dxgmms2.sys verified):
+    # - EvictionSegmentSet MUST be 0 (evict to sysmem; never specify an aperture segment!)
+    # - CpuVisible (is_staging) allocations MUST specify aperture-only (0x2) in SupportedRead/WriteSegmentSet
+    # - PitchAlignedSize = 0 (neither segment has PitchAlignment)
+    # - AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL (0x78000000, non-zero per dxgkrnl.sys)
     Mem.volatile_write_u32(info + 12_u64, 4096_u32)          # Alignment = 4 KiB
     Mem.volatile_write_u64(info + 16_u64, alloc_bytes)       # Size
-    Mem.volatile_write_u64(info + 24_u64, alloc_bytes)       # PitchAlignedSize
+    Mem.volatile_write_u64(info + 24_u64, 0_u64)             # PitchAlignedSize = 0 (no PitchAlignment segment)
     Mem.volatile_write_u32(info + 36_u64, pref_seg)          # PreferredSegment (Seg 1 or Seg 2)
-    Mem.volatile_write_u32(info + 40_u64, 0x3_u32)           # SupportedReadSegmentSet (Seg 1 | Seg 2)
-    Mem.volatile_write_u32(info + 44_u64, 0x3_u32)           # SupportedWriteSegmentSet (Seg 1 | Seg 2)
-    Mem.volatile_write_u32(info + 48_u64, 0x2_u32)           # EvictionSegmentSet (Seg 2 Aperture)
+    Mem.volatile_write_u32(info + 40_u64, supp_segs)         # SupportedReadSegmentSet (0x2 if staging, else 0x3)
+    Mem.volatile_write_u32(info + 44_u64, supp_segs)         # SupportedWriteSegmentSet (0x2 if staging, else 0x3)
+    Mem.volatile_write_u32(info + 48_u64, evict_segs)        # EvictionSegmentSet = 0 (evict to sysmem)
     Mem.volatile_write_u64(info + 56_u64, a_addr)            # hAllocation
     # Flags: CpuVisible (bit 0) only on Aperture/staging segment (never set bit 14 HistoryBuffer on primaries!)
     out_flags: UInt32 = if is_staging then 1_u32 else 0_u32 end
     Mem.volatile_write_u32(info + 64_u64, out_flags)
+    Mem.volatile_write_u32(info + 80_u64, 0x78000000_u32)    # AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL
     i += 1_u64
   end
   abi.STATUS_SUCCESS
