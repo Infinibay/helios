@@ -15,7 +15,7 @@ extern_spec("kernel32", link: "kernel32", allocator: :none, cc: :system)
 end
 
 const DM_TAG_STATIC: UInt8 = 0x80_u8
-const DM_TAG_HEAP: UInt8 = 0xC0_u8
+const DM_TAG_HEAP: UInt8 = 0x81_u8
 
 trusted def ptr_to_u64(p: RawPtr) -> UInt64
   v = p
