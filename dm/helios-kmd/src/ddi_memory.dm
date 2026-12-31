@@ -340,9 +340,7 @@ pub trusted def ddi_get_standard_allocation_driver_data(miniport_ctx: RawPtr, ar
 
   Mem.volatile_write_u32(arg + 24_u64, priv_sz)
   Mem.volatile_write_u32(arg + 40_u64, 0_u32)
-  return abi.STATUS_SUCCESS if alloc_priv == 0_u64
 
-  nt.zero_mem(alloc_priv, priv_sz.to_u64)
   mut w: UInt32 = 1920_u32
   mut h: UInt32 = 1080_u32
   mut fmt: UInt32 = abi.D3DDDIFMT_A8R8G8B8
@@ -359,13 +357,33 @@ pub trusted def ddi_get_standard_allocation_driver_data(miniport_ctx: RawPtr, ar
           std_type == abi.D3DKMDT_STANDARDALLOCATION_GDISURFACE
       w = Mem.volatile_read_u32(desc_addr + 0_u64)
       h = Mem.volatile_read_u32(desc_addr + 4_u64)
-      fmt = Mem.volatile_read_u32(desc_addr + 8_u64)
-      flags = if std_type == abi.D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE then abi.HELIOS_ALLOC_FLAG_STAGING else 0_u32 end
+      # Note: D3DKMDT_STAGINGSURFACEDATA has [OUT] Pitch at +8 (no Format field); keep D3DDDIFMT_A8R8G8B8.
+      if std_type != abi.D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE
+        fmt = Mem.volatile_read_u32(desc_addr + 8_u64)
+      end
+      # Win11 dxgkrnl.sys DXGDEVICE::CreateStandardAllocation requires CpuVisible=1 (Aperture Seg 2)
+      # for ALL THREE: SHADOWSURFACE (2), STAGINGSURFACE (3), and GDISURFACE (4).
+      flags = if gpuva.standard_allocation_requires_cpu_visible?(std_type) then abi.HELIOS_ALLOC_FLAG_STAGING else 0_u32 end
     end
   end
   if w == 0_u32 then w = 64_u32 end
   if h == 0_u32 then h = 64_u32 end
   pitch = w * 4_u32
+
+  # Write [OUT] Pitch back into pStandardDesc on BOTH passes (Pass 1 size query & Pass 2 data fill):
+  #   SHADOWSURFACE (2): +12, STAGINGSURFACE (3): +8, GDISURFACE (4): +20
+  if desc_addr != 0_u64
+    if std_type == abi.D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE
+      Mem.volatile_write_u32(desc_addr + 12_u64, pitch)
+    elsif std_type == abi.D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE
+      Mem.volatile_write_u32(desc_addr + 8_u64, pitch)
+    elsif std_type == abi.D3DKMDT_STANDARDALLOCATION_GDISURFACE
+      Mem.volatile_write_u32(desc_addr + 20_u64, pitch)
+    end
+  end
+
+  return abi.STATUS_SUCCESS if alloc_priv == 0_u64
+  nt.zero_mem(alloc_priv, priv_sz.to_u64)
   alloc_sz = ((pitch.to_u64 * h.to_u64 + 4095_u64) / 4096_u64) * 4096_u64
 
   Mem.volatile_write_u32(alloc_priv + Mem.offset_of[abi.HeliosUmdPrivateDriverData, :magic](), abi.HELIOS_UMD_PRIVATE_DATA_MAGIC)

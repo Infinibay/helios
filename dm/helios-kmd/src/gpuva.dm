@@ -412,3 +412,15 @@ pub verified total def allocation_eviction_segment_set -> res: UInt32
 
   0_u32
 end
+
+# Win11 dxgkrnl.sys DXGDEVICE::CreateStandardAllocation (0x1403b7017..0x1403b70a6):
+# SHADOWSURFACE (2), STAGINGSURFACE (3), and GDISURFACE (4) MUST be CpuVisible (Aperture Seg 2);
+# SHAREDPRIMARYSURFACE (1) resides on Local VRAM Seg 1 (!CpuVisible).
+pub verified total def standard_allocation_requires_cpu_visible?(std_type: UInt32) -> res: Bool
+  ensures (std_type == 1_u32 ==> !res)
+  ensures (std_type == 2_u32 ==> res)
+  ensures (std_type == 3_u32 ==> res)
+  ensures (std_type == 4_u32 ==> res)
+
+  std_type == 2_u32 || std_type == 3_u32 || std_type == 4_u32
+end

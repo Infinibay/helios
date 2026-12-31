@@ -416,6 +416,11 @@ def test_allocation_segment_sets_wddm20!
   test.eq!(Mem.offset_of[abi.DxgkrnlInterface, :dxgk_cb_notify_interrupt](), 0x80_u64)
   test.eq!(Mem.offset_of[abi.DxgkrnlInterface, :dxgk_cb_acquire_handle_data](), 0x120_u64)
   test.eq!(Mem.offset_of[abi.DxgkrnlInterface, :dxgk_cb_release_handle_data](), 0x128_u64)
+  # Standard allocation CpuVisible requirement (SHADOW/STAGING/GDI -> CpuVisible Seg 2; SHAREDPRIMARY -> VRAM Seg 1)
+  test.eq!(gpuva.standard_allocation_requires_cpu_visible?(abi.D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE), false)
+  test.eq!(gpuva.standard_allocation_requires_cpu_visible?(abi.D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE), true)
+  test.eq!(gpuva.standard_allocation_requires_cpu_visible?(abi.D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE), true)
+  test.eq!(gpuva.standard_allocation_requires_cpu_visible?(abi.D3DKMDT_STANDARDALLOCATION_GDISURFACE), true)
 end
 
 def main
