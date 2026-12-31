@@ -396,13 +396,14 @@ pub trusted def ddi_create_allocation(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> 
   alloc_arr = Mem.volatile_read_u64(arg + 16_u64)
   return abi.STATUS_INVALID_PARAMETER if num_allocs == 0_u32 || alloc_arr == 0_u64
 
-  # DXGK_ALLOCATIONINFO (x64 WDDM 2.0, 96 B stride):
+  # DXGK_ALLOCATIONINFO (x64 Win11 dxgkrnl.sys verified 0x58 = 88 B stride):
   #   pPrivateDriverData(+0), PrivateDriverDataSize(+8), Alignment(+12), Size(+16), PitchAlignedSize(+24),
   #   HintedBank(+32), PreferredSegment(+36), SupportedReadSegmentSet(+40), SupportedWriteSegmentSet(+44),
-  #   EvictionSegmentSet(+48), MaximumRenamingListLength(+52), hAllocation(+56), Flags(+64), ...
+  #   EvictionSegmentSet(+48), MaximumRenamingListLength(+52), hAllocation(+56), Flags(+64),
+  #   pAllocationUsageHint(+72), AllocationPriority(+80), Flags2(+84) -> total 88 B
   mut i: UInt64 = 0_u64
   while i < num_allocs.to_u64
-    info = alloc_arr + i * 96_u64
+    info = alloc_arr + i * 88_u64
     p_priv = Mem.volatile_read_u64(info + 0_u64)
     priv_sz = Mem.volatile_read_u32(info + 8_u64)
 

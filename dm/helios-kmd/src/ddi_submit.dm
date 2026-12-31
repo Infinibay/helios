@@ -366,6 +366,14 @@ end
 # 3. Category H: Present, Sole HPRS Scanout Flip & DirectFlip Pinning (KMD-09)
 # ============================================================================
 
+# Validates a candidate kernel-mode HeliosKmdAllocation* belongs to `adp_addr` before reading its global_surf_id.
+def read_alloc_global_surf_id(adp_addr: UInt64, alloc_addr: UInt64) -> UInt64
+  return 0_u64 if alloc_addr < 0xFFFF800000000000_u64
+  owner = Mem.volatile_read_u64(alloc_addr + Mem.offset_of[adp.HeliosKmdAllocation, :adapter_addr]())
+  return 0_u64 if owner != adp_addr
+  Mem.volatile_read_u64(alloc_addr + Mem.offset_of[adp.HeliosKmdAllocation, :global_surf_id]())
+end
+
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_present(h_context: RawPtr, arg_ptr: RawPtr) -> Int32
   c_addr = nt.ptr_to_u64(h_context)
@@ -375,24 +383,46 @@ pub trusted def ddi_present(h_context: RawPtr, arg_ptr: RawPtr) -> Int32
   adp_addr = Mem.volatile_read_u64(c_addr + Mem.offset_of[adp.HeliosKmdContext, :adapter_addr]())
   return abi.STATUS_INVALID_PARAMETER if adp_addr == 0_u64
 
-  # DXGKARG_PRESENT: pDmaBuffer(+0), DmaSize(+8), pDmaBufferPrivateData(+16), DmaBufferPrivateDataSize(+24),
-  #   pAllocationList(+32), Flags(+64)
+  # DXGKARG_PRESENT (verified against live Win11 26100 dxgkrnl.sys 0x140327cb0..0x140327db5):
+  #   pDmaBuffer(+0), DmaSize(+8), pDmaBufferPrivateData(+16), DmaBufferPrivateDataSize(+24),
+  #   pAllocationInfo(+32 = 0x20: 3 x 32B DXGK_PRESENTALLOCATIONINFO, [1]=SOURCE +0x20, [2]=DEST +0x40),
+  #   Flags(+108 = 0x6C: bit0=Blt, bit2=Flip, bit3=FlipWithNoWait)
   p_priv = Mem.volatile_read_u64(arg + 16_u64)
   priv_sz = Mem.volatile_read_u32(arg + 24_u64)
+  p_alloc_info = Mem.volatile_read_u64(arg + 32_u64)
+  p_flags = Mem.volatile_read_u32(arg + 108_u64)
   token_sz = Mem.size_of[abi.HeliosDmaPrivateData]()
 
-  mut surf_id = Mem.volatile_read_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :active_primary_surf_id]())
-  if p_priv != 0_u64 && priv_sz.to_u64 >= token_sz &&
+  mut surf_id: UInt64 = 0_u64
+  # 1. Primary path (WDDM 2.0 pfnPresentCb): read DXGK_PRESENTALLOCATIONINFO[1=SOURCE].hDeviceSpecificAllocation
+  if p_alloc_info != 0_u64
+    src_alloc = Mem.volatile_read_u64(p_alloc_info + 32_u64)
+    surf_id = read_alloc_global_surf_id(adp_addr, src_alloc)
+    if surf_id == 0_u64
+      dst_alloc = Mem.volatile_read_u64(p_alloc_info + 64_u64)
+      surf_id = read_alloc_global_surf_id(adp_addr, dst_alloc)
+    end
+  end
+  # 2. Optional DMA private token override
+  if surf_id == 0_u64 && p_priv != 0_u64 && priv_sz.to_u64 >= token_sz &&
      Mem.volatile_read_u32(p_priv) == abi.HELIOS_DMA_PRIVATE_DATA_MAGIC
     tok_surf = Mem.volatile_read_u64(p_priv + Mem.offset_of[abi.HeliosDmaPrivateData, :global_surf_id]())
     if tok_surf != 0_u64 then surf_id = tok_surf end
+  end
+  # 3. Fallback to last active primary surface ID
+  if surf_id == 0_u64
+    surf_id = Mem.volatile_read_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :active_primary_surf_id]())
   end
 
   if surf_id != 0_u64
     pid_addr = adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :active_present_id]()
     next_pid = Mem.volatile_read_u64(pid_addr) + 1_u64
     adp.adapter_publish_active_primary(adp_addr, surf_id, next_pid)
-    pay = wire.encode_present_primary(surf_id, next_pid, wire.HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP)
+    mut extra_flags = wire.HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP
+    if (p_flags & 8_u32) != 0_u32
+      extra_flags = extra_flags | 1_u16 # FlipWithNoWait -> immediate present hint
+    end
+    pay = wire.encode_present_primary(surf_id, next_pid, extra_flags)
     _ = adp.adapter_send_wddm_cmd(adp_addr, wire.OP_WDDM_PRESENT_PRIMARY, wire.FLAG_END_OF_FRAME, 0_u64, pay, true)
   end
   abi.STATUS_SUCCESS
@@ -408,10 +438,9 @@ pub trusted def ddi_set_vidpn_source_address(miniport_ctx: RawPtr, arg_ptr: RawP
   # DXGKARG_SETVIDPNSOURCEADDRESS: VidPnSourceId(+0), PrimarySegment(+4), PrimaryAddress(+8),
   #   hAllocation(+16), ContextCount(+24), ..., Flags(+360)
   a_addr = Mem.volatile_read_u64(arg + 16_u64)
-  mut gid = Mem.volatile_read_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :active_primary_surf_id]())
-  if a_addr != 0_u64
-    agid = Mem.volatile_read_u64(a_addr + Mem.offset_of[adp.HeliosKmdAllocation, :global_surf_id]())
-    if agid != 0_u64 then gid = agid end
+  mut gid = read_alloc_global_surf_id(adp_addr, a_addr)
+  if gid == 0_u64
+    gid = Mem.volatile_read_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :active_primary_surf_id]())
   end
 
   pid_addr = adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :active_present_id]()
