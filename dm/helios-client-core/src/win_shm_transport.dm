@@ -8,7 +8,7 @@ module HeliosClientWinShmTransport
 no_alloc
 
 import std.core.endian as endian
-import wddm_abi as abi
+import wddm_abi as wabi
 import win_heap as wheap
 
 # Canonical SHM wire constants & offsets (parity-tested 100% against `helios_shm.constants`)
@@ -212,12 +212,12 @@ pub trusted def escape_query_shm_info!(
   h_adapter: RawPtr,
   h_device: RawPtr,
   h_context: RawPtr,
-  mut out_info: abi.HeliosKmdEscapeQueryShmInfo
+  mut out_info: wabi.HeliosKmdEscapeQueryShmInfo
 ) -> Int32
-  out_info = abi.HeliosKmdEscapeQueryShmInfo.create
+  out_info = wabi.HeliosKmdEscapeQueryShmInfo.create
   rc = invoke_kmd_escape!(
     pfn_escape_cb, h_adapter, h_device, h_context,
-    Mem.addr_of(out_info), abi.WDDM_ABI_ESC_QUERY_SHM_SIZE.to_u32
+    Mem.addr_of(out_info), wabi.WDDM_ABI_ESC_QUERY_SHM_SIZE.to_u32
   )
   return rc if rc < 0_i32
   out_info.header.status
@@ -231,12 +231,12 @@ pub trusted def escape_map_shm_user!(
   offset_bytes: UInt64,
   length_bytes: UInt64,
   map_flags: UInt32,
-  mut out_map: abi.HeliosKmdEscapeMapShm
+  mut out_map: wabi.HeliosKmdEscapeMapShm
 ) -> Int32
-  out_map = abi.HeliosKmdEscapeMapShm.create_map(offset_bytes, length_bytes, map_flags)
+  out_map = wabi.HeliosKmdEscapeMapShm.create_map(offset_bytes, length_bytes, map_flags)
   rc = invoke_kmd_escape!(
     pfn_escape_cb, h_adapter, h_device, h_context,
-    Mem.addr_of(out_map), abi.WDDM_ABI_ESC_MAP_SHM_SIZE.to_u32
+    Mem.addr_of(out_map), wabi.WDDM_ABI_ESC_MAP_SHM_SIZE.to_u32
   )
   return rc if rc < 0_i32
   out_map.header.status
@@ -249,10 +249,10 @@ pub trusted def escape_unmap_shm_user!(
   h_context: RawPtr,
   mapped_user_va: UInt64
 ) -> Int32
-  mut req = abi.HeliosKmdEscapeMapShm.create_unmap(mapped_user_va)
+  mut req = wabi.HeliosKmdEscapeMapShm.create_unmap(mapped_user_va)
   rc = invoke_kmd_escape!(
     pfn_escape_cb, h_adapter, h_device, h_context,
-    Mem.addr_of(req), abi.WDDM_ABI_ESC_MAP_SHM_SIZE.to_u32
+    Mem.addr_of(req), wabi.WDDM_ABI_ESC_MAP_SHM_SIZE.to_u32
   )
   return rc if rc < 0_i32
   req.header.status
@@ -264,12 +264,12 @@ pub trusted def escape_lease_shm_queue!(
   h_device: RawPtr,
   h_context: RawPtr,
   queue_role: UInt32,
-  mut out_lease: abi.HeliosKmdEscapeLeaseQueue
+  mut out_lease: wabi.HeliosKmdEscapeLeaseQueue
 ) -> Int32
-  out_lease = abi.HeliosKmdEscapeLeaseQueue.create_lease(queue_role)
+  out_lease = wabi.HeliosKmdEscapeLeaseQueue.create_lease(queue_role)
   rc = invoke_kmd_escape!(
     pfn_escape_cb, h_adapter, h_device, h_context,
-    Mem.addr_of(out_lease), abi.WDDM_ABI_ESC_LEASE_QUEUE_SIZE.to_u32
+    Mem.addr_of(out_lease), wabi.WDDM_ABI_ESC_LEASE_QUEUE_SIZE.to_u32
   )
   return rc if rc < 0_i32
   out_lease.header.status
@@ -282,10 +282,10 @@ pub trusted def escape_release_shm_queue!(
   h_context: RawPtr,
   queue_id: UInt32
 ) -> Int32
-  mut req = abi.HeliosKmdEscapeLeaseQueue.create_release(queue_id)
+  mut req = wabi.HeliosKmdEscapeLeaseQueue.create_release(queue_id)
   rc = invoke_kmd_escape!(
     pfn_escape_cb, h_adapter, h_device, h_context,
-    Mem.addr_of(req), abi.WDDM_ABI_ESC_LEASE_QUEUE_SIZE.to_u32
+    Mem.addr_of(req), wabi.WDDM_ABI_ESC_LEASE_QUEUE_SIZE.to_u32
   )
   return rc if rc < 0_i32
   req.header.status
@@ -297,12 +297,12 @@ pub trusted def escape_alloc_get_global_id!(
   h_device: RawPtr,
   h_context: RawPtr,
   kmt_alloc_handle: UInt32,
-  mut out_resp: abi.HeliosKmdEscapeAllocGlobalId
+  mut out_resp: wabi.HeliosKmdEscapeAllocGlobalId
 ) -> Int32
-  out_resp = abi.HeliosKmdEscapeAllocGlobalId.create(kmt_alloc_handle)
+  out_resp = wabi.HeliosKmdEscapeAllocGlobalId.create(kmt_alloc_handle)
   rc = invoke_kmd_escape!(
     pfn_escape_cb, h_adapter, h_device, h_context,
-    Mem.addr_of(out_resp), abi.WDDM_ABI_ESC_ALLOC_GLOBAL_ID_SIZE.to_u32
+    Mem.addr_of(out_resp), wabi.WDDM_ABI_ESC_ALLOC_GLOBAL_ID_SIZE.to_u32
   )
   return rc if rc < 0_i32
   out_resp.header.status
@@ -314,12 +314,12 @@ pub trusted def escape_alloc_sync_slot!(
   h_device: RawPtr,
   h_context: RawPtr,
   initial_value: UInt64,
-  mut out_slot: abi.HeliosKmdEscapeSyncSlot
+  mut out_slot: wabi.HeliosKmdEscapeSyncSlot
 ) -> Int32
-  out_slot = abi.HeliosKmdEscapeSyncSlot.create_alloc(initial_value)
+  out_slot = wabi.HeliosKmdEscapeSyncSlot.create_alloc(initial_value)
   rc = invoke_kmd_escape!(
     pfn_escape_cb, h_adapter, h_device, h_context,
-    Mem.addr_of(out_slot), abi.WDDM_ABI_ESC_SYNC_SLOT_SIZE.to_u32
+    Mem.addr_of(out_slot), wabi.WDDM_ABI_ESC_SYNC_SLOT_SIZE.to_u32
   )
   return rc if rc < 0_i32
   out_slot.header.status
@@ -332,10 +332,10 @@ pub trusted def escape_free_sync_slot!(
   h_context: RawPtr,
   sync_slot: UInt32
 ) -> Int32
-  mut req = abi.HeliosKmdEscapeSyncSlot.create_free(sync_slot)
+  mut req = wabi.HeliosKmdEscapeSyncSlot.create_free(sync_slot)
   rc = invoke_kmd_escape!(
     pfn_escape_cb, h_adapter, h_device, h_context,
-    Mem.addr_of(req), abi.WDDM_ABI_ESC_SYNC_SLOT_SIZE.to_u32
+    Mem.addr_of(req), wabi.WDDM_ABI_ESC_SYNC_SLOT_SIZE.to_u32
   )
   return rc if rc < 0_i32
   req.header.status
@@ -496,7 +496,7 @@ impl WinShmTransport
       coh_heap_off: coh_off, coh_heap_sz: coh_sz, slab_size: slab_sz, slab_count: slab_cnt,
       active_features: feats, context_id: 0_u32, next_seq_id: 1_u64,
       host_sem_id: 0_u64, next_timeline_val: 1_u64, last_submitted_val: 0_u64,
-      kmd_sync_slot: abi.DMA_SYNC_SLOT_NONE
+      kmd_sync_slot: wabi.DMA_SYNC_SLOT_NONE
     ))
   end
 
@@ -508,18 +508,18 @@ impl WinShmTransport
     h_context: RawPtr,
     wow64_subrange_cap: UInt64
   ) -> Option[WinShmTransport]
-    mut info = abi.HeliosKmdEscapeQueryShmInfo.create
+    mut info = wabi.HeliosKmdEscapeQueryShmInfo.create
     return None if escape_query_shm_info!(pfn_escape_cb, h_adapter, h_device, h_context, mut info) < 0_i32
     return None if info.total_shm_size < SHM_PAGE_SIZE * 4_u64
-    mut lease = abi.HeliosKmdEscapeLeaseQueue.create_lease(SHM_QUEUE_ROLE_GENERAL)
+    mut lease = wabi.HeliosKmdEscapeLeaseQueue.create_lease(SHM_QUEUE_ROLE_GENERAL)
     return None if escape_lease_shm_queue!(pfn_escape_cb, h_adapter, h_device, h_context, SHM_QUEUE_ROLE_GENERAL, mut lease) < 0_i32
     map_len = if wow64_subrange_cap >= SHM_PAGE_SIZE && wow64_subrange_cap <= WOW64_MAX_VIEW_BYTES
       wow64_clamped_view_len(info.total_shm_size, wow64_subrange_cap)
     else
       info.total_shm_size - (info.total_shm_size % SHM_PAGE_SIZE)
     end
-    map_flags = if map_len < info.total_shm_size then abi.MAP_SHM_FLAG_WOW64_SUBRANGE else 0_u32 end
-    mut map_resp = abi.HeliosKmdEscapeMapShm.create_map(0_u64, map_len, map_flags)
+    map_flags = if map_len < info.total_shm_size then wabi.MAP_SHM_FLAG_WOW64_SUBRANGE else 0_u32 end
+    mut map_resp = wabi.HeliosKmdEscapeMapShm.create_map(0_u64, map_len, map_flags)
     if escape_map_shm_user!(pfn_escape_cb, h_adapter, h_device, h_context, 0_u64, map_len, map_flags, mut map_resp) < 0_i32
       _ = escape_release_shm_queue!(pfn_escape_cb, h_adapter, h_device, h_context, lease.queue_id)
       return None
@@ -571,14 +571,14 @@ impl WinShmTransport
     flags: UInt32,
     global_surf_id: UInt64,
     sync_slot: UInt32
-  ) -> abi.HeliosDmaPrivateData
-    eff_slot = if sync_slot == abi.DMA_SYNC_SLOT_NONE then @kmd_sync_slot else sync_slot end
+  ) -> wabi.HeliosDmaPrivateData
+    eff_slot = if sync_slot == wabi.DMA_SYNC_SLOT_NONE then @kmd_sync_slot else sync_slot end
     eff_flags = if @host_sem_id != 0_u64 && @last_submitted_val > 0_u64
-      flags | abi.DMA_FLAG_WAIT_SEM
+      flags | wabi.DMA_FLAG_WAIT_SEM
     else
       flags
     end
-    abi.HeliosDmaPrivateData.create(
+    wabi.HeliosDmaPrivateData.create(
       opcode, eff_flags, @host_sem_id, @last_submitted_val, global_surf_id, eff_slot, @context_id
     )
   end
@@ -809,6 +809,149 @@ impl WinShmTransport
       cmd_ring_push_blocking!(opcode, SHM_FLAG_SYNC_REPLY, seq, ctx_id, req_ptr, req_len, max_spins)
     else
       bref = match bulk_g2h_write!(req_ptr, req_len)
+        when Some(r) then r
+        when None    then return SHM_TR_ERR_TOO_LARGE
+      end
+      mut ref_buf: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+      b0 = endian.write_le_u64(bref.arena_offset)
+      b1 = endian.write_le_u32(bref.byte_len)
+      b2 = endian.write_le_u32(bref.epoch)
+      for i in 0...8
+        ref_buf[i] = b0[i]
+      end
+      for i in 0...4
+        ref_buf[8 + i] = b1[i]
+        ref_buf[12 + i] = b2[i]
+      end
+      cmd_ring_push_blocking!(opcode, SHM_FLAG_SYNC_REPLY | SHM_FLAG_BULK_REF, seq, ctx_id, Mem.addr_of(ref_buf), 16_u64, max_spins)
+    end
+    return push_rc if push_rc != SHM_TR_OK
+    mut spins: UInt32 = 0_u32
+    while spins <= max_spins
+      match comp_ring_try_pop!(resp_buf_ptr, resp_buf_cap)
+        when Some(hdr)
+          if (hdr.flags & SHM_FLAG_ASYNC_EVENT) == 0_u16 && hdr.seq_id == seq
+            if (hdr.flags & SHM_FLAG_BULK_REF) != 0_u16 && hdr.payload_len == 16_u32 && !Ffi.null?(resp_buf_ptr) && resp_buf_cap >= 16_u64
+              rb_addr = wheap.fs_ptr_to_u64(resp_buf_ptr)
+              bref = ShmBulkRef.new(
+                arena_offset: read_shm_u64(rb_addr),
+                byte_len: read_shm_u32(rb_addr + 8_u64),
+                epoch: read_shm_u32(rb_addr + 12_u64)
+              )
+              rc = bulk_h2g_read_into!(bref, resp_buf_ptr, resp_buf_cap)
+              return rc if rc != SHM_TR_OK
+              out_resp_len = if bref.byte_len.to_u64 <= resp_buf_cap then bref.byte_len.to_u64 else resp_buf_cap end
+            else
+              out_resp_len = if hdr.payload_len.to_u64 <= resp_buf_cap then hdr.payload_len.to_u64 else resp_buf_cap end
+            end
+            return SHM_TR_ERR_HOST_ERROR if (hdr.flags & SHM_FLAG_ERROR) != 0_u16
+            return SHM_TR_OK
+          end
+        when None
+          if spins < 256_u32 then Cpu.spin_hint elsif spins < 512_u32 then wheap.win_thread_yield! else wheap.win_sleep_ms!(1_u32) end
+      end
+      spins += 1_u32
+    end
+    SHM_TR_ERR_TIMEOUT
+  end
+
+  # Lock-free 2-part SPSC CmdRing push (`hdr` + `body`) with automatic `OP_NOP_PAD` wrap-around.
+  pub trusted def cmd_ring_try_push_2part!(
+    opcode: UInt16,
+    flags: UInt16,
+    seq_id: UInt64,
+    context_id: UInt64,
+    hdr_ptr: RawPtr,
+    hdr_len: UInt64,
+    body_ptr: RawPtr,
+    body_len: UInt64
+  ) -> Int32
+    return SHM_TR_ERR_TOO_LARGE if hdr_len > 262112_u64 || body_len > 262112_u64 - hdr_len
+    payload_len = hdr_len + body_len
+    inline_cap = if @max_inline > 32_u32 then @max_inline.to_u64 - 32_u64 else 0_u64 end
+    return SHM_TR_ERR_TOO_LARGE if payload_len > inline_cap
+    padded = shm_ring_padded_pkt_len(payload_len)
+    ctrl = ctrl_addr
+    head = atomic_load_shm_u64(ctrl + QPC_OFF_CMD_HEAD)
+    tail = atomic_load_shm_u64(ctrl + QPC_OFF_CMD_TAIL)
+    return SHM_TR_ERR_INVALID if head < tail || head - tail > @cmd_cap
+    head_mod = head % @cmd_cap
+    tail_space = @cmd_cap - head_mod
+    free_sp = shm_ring_free_space(head, tail, @cmd_cap)
+    ring_base = @shm_base + @cmd_off
+    mut dst_pkt = ring_base + head_mod
+    mut advance = padded
+    if padded > tail_space
+      need = tail_space + padded
+      return SHM_TR_ERR_FULL if need > free_sp
+      write_pkt_hdr_to_shm!(ring_base + head_mod, tail_space.to_u32, SHM_OP_NOP_PAD, 0_u16, 0_u64, 0_u64, 0_u32)
+      dst_pkt = ring_base
+      advance = need
+    else
+      return SHM_TR_ERR_FULL if padded > free_sp
+    end
+    write_pkt_hdr_to_shm!(dst_pkt, padded.to_u32, opcode, flags, seq_id, context_id, payload_len.to_u32)
+    if hdr_len > 0_u64 && !Ffi.null?(hdr_ptr)
+      trusted(reason: "copy 2-part inline CmdRing header prefix into SHM ring") do
+        wheap.fs_copy_bytes!(wheap.fs_u64_to_ptr(dst_pkt + 32_u64), hdr_ptr, hdr_len)
+      end
+    end
+    if body_len > 0_u64 && !Ffi.null?(body_ptr)
+      trusted(reason: "copy 2-part inline CmdRing body into SHM ring") do
+        wheap.fs_copy_bytes!(wheap.fs_u64_to_ptr(dst_pkt + 32_u64 + hdr_len), body_ptr, body_len)
+      end
+    end
+    atomic_store_shm_u64!(ctrl + QPC_OFF_PRODUCED_CMD_SEQ, seq_id)
+    atomic_store_shm_u64!(ctrl + QPC_OFF_CMD_HEAD, head + advance)
+    SHM_TR_OK
+  end
+
+  pub trusted def cmd_ring_push_2part_blocking!(
+    opcode: UInt16,
+    flags: UInt16,
+    seq_id: UInt64,
+    context_id: UInt64,
+    hdr_ptr: RawPtr,
+    hdr_len: UInt64,
+    body_ptr: RawPtr,
+    body_len: UInt64,
+    max_spins: UInt32
+  ) -> Int32
+    mut spins: UInt32 = 0_u32
+    while spins <= max_spins
+      rc = cmd_ring_try_push_2part!(opcode, flags, seq_id, context_id, hdr_ptr, hdr_len, body_ptr, body_len)
+      return rc if rc != SHM_TR_ERR_FULL
+      if spins < 256_u32
+        Cpu.spin_hint
+      elsif spins < 512_u32
+        wheap.win_thread_yield!
+      else
+        wheap.win_sleep_ms!(1_u32)
+      end
+      spins += 1_u32
+    end
+    SHM_TR_ERR_TIMEOUT
+  end
+
+  # Sends a 2-part (`hdr` + `body`) synchronous RPC with single-copy G2H/H2G BulkArena spill.
+  pub trusted def call_rpc_sync_2part!(
+    opcode: UInt16,
+    ctx_id: UInt64,
+    hdr_ptr: RawPtr,
+    hdr_len: UInt64,
+    body_ptr: RawPtr,
+    body_len: UInt64,
+    resp_buf_ptr: RawPtr,
+    resp_buf_cap: UInt64,
+    max_spins: UInt32,
+    mut out_resp_len: UInt64
+  ) -> Int32
+    seq = alloc_seq_id!
+    inline_cap = if @max_inline > 32_u32 then @max_inline.to_u64 - 32_u64 else 0_u64 end
+    push_rc = if hdr_len <= inline_cap && body_len <= inline_cap - hdr_len
+      cmd_ring_push_2part_blocking!(opcode, SHM_FLAG_SYNC_REPLY, seq, ctx_id, hdr_ptr, hdr_len, body_ptr, body_len, max_spins)
+    else
+      bref = match bulk_g2h_write_2part!(hdr_ptr, hdr_len, body_ptr, body_len)
         when Some(r) then r
         when None    then return SHM_TR_ERR_TOO_LARGE
       end

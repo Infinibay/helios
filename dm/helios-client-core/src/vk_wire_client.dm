@@ -108,6 +108,18 @@ pub verified total def hcmd_record_stride(payload_len: UInt64) -> res: UInt64
   8_u64 + padded
 end
 
+# Proves exact 8-byte aligned `CmdRecCursor.take_slice!` footprint: `8 + align_up_8(byte_len)`.
+pub verified total def hcmd_slice_wire_bytes(byte_len: UInt64) -> res: UInt64
+  requires byte_len <= 16777200_u64
+  ensures  res >= 8_u64 + byte_len
+  ensures  res <= 8_u64 + byte_len + 7_u64
+  ensures  (res % 8_u64) == 0_u64
+
+  rem = byte_len % 8_u64
+  padded = if rem == 0_u64 then byte_len else byte_len + (8_u64 - rem) end
+  8_u64 + padded
+end
+
 # Verified 256-byte `HostShadow` block count.
 pub verified total def shadow_block_count(buf_len: UInt64) -> res: UInt64
   requires buf_len <= 4294967296_u64
@@ -242,6 +254,70 @@ def buf_write_u64!(base: RawPtr, off: UInt64, v: UInt64)
   end
 end
 
+# Attachment descriptor for `CMD_OP_BEGIN_RENDERING` (`0x0024`), packed to 56B wire layout.
+pub struct HcmdRenderingAttachment
+  image_view_h: UInt64
+  resolve_image_view_h: UInt64
+  image_layout: UInt32
+  resolve_mode: UInt32
+  resolve_image_layout: UInt32
+  load_op: UInt32
+  store_op: UInt32
+  clear_v0: UInt32
+  clear_v1: UInt32
+  clear_v2: UInt32
+  clear_v3: UInt32
+end
+
+impl HcmdRenderingAttachment
+  pub def color(
+    image_view_h: UInt64,
+    load_op: UInt32,
+    store_op: UInt32,
+    clear_r_bits: UInt32,
+    clear_g_bits: UInt32,
+    clear_b_bits: UInt32,
+    clear_a_bits: UInt32
+  ) -> HcmdRenderingAttachment
+    HcmdRenderingAttachment.new(
+      image_view_h: image_view_h, resolve_image_view_h: 0_u64,
+      image_layout: 2_u32, resolve_mode: 0_u32, resolve_image_layout: 0_u32,
+      load_op: load_op, store_op: store_op,
+      clear_v0: clear_r_bits, clear_v1: clear_g_bits, clear_v2: clear_b_bits, clear_v3: clear_a_bits
+    )
+  end
+
+  pub def depth_stencil(
+    image_view_h: UInt64,
+    load_op: UInt32,
+    store_op: UInt32,
+    clear_depth_bits: UInt32,
+    clear_stencil: UInt32
+  ) -> HcmdRenderingAttachment
+    HcmdRenderingAttachment.new(
+      image_view_h: image_view_h, resolve_image_view_h: 0_u64,
+      image_layout: 3_u32, resolve_mode: 0_u32, resolve_image_layout: 0_u32,
+      load_op: load_op, store_op: store_op,
+      clear_v0: clear_depth_bits, clear_v1: clear_stencil, clear_v2: 0_u32, clear_v3: 0_u32
+    )
+  end
+end
+
+def write_rendering_att56!(base: RawPtr, off: UInt64, att: HcmdRenderingAttachment)
+  buf_write_u64!(base, off, att.image_view_h)
+  buf_write_u64!(base, off + 8_u64, att.resolve_image_view_h)
+  buf_write_u32!(base, off + 16_u64, att.image_layout)
+  buf_write_u32!(base, off + 20_u64, att.resolve_mode)
+  buf_write_u32!(base, off + 24_u64, att.resolve_image_layout)
+  buf_write_u32!(base, off + 28_u64, att.load_op)
+  buf_write_u32!(base, off + 32_u64, att.store_op)
+  buf_write_u32!(base, off + 36_u64, 0_u32)
+  buf_write_u32!(base, off + 40_u64, att.clear_v0)
+  buf_write_u32!(base, off + 44_u64, att.clear_v1)
+  buf_write_u32!(base, off + 48_u64, att.clear_v2)
+  buf_write_u32!(base, off + 52_u64, att.clear_v3)
+end
+
 pub struct HcmdRecorder
   buf_ptr: RawPtr
   cap: UInt64
@@ -325,10 +401,10 @@ impl HcmdRecorder
   end
 
   pub def cmd_draw_indexed!(index_count: UInt32, instance_count: UInt32, first_index: UInt32, vertex_offset: Int32, first_instance: UInt32) -> Bool
-    mut p: FixedArray[UInt32, 5] = FixedArray.filled(0_u32)
-    p[0] = index_count; p[1] = instance_count; p[2] = first_index; p[3] = vertex_offset.to_u32; p[4] = first_instance
+    mut p: FixedArray[UInt32, 6] = FixedArray.filled(0_u32)
+    p[0] = index_count; p[1] = instance_count; p[2] = first_index; p[3] = vertex_offset.to_u32; p[4] = first_instance; p[5] = 0_u32
     trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
-      emit_record!(CMD_OP_DRAW_INDEXED, 0_u16, Mem.addr_of(p), 20_u64)
+      emit_record!(CMD_OP_DRAW_INDEXED, 0_u16, Mem.addr_of(p), 24_u64)
     end
   end
 
@@ -340,38 +416,54 @@ impl HcmdRecorder
     end
   end
 
+  # Exact DXVK `CmdRecCursor` layout (`vk_dxvk_replay.dm:200`): `pipe_h(u64) | bind_point(u32) | pad(u32=0)`.
   pub def cmd_bind_pipeline!(bind_point: UInt32, pipeline_h: UInt64) -> Bool
     mut p: FixedArray[UInt64, 2] = FixedArray.filled(0_u64)
-    p[0] = bind_point.to_u64; p[1] = pipeline_h
+    p[0] = pipeline_h; p[1] = bind_point.to_u64
     trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
       emit_record!(CMD_OP_BIND_PIPELINE, 0_u16, Mem.addr_of(p), 16_u64)
     end
   end
 
-  # Exact wire layout matching RFC-0002: `layout(u64)|stage(u32)|offset(u32)|size(u32)|pad(u32=0)|data[size]`.
-  pub trusted def cmd_push_constants!(layout_h: UInt64, stage_flags: UInt32, offset: UInt32, data_ptr: RawPtr, data_len: UInt32) -> Bool
-    return false if @state != CMD_STATE_RECORDING || data_len > 256_u32
-    payload_len = 24_u64 + data_len.to_u64
+  # Exact DXVK `CmdRecCursor` layout (`vk_dxvk_replay.dm:207`):
+  # `take_pod!(16)[layout, bp, first_set]` + `take_slice!(8) sets` + `take_slice!(4) dyn_offs`.
+  pub trusted def cmd_bind_descriptor_sets!(
+    layout_h: UInt64, bind_point: UInt32, first_set: UInt32,
+    set_count: UInt32, sets_ptr: RawPtr, dyn_count: UInt32, dyn_offs_ptr: RawPtr
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING || set_count == 0_u32 || set_count > 64_u32 || dyn_count > 4096_u32
+    sets_wire = hcmd_slice_wire_bytes(set_count.to_u64 * 8_u64)
+    dyn_wire = hcmd_slice_wire_bytes(dyn_count.to_u64 * 4_u64)
+    payload_len = 16_u64 + sets_wire + dyn_wire
     stride = hcmd_record_stride(payload_len)
     return false if stride > @cap - @len
     pos = @len
-    buf_write_u16!(@buf_ptr, pos, CMD_OP_PUSH_CONSTANTS)
+    buf_write_u16!(@buf_ptr, pos, CMD_OP_BIND_DESCRIPTOR_SETS)
     buf_write_u16!(@buf_ptr, pos + 2_u64, 0_u16)
     buf_write_u32!(@buf_ptr, pos + 4_u64, payload_len.to_u32)
-    buf_write_u64!(@buf_ptr, pos + 8_u64, layout_h)
-    buf_write_u32!(@buf_ptr, pos + 16_u64, stage_flags)
-    buf_write_u32!(@buf_ptr, pos + 20_u64, offset)
-    buf_write_u32!(@buf_ptr, pos + 24_u64, data_len)
-    buf_write_u32!(@buf_ptr, pos + 28_u64, 0_u32)
-    if data_len > 0_u32 && !Ffi.null?(data_ptr)
-      trusted(reason: "copy push constant bytes into HCMD record at +24") do
-        wheap.fs_copy_bytes!(Ffi.ptr_add(@buf_ptr, (pos + 32_u64).to_i64), data_ptr, data_len.to_u64)
+    base = pos + 8_u64
+    buf_write_u64!(@buf_ptr, base, layout_h)
+    buf_write_u32!(@buf_ptr, base + 8_u64, bind_point)
+    buf_write_u32!(@buf_ptr, base + 12_u64, first_set)
+    buf_write_u32!(@buf_ptr, base + 16_u64, set_count)
+    buf_write_u32!(@buf_ptr, base + 20_u64, 0_u32)
+    if !Ffi.null?(sets_ptr)
+      trusted(reason: "copy descriptor set handles into HCMD record") do
+        wheap.fs_copy_bytes!(Ffi.ptr_add(@buf_ptr, (base + 24_u64).to_i64), sets_ptr, set_count.to_u64 * 8_u64)
       end
     end
-    pad = stride - (8_u64 + payload_len)
-    if pad > 0_u64
-      trusted(reason: "zero-pad push constant HCMD record tail") do
-        wheap.fs_zero_bytes!(Ffi.ptr_add(@buf_ptr, (pos + 8_u64 + payload_len).to_i64), pad)
+    d_base = base + 16_u64 + sets_wire
+    buf_write_u32!(@buf_ptr, d_base, dyn_count)
+    buf_write_u32!(@buf_ptr, d_base + 4_u64, 0_u32)
+    if dyn_count > 0_u32 && !Ffi.null?(dyn_offs_ptr)
+      trusted(reason: "copy dynamic offsets into HCMD record") do
+        wheap.fs_copy_bytes!(Ffi.ptr_add(@buf_ptr, (d_base + 8_u64).to_i64), dyn_offs_ptr, dyn_count.to_u64 * 4_u64)
+      end
+    end
+    d_pad = dyn_wire - (8_u64 + dyn_count.to_u64 * 4_u64)
+    if d_pad > 0_u64
+      trusted(reason: "zero-pad dynamic offsets slice to 8B") do
+        wheap.fs_zero_bytes!(Ffi.ptr_add(@buf_ptr, (d_base + 8_u64 + dyn_count.to_u64 * 4_u64).to_i64), d_pad)
       end
     end
     @len += stride
@@ -379,28 +471,151 @@ impl HcmdRecorder
     true
   end
 
-  # Interleaved `[buffer(u64), offset(u64)]` single vertex buffer binding (`CMD_OP_BIND_VERTEX_BUFFERS`).
-  pub def cmd_bind_vertex_buffer_one!(binding: UInt32, buffer_h: UInt64, offset: UInt64) -> Bool
-    mut p: FixedArray[UInt64, 3] = FixedArray.filled(0_u64)
-    p[0] = binding.to_u64 | (1_u64 << 32_u64); p[1] = buffer_h; p[2] = offset
-    trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
-      emit_record!(CMD_OP_BIND_VERTEX_BUFFERS, 0_u16, Mem.addr_of(p), 24_u64)
+  pub def cmd_bind_descriptor_set_one!(layout_h: UInt64, bind_point: UInt32, first_set: UInt32, desc_set_h: UInt64) -> Bool
+    mut s: FixedArray[UInt64, 1] = FixedArray.filled(desc_set_h)
+    trusted(reason: "bind single descriptor set from stack array") do
+      cmd_bind_descriptor_sets!(layout_h, bind_point, first_set, 1_u32, Mem.addr_of(s), 0_u32, Ffi.null)
     end
   end
 
+  # Exact DXVK `CmdRecCursor` layout (`vk_dxvk_replay.dm:241`):
+  # `take_pod!(24)[layout(u64), stages(u32), offset(u32), pad(u64=0)]` + `take_bytes![len(u32), pad(u32=0), data, align8]`.
+  pub trusted def cmd_push_constants!(layout_h: UInt64, stage_flags: UInt32, offset: UInt32, data_ptr: RawPtr, data_len: UInt32) -> Bool
+    return false if @state != CMD_STATE_RECORDING || data_len > 1024_u32
+    bytes_wire = hcmd_slice_wire_bytes(data_len.to_u64)
+    payload_len = 24_u64 + bytes_wire
+    stride = hcmd_record_stride(payload_len)
+    return false if stride > @cap - @len
+    pos = @len
+    buf_write_u16!(@buf_ptr, pos, CMD_OP_PUSH_CONSTANTS)
+    buf_write_u16!(@buf_ptr, pos + 2_u64, 0_u16)
+    buf_write_u32!(@buf_ptr, pos + 4_u64, payload_len.to_u32)
+    base = pos + 8_u64
+    buf_write_u64!(@buf_ptr, base, layout_h)
+    buf_write_u32!(@buf_ptr, base + 8_u64, stage_flags)
+    buf_write_u32!(@buf_ptr, base + 12_u64, offset)
+    buf_write_u64!(@buf_ptr, base + 16_u64, 0_u64)
+    buf_write_u32!(@buf_ptr, base + 24_u64, data_len)
+    buf_write_u32!(@buf_ptr, base + 28_u64, 0_u32)
+    if data_len > 0_u32 && !Ffi.null?(data_ptr)
+      trusted(reason: "copy push constant bytes into DXVK HCMD take_bytes payload") do
+        wheap.fs_copy_bytes!(Ffi.ptr_add(@buf_ptr, (base + 32_u64).to_i64), data_ptr, data_len.to_u64)
+      end
+    end
+    tail_pad = bytes_wire - (8_u64 + data_len.to_u64)
+    if tail_pad > 0_u64
+      trusted(reason: "zero-pad push constant slice to 8B boundary") do
+        wheap.fs_zero_bytes!(Ffi.ptr_add(@buf_ptr, (base + 32_u64 + data_len.to_u64).to_i64), tail_pad)
+      end
+    end
+    @len += stride
+    @cmd_count += 1_u32
+    true
+  end
+
+  # Exact DXVK `CmdRecCursor` layout (`vk_dxvk_replay.dm:276`):
+  # `take_pod!(8)[first_b(u32), pad(u32)]` + `take_slice!(8) bufs` + `take_slice!(8) offs`.
+  pub trusted def cmd_bind_vertex_buffers!(first_binding: UInt32, binding_count: UInt32, bufs_ptr: RawPtr, offs_ptr: RawPtr) -> Bool
+    return false if @state != CMD_STATE_RECORDING || binding_count == 0_u32 || binding_count > 32_u32
+    slice_w = hcmd_slice_wire_bytes(binding_count.to_u64 * 8_u64)
+    payload_len = 8_u64 + slice_w + slice_w
+    stride = hcmd_record_stride(payload_len)
+    return false if stride > @cap - @len
+    pos = @len
+    buf_write_u16!(@buf_ptr, pos, CMD_OP_BIND_VERTEX_BUFFERS)
+    buf_write_u16!(@buf_ptr, pos + 2_u64, 0_u16)
+    buf_write_u32!(@buf_ptr, pos + 4_u64, payload_len.to_u32)
+    base = pos + 8_u64
+    buf_write_u32!(@buf_ptr, base, first_binding)
+    buf_write_u32!(@buf_ptr, base + 4_u64, 0_u32)
+    buf_write_u32!(@buf_ptr, base + 8_u64, binding_count)
+    buf_write_u32!(@buf_ptr, base + 12_u64, 0_u32)
+    blen = binding_count.to_u64 * 8_u64
+    if !Ffi.null?(bufs_ptr)
+      trusted(reason: "copy vertex buffer handles into DXVK HCMD slice") do
+        wheap.fs_copy_bytes!(Ffi.ptr_add(@buf_ptr, (base + 16_u64).to_i64), bufs_ptr, blen)
+      end
+    end
+    o_base = base + 8_u64 + slice_w
+    buf_write_u32!(@buf_ptr, o_base, binding_count)
+    buf_write_u32!(@buf_ptr, o_base + 4_u64, 0_u32)
+    if !Ffi.null?(offs_ptr)
+      trusted(reason: "copy vertex buffer offsets into DXVK HCMD slice") do
+        wheap.fs_copy_bytes!(Ffi.ptr_add(@buf_ptr, (o_base + 8_u64).to_i64), offs_ptr, blen)
+      end
+    end
+    @len += stride
+    @cmd_count += 1_u32
+    true
+  end
+
+  pub def cmd_bind_vertex_buffer_one!(binding: UInt32, buffer_h: UInt64, offset: UInt64) -> Bool
+    mut b: FixedArray[UInt64, 1] = FixedArray.filled(buffer_h)
+    mut o: FixedArray[UInt64, 1] = FixedArray.filled(offset)
+    trusted(reason: "bind single vertex buffer from stack arrays") do
+      cmd_bind_vertex_buffers!(binding, 1_u32, Mem.addr_of(b), Mem.addr_of(o))
+    end
+  end
+
+  # Exact DXVK `CmdRecCursor` layout (`vk_dxvk_replay.dm:310`): `buf(u64) | off(u64) | size(u64) | idx_type(u32) | pad(u32=0)` (32B).
   pub def cmd_bind_index_buffer!(buffer_h: UInt64, offset: UInt64, index_type: UInt32) -> Bool
-    mut p: FixedArray[UInt64, 3] = FixedArray.filled(0_u64)
-    p[0] = buffer_h; p[1] = offset; p[2] = index_type.to_u64
+    mut p: FixedArray[UInt64, 4] = FixedArray.filled(0_u64)
+    p[0] = buffer_h; p[1] = offset; p[2] = 0xFFFF_FFFF_FFFF_FFFF_u64; p[3] = index_type.to_u64
     trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
-      emit_record!(CMD_OP_BIND_INDEX_BUFFER, 0_u16, Mem.addr_of(p), 20_u64)
+      emit_record!(CMD_OP_BIND_INDEX_BUFFER, 0_u16, Mem.addr_of(p), 32_u64)
+    end
+  end
+
+  # Exact DXVK `CmdRecCursor` 3-slice layout (`vk_dxvk_replay.dm:328`):
+  # `slice<32B MemBarrier2>(1)` + `slice<64B BufBarrier2>(0)` + `slice<80B ImgBarrier2>(0)` = 56B.
+  pub def cmd_pipeline_barrier2_global64!(src_st: UInt64, src_ac: UInt64, dst_st: UInt64, dst_ac: UInt64) -> Bool
+    mut p: FixedArray[UInt64, 7] = FixedArray.filled(0_u64)
+    p[0] = 1_u64; p[1] = src_st; p[2] = src_ac; p[3] = dst_st; p[4] = dst_ac
+    p[5] = 0_u64; p[6] = 0_u64
+    trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
+      emit_record!(CMD_OP_PIPELINE_BARRIER2, 0_u16, Mem.addr_of(p), 56_u64)
     end
   end
 
   pub def cmd_pipeline_barrier2_global!(src_st: UInt32, dst_st: UInt32, src_ac: UInt32, dst_ac: UInt32) -> Bool
-    mut p: FixedArray[UInt32, 4] = FixedArray.filled(0_u32)
-    p[0] = src_st; p[1] = dst_st; p[2] = src_ac; p[3] = dst_ac
+    cmd_pipeline_barrier2_global64!(src_st.to_u64, src_ac.to_u64, dst_st.to_u64, dst_ac.to_u64)
+  end
+
+  # Exact DXVK `CmdRecCursor` 3-slice layout (`vk_dxvk_replay.dm:344`):
+  # `slice<32B Mem>(0)` + `slice<64B BufBarrier2>(1)` + `slice<80B Img>(0)` = 88B.
+  pub def cmd_pipeline_barrier2_buffer64!(
+    src_st: UInt64, src_ac: UInt64, dst_st: UInt64, dst_ac: UInt64,
+    buffer_h: UInt64, offset: UInt64, size: UInt64
+  ) -> Bool
+    mut p: FixedArray[UInt64, 11] = FixedArray.filled(0_u64)
+    p[0] = 0_u64; p[1] = 1_u64
+    p[2] = src_st; p[3] = src_ac; p[4] = dst_st; p[5] = dst_ac
+    p[6] = 0xFFFF_FFFF_FFFF_FFFF_u64 # src_qfi = IGNORED, dst_qfi = IGNORED
+    p[7] = buffer_h; p[8] = offset; p[9] = size
+    p[10] = 0_u64
     trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
-      emit_record!(CMD_OP_PIPELINE_BARRIER2, 0_u16, Mem.addr_of(p), 16_u64)
+      emit_record!(CMD_OP_PIPELINE_BARRIER2, 0_u16, Mem.addr_of(p), 88_u64)
+    end
+  end
+
+  # Exact DXVK `CmdRecCursor` 3-slice layout (`vk_dxvk_replay.dm:369`):
+  # `slice<32B Mem>(0)` + `slice<64B Buf>(0)` + `slice<80B ImgBarrier2>(1)` = 104B.
+  pub def cmd_pipeline_barrier2_image64!(
+    src_st: UInt64, src_ac: UInt64, dst_st: UInt64, dst_ac: UInt64,
+    image_h: UInt64, old_lay: UInt32, new_lay: UInt32,
+    aspect: UInt32, base_mip: UInt32, levels: UInt32, base_layer: UInt32, layers: UInt32
+  ) -> Bool
+    mut p: FixedArray[UInt64, 13] = FixedArray.filled(0_u64)
+    p[0] = 0_u64; p[1] = 0_u64; p[2] = 1_u64
+    p[3] = src_st; p[4] = src_ac; p[5] = dst_st; p[6] = dst_ac
+    p[7] = old_lay.to_u64 | (new_lay.to_u64 << 32_u64)
+    p[8] = 0xFFFF_FFFF_FFFF_FFFF_u64 # src_qfi = IGNORED, dst_qfi = IGNORED
+    p[9] = image_h
+    p[10] = aspect.to_u64 | (base_mip.to_u64 << 32_u64)
+    p[11] = levels.to_u64 | (base_layer.to_u64 << 32_u64)
+    p[12] = layers.to_u64
+    trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
+      emit_record!(CMD_OP_PIPELINE_BARRIER2, 0_u16, Mem.addr_of(p), 104_u64)
     end
   end
 
@@ -409,13 +624,78 @@ impl HcmdRecorder
     image_h: UInt64, old_lay: UInt32, new_lay: UInt32,
     aspect: UInt32, base_mip: UInt32, levels: UInt32, base_layer: UInt32, layers: UInt32
   ) -> Bool
-    mut p: FixedArray[UInt32, 13] = FixedArray.filled(0_u32)
-    p[0] = src_st; p[1] = dst_st; p[2] = src_ac; p[3] = dst_ac
-    p[4] = (image_h & 0xFFFF_FFFF_u64).to_u32; p[5] = ((image_h >> 32_u64) & 0xFFFF_FFFF_u64).to_u32
-    p[6] = old_lay; p[7] = new_lay; p[8] = aspect; p[9] = base_mip; p[10] = levels; p[11] = base_layer; p[12] = layers
-    trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
-      emit_record!(CMD_OP_PIPELINE_BARRIER2, 0_u16, Mem.addr_of(p), 52_u64)
+    cmd_pipeline_barrier2_image64!(
+      src_st.to_u64, src_ac.to_u64, dst_st.to_u64, dst_ac.to_u64,
+      image_h, old_lay, new_lay, aspect, base_mip, levels, base_layer, layers
+    )
+  end
+
+  # Exact DXVK `CMD_OP_BEGIN_RENDERING` (`0x0024`, `vk_dxvk_replay.dm:444`):
+  # `32B hdr` + `slice<56B Att>(color_cnt)` + optional `56B depth` + optional `56B stencil`.
+  pub def cmd_begin_rendering!(
+    flags: UInt32, area_x: Int32, area_y: Int32, area_w: UInt32, area_h: UInt32,
+    layer_count: UInt32, view_mask: UInt32,
+    color_atts: FixedArray[HcmdRenderingAttachment, 8], color_count: UInt32,
+    has_depth: Bool, depth_att: HcmdRenderingAttachment,
+    has_stencil: Bool, stencil_att: HcmdRenderingAttachment
+  ) -> Bool
+    return false if @state != CMD_STATE_RECORDING || color_count > 8_u32
+    ds_bytes = (if has_depth then 56_u64 else 0_u64 end) + (if has_stencil then 56_u64 else 0_u64 end)
+    payload_len = 32_u64 + 8_u64 + color_count.to_u64 * 56_u64 + ds_bytes
+    stride = hcmd_record_stride(payload_len)
+    return false if stride > @cap - @len
+    pos = @len
+    buf_write_u16!(@buf_ptr, pos, CMD_OP_BEGIN_RENDERING)
+    buf_write_u16!(@buf_ptr, pos + 2_u64, 0_u16)
+    buf_write_u32!(@buf_ptr, pos + 4_u64, payload_len.to_u32)
+    base = pos + 8_u64
+    buf_write_u32!(@buf_ptr, base, flags)
+    buf_write_u32!(@buf_ptr, base + 4_u64, if layer_count == 0_u32 then 1_u32 else layer_count end)
+    buf_write_u32!(@buf_ptr, base + 8_u64, view_mask)
+    ds_flags = (if has_depth then 1_u32 else 0_u32 end) | (if has_stencil then 256_u32 else 0_u32 end)
+    buf_write_u32!(@buf_ptr, base + 12_u64, ds_flags)
+    buf_write_u32!(@buf_ptr, base + 16_u64, area_x.to_u32)
+    buf_write_u32!(@buf_ptr, base + 20_u64, area_y.to_u32)
+    buf_write_u32!(@buf_ptr, base + 24_u64, area_w)
+    buf_write_u32!(@buf_ptr, base + 28_u64, area_h)
+    buf_write_u32!(@buf_ptr, base + 32_u64, color_count)
+    buf_write_u32!(@buf_ptr, base + 36_u64, 0_u32)
+    mut cur = base + 40_u64
+    for i in 0_u32...color_count
+      write_rendering_att56!(@buf_ptr, cur, color_atts[i.to_i64])
+      cur += 56_u64
     end
+    if has_depth
+      write_rendering_att56!(@buf_ptr, cur, depth_att)
+      cur += 56_u64
+    end
+    if has_stencil
+      write_rendering_att56!(@buf_ptr, cur, stencil_att)
+    end
+    @flags = @flags | HCMD_FLAG_DYNAMIC_RENDERING
+    @len += stride
+    @cmd_count += 1_u32
+    true
+  end
+
+  # Convenience single-color-RT + optional depth `CMD_OP_BEGIN_RENDERING` (`0x0024`).
+  pub def cmd_begin_rendering_1rt!(
+    area_x: Int32, area_y: Int32, area_w: UInt32, area_h: UInt32,
+    color_iv_h: UInt64, color_load_op: UInt32, color_store_op: UInt32,
+    clear_r_bits: UInt32, clear_g_bits: UInt32, clear_b_bits: UInt32, clear_a_bits: UInt32,
+    depth_iv_h: UInt64, depth_load_op: UInt32, depth_store_op: UInt32,
+    clear_depth_bits: UInt32, clear_stencil: UInt32
+  ) -> Bool
+    empty_att = HcmdRenderingAttachment.color(0_u64, 2_u32, 1_u32, 0_u32, 0_u32, 0_u32, 0_u32)
+    mut cols: FixedArray[HcmdRenderingAttachment, 8] = FixedArray.filled(empty_att)
+    mut c_cnt: UInt32 = 0_u32
+    if color_iv_h != 0_u64
+      cols[0] = HcmdRenderingAttachment.color(color_iv_h, color_load_op, color_store_op, clear_r_bits, clear_g_bits, clear_b_bits, clear_a_bits)
+      c_cnt = 1_u32
+    end
+    has_d = depth_iv_h != 0_u64
+    d_att = if has_d then HcmdRenderingAttachment.depth_stencil(depth_iv_h, depth_load_op, depth_store_op, clear_depth_bits, clear_stencil) else empty_att end
+    cmd_begin_rendering!(0_u32, area_x, area_y, area_w, area_h, 1_u32, 0_u32, cols, c_cnt, has_d, d_att, false, empty_att)
   end
 
   pub def cmd_copy_buffer2_one!(src_h: UInt64, dst_h: UInt64, src_off: UInt64, dst_off: UInt64, size: UInt64) -> Bool
@@ -423,6 +703,174 @@ impl HcmdRecorder
     p[0] = src_h; p[1] = dst_h; p[2] = 1_u64; p[3] = src_off; p[4] = dst_off; p[5] = size
     trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
       emit_record!(CMD_OP_COPY_BUFFER2, 0_u16, Mem.addr_of(p), 48_u64)
+    end
+  end
+
+  pub def cmd_copy_buffer2!(src_h: UInt64, dst_h: UInt64, src_off: UInt64, dst_off: UInt64, size: UInt64) -> Bool
+    cmd_copy_buffer2_one!(src_h, dst_h, src_off, dst_off, size)
+  end
+
+  # Exact DXVK `CMD_OP_COPY_IMAGE2` (`0x0031`, `vk_dxvk_replay_ext.dm:60`): 24B hdr + slice<80B region>(1) = 112B.
+  pub def cmd_copy_image2!(
+    src_h: UInt64, src_lay: UInt32, dst_h: UInt64, dst_lay: UInt32,
+    src_aspect: UInt32, src_mip: UInt32, src_base_lay: UInt32, src_lay_cnt: UInt32,
+    src_x: Int32, src_y: Int32, src_z: Int32,
+    dst_aspect: UInt32, dst_mip: UInt32, dst_base_lay: UInt32, dst_lay_cnt: UInt32,
+    dst_x: Int32, dst_y: Int32, dst_z: Int32,
+    ext_w: UInt32, ext_h: UInt32, ext_d: UInt32
+  ) -> Bool
+    mut p: FixedArray[UInt32, 28] = FixedArray.filled(0_u32)
+    p[0] = (src_h & 0xFFFF_FFFF_u64).to_u32; p[1] = (src_h >> 32_u64).to_u32
+    p[2] = (dst_h & 0xFFFF_FFFF_u64).to_u32; p[3] = (dst_h >> 32_u64).to_u32
+    p[4] = src_lay; p[5] = dst_lay
+    p[6] = 1_u32; p[7] = 0_u32
+    p[8] = src_aspect; p[9] = src_mip; p[10] = src_base_lay; p[11] = src_lay_cnt
+    p[12] = src_x.to_u32; p[13] = src_y.to_u32; p[14] = src_z.to_u32; p[15] = 0_u32
+    p[16] = dst_aspect; p[17] = dst_mip; p[18] = dst_base_lay; p[19] = dst_lay_cnt
+    p[20] = dst_x.to_u32; p[21] = dst_y.to_u32; p[22] = dst_z.to_u32; p[23] = 0_u32
+    p[24] = ext_w; p[25] = ext_h; p[26] = ext_d; p[27] = 0_u32
+    trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
+      emit_record!(CMD_OP_COPY_IMAGE2, 0_u16, Mem.addr_of(p), 112_u64)
+    end
+  end
+
+  def emit_copy_buf_img_common!(
+    opcode: UInt16, buf_h: UInt64, img_h: UInt64, img_lay: UInt32,
+    buf_off: UInt64, buf_row_len: UInt32, buf_img_h: UInt32,
+    aspect: UInt32, mip: UInt32, base_lay: UInt32, lay_cnt: UInt32,
+    off_x: Int32, off_y: Int32, off_z: Int32, ext_w: UInt32, ext_h: UInt32, ext_d: UInt32
+  ) -> Bool
+    mut p: FixedArray[UInt32, 24] = FixedArray.filled(0_u32)
+    p[0] = (buf_h & 0xFFFF_FFFF_u64).to_u32; p[1] = (buf_h >> 32_u64).to_u32
+    p[2] = (img_h & 0xFFFF_FFFF_u64).to_u32; p[3] = (img_h >> 32_u64).to_u32
+    p[4] = img_lay; p[5] = 0_u32
+    p[6] = 1_u32; p[7] = 0_u32
+    p[8] = (buf_off & 0xFFFF_FFFF_u64).to_u32; p[9] = (buf_off >> 32_u64).to_u32
+    p[10] = buf_row_len; p[11] = buf_img_h
+    p[12] = aspect; p[13] = mip; p[14] = base_lay; p[15] = lay_cnt
+    p[16] = off_x.to_u32; p[17] = off_y.to_u32; p[18] = off_z.to_u32; p[19] = 0_u32
+    p[20] = ext_w; p[21] = ext_h; p[22] = ext_d; p[23] = 0_u32
+    trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
+      emit_record!(opcode, 0_u16, Mem.addr_of(p), 96_u64)
+    end
+  end
+
+  # Exact DXVK `CMD_OP_COPY_BUFFER_TO_IMAGE2` (`0x0032`, `vk_dxvk_replay_ext.dm:85`): 96B.
+  pub def cmd_copy_buffer_to_image2!(
+    buf_h: UInt64, img_h: UInt64, img_lay: UInt32,
+    buf_off: UInt64, buf_row_len: UInt32, buf_img_h: UInt32,
+    aspect: UInt32, mip: UInt32, base_lay: UInt32, lay_cnt: UInt32,
+    off_x: Int32, off_y: Int32, off_z: Int32, ext_w: UInt32, ext_h: UInt32, ext_d: UInt32
+  ) -> Bool
+    emit_copy_buf_img_common!(
+      CMD_OP_COPY_BUFFER_TO_IMAGE2, buf_h, img_h, img_lay, buf_off, buf_row_len, buf_img_h,
+      aspect, mip, base_lay, lay_cnt, off_x, off_y, off_z, ext_w, ext_h, ext_d
+    )
+  end
+
+  # Exact DXVK `CMD_OP_COPY_IMAGE_TO_BUFFER2` (`0x0033`, `vk_dxvk_replay_ext.dm:85`): 96B.
+  pub def cmd_copy_image_to_buffer2!(
+    img_h: UInt64, img_lay: UInt32, buf_h: UInt64,
+    buf_off: UInt64, buf_row_len: UInt32, buf_img_h: UInt32,
+    aspect: UInt32, mip: UInt32, base_lay: UInt32, lay_cnt: UInt32,
+    off_x: Int32, off_y: Int32, off_z: Int32, ext_w: UInt32, ext_h: UInt32, ext_d: UInt32
+  ) -> Bool
+    emit_copy_buf_img_common!(
+      CMD_OP_COPY_IMAGE_TO_BUFFER2, buf_h, img_h, img_lay, buf_off, buf_row_len, buf_img_h,
+      aspect, mip, base_lay, lay_cnt, off_x, off_y, off_z, ext_w, ext_h, ext_d
+    )
+  end
+
+  # Exact DXVK `CMD_OP_BLIT_IMAGE2` (`0x0034`, `vk_dxvk_replay_ext.dm:112`): 32B hdr + slice<80B VkImageBlit>(1) = 120B.
+  pub def cmd_blit_image2!(
+    src_h: UInt64, src_lay: UInt32, dst_h: UInt64, dst_lay: UInt32, filter: UInt32,
+    src_aspect: UInt32, src_mip: UInt32, src_base_lay: UInt32, src_lay_cnt: UInt32,
+    sx0: Int32, sy0: Int32, sz0: Int32, sx1: Int32, sy1: Int32, sz1: Int32,
+    dst_aspect: UInt32, dst_mip: UInt32, dst_base_lay: UInt32, dst_lay_cnt: UInt32,
+    dx0: Int32, dy0: Int32, dz0: Int32, dx1: Int32, dy1: Int32, dz1: Int32
+  ) -> Bool
+    mut p: FixedArray[UInt32, 30] = FixedArray.filled(0_u32)
+    p[0] = (src_h & 0xFFFF_FFFF_u64).to_u32; p[1] = (src_h >> 32_u64).to_u32
+    p[2] = (dst_h & 0xFFFF_FFFF_u64).to_u32; p[3] = (dst_h >> 32_u64).to_u32
+    p[4] = src_lay; p[5] = dst_lay; p[6] = filter; p[7] = 0_u32
+    p[8] = 1_u32; p[9] = 0_u32
+    p[10] = src_aspect; p[11] = src_mip; p[12] = src_base_lay; p[13] = src_lay_cnt
+    p[14] = sx0.to_u32; p[15] = sy0.to_u32; p[16] = sz0.to_u32; p[17] = sx1.to_u32; p[18] = sy1.to_u32; p[19] = sz1.to_u32
+    p[20] = dst_aspect; p[21] = dst_mip; p[22] = dst_base_lay; p[23] = dst_lay_cnt
+    p[24] = dx0.to_u32; p[25] = dy0.to_u32; p[26] = dz0.to_u32; p[27] = dx1.to_u32; p[28] = dy1.to_u32; p[29] = dz1.to_u32
+    trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
+      emit_record!(CMD_OP_BLIT_IMAGE2, 0_u16, Mem.addr_of(p), 120_u64)
+    end
+  end
+
+  # Exact DXVK `CMD_OP_CLEAR_COLOR_IMAGE` (`0x0038`, `vk_dxvk_replay_ext.dm:178`): 32B hdr + slice<24B range>(1) = 64B.
+  pub def cmd_clear_color_image!(
+    img_h: UInt64, img_lay: UInt32,
+    r_bits: UInt32, g_bits: UInt32, b_bits: UInt32, a_bits: UInt32,
+    aspect: UInt32, base_mip: UInt32, levels: UInt32, base_lay: UInt32, layers: UInt32
+  ) -> Bool
+    mut p: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
+    p[0] = (img_h & 0xFFFF_FFFF_u64).to_u32; p[1] = (img_h >> 32_u64).to_u32
+    p[2] = img_lay; p[3] = 0_u32
+    p[4] = r_bits; p[5] = g_bits; p[6] = b_bits; p[7] = a_bits
+    p[8] = 1_u32; p[9] = 0_u32
+    p[10] = aspect; p[11] = base_mip; p[12] = levels; p[13] = base_lay; p[14] = layers; p[15] = 0_u32
+    trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
+      emit_record!(CMD_OP_CLEAR_COLOR_IMAGE, 0_u16, Mem.addr_of(p), 64_u64)
+    end
+  end
+
+  # Exact DXVK `CMD_OP_CLEAR_DEPTH_STENCIL_IMAGE` (`0x0039`, `vk_dxvk_replay_ext.dm:198`): 24B hdr + slice<24B range>(1) = 56B.
+  pub def cmd_clear_depth_stencil_image!(
+    img_h: UInt64, img_lay: UInt32, depth_bits: UInt32, stencil: UInt32,
+    aspect: UInt32, base_mip: UInt32, levels: UInt32, base_lay: UInt32, layers: UInt32
+  ) -> Bool
+    mut p: FixedArray[UInt32, 14] = FixedArray.filled(0_u32)
+    p[0] = (img_h & 0xFFFF_FFFF_u64).to_u32; p[1] = (img_h >> 32_u64).to_u32
+    p[2] = img_lay; p[3] = depth_bits; p[4] = stencil; p[5] = 0_u32
+    p[6] = 1_u32; p[7] = 0_u32
+    p[8] = aspect; p[9] = base_mip; p[10] = levels; p[11] = base_lay; p[12] = layers; p[13] = 0_u32
+    trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
+      emit_record!(CMD_OP_CLEAR_DEPTH_STENCIL_IMAGE, 0_u16, Mem.addr_of(p), 56_u64)
+    end
+  end
+
+  # `CMD_OP_SET_VIEWPORT_WITH_COUNT` (`0x003A`): `rflags=first` -> `vkCmdSetViewport`; `rflags=0xFFFF` -> `vkCmdSetViewportWithCount`.
+  pub def cmd_set_viewport!(
+    first: UInt16, x_bits: UInt32, y_bits: UInt32, w_bits: UInt32, h_bits: UInt32, min_d_bits: UInt32, max_d_bits: UInt32
+  ) -> Bool
+    mut p: FixedArray[UInt32, 8] = FixedArray.filled(0_u32)
+    p[0] = 1_u32; p[1] = 0_u32
+    p[2] = x_bits; p[3] = y_bits; p[4] = w_bits; p[5] = h_bits; p[6] = min_d_bits; p[7] = max_d_bits
+    trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
+      emit_record!(CMD_OP_SET_VIEWPORT_WITH_COUNT, first, Mem.addr_of(p), 32_u64)
+    end
+  end
+
+  pub def cmd_set_viewport_with_count!(
+    x_bits: UInt32, y_bits: UInt32, w_bits: UInt32, h_bits: UInt32, min_d_bits: UInt32, max_d_bits: UInt32
+  ) -> Bool
+    cmd_set_viewport!(0xFFFF_u16, x_bits, y_bits, w_bits, h_bits, min_d_bits, max_d_bits)
+  end
+
+  # `CMD_OP_SET_SCISSOR_WITH_COUNT` (`0x003B`): `rflags=first` -> `vkCmdSetScissor`; `rflags=0xFFFF` -> `vkCmdSetScissorWithCount`.
+  pub def cmd_set_scissor!(first: UInt16, x: Int32, y: Int32, w: UInt32, h: UInt32) -> Bool
+    mut p: FixedArray[UInt32, 6] = FixedArray.filled(0_u32)
+    p[0] = 1_u32; p[1] = 0_u32; p[2] = x.to_u32; p[3] = y.to_u32; p[4] = w; p[5] = h
+    trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
+      emit_record!(CMD_OP_SET_SCISSOR_WITH_COUNT, first, Mem.addr_of(p), 24_u64)
+    end
+  end
+
+  pub def cmd_set_scissor_with_count!(x: Int32, y: Int32, w: UInt32, h: UInt32) -> Bool
+    cmd_set_scissor!(0xFFFF_u16, x, y, w, h)
+  end
+
+  pub def cmd_set_blend_constants!(r_bits: UInt32, g_bits: UInt32, b_bits: UInt32, a_bits: UInt32) -> Bool
+    mut p: FixedArray[UInt32, 4] = FixedArray.filled(0_u32)
+    p[0] = r_bits; p[1] = g_bits; p[2] = b_bits; p[3] = a_bits
+    trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
+      emit_record!(CMD_OP_SET_BLEND_CONSTANTS, 0_u16, Mem.addr_of(p), 16_u64)
     end
   end
 

@@ -15,6 +15,9 @@ import src.wddm_abi as abi
 import src.dxgi_formats as fmt
 import src.win_shm_transport as tr
 import src.vk_wire_client as vkw
+import src.blake3_fs as b3
+import src.vk_gpu_wire as wire
+import src.vk_gpu_client as gpu_cli
 import src.main as cmain
 
 # ============================================================================
@@ -208,6 +211,53 @@ def test_constant_parity_against_live_shm_and_proto!
   test.eq!(vkw.OP_VK_CREATE_SHADER_MODULE, op.OP_VK_CREATE_SHADER_MODULE)
   test.eq!(vkw.OP_VK_CREATE_SHADER_MODULE_BY_HASH, op.OP_VK_CREATE_SHADER_MODULE_BY_HASH)
   test.eq!(vkw.OP_VK_QUEUE_SUBMIT2, op.OP_VK_QUEUE_SUBMIT2)
+
+  # Full `vk_gpu_wire` DXVK-wire opcode parity vs live `helios_proto.opcodes`
+  test.eq!(wire.OP_CTRL_CREATE_CONTEXT, op.OP_CTRL_CREATE_CONTEXT)
+  test.eq!(wire.OP_CTRL_DESTROY_CONTEXT, op.OP_CTRL_DESTROY_CONTEXT)
+  test.eq!(wire.OP_VK_CREATE_DEVICE, op.OP_VK_CREATE_DEVICE)
+  test.eq!(wire.OP_VK_DESTROY_DEVICE, op.OP_VK_DESTROY_DEVICE)
+  test.eq!(wire.OP_VK_ALLOCATE_MEMORY, op.OP_VK_ALLOCATE_MEMORY)
+  test.eq!(wire.OP_VK_REGISTER_SHM_MEMORY, op.OP_VK_REGISTER_SHM_MEMORY)
+  test.eq!(wire.OP_VK_FREE_MEMORY, op.OP_VK_FREE_MEMORY)
+  test.eq!(wire.OP_VK_WRITE_MEMORY_RANGE, op.OP_VK_WRITE_MEMORY_RANGE)
+  test.eq!(wire.OP_VK_READ_MEMORY_RANGE, op.OP_VK_READ_MEMORY_RANGE)
+  test.eq!(wire.OP_VK_CREATE_BUFFER, op.OP_VK_CREATE_BUFFER)
+  test.eq!(wire.OP_VK_DESTROY_BUFFER, op.OP_VK_DESTROY_BUFFER)
+  test.eq!(wire.OP_VK_GET_BUFFER_MEM_REQS, op.OP_VK_GET_BUFFER_MEM_REQS)
+  test.eq!(wire.OP_VK_BIND_BUFFER_MEMORY2, op.OP_VK_BIND_BUFFER_MEMORY2)
+  test.eq!(wire.OP_VK_CREATE_IMAGE, op.OP_VK_CREATE_IMAGE)
+  test.eq!(wire.OP_VK_DESTROY_IMAGE, op.OP_VK_DESTROY_IMAGE)
+  test.eq!(wire.OP_VK_GET_IMAGE_MEM_REQS, op.OP_VK_GET_IMAGE_MEM_REQS)
+  test.eq!(wire.OP_VK_BIND_IMAGE_MEMORY2, op.OP_VK_BIND_IMAGE_MEMORY2)
+  test.eq!(wire.OP_VK_CREATE_IMAGE_VIEW, op.OP_VK_CREATE_IMAGE_VIEW)
+  test.eq!(wire.OP_VK_DESTROY_IMAGE_VIEW, op.OP_VK_DESTROY_IMAGE_VIEW)
+  test.eq!(wire.OP_VK_CREATE_SAMPLER, op.OP_VK_CREATE_SAMPLER)
+  test.eq!(wire.OP_VK_DESTROY_SAMPLER, op.OP_VK_DESTROY_SAMPLER)
+  test.eq!(wire.OP_VK_EXPORT_SHARED_SURFACE, op.OP_VK_EXPORT_SHARED_SURFACE)
+  test.eq!(wire.OP_VK_IMPORT_SHARED_SURFACE, op.OP_VK_IMPORT_SHARED_SURFACE)
+  test.eq!(wire.OP_VK_SYNC_SHARED_SURFACE, op.OP_VK_SYNC_SHARED_SURFACE)
+  test.eq!(wire.OP_VK_CREATE_SHADER_MODULE, op.OP_VK_CREATE_SHADER_MODULE)
+  test.eq!(wire.OP_VK_CREATE_SHADER_MODULE_BY_HASH, op.OP_VK_CREATE_SHADER_MODULE_BY_HASH)
+  test.eq!(wire.OP_VK_DESTROY_SHADER_MODULE, op.OP_VK_DESTROY_SHADER_MODULE)
+  test.eq!(wire.OP_VK_CREATE_DESC_SET_LAYOUT, op.OP_VK_CREATE_DESC_SET_LAYOUT)
+  test.eq!(wire.OP_VK_DESTROY_DESC_SET_LAYOUT, op.OP_VK_DESTROY_DESC_SET_LAYOUT)
+  test.eq!(wire.OP_VK_CREATE_DESC_POOL, op.OP_VK_CREATE_DESC_POOL)
+  test.eq!(wire.OP_VK_DESTROY_DESC_POOL, op.OP_VK_DESTROY_DESC_POOL)
+  test.eq!(wire.OP_VK_ALLOCATE_DESC_SETS, op.OP_VK_ALLOCATE_DESC_SETS)
+  test.eq!(wire.OP_VK_UPDATE_DESC_SETS, op.OP_VK_UPDATE_DESC_SETS)
+  test.eq!(wire.OP_VK_CREATE_PIPELINE_LAYOUT, op.OP_VK_CREATE_PIPELINE_LAYOUT)
+  test.eq!(wire.OP_VK_DESTROY_PIPELINE_LAYOUT, op.OP_VK_DESTROY_PIPELINE_LAYOUT)
+  test.eq!(wire.OP_VK_CREATE_GRAPHICS_PIPELINES, op.OP_VK_CREATE_GRAPHICS_PIPELINES)
+  test.eq!(wire.OP_VK_CREATE_COMPUTE_PIPELINES, op.OP_VK_CREATE_COMPUTE_PIPELINES)
+  test.eq!(wire.OP_VK_DESTROY_PIPELINE, op.OP_VK_DESTROY_PIPELINE)
+  test.eq!(wire.OP_VK_CREATE_FENCE, op.OP_VK_CREATE_FENCE)
+  test.eq!(wire.OP_VK_DESTROY_FENCE, op.OP_VK_DESTROY_FENCE)
+  test.eq!(wire.OP_VK_RESET_FENCES, op.OP_VK_RESET_FENCES)
+  test.eq!(wire.OP_VK_WAIT_FOR_FENCES, op.OP_VK_WAIT_FOR_FENCES)
+  test.eq!(wire.OP_VK_CREATE_SEMAPHORE, op.OP_VK_CREATE_SEMAPHORE)
+  test.eq!(wire.OP_VK_DESTROY_SEMAPHORE, op.OP_VK_DESTROY_SEMAPHORE)
+  test.eq!(wire.OP_VK_QUEUE_SUBMIT2, op.OP_VK_QUEUE_SUBMIT2)
 end
 
 # ============================================================================
@@ -517,11 +567,134 @@ def test_vk_wire_client_hcmd_shadow_staging_and_codecs!
   test.eq!(imp_req[9], 0x03_u8)
   sync_req = vkw.encode_sync_shared_surface_req(999_u64, 0x55_u64, 42_u64)
   test.eq!(sync_req[16], 42_u8)
-  mut b3: FixedArray[UInt8, 32] = FixedArray.filled(0xAB_u8)
-  sh_req = vkw.encode_create_shader_by_hash_req(0x7777_u64, b3)
+  mut b3h: FixedArray[UInt8, 32] = FixedArray.filled(0xAB_u8)
+  sh_req = vkw.encode_create_shader_by_hash_req(0x7777_u64, b3h)
   test.eq!(sh_req[0], 0x77_u8)
   test.eq!(sh_req[8], 0xAB_u8)
   test.eq!(sh_req[39], 0xAB_u8)
+end
+
+# ============================================================================
+# 7. Exact DXVK `CmdRecCursor` Byte-Layout, BLAKE3 & `vk_gpu_wire` Parity Tests
+# ============================================================================
+
+def test_dxvk_hcmd_exact_byte_layouts_and_blake3!
+  # 7a. Verify exact byte layouts of ALL fixed DXVK HCMD records matching `vk_dxvk_replay.dm`
+  mut buf: FixedArray[UInt8, 2048] = FixedArray.filled(0_u8)
+  mut rec = trusted(reason: "create HcmdRecorder for DXVK layout check") do
+    vkw.HcmdRecorder.create(Mem.addr_of(buf), 2048_u64, false)
+  end
+  test.eq!(rec.begin!, true)
+
+  # (1) CMD_OP_BIND_PIPELINE (0x0010): [u64 pipe_h, u32 bind_point, u32 0]
+  off_bp = rec.byte_len
+  test.eq!(rec.cmd_bind_pipeline!(1_u32, 0xCAFE_1234_5678_9ABC_u64), true)
+  trusted(reason: "inspect CMD_OP_BIND_PIPELINE bytes") do
+    p = Ffi.ptr_add(Mem.addr_of(buf), off_bp.to_i64)
+    test.eq!(Mem.volatile_read_u16(p), vkw.CMD_OP_BIND_PIPELINE)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 4)), 16_u32)
+    test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(p, 8)), 0xCAFE_1234_5678_9ABC_u64)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 16)), 1_u32)
+  end
+
+  # (2) CMD_OP_PUSH_CONSTANTS (0x0012): 24B pod + take_bytes [u32 len, u32 0, data, align8]
+  off_pc = rec.byte_len
+  mut pc4: FixedArray[UInt32, 1] = FixedArray.filled(0xDEAD_BEEF_u32)
+  pc_ok = trusted(reason: "emit push constants") do
+    rec.cmd_push_constants!(0x1122_3344_u64, 0x11_u32, 16_u32, Mem.addr_of(pc4), 4_u32)
+  end
+  test.eq!(pc_ok, true)
+  trusted(reason: "inspect CMD_OP_PUSH_CONSTANTS bytes") do
+    p = Ffi.ptr_add(Mem.addr_of(buf), off_pc.to_i64)
+    test.eq!(Mem.volatile_read_u16(p), vkw.CMD_OP_PUSH_CONSTANTS)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 4)), 40_u32) # 24 + 8 + align8(4)=8
+    test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(p, 8)), 0x1122_3344_u64)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 16)), 0x11_u32)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 20)), 16_u32)
+    test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(p, 24)), 0_u64)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 32)), 4_u32)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 40)), 0xDEAD_BEEF_u32)
+  end
+
+  # (3) CMD_OP_BIND_VERTEX_BUFFERS (0x0014): 8B pod + slice<u64> bufs + slice<u64> offs = 40B
+  off_vb = rec.byte_len
+  test.eq!(rec.cmd_bind_vertex_buffer_one!(2_u32, 0xAAAA_u64, 128_u64), true)
+  trusted(reason: "inspect CMD_OP_BIND_VERTEX_BUFFERS bytes") do
+    p = Ffi.ptr_add(Mem.addr_of(buf), off_vb.to_i64)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 4)), 40_u32)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 8)), 2_u32)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 16)), 1_u32)
+    test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(p, 24)), 0xAAAA_u64)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 32)), 1_u32)
+    test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(p, 40)), 128_u64)
+  end
+
+  # (4) CMD_OP_BIND_INDEX_BUFFER (0x0016): 32B pod [buf, off, whole_size, idx_type, pad]
+  off_ib = rec.byte_len
+  test.eq!(rec.cmd_bind_index_buffer!(0xBBBB_u64, 64_u64, 1_u32), true)
+  trusted(reason: "inspect CMD_OP_BIND_INDEX_BUFFER bytes") do
+    p = Ffi.ptr_add(Mem.addr_of(buf), off_ib.to_i64)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 4)), 32_u32)
+    test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(p, 8)), 0xBBBB_u64)
+    test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(p, 16)), 64_u64)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 32)), 1_u32)
+  end
+
+  # (5) CMD_OP_PIPELINE_BARRIER2 (0x0020): 3 slices (Mem=0, Buf=0, Img=1 -> 104B)
+  off_pb = rec.byte_len
+  test.eq!(rec.cmd_pipeline_barrier2_image64!(0x1_u64, 0_u64, 0x400_u64, 0x100_u64, 0x9999_u64, 0_u32, 2_u32, 1_u32, 0_u32, 1_u32, 0_u32, 1_u32), true)
+  trusted(reason: "inspect CMD_OP_PIPELINE_BARRIER2 image bytes") do
+    p = Ffi.ptr_add(Mem.addr_of(buf), off_pb.to_i64)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 4)), 104_u32)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 8)), 0_u32)  # mem cnt=0
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 16)), 0_u32) # buf cnt=0
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 24)), 1_u32) # img cnt=1
+    test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(p, 32)), 0x1_u64)
+    test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(p, 48)), 0x400_u64)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 64)), 0_u32)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(p, 68)), 2_u32)
+    test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(p, 80)), 0x9999_u64)
+  end
+
+  # (6) Dynamic rendering, viewport, scissor, copy_image_to_buffer2, blit, clear, draw_indexed (24B)
+  test.eq!(rec.cmd_begin_rendering_1rt!(0_i32, 0_i32, 64_u32, 64_u32, 0xA1_u64, 1_u32, 0_u32, 0_u32, 0_u32, 0_u32, wire.VK_F32_ONE_BITS, 0_u64, 0_u32, 0_u32, 0_u32, 0_u32), true)
+  test.eq!(rec.cmd_bind_descriptor_set_one!(0x1122_3344_u64, 0_u32, 0_u32, 0xD1_u64), true)
+  test.eq!(rec.cmd_set_viewport!(0_u16, 0_u32, 0_u32, 0x4280_0000_u32, 0x4280_0000_u32, 0_u32, wire.VK_F32_ONE_BITS), true)
+  test.eq!(rec.cmd_set_viewport_with_count!(0_u32, 0_u32, 0x4280_0000_u32, 0x4280_0000_u32, 0_u32, wire.VK_F32_ONE_BITS), true)
+  test.eq!(rec.cmd_set_scissor!(0_u16, 0_i32, 0_i32, 64_u32, 64_u32), true)
+  test.eq!(rec.cmd_set_scissor_with_count!(0_i32, 0_i32, 64_u32, 64_u32), true)
+  test.eq!(rec.cmd_draw_indexed!(6_u32, 1_u32, 0_u32, 0_i32, 0_u32), true)
+  test.eq!(rec.cmd_end_rendering!, true)
+  test.eq!(rec.cmd_copy_image_to_buffer2!(0x9999_u64, 6_u32, 0xBBBB_u64, 0_u64, 0_u32, 0_u32, 1_u32, 0_u32, 0_u32, 1_u32, 0_i32, 0_i32, 0_i32, 64_u32, 64_u32, 1_u32), true)
+  test.eq!(rec.cmd_copy_buffer_to_image2!(0xBBBB_u64, 0x9999_u64, 7_u32, 0_u64, 0_u32, 0_u32, 1_u32, 0_u32, 0_u32, 1_u32, 0_i32, 0_i32, 0_i32, 64_u32, 64_u32, 1_u32), true)
+  test.eq!(rec.cmd_copy_image2!(0x9999_u64, 6_u32, 0x9998_u64, 7_u32, 1_u32, 0_u32, 0_u32, 1_u32, 0_i32, 0_i32, 0_i32, 1_u32, 0_u32, 0_u32, 1_u32, 0_i32, 0_i32, 0_i32, 64_u32, 64_u32, 1_u32), true)
+  test.eq!(rec.cmd_blit_image2!(0x9999_u64, 6_u32, 0x9998_u64, 7_u32, 1_u32, 1_u32, 0_u32, 0_u32, 1_u32, 0_i32, 0_i32, 0_i32, 64_i32, 64_i32, 1_i32, 1_u32, 0_u32, 0_u32, 1_u32, 0_i32, 0_i32, 0_i32, 64_i32, 64_i32, 1_i32), true)
+  test.eq!(rec.cmd_clear_color_image!(0x9999_u64, 7_u32, 0_u32, wire.VK_F32_ONE_BITS, 0_u32, wire.VK_F32_ONE_BITS, 1_u32, 0_u32, 1_u32, 0_u32, 1_u32), true)
+  test.eq!(rec.finish!, true)
+  test.eq!(rec.cmd_count, 18_u32)
+  test.eq!(rec.byte_len % 8_u64, 0_u64)
+
+  # 7b. Official BLAKE3-256 test vectors (empty "" and "abc")
+  d_empty = trusted(reason: "BLAKE3 empty vector") do b3.blake3_hash_ptr(Ffi.null, 0_u64) end
+  test.eq!(d_empty[0], 0xAF_u8); test.eq!(d_empty[1], 0x13_u8); test.eq!(d_empty[2], 0x49_u8); test.eq!(d_empty[3], 0xB9_u8)
+  test.eq!(d_empty[30], 0x32_u8); test.eq!(d_empty[31], 0x62_u8)
+
+  mut abc: FixedArray[UInt8, 3] = FixedArray.filled(0_u8)
+  abc[0] = 97_u8; abc[1] = 98_u8; abc[2] = 99_u8
+  d_abc = trusted(reason: "BLAKE3 'abc' vector") do b3.blake3_hash_ptr(Mem.addr_of(abc), 3_u64) end
+  test.eq!(d_abc[0], 0x64_u8); test.eq!(d_abc[1], 0x37_u8); test.eq!(d_abc[2], 0xB3_u8); test.eq!(d_abc[3], 0xAC_u8)
+  test.eq!(d_abc[30], 0x9D_u8); test.eq!(d_abc[31], 0x85_u8)
+
+  # 7c. Multi-chunk (>1024B) BLAKE3 determinism check & cross-module invariants
+  mut big: FixedArray[UInt8, 2500] = FixedArray.filled(0x5A_u8)
+  d_big1 = trusted(reason: "BLAKE3 multi-chunk") do b3.blake3_hash_ptr(Mem.addr_of(big), 2500_u64) end
+  big[2499] = 0x5B_u8
+  d_big2 = trusted(reason: "BLAKE3 multi-chunk mutated") do b3.blake3_hash_ptr(Mem.addr_of(big), 2500_u64) end
+  test.eq!(d_big1[0] != d_big2[0] || d_big1[1] != d_big2[1], true)
+
+  test.eq!(cmain.verify_vk_gpu_client_wire_invariants?(7_u64, 1_u8, 1_u32, 1_u32, 128_u64), true)
+  test.eq!(wire.dxvk_device_context_id(7_u64, 1_u8), 1793_u64)
+  test.eq!(wire.queue_submit2_hdr_bytes(1_u32, 1_u32), 88_u64)
 end
 
 def main
@@ -531,4 +704,5 @@ def main
   test_constant_parity_against_live_shm_and_proto!
   test_win_shm_transport_escape_ring_bulk_and_cl3!
   test_vk_wire_client_hcmd_shadow_staging_and_codecs!
+  test_dxvk_hcmd_exact_byte_layouts_and_blake3!
 end

@@ -8,10 +8,13 @@ module HeliosClientCoreMain
 no_alloc
 
 import win_heap as wheap
-import wddm_abi as abi
+import wddm_abi as wabi
 import dxgi_formats as fmt
 import win_shm_transport as tr
 import vk_wire_client as vkw
+import blake3_fs as b3
+import vk_gpu_wire as wire
+import vk_gpu_client as gpu_cli
 
 # Cross-module proof: `HostShadow` 5-phase submit cycle always terminates cleanly back in IDLE.
 pub verified total def verify_submit_order_full_cycle -> res: Bool
@@ -36,7 +39,7 @@ pub verified total def verify_wow64_escape_map_always_valid?(
   ensures  res
 
   view_len = tr.wow64_clamped_view_len(total_shm_size, requested_cap)
-  abi.escape_map_range_valid?(0_u64, view_len, total_shm_size)
+  wabi.escape_map_range_valid?(0_u64, view_len, total_shm_size)
 end
 
 # Cross-module proof: over-aligned `win_heap` user pointer always fits inside the allocated raw block.
@@ -91,4 +94,25 @@ pub verified total def verify_staging_ring_aligned_reclaim?(
   safe = vkw.staging_ring_alloc_safe?(aligned, 0_u64, cap, alloc_len, aligned)
   reclaim_ok = vkw.staging_epoch_reclaimable?(fence_val, fence_val)
   (aligned % align) == 0_u64 && safe && reclaim_ok
+end
+
+# Cross-module proof: DXVK device context derivation, HCMD slice alignment & QueueSubmit2 framing compose safely.
+pub verified total def verify_vk_gpu_client_wire_invariants?(
+  inst_ctx_id: UInt64,
+  device_slot: UInt8,
+  wait_cnt: UInt32,
+  sig_cnt: UInt32,
+  slice_bytes: UInt64
+) -> res: Bool
+  requires inst_ctx_id > 0_u64 && inst_ctx_id <= 0x00FF_FFFF_FFFF_FFFF_u64
+  requires device_slot >= 1_u8
+  requires wait_cnt <= 64_u32 && sig_cnt <= 64_u32
+  requires slice_bytes <= 1048576_u64
+  ensures  res
+
+  dev_cid = wire.dxvk_device_context_id(inst_ctx_id, device_slot)
+  hdr_len = wire.queue_submit2_hdr_bytes(wait_cnt, sig_cnt)
+  s_wire = vkw.hcmd_slice_wire_bytes(slice_bytes)
+  cv_off = b3.blake3_cv_slot_offset(53_u64, 7_u64)
+  (dev_cid / 256_u64) == inst_ctx_id && hdr_len >= 40_u64 && (s_wire % 8_u64) == 0_u64 && cv_off == 431_u64
 end

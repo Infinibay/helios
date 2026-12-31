@@ -237,6 +237,7 @@ end
 extern_spec("libc")
   def ci_malloc(bytes: Size) -> RawPtr as "malloc"
   def ci_free(ptr: RawPtr) as "free"
+  def ci_usleep(usec: UInt32) -> Int32 as "usleep"
 end
 
 #[cfg(not(os = "windows"))]
@@ -360,8 +361,11 @@ pub def win_sleep_ms!(ms: UInt32)
 end
 
 #[cfg(not(os = "windows"))]
-pub def win_sleep_ms!(_ms: UInt32)
-  Cpu.spin_hint
+pub def win_sleep_ms!(ms: UInt32)
+  us = if ms > 1000_u32 then 1000000_u32 else ms * 1000_u32 end
+  trusted(reason: "host-CI sleep matching Win32 Sleep(ms)") do
+    _ = libc.ci_usleep(us)
+  end
 end
 
 #[cfg(os = "windows")]
