@@ -85,9 +85,9 @@ python3 "${EXTRACT_ABI}" --check-invariants --diff-dm-json "${OUT_DIR}/dm_ogl_ab
 
 echo "=== [4/5] Layer B2: Build & Gate helios_ogl.dll (x64 PE32+) ==="
 "${DM_BIN}" build --freestanding --no-runtime-contracts -O2 --lto none \
-  --target x86_64-pc-windows-gnu -o "${OUT_DIR}/helios_ogl_x64.o" src/dll_entry.dm
+  --target x86_64-pc-windows-gnu --features +sse,+sse2 -o "${OUT_DIR}/helios_ogl_x64.o" src/dll_entry.dm
 "${DM_BIN}" build --freestanding --no-runtime-contracts -O2 --lto none \
-  --target x86_64-pc-windows-gnu -o "${OUT_DIR}/fs_rt_shim_x64.o" src/fs_rt_shim.dm
+  --target x86_64-pc-windows-gnu --features +sse,+sse2 -o "${OUT_DIR}/fs_rt_shim_x64.o" src/fs_rt_shim.dm
 "${MINGW64_CC}" -shared -nostdlib \
   -Wl,--entry,DllMain -Wl,--dynamicbase,--nxcompat,--high-entropy-va -Wl,--defsym=dm_rt_str_slice=helios_fs_str_slice \
   -o "${OUT_DIR}/helios_ogl.dll" "${OUT_DIR}/helios_ogl_x64.o" "${OUT_DIR}/fs_rt_shim_x64.o" "${SCRIPT_DIR}/helios_ogl.def" \
