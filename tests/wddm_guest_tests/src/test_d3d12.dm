@@ -74,10 +74,11 @@ struct D3d12RunState
 end
 
 trusted def compile_d3d12_hlsl(src: StrView, entry: StrView, target: StrView) -> RawPtr
-  mut src_buf: FixedArray[UInt8, 384] = FixedArray.filled(0_u8)
+  return Ffi.null if src.len <= 0 || src.len >= 512
+  mut src_buf: FixedArray[UInt8, 512] = FixedArray.filled(0_u8)
   mut entry_buf: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
   mut tgt_buf: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
-  wc.copy_sv_cstr!(Mem.addr_of(src_buf), 384, src)
+  wc.copy_sv_cstr!(Mem.addr_of(src_buf), 512, src)
   wc.copy_sv_cstr!(Mem.addr_of(entry_buf), 32, entry)
   wc.copy_sv_cstr!(Mem.addr_of(tgt_buf), 16, target)
   mut blob: RawPtr = Ffi.null

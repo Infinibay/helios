@@ -136,10 +136,11 @@ trusted def compile_glsl_stage(
   stage: UInt32,
   src: StrView
 ) -> UInt32
+  return 0_u32 if src.len <= 0 || src.len >= 512
   sh = Ffi.call_system[UInt32](pfn_create, stage)
   return 0_u32 if sh == 0_u32
-  mut src_buf: FixedArray[UInt8, 320] = FixedArray.filled(0_u8)
-  wc.copy_sv_cstr!(Mem.addr_of(src_buf), 320, src)
+  mut src_buf: FixedArray[UInt8, 512] = FixedArray.filled(0_u8)
+  wc.copy_sv_cstr!(Mem.addr_of(src_buf), 512, src)
   mut src_ptr: RawPtr = Mem.addr_of(src_buf)
   mut src_len: Int32 = src.len.to_i32
   Ffi.call_system[Void](pfn_source, sh, 1_i32, Mem.addr_of(src_ptr), Mem.addr_of(src_len))
@@ -178,8 +179,8 @@ trusted def run_glsl_46_gradient!(st: OglRunState) -> OglRunState
     return res
   end
 
-  vs_src: StrView = "#version 460 core\nout vec3 v_col;\nconst vec2 P[6]=vec2[6](vec2(-0.8,-0.8),vec2(0.8,-0.8),vec2(0.8,0.8),vec2(-0.8,-0.8),vec2(0.8,0.8),vec2(-0.8,0.8));\nconst vec3 C[6]=vec3[6](vec3(0,0,1),vec3(0,1,0),vec3(1,1,0),vec3(0,0,1),vec3(1,1,0),vec3(1,0,0));\nvoid main(){gl_Position=vec4(P[gl_VertexID],0.0,1.0);v_col=C[gl_VertexID];}\n"
-  fs_src: StrView = "#version 460 core\nin vec3 v_col;\nout vec4 o_col;\nvoid main(){o_col=vec4(v_col,1.0);}\n"
+  vs_src: StrView = "#version 460 core\nlayout(location=0) out vec3 v_col;\nvoid main(){vec2 p=vec2(-0.8,0.8);vec3 c=vec3(1.0,0.0,0.0);if(gl_VertexID==0||gl_VertexID==3){p=vec2(-0.8,-0.8);c=vec3(0.0,0.0,1.0);}else if(gl_VertexID==1){p=vec2(0.8,-0.8);c=vec3(0.0,1.0,0.0);}else if(gl_VertexID==2||gl_VertexID==4){p=vec2(0.8,0.8);c=vec3(1.0,1.0,0.0);}gl_Position=vec4(p,0.0,1.0);v_col=c;}\n"
+  fs_src: StrView = "#version 460 core\nlayout(location=0) in vec3 v_col;\nlayout(location=0) out vec4 o_col;\nvoid main(){o_col=vec4(v_col,1.0);}\n"
   vs = compile_glsl_stage(pfn_create_sh, pfn_sh_src, pfn_compile, pfn_sh_iv, pfn_del_sh, GL_VERTEX_SHADER, vs_src)
   fs = compile_glsl_stage(pfn_create_sh, pfn_sh_src, pfn_compile, pfn_sh_iv, pfn_del_sh, GL_FRAGMENT_SHADER, fs_src)
   prog = if vs != 0_u32 && fs != 0_u32 then Ffi.call_system[UInt32](pfn_create_prog) else 0_u32 end
