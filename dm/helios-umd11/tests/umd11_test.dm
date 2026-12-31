@@ -43,6 +43,87 @@ static mut TEST_ESC_MAP_CALLS: UInt32 = 0_u32
 static mut TEST_ESC_UNMAP_CALLS: UInt32 = 0_u32
 static mut TEST_ESC_LEASE_CALLS: UInt32 = 0_u32
 static mut TEST_ESC_RELEASE_CALLS: UInt32 = 0_u32
+static mut TEST_ALLOC_CALLS: UInt32 = 0_u32
+static mut TEST_ALLOC_LAST_FLAGS: UInt32 = 0_u32
+static mut TEST_ALLOC_LAST_PRIV_MAGIC: UInt32 = 0_u32
+static mut TEST_ALLOC_LAST_HRES: UInt64 = 0_u64
+static mut TEST_DEALLOC_CALLS: UInt32 = 0_u32
+static mut TEST_CREATE_CTX_VIRT_CALLS: UInt32 = 0_u32
+static mut TEST_DESTROY_CTX_CALLS: UInt32 = 0_u32
+static mut TEST_DXGI_PRESENT_CB_CALLS: UInt32 = 0_u32
+static mut TEST_DXGI_PRESENT_LAST_SRC: UInt32 = 0_u32
+static mut TEST_DXGI_PRESENT_LAST_CTX: UInt64 = 0_u64
+static mut TEST_DXGI_PRESENT_LAST_KMD_CTX: UInt64 = 0_u64
+static mut TEST_DXGI_PRESENT_LAST_PRIV_MAGIC: UInt32 = 0_u32
+
+#[extern_c(no_unwind, system)]
+trusted def test_mock_kmd_allocate_cb(_h_dev: RawPtr, p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  h_res = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[u_ddi.D3dDdiCbAllocate, :hResource]())
+  p_info = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[u_ddi.D3dDdiCbAllocate, :pAllocationInfo]())
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_info)
+  p_priv = u_hcmd.read_ptr_at(p_info, Mem.offset_of[u_ddi.D3dDdiAllocationInfo, :pPrivateDriverData]())
+  fl = u_hcmd.read_u32_at(p_info, Mem.offset_of[u_ddi.D3dDdiAllocationInfo, :Flags]())
+  magic = if !Ffi.null?(p_priv) then u_hcmd.read_u32_at(p_priv, 0_u64) else 0_u32 end
+  mut seq: UInt32 = 0_u32
+  trusted(reason: "record mock pfnAllocateCb call telemetry") do
+    TEST_ALLOC_CALLS += 1_u32
+    seq = TEST_ALLOC_CALLS
+    TEST_ALLOC_LAST_FLAGS = fl
+    TEST_ALLOC_LAST_PRIV_MAGIC = magic
+    TEST_ALLOC_LAST_HRES = cc_heap.fs_ptr_to_u64(h_res)
+  end
+  # Return realistic non-zero D3DKMT_HANDLEs
+  u_hcmd.write_u32_at!(p_info, Mem.offset_of[u_ddi.D3dDdiAllocationInfo, :hAllocation](), 0x4000_0000_u32 + seq)
+  u_hcmd.write_u32_at!(p_arg, Mem.offset_of[u_ddi.D3dDdiCbAllocate, :hKMResource](), 0x8000_0000_u32 + seq)
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+trusted def test_mock_kmd_deallocate_cb(_h_dev: RawPtr, p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  trusted(reason: "record mock pfnDeallocateCb call count") do
+    TEST_DEALLOC_CALLS += 1_u32
+  end
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+trusted def test_mock_kmd_create_ctx_virt_cb(_h_dev: RawPtr, p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  trusted(reason: "record mock pfnCreateContextVirtualCb call count") do
+    TEST_CREATE_CTX_VIRT_CALLS += 1_u32
+  end
+  u_hcmd.write_ptr_at!(p_arg, Mem.offset_of[u_ddi.D3dDdiCbCreateContextVirtual, :hContext](), cc_heap.fs_u64_to_ptr(0xC07E_0001_u64))
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+trusted def test_mock_kmd_destroy_ctx_cb(_h_dev: RawPtr, p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  trusted(reason: "record mock pfnDestroyContextCb call count") do
+    TEST_DESTROY_CTX_CALLS += 1_u32
+  end
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+trusted def test_mock_dxgi_present_cb(_h_dev: RawPtr, p_arg: RawPtr) -> Int32
+  return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
+  src_h = u_hcmd.read_u32_at(p_arg, Mem.offset_of[u_ddi.DxgiDdiCbPresent, :hSrcAllocation]())
+  dxgi_ctx = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[u_ddi.DxgiDdiCbPresent, :pDXGIContext]())
+  kmd_ctx = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[u_ddi.DxgiDdiCbPresent, :hContext]())
+  priv_p = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[u_ddi.DxgiDdiCbPresent, :pPrivateDriverData]())
+  priv_m = if !Ffi.null?(priv_p) then u_hcmd.read_u32_at(priv_p, 0_u64) else 0_u32 end
+  trusted(reason: "record mock pDXGIBaseCallbacks->pfnPresentCb telemetry") do
+    TEST_DXGI_PRESENT_CB_CALLS += 1_u32
+    TEST_DXGI_PRESENT_LAST_SRC = src_h
+    TEST_DXGI_PRESENT_LAST_CTX = cc_heap.fs_ptr_to_u64(dxgi_ctx)
+    TEST_DXGI_PRESENT_LAST_KMD_CTX = cc_heap.fs_ptr_to_u64(kmd_ctx)
+    TEST_DXGI_PRESENT_LAST_PRIV_MAGIC = priv_m
+  end
+  u_ddi.S_OK
+end
 
 #[extern_c(no_unwind, system)]
 trusted def test_mock_kmd_escape_cb(_h_adapter: RawPtr, p_esc: RawPtr) -> Int32
@@ -609,7 +690,7 @@ trusted def test_live_kmd_escape_and_shm_cmdring!
     h_rt_adapter: Ffi.null, p_adapter_callbacks: Ffi.null,
     shm_total_size: shm_len, next_context_id: 1_u32, active_devices: 0_u32
   )
-  mut kt_tbl: FixedArray[RawPtr, 16] = FixedArray.filled(Ffi.null)
+  mut kt_tbl: FixedArray[RawPtr, 48] = FixedArray.filled(Ffi.null)
   kt_tbl[u_hcmd.KTCB_ESCAPE.to_u64] = Ffi.fn_addr(test_mock_kmd_escape_cb)
 
   mut dev_mem = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Device](), 0_u8)
@@ -679,6 +760,167 @@ def test_prng_fuzzer!
   assert(dr.total_discards > 0_u64)
 end
 
+# ============================================================================
+# 6. WDDM 2.x pfnAllocateCb / pfnDeallocateCb / OpenResource / pfnPresentCb Test
+# ============================================================================
+
+trusted def test_wddm_kmd_alloc_open_context_and_dxgi_present_cb!
+  # Verify exact x64/x86 WDK struct sizes matching live Win11 26100 d3d10warp.dll!
+  if Mem.size_of[RawPtr]() == 8_u64
+    assert(Mem.size_of[u_ddi.D3dDdiAllocationInfo]() == 40_u64)
+    assert(Mem.size_of[u_ddi.D3dDdiCbAllocate]() == 40_u64)
+    assert(Mem.size_of[u_ddi.D3dDdiCbDeallocate]() == 24_u64)
+    assert(Mem.size_of[u_ddi.D3dDdiOpenAllocationInfo]() == 24_u64)
+    assert(Mem.size_of[u_ddi.D3d10DdiArgOpenResource]() == 40_u64)
+    assert(Mem.size_of[u_ddi.D3dDdiCbCreateContextVirtual]() == 40_u64)
+    assert(Mem.size_of[u_ddi.D3dDdiCbCreateContext]() == 96_u64)
+    assert(Mem.size_of[u_ddi.DxgiDdiCbPresent]() == 592_u64)
+  end
+
+  trusted(reason: "reset mock WDDM callback counters") do
+    TEST_ALLOC_CALLS = 0_u32
+    TEST_ALLOC_LAST_FLAGS = 0_u32
+    TEST_ALLOC_LAST_PRIV_MAGIC = 0_u32
+    TEST_ALLOC_LAST_HRES = 0_u64
+    TEST_DEALLOC_CALLS = 0_u32
+    TEST_CREATE_CTX_VIRT_CALLS = 0_u32
+    TEST_DESTROY_CTX_CALLS = 0_u32
+    TEST_DXGI_PRESENT_CB_CALLS = 0_u32
+    TEST_DXGI_PRESENT_LAST_SRC = 0_u32
+    TEST_DXGI_PRESENT_LAST_CTX = 0_u64
+    TEST_DXGI_PRESENT_LAST_KMD_CTX = 0_u64
+    TEST_DXGI_PRESENT_LAST_PRIV_MAGIC = 0_u32
+  end
+
+  u_adp.register_adapter_hooks!(
+    Ffi.fn_addr(u_t12.fill_d3d11_1_device_funcs!),
+    Ffi.fn_addr(u_dxgi.fill_dxgi1_5_base_funcs!),
+    Ffi.null
+  )
+  mut adp_obj = u_sm.Umd11Adapter.new(
+    magic: u_sm.UMD11_ADAPTER_MAGIC, iface_version: u_ddi.D3DWDDM2_0_DDI_INTERFACE_VERSION,
+    build_version: u_ddi.D3DWDDM2_0_DDI_BUILD_VERSION, flags: 0_u32,
+    h_rt_adapter: Ffi.null, p_adapter_callbacks: Ffi.null,
+    shm_total_size: 268435456_u64, next_context_id: 1_u32, active_devices: 0_u32
+  )
+  mut kt_tbl: FixedArray[RawPtr, 48] = FixedArray.filled(Ffi.null)
+  kt_tbl[u_hcmd.KTCB_ALLOCATE.to_u64] = Ffi.fn_addr(test_mock_kmd_allocate_cb)
+  kt_tbl[u_hcmd.KTCB_DEALLOCATE.to_u64] = Ffi.fn_addr(test_mock_kmd_deallocate_cb)
+  kt_tbl[u_hcmd.KTCB_CREATE_CONTEXT_VIRTUAL.to_u64] = Ffi.fn_addr(test_mock_kmd_create_ctx_virt_cb)
+  kt_tbl[u_hcmd.KTCB_DESTROY_CONTEXT.to_u64] = Ffi.fn_addr(test_mock_kmd_destroy_ctx_cb)
+  mut dxgi_cb_tbl: FixedArray[RawPtr, 4] = FixedArray.filled(Ffi.null)
+  dxgi_cb_tbl[u_ddi.DXGICB_PRESENT.to_u64] = Ffi.fn_addr(test_mock_dxgi_present_cb)
+
+  mut dev_mem = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Device](), 0_u8)
+  mut dev_funcs = u_ddi.D3d11_1DdiDeviceFuncs.new(slots: FixedArray.filled(Ffi.null))
+  mut dxgi_funcs = u_ddi.Dxgi1_5DdiBaseFunctions.new(slots: FixedArray.filled(Ffi.null))
+  dxgi_base = u_ddi.DxgiDdiBaseArgs.new(
+    pDXGIBaseCallbacks: Mem.addr_of(dxgi_cb_tbl),
+    pDXGIDDIBaseFunctions: Mem.addr_of(dxgi_funcs)
+  )
+  fake_rt_dev = cc_heap.fs_u64_to_ptr(0x0000_0000_D110_0001_u64)
+  mut cd = u_ddi.D3d10DdiArgCreateDeviceWdk.new(
+    hRTDevice: fake_rt_dev, Interface: u_ddi.D3DWDDM2_0_DDI_INTERFACE_VERSION, Version: u_ddi.D3DWDDM2_0_DDI_BUILD_VERSION,
+    pKTCallbacks: Mem.addr_of(kt_tbl), pWddm2_0DeviceFuncs: Mem.addr_of(dev_funcs), hDrvDevice: dev_mem.as_ptr,
+    DXGIBaseDDI: dxgi_base, hRTCoreLayer: Ffi.null, pUMCallbacks: Ffi.null,
+    Flags: 0_u32, ppfnRetrieveSubObject: Ffi.null
+  )
+  assert(u_adp.umd11_create_device(Mem.addr_of(adp_obj), Mem.addr_of(cd)) == u_ddi.S_OK)
+  h_dev = dev_mem.as_ptr
+  assert(trusted(reason: "verify CreateContextVirtualCb invoked") do TEST_CREATE_CTX_VIRT_CALLS end == 1_u32)
+  assert(!Ffi.null?(u_hcmd.read_ptr_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :h_kmd_context]())))
+
+  # 1. Create Primary swapchain texture -> must invoke pfnAllocateCb with Primary=1 + 'HLPD' + hRTResource
+  mut mip0 = u_ddi.D3d10DdiMipInfo.new(TexelWidth: 1920_u32, TexelHeight: 1080_u32, TexelDepth: 1_u32, PhysicalWidth: 1920_u32, PhysicalHeight: 1080_u32, PhysicalDepth: 1_u32)
+  mut prim_desc = u_ddi.DxgiDdiPrimaryDesc.new(Flags: 0_u32, VidPnSourceId: 0_u32)
+  mut cr_prim = u_ddi.D3d11DdiArgCreateResource.new(
+    pMipInfoList: Mem.addr_of(mip0), pInitialDataUP: Ffi.null,
+    ResourceDimension: u_ddi.D3D10DDIRESOURCE_TEXTURE2D, Usage: u_ddi.D3D10_DDI_USAGE_DEFAULT,
+    BindFlags: u_ddi.D3D10_DDI_BIND_RENDER_TARGET | u_ddi.D3D10_DDI_BIND_PRESENT,
+    MapFlags: 0_u32, MiscFlags: 0_u32,
+    Format: u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: u_ddi.DxgiSampleDesc.new(Count: 1_u32, Quality: 0_u32),
+    MipLevels: 1_u32, ArraySize: 1_u32, pPrimaryDesc: Mem.addr_of(prim_desc),
+    ByteStride: 0_u32, DecoderBufferType: 0_u32, TextureLayout: 0_u32
+  )
+  mut res_prim = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Resource](), 0_u8)
+  fake_rt_res1 = cc_heap.fs_u64_to_ptr(0x0000_0000_BEEF_0001_u64)
+  u_t0.ddi_create_resource(h_dev, Mem.addr_of(cr_prim), res_prim.as_ptr, fake_rt_res1)
+  assert(trusted(reason: "verify pfnAllocateCb called for primary") do TEST_ALLOC_CALLS end == 1_u32)
+  assert(trusted(reason: "verify Primary flag set") do TEST_ALLOC_LAST_FLAGS end == u_ddi.D3DDDI_ALLOCATIONINFO_FLAG_PRIMARY)
+  assert(trusted(reason: "verify HLPD magic passed to KMD") do TEST_ALLOC_LAST_PRIV_MAGIC end == u_ddi.HELIOS_UMD_PRIVATE_DATA_MAGIC)
+  assert(trusted(reason: "verify hRTResource passed to pfnAllocateCb") do TEST_ALLOC_LAST_HRES end == 0x0000_0000_BEEF_0001_u64)
+  assert(u_hcmd.read_u32_at(res_prim.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :d3dkmt_alloc_handle]()) == 0x4000_0001_u32)
+  assert(u_hcmd.read_u32_at(res_prim.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :has_kmd_alloc]()) == 1_u32)
+
+  # 2. Create Shared NT-Handle texture (Brave ANGLE/Skia/Viz) -> must invoke pfnAllocateCb with Primary=0
+  mut cr_sh = u_ddi.D3d11DdiArgCreateResource.new(
+    pMipInfoList: Mem.addr_of(mip0), pInitialDataUP: Ffi.null,
+    ResourceDimension: u_ddi.D3D10DDIRESOURCE_TEXTURE2D, Usage: u_ddi.D3D10_DDI_USAGE_DEFAULT,
+    BindFlags: u_ddi.D3D10_DDI_BIND_SHADER_RESOURCE,
+    MapFlags: 0_u32, MiscFlags: u_ddi.D3D11_DDI_RESOURCE_MISC_SHARED_NTHANDLE | u_ddi.D3D10_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX,
+    Format: u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: u_ddi.DxgiSampleDesc.new(Count: 1_u32, Quality: 0_u32),
+    MipLevels: 1_u32, ArraySize: 1_u32, pPrimaryDesc: Ffi.null,
+    ByteStride: 0_u32, DecoderBufferType: 0_u32, TextureLayout: 0_u32
+  )
+  mut res_sh = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Resource](), 0_u8)
+  fake_rt_res2 = cc_heap.fs_u64_to_ptr(0x0000_0000_BEEF_0002_u64)
+  u_t0.ddi_create_resource(h_dev, Mem.addr_of(cr_sh), res_sh.as_ptr, fake_rt_res2)
+  assert(trusted(reason: "verify pfnAllocateCb called for shared texture") do TEST_ALLOC_CALLS end == 2_u32)
+  assert(trusted(reason: "verify Primary flag 0 for non-primary shared") do TEST_ALLOC_LAST_FLAGS end == 0_u32)
+  assert(u_hcmd.read_u32_at(res_sh.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :d3dkmt_alloc_handle]()) == 0x4000_0002_u32)
+
+  # 3. OpenResource via exact WDK D3D10DDIARG_OPENRESOURCE -> parses pOpenAllocationInfo[0].pPrivateDriverData
+  mut shared_priv = u_hcmd.build_umd_private_data(
+    0xCAFE_1234_u64, 1280_u32, 720_u32, 1_u32, 1_u32,
+    u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM, 5120_u32, 1_u32,
+    u_ddi.HLPD_FLAG_SHARED | u_ddi.HLPD_FLAG_NT_HANDLE, 0_u32, 3686400_u64
+  )
+  mut open_ai = u_ddi.D3dDdiOpenAllocationInfo.new(
+    hAllocation: 0x4000_0099_u32,
+    pPrivateDriverData: Mem.addr_of(shared_priv),
+    PrivateDriverDataSize: Mem.size_of[u_ddi.HeliosUmdPrivateDriverData]().to_u32
+  )
+  mut open_arg = u_ddi.D3d10DdiArgOpenResource.new(
+    NumAllocations: 1_u32,
+    pOpenAllocationInfo: Mem.addr_of(open_ai),
+    hKMResource: 0x8000_0099_u32,
+    pPrivateDriverData: Ffi.null,
+    PrivateDriverDataSize: 0_u32
+  )
+  mut res_open = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Resource](), 0_u8)
+  fake_rt_res3 = cc_heap.fs_u64_to_ptr(0x0000_0000_BEEF_0003_u64)
+  u_t0.ddi_open_resource(h_dev, Mem.addr_of(open_arg), res_open.as_ptr, fake_rt_res3)
+  assert(u_hcmd.read_u64_at(res_open.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :global_surf_id]()) == 0xCAFE_1234_u64)
+  assert(u_hcmd.read_u32_at(res_open.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :width]()) == 1280_u32)
+  assert(u_hcmd.read_u32_at(res_open.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :height]()) == 720_u32)
+  assert(u_hcmd.read_u32_at(res_open.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :d3dkmt_alloc_handle]()) == 0x4000_0099_u32)
+  assert(u_hcmd.read_u32_at(res_open.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :has_kmd_alloc]()) == 1_u32)
+
+  # 4. DXGI Present1 -> MUST invoke pDXGIBaseCallbacks->pfnPresentCb(hRTDevice, &DXGIDDICB_PRESENT)!
+  mut pres_surfs: FixedArray[RawPtr, 1] = FixedArray.filled(res_prim.as_ptr)
+  fake_dxgi_ctx = cc_heap.fs_u64_to_ptr(0x0000_0000_D861_0007_u64)
+  mut p1 = u_ddi.DxgiDdiArgPresent1.new(
+    hDevice: h_dev, phSurfacesToPresent: Mem.addr_of(pres_surfs), SurfacesToPresent: 1_u32,
+    hDstResource: Ffi.null, DstSubResourceIndex: 0_u32, pDXGIContext: fake_dxgi_ctx,
+    Flags: 2_u32, FlipInterval: 1_u32, Reserved: 0_u32, pDirtyRects: Ffi.null, DirtyRects: 0_u32, BackBufferMultiplicity: 0_u32
+  )
+  assert(u_dxgi.dxgi_present1(Mem.addr_of(p1)) == u_ddi.S_OK)
+  assert(trusted(reason: "verify pfnPresentCb invoked") do TEST_DXGI_PRESENT_CB_CALLS end == 1_u32)
+  assert(trusted(reason: "verify hSrcAllocation forwarded") do TEST_DXGI_PRESENT_LAST_SRC end == 0x4000_0001_u32)
+  assert(trusted(reason: "verify pDXGIContext copied verbatim") do TEST_DXGI_PRESENT_LAST_CTX end == 0x0000_0000_D861_0007_u64)
+  assert(trusted(reason: "verify KMD hContext forwarded") do TEST_DXGI_PRESENT_LAST_KMD_CTX end == 0xC07E_0001_u64)
+  assert(trusted(reason: "verify 48B HLDT private data passed") do TEST_DXGI_PRESENT_LAST_PRIV_MAGIC end == u_ddi.HELIOS_DMA_PRIVATE_DATA_MAGIC)
+
+  # 5. Destroy all 3 resources + device -> MUST invoke pfnDeallocateCb (x3) and pfnDestroyContextCb (x1)!
+  u_t0.ddi_destroy_resource(h_dev, res_prim.as_ptr)
+  u_t0.ddi_destroy_resource(h_dev, res_sh.as_ptr)
+  u_t0.ddi_destroy_resource(h_dev, res_open.as_ptr)
+  assert(trusted(reason: "verify pfnDeallocateCb invoked 3 times") do TEST_DEALLOC_CALLS end == 3_u32)
+  u_t0.ddi_destroy_device(h_dev)
+  assert(trusted(reason: "verify pfnDestroyContextCb invoked") do TEST_DESTROY_CTX_CALLS end == 1_u32)
+  assert(u_adp.umd11_close_adapter(Mem.addr_of(adp_obj)) == u_ddi.S_OK)
+end
+
 def main -> Int32
   test.describe("Helios UMD11 (D3D11.1 + DXGI 1.5 WDDM 2.x)") do |mut s|
     s.it!("cross-ABI layouts and helios-client-core contract parity") do
@@ -704,6 +946,11 @@ def main -> Int32
     end
     s.it!("500-iteration deterministic PRNG fuzzer") do
       test_prng_fuzzer!
+    end
+    s.it!("WDDM 2.x pfnCreateContextVirtualCb, pfnAllocateCb/DeallocateCb, OpenResource & pfnPresentCb") do
+      trusted(reason: "exercise live WDDM 2.x KMD allocation, context, OpenResource & DXGI PresentCb wiring") do
+        test_wddm_kmd_alloc_open_context_and_dxgi_present_cb!
+      end
     end
   end
   0_i32

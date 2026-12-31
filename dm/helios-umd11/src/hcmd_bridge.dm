@@ -398,7 +398,7 @@ end
 # 5. Kernel Thunk (pKTCallbacks) & CoreLayer (pUMCallbacks) Call Helpers
 # ============================================================================
 
-# D3DDDI_DEVICECALLBACKS canonical pointer slot indices (WDK d3dumddi.h)
+# D3DDDI_DEVICECALLBACKS canonical pointer slot indices (WDK d3dumddi.h, verified vs live Win11 26100 d3d10warp.dll!)
 pub const KTCB_ALLOCATE: UInt32 = 0_u32
 pub const KTCB_DEALLOCATE: UInt32 = 1_u32
 pub const KTCB_SET_PRIORITY: UInt32 = 2_u32
@@ -409,26 +409,18 @@ pub const KTCB_RENDER: UInt32 = 6_u32
 pub const KTCB_LOCK: UInt32 = 7_u32
 pub const KTCB_UNLOCK: UInt32 = 8_u32
 pub const KTCB_ESCAPE: UInt32 = 9_u32
-pub const KTCB_CREATE_CONTEXT: UInt32 = 12_u32
-pub const KTCB_DESTROY_CONTEXT: UInt32 = 13_u32
-pub const KTCB_CREATE_SYNC_OBJ: UInt32 = 14_u32
-pub const KTCB_DESTROY_SYNC_OBJ: UInt32 = 15_u32
-pub const KTCB_WAIT_SYNC_FROM_GPU: UInt32 = 16_u32
-pub const KTCB_SIGNAL_SYNC_FROM_GPU: UInt32 = 17_u32
-pub const KTCB_ALLOCATE2: UInt32 = 28_u32
-pub const KTCB_DEALLOCATE2: UInt32 = 29_u32
-pub const KTCB_LOCK2: UInt32 = 30_u32
-pub const KTCB_UNLOCK2: UInt32 = 31_u32
-pub const KTCB_MAKE_RESIDENT: UInt32 = 32_u32
-pub const KTCB_EVICT: UInt32 = 33_u32
-pub const KTCB_RESERVE_GPU_VA: UInt32 = 34_u32
-pub const KTCB_MAP_GPU_VA: UInt32 = 35_u32
-pub const KTCB_FREE_GPU_VA: UInt32 = 36_u32
-pub const KTCB_CREATE_CONTEXT_VIRTUAL: UInt32 = 37_u32
-pub const KTCB_SUBMIT_COMMAND: UInt32 = 38_u32
-pub const KTCB_CREATE_SYNC_OBJ2: UInt32 = 39_u32
-pub const KTCB_WAIT_SYNC_FROM_CPU: UInt32 = 40_u32
-pub const KTCB_SIGNAL_SYNC_FROM_CPU: UInt32 = 41_u32
+pub const KTCB_CREATE_OVERLAY: UInt32 = 10_u32
+pub const KTCB_UPDATE_OVERLAY: UInt32 = 11_u32
+pub const KTCB_FLIP_OVERLAY: UInt32 = 12_u32
+pub const KTCB_DESTROY_OVERLAY: UInt32 = 13_u32
+pub const KTCB_CREATE_CONTEXT: UInt32 = 14_u32
+pub const KTCB_DESTROY_CONTEXT: UInt32 = 15_u32
+pub const KTCB_CREATE_SYNC_OBJ: UInt32 = 16_u32
+pub const KTCB_DESTROY_SYNC_OBJ: UInt32 = 17_u32
+pub const KTCB_WAIT_SYNC_FROM_GPU: UInt32 = 18_u32
+pub const KTCB_SIGNAL_SYNC_FROM_GPU: UInt32 = 19_u32
+pub const KTCB_CREATE_CONTEXT_VIRTUAL: UInt32 = 44_u32
+pub const KTCB_SUBMIT_COMMAND: UInt32 = 45_u32
 
 # D3D10DDI_CORELAYER_DEVICECALLBACKS slot 0 = pfnSetErrorCb(hRTCoreLayer, HRESULT)
 pub const UMCB_SET_ERROR: UInt32 = 0_u32
@@ -537,10 +529,20 @@ end
 
 # Invokes a 2-arg WDDM kernel thunk callback `HRESULT fn(hRTDevice, pArg)` via system cc.
 pub trusted def invoke_kt_cb!(p_kt_callbacks: RawPtr, slot_idx: UInt32, h_rt_device: RawPtr, p_arg: RawPtr) -> Int32
-  return u_ddi.S_OK if Ffi.null?(p_kt_callbacks)
+  return u_ddi.S_OK if Ffi.null?(p_kt_callbacks) || Ffi.null?(h_rt_device)
   fp = read_vtable_slot(p_kt_callbacks, slot_idx)
   return u_ddi.S_OK if Ffi.null?(fp)
   trusted(reason: "invoke WDDM kernel thunk callback via system calling convention") do
+    Ffi.call_system[Int32](fp, h_rt_device, p_arg)
+  end
+end
+
+# Invokes a 2-arg DXGI_DDI_BASE_CALLBACKS entry `HRESULT fn(hRTDevice, pArg)` via system cc.
+pub trusted def invoke_dxgi_cb!(p_dxgi_callbacks: RawPtr, slot_idx: UInt32, h_rt_device: RawPtr, p_arg: RawPtr) -> Int32
+  return u_ddi.S_OK if Ffi.null?(p_dxgi_callbacks) || Ffi.null?(h_rt_device)
+  fp = read_vtable_slot(p_dxgi_callbacks, slot_idx)
+  return u_ddi.S_OK if Ffi.null?(fp)
+  trusted(reason: "invoke DXGI_DDI_BASE_CALLBACKS entry via system calling convention") do
     Ffi.call_system[Int32](fp, h_rt_device, p_arg)
   end
 end

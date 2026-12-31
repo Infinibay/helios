@@ -99,20 +99,71 @@ pub struct DxgiDdiArgTrimResidencySet
   NumBytesToTrim: UInt64
 end
 
+#[repr(C)]
+pub struct DxgiDdiArgPresentMpo
+  hDevice: RawPtr
+  pDXGIContext: RawPtr
+  VidPnSourceId: UInt32
+  Flags: UInt32
+  FlipInterval: UInt32
+  PresentPlaneCount: UInt32
+  pPresentPlanes: RawPtr
+  Reserved: UInt32
+end
+
+#[repr(C)]
+pub struct DxgiDdiPresentMpoPlanePrefix
+  LayerIndex: UInt32
+  Present: UInt32
+  hResource: RawPtr
+  SubResourceIndex: UInt32
+end
+
 pub const DXGI_DDI_RESIDENCY_FULLY_RESIDENT: UInt32 = 1_u32
 
 # ============================================================================
-# 2. Internal Dual-Queue Present Helper (48B HeliosDmaPrivateData, NEVER OP_WSI_PRESENT!)
+# 2. Internal Dual-Queue Present Helper -> pDXGIBaseCallbacks->pfnPresentCb
+#    (48B HeliosDmaPrivateData + real KMD D3DKMT_HANDLE; NEVER OP_WSI_PRESENT!)
 # ============================================================================
 
-trusted def emit_wddm_present_token!(h_device: RawPtr, h_src: RawPtr, flags: UInt32, flip_interval: UInt32) -> Int32
+trusted def emit_wddm_present_and_cb!(
+  h_device: RawPtr,
+  h_src: RawPtr,
+  h_dst: RawPtr,
+  p_dxgi_ctx: RawPtr,
+  flags: UInt32,
+  flip_interval: UInt32
+) -> Int32
   return u_ddi.E_INVALIDARG if Ffi.null?(h_device)
   mut global_surf_id: UInt64 = 0_u64
+  mut src_kmt_h: UInt32 = 0_u32
+  mut dst_kmt_h: UInt32 = 0_u32
   if !Ffi.null?(h_src)
     gid = u_hcmd.read_u64_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :global_surf_id]())
     hh = u_hcmd.read_u64_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :host_handle]())
     global_surf_id = if gid != 0_u64 then gid else hh end
+    if u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :has_kmd_alloc]()) != 0_u32
+      src_kmt_h = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :d3dkmt_alloc_handle]())
+    end
   end
+  if !Ffi.null?(h_dst)
+    if u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :has_kmd_alloc]()) != 0_u32
+      dst_kmt_h = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :d3dkmt_alloc_handle]())
+    end
+  end
+
+  # Flush & wait on physical host RTX GPU before handing frame to KMD scanout!
+  if u_sm.device_gpu_ready?(h_device)
+    _ = u_sm.device_submit_hcmd_and_wait!(h_device, true)
+    if global_surf_id != 0_u64
+      sem_id = u_hcmd.read_u64_at(h_device, Mem.offset_of[u_sm.Umd11Device, :host_timeline_sem_id]())
+      tv = u_hcmd.read_u64_at(h_device, Mem.offset_of[u_sm.Umd11Device, :timeline_value]()) + 1_u64
+      mut cli = u_sm.device_load_gpu_cli(h_device)
+      _ = cli.sync_shared_surface!(global_surf_id, sem_id, tv)
+      u_sm.device_store_gpu_cli!(h_device, cli)
+    end
+  end
+
   sync_mode = if flip_interval == 0_u32 || (flags & 0x10_u32) != 0_u32
     u_ddi.HLDT_FLAG_FLIP_IMMEDIATE
   else
@@ -125,11 +176,39 @@ trusted def emit_wddm_present_token!(h_device: RawPtr, h_src: RawPtr, flags: UIn
     global_surf_id,
     true
   )
+
+  # Invoke DXGI_DDI_BASE_CALLBACKS::pfnPresentCb(hRTDevice, &DXGIDDICB_PRESENT) so dxgkrnl.sys
+  # routes the frame into helios_kmd.sys DxgkDdiPresent / DxgkDdiSetVidPnSourceAddress -> HPRS 0xFFFF_0001!
+  p_dxgi_cb = u_hcmd.read_ptr_at(h_device, Mem.offset_of[u_sm.Umd11Device, :p_dxgi_callbacks]())
+  h_rt_dev = u_hcmd.read_ptr_at(h_device, Mem.offset_of[u_sm.Umd11Device, :h_rt_device]())
+  h_ctx = u_hcmd.read_ptr_at(h_device, Mem.offset_of[u_sm.Umd11Device, :h_kmd_context]())
+  if !Ffi.null?(p_dxgi_cb) && !Ffi.null?(h_rt_dev) && !Ffi.null?(p_dxgi_ctx) && src_kmt_h != 0_u32
+    tok_ptr = Ffi.ptr_add(h_device, Mem.offset_of[u_sm.Umd11Device, :last_dma_token]())
+    mut cb_pres = u_ddi.DxgiDdiCbPresent.new(
+      hSrcAllocation: src_kmt_h,
+      hDstAllocation: dst_kmt_h,
+      pDXGIContext: p_dxgi_ctx,
+      hContext: h_ctx,
+      BroadcastContextCount: 0_u32,
+      BroadcastContext: FixedArray.filled(Ffi.null),
+      BroadcastSrcAllocation: Ffi.null,
+      BroadcastDstAllocation: Ffi.null,
+      PrivateDriverDataSize: Mem.size_of[u_ddi.HeliosDmaPrivateData]().to_u32,
+      pPrivateDriverData: tok_ptr,
+      bOptimizeForComposition: 0_u8,
+      _pad_comp0: 0_u8,
+      _pad_comp1: 0_u8,
+      _pad_comp2: 0_u8,
+      SyncIntervalOverrideValid: 0_i32,
+      SyncIntervalOverride: 0_u32
+    )
+    return u_hcmd.invoke_dxgi_cb!(p_dxgi_cb, u_ddi.DXGICB_PRESENT, h_rt_dev, Mem.addr_of(cb_pres))
+  end
   u_ddi.S_OK
 end
 
 # ============================================================================
-# 3. All 23 DXGI1_5_DDI_BASE_FUNCTIONS Callbacks (`#[extern_c(no_unwind, system)]`)
+# 3. All 21 DXGI1_4_DDI_BASE_FUNCTIONS Callbacks (`#[extern_c(no_unwind, system)]`)
 # ============================================================================
 
 #[extern_c(no_unwind, system)]
@@ -137,9 +216,11 @@ pub trusted def dxgi_present(p_arg: RawPtr) -> Int32
   return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
   h_dev = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgPresent, :hDevice]())
   h_src = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgPresent, :hSurfaceToPresent]())
+  h_dst = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgPresent, :hDstResource]())
+  p_ctx = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgPresent, :pDXGIContext]())
   fl = u_hcmd.read_u32_at(p_arg, Mem.offset_of[DxgiDdiArgPresent, :Flags]())
   fi = u_hcmd.read_u32_at(p_arg, Mem.offset_of[DxgiDdiArgPresent, :FlipInterval]())
-  emit_wddm_present_token!(h_dev, h_src, fl, fi)
+  emit_wddm_present_and_cb!(h_dev, h_src, h_dst, p_ctx, fl, fi)
 end
 
 #[extern_c(no_unwind, system)]
@@ -148,12 +229,14 @@ pub trusted def dxgi_present1(p_arg: RawPtr) -> Int32
   h_dev = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[u_ddi.DxgiDdiArgPresent1, :hDevice]())
   ph_s = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[u_ddi.DxgiDdiArgPresent1, :phSurfacesToPresent]())
   cnt = u_hcmd.read_u32_at(p_arg, Mem.offset_of[u_ddi.DxgiDdiArgPresent1, :SurfacesToPresent]())
+  h_dst = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[u_ddi.DxgiDdiArgPresent1, :hDstResource]())
+  p_ctx = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[u_ddi.DxgiDdiArgPresent1, :pDXGIContext]())
   fl = u_hcmd.read_u32_at(p_arg, Mem.offset_of[u_ddi.DxgiDdiArgPresent1, :Flags]())
   fi = u_hcmd.read_u32_at(p_arg, Mem.offset_of[u_ddi.DxgiDdiArgPresent1, :FlipInterval]())
   h_src = if !Ffi.null?(ph_s) && cnt > 0_u32 then u_hcmd.read_vtable_slot(ph_s, 0_u32) else Ffi.null end
   # WDDM 2.0+ out parameter: 1 physical backbuffer per logical backbuffer
   u_hcmd.write_u32_at!(p_arg, Mem.offset_of[u_ddi.DxgiDdiArgPresent1, :BackBufferMultiplicity](), 1_u32)
-  emit_wddm_present_token!(h_dev, h_src, fl, fi)
+  emit_wddm_present_and_cb!(h_dev, h_src, h_dst, p_ctx, fl, fi)
 end
 
 #[extern_c(no_unwind, system)]
@@ -214,12 +297,16 @@ pub trusted def dxgi_rotate_resource_identities(p_arg: RawPtr) -> Int32
   lay_off = Mem.offset_of[u_sm.Umd11Resource, :vk_layout]()
   gid_off = Mem.offset_of[u_sm.Umd11Resource, :global_surf_id]()
   kmt_off = Mem.offset_of[u_sm.Umd11Resource, :d3dkmt_alloc_handle]()
+  kmr_off = Mem.offset_of[u_sm.Umd11Resource, :h_km_resource]()
+  hka_off = Mem.offset_of[u_sm.Umd11Resource, :has_kmd_alloc]()
   saved_hh = u_hcmd.read_u64_at(p0, hh_off)
   saved_img = u_hcmd.read_u64_at(p0, img_off)
   saved_mem = u_hcmd.read_u64_at(p0, mem_off)
   saved_lay = u_hcmd.read_u32_at(p0, lay_off)
   saved_gid = u_hcmd.read_u64_at(p0, gid_off)
   saved_kmt = u_hcmd.read_u32_at(p0, kmt_off)
+  saved_kmr = u_hcmd.read_u32_at(p0, kmr_off)
+  saved_hka = u_hcmd.read_u32_at(p0, hka_off)
   mut i: UInt32 = 0_u32
   while i < cnt
     nxt = u_sm.rotate_next_index(i, cnt)
@@ -233,6 +320,8 @@ pub trusted def dxgi_rotate_resource_identities(p_arg: RawPtr) -> Int32
       u_hcmd.write_u32_at!(pi, lay_off, saved_lay)
       u_hcmd.write_u64_at!(pi, gid_off, saved_gid)
       u_hcmd.write_u32_at!(pi, kmt_off, saved_kmt)
+      u_hcmd.write_u32_at!(pi, kmr_off, saved_kmr)
+      u_hcmd.write_u32_at!(pi, hka_off, saved_hka)
     else
       u_hcmd.write_u64_at!(pi, hh_off, u_hcmd.read_u64_at(pn, hh_off))
       u_hcmd.write_u64_at!(pi, img_off, u_hcmd.read_u64_at(pn, img_off))
@@ -240,6 +329,8 @@ pub trusted def dxgi_rotate_resource_identities(p_arg: RawPtr) -> Int32
       u_hcmd.write_u32_at!(pi, lay_off, u_hcmd.read_u32_at(pn, lay_off))
       u_hcmd.write_u64_at!(pi, gid_off, u_hcmd.read_u64_at(pn, gid_off))
       u_hcmd.write_u32_at!(pi, kmt_off, u_hcmd.read_u32_at(pn, kmt_off))
+      u_hcmd.write_u32_at!(pi, kmr_off, u_hcmd.read_u32_at(pn, kmr_off))
+      u_hcmd.write_u32_at!(pi, hka_off, u_hcmd.read_u32_at(pn, hka_off))
     end
     i += 1_u32
   end
@@ -347,8 +438,18 @@ end
 #[extern_c(no_unwind, system)]
 pub trusted def dxgi_present_mpo(p_arg: RawPtr) -> Int32
   return u_ddi.E_INVALIDARG if Ffi.null?(p_arg)
-  h_dev = u_hcmd.read_vtable_slot(p_arg, 0_u32)
-  emit_wddm_present_token!(h_dev, Ffi.null, 0_u32, 1_u32)
+  h_dev = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgPresentMpo, :hDevice]())
+  p_ctx = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgPresentMpo, :pDXGIContext]())
+  fl = u_hcmd.read_u32_at(p_arg, Mem.offset_of[DxgiDdiArgPresentMpo, :Flags]())
+  fi = u_hcmd.read_u32_at(p_arg, Mem.offset_of[DxgiDdiArgPresentMpo, :FlipInterval]())
+  pcnt = u_hcmd.read_u32_at(p_arg, Mem.offset_of[DxgiDdiArgPresentMpo, :PresentPlaneCount]())
+  p_planes = u_hcmd.read_ptr_at(p_arg, Mem.offset_of[DxgiDdiArgPresentMpo, :pPresentPlanes]())
+  h_src = if pcnt > 0_u32 && !Ffi.null?(p_planes)
+    u_hcmd.read_ptr_at(p_planes, Mem.offset_of[DxgiDdiPresentMpoPlanePrefix, :hResource]())
+  else
+    Ffi.null
+  end
+  emit_wddm_present_and_cb!(h_dev, h_src, Ffi.null, p_ctx, fl, fi)
 end
 
 #[extern_c(no_unwind, system)]

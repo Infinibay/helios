@@ -338,6 +338,126 @@ pub struct DxgiDdiArgPresent1
   BackBufferMultiplicity: UInt32
 end
 
+# Exact WDK WDDM 2.x Kernel-Thunk & DXGI Callback Structs (verified vs live Win11 26100 d3d10warp.dll!)
+
+pub const D3DDDI_ALLOCATIONINFO_FLAG_PRIMARY: UInt32 = 0x0000_0001_u32
+
+# D3DDDI_ALLOCATIONINFO (40B x64 / 24B x86)
+#[repr(C)]
+pub struct D3dDdiAllocationInfo
+  hAllocation: UInt32
+  pSystemMem: RawPtr
+  pPrivateDriverData: RawPtr
+  PrivateDriverDataSize: UInt32
+  VidPnSourceId: UInt32
+  Flags: UInt32
+end
+
+# D3DDDICB_ALLOCATE (40B x64 / 24B x86)
+#[repr(C)]
+pub struct D3dDdiCbAllocate
+  pPrivateDriverData: RawPtr
+  PrivateDriverDataSize: UInt32
+  hResource: RawPtr
+  hKMResource: UInt32
+  NumAllocations: UInt32
+  pAllocationInfo: RawPtr
+end
+
+# D3DDDICB_DEALLOCATE (24B x64 / 12B x86)
+#[repr(C)]
+pub struct D3dDdiCbDeallocate
+  hResource: RawPtr
+  NumAllocations: UInt32
+  HandleList: RawPtr
+end
+
+# D3DDDI_OPENALLOCATIONINFO (24B x64 / 12B x86)
+#[repr(C)]
+pub struct D3dDdiOpenAllocationInfo
+  hAllocation: UInt32
+  pPrivateDriverData: RawPtr
+  PrivateDriverDataSize: UInt32
+end
+
+# D3D10DDIARG_OPENRESOURCE (40B x64 / 20B x86; D3D10DDI_HKMRESOURCE wraps 4B D3DKMT_HANDLE)
+#[repr(C)]
+pub struct D3d10DdiArgOpenResource
+  NumAllocations: UInt32
+  pOpenAllocationInfo: RawPtr
+  hKMResource: UInt32
+  pPrivateDriverData: RawPtr
+  PrivateDriverDataSize: UInt32
+end
+
+# D3DDDICB_CREATECONTEXTVIRTUAL (40B x64 / 24B x86; verified at d3d10warp.dll 0x180152a3e)
+#[repr(C)]
+pub struct D3dDdiCbCreateContextVirtual
+  NodeOrdinal: UInt32
+  EngineAffinity: UInt32
+  Flags: UInt32
+  pPrivateDriverData: RawPtr
+  PrivateDriverDataSize: UInt32
+  hContext: RawPtr
+end
+
+# D3DDDICB_CREATECONTEXT (96B x64 / 56B x86; verified at d3d10warp.dll 0x180152c36)
+#[repr(C)]
+pub struct D3dDdiCbCreateContext
+  NodeOrdinal: UInt32
+  EngineAffinity: UInt32
+  Flags: UInt32
+  pPrivateDriverData: RawPtr
+  PrivateDriverDataSize: UInt32
+  hContext: RawPtr
+  pCommandBuffer: RawPtr
+  CommandBufferSize: UInt32
+  pAllocationList: RawPtr
+  AllocationListSize: UInt32
+  pPatchLocationList: RawPtr
+  PatchLocationListSize: UInt32
+  CommandBuffer: UInt64
+end
+
+# D3DDDICB_DESTROYCONTEXT (8B x64 / 4B x86)
+#[repr(C)]
+pub struct D3dDdiCbDestroyContext
+  hContext: RawPtr
+end
+
+# DXGI_DDI_PRIMARY_DESC prefix (Flags +0, VidPnSourceId +4)
+#[repr(C)]
+pub struct DxgiDdiPrimaryDesc
+  Flags: UInt32
+  VidPnSourceId: UInt32
+end
+
+# DXGI_DDI_BASE_CALLBACKS slot indices (verified vs live Win11 26100 d3d10warp.dll!)
+pub const DXGICB_PRESENT: UInt32 = 0_u32
+pub const DXGICB_PRESENT_MPO: UInt32 = 1_u32
+pub const DXGICB_PRESENT_MPO1: UInt32 = 2_u32
+
+# DXGIDDICB_PRESENT (exact 592B = 0x250 on x64 / 304B on x86; verified at d3d10warp.dll 0x180024ac0!)
+#[repr(C)]
+pub struct DxgiDdiCbPresent
+  hSrcAllocation: UInt32
+  hDstAllocation: UInt32
+  pDXGIContext: RawPtr
+  hContext: RawPtr
+  BroadcastContextCount: UInt32
+  BroadcastContext: FixedArray[RawPtr, 64]
+  BroadcastSrcAllocation: RawPtr
+  BroadcastDstAllocation: RawPtr
+  PrivateDriverDataSize: UInt32
+  pPrivateDriverData: RawPtr
+  bOptimizeForComposition: UInt8
+  _pad_comp0: UInt8
+  _pad_comp1: UInt8
+  _pad_comp2: UInt8
+  SyncIntervalOverrideValid: Int32
+  SyncIntervalOverride: UInt32
+end
+
 # D3D10_2DDI_ADAPTERFUNCS (5 function pointers)
 #[repr(C)]
 pub struct D3d10_2DdiAdapterFuncs

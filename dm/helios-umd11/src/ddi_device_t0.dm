@@ -211,7 +211,6 @@ end
 
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_create_resource(h_device: RawPtr, p_create_res: RawPtr, h_resource: RawPtr, h_rt_resource: RawPtr)
-  _ = h_rt_resource
   return if Ffi.null?(h_device) || Ffi.null?(p_create_res) || Ffi.null?(h_resource)
   p_mips = u_hcmd.read_ptr_at(p_create_res, Mem.offset_of[u_ddi.D3d11DdiArgCreateResource, :pMipInfoList]())
   dim = u_hcmd.read_u32_at(p_create_res, Mem.offset_of[u_ddi.D3d11DdiArgCreateResource, :ResourceDimension]())
@@ -224,6 +223,7 @@ pub trusted def ddi_create_resource(h_device: RawPtr, p_create_res: RawPtr, h_re
   sc = u_hcmd.read_u32_at(p_create_res, sd_off)
   ml = u_hcmd.read_u32_at(p_create_res, Mem.offset_of[u_ddi.D3d11DdiArgCreateResource, :MipLevels]())
   arr_sz = u_hcmd.read_u32_at(p_create_res, Mem.offset_of[u_ddi.D3d11DdiArgCreateResource, :ArraySize]())
+  p_prim = u_hcmd.read_ptr_at(p_create_res, Mem.offset_of[u_ddi.D3d11DdiArgCreateResource, :pPrimaryDesc]())
   p_init = u_hcmd.read_ptr_at(p_create_res, Mem.offset_of[u_ddi.D3d11DdiArgCreateResource, :pInitialDataUP]())
 
   mut w: UInt32 = 1_u32
@@ -259,11 +259,14 @@ pub trusted def ddi_create_resource(h_device: RawPtr, p_create_res: RawPtr, h_re
   else
     u_fmts.subresource_slice_bytes(row_pitch, ch, bdim)
   end
+  is_primary = !Ffi.null?(p_prim)
   is_shared = (misc & (u_ddi.D3D10_DDI_RESOURCE_MISC_SHARED | u_ddi.D3D11_DDI_RESOURCE_MISC_SHARED_NTHANDLE | u_ddi.D3D10_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX)) != 0_u32
+  is_presentable = is_primary || (bf & (u_ddi.D3D10_DDI_BIND_PRESENT | u_ddi.D3D10_DDI_BIND_RENDER_TARGET)) != 0_u32
+  needs_kmd_alloc = is_shared || is_presentable
   alloc_sz = slice_pitch * (if arr_sz > 0_u32 then arr_sz.to_u64 else 1_u64 end)
 
   mut hh = u_sm.device_alloc_host_handle!(h_device)
-  mut gid = if is_shared then u_sm.device_alloc_global_surf_id!(h_device) else 0_u64 end
+  mut gid = if is_shared && !u_sm.device_gpu_ready?(h_device) then u_sm.device_alloc_global_surf_id!(h_device) else 0_u64 end
   mut vk_buf_h: UInt64 = 0_u64
   mut vk_img_h: UInt64 = 0_u64
   mut vk_mem_h: UInt64 = 0_u64
@@ -323,7 +326,10 @@ pub trusted def ddi_create_resource(h_device: RawPtr, p_create_res: RawPtr, h_re
             _ = cli.bind_image_memory2!(vk_img_h, vk_mem_h, 0_u64)
             vk_mem_sz = reqs.size
             hh = vk_img_h
-            if is_shared
+            # Export EVERY shared, primary, or render-target VkImage to host SharedResourceTable (0x0160)
+            # so BOTH IDXGIResource1::CreateSharedHandle (Brave/ANGLE/DWM) AND KMD pfnPresentCb (0x0B04)
+            # resolve the exact physical RTX GPU VkImage!
+            if needs_kmd_alloc
               mut exp_gid: UInt64 = 0_u64
               if cli.export_shared_surface!(vk_img_h, w, h, eff_vk_fmt, img_usage, mut exp_gid) == cc_gw.VK_SUCCESS && exp_gid != 0_u64
                 gid = exp_gid
@@ -334,6 +340,65 @@ pub trusted def ddi_create_resource(h_device: RawPtr, p_create_res: RawPtr, h_re
       end
     end
     u_sm.device_store_gpu_cli!(h_device, cli)
+  end
+
+  # Register real dxgkrnl allocation via pKTCallbacks->pfnAllocateCb for shared / primary / presentable resources!
+  mut kmt_alloc_h: UInt32 = hh.to_u32
+  mut km_res_h: UInt32 = 0_u32
+  mut has_kmd_alloc: UInt32 = 0_u32
+  if needs_kmd_alloc
+    p_kt = u_hcmd.read_ptr_at(h_device, Mem.offset_of[u_sm.Umd11Device, :p_kt_callbacks]())
+    h_rt_dev = u_hcmd.read_ptr_at(h_device, Mem.offset_of[u_sm.Umd11Device, :h_rt_device]())
+    if !Ffi.null?(p_kt) && !Ffi.null?(h_rt_dev)
+      pfn_alloc = u_hcmd.read_vtable_slot(p_kt, u_hcmd.KTCB_ALLOCATE)
+      if !Ffi.null?(pfn_alloc)
+        mut hlpd_flags: UInt32 = 0_u32
+        if is_primary then hlpd_flags = hlpd_flags | u_ddi.HLPD_FLAG_PRIMARY end
+        if is_shared then hlpd_flags = hlpd_flags | u_ddi.HLPD_FLAG_SHARED end
+        if (misc & u_ddi.D3D11_DDI_RESOURCE_MISC_SHARED_NTHANDLE) != 0_u32 then hlpd_flags = hlpd_flags | u_ddi.HLPD_FLAG_NT_HANDLE end
+        if (misc & u_ddi.D3D10_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0_u32 then hlpd_flags = hlpd_flags | u_ddi.HLPD_FLAG_KEYED_MUTEX end
+        if is_staging then hlpd_flags = hlpd_flags | u_ddi.HLPD_FLAG_STAGING end
+        priv_sz_bytes = if vk_mem_sz > 0_u64 then vk_mem_sz else alloc_sz end
+        mut priv = u_hcmd.build_umd_private_data(
+          gid, w, h, eff_layers, eff_mips, fmt, row_pitch.to_u32, eff_samples,
+          hlpd_flags, bf, priv_sz_bytes
+        )
+        vidpn_src = if is_primary
+          u_hcmd.read_u32_at(p_prim, Mem.offset_of[u_ddi.DxgiDdiPrimaryDesc, :VidPnSourceId]())
+        else
+          0_u32
+        end
+        alloc_flags = if is_primary then u_ddi.D3DDDI_ALLOCATIONINFO_FLAG_PRIMARY else 0_u32 end
+        priv_len = Mem.size_of[u_ddi.HeliosUmdPrivateDriverData]().to_u32
+        mut alloc_info = u_ddi.D3dDdiAllocationInfo.new(
+          hAllocation: 0_u32,
+          pSystemMem: Ffi.null,
+          pPrivateDriverData: Mem.addr_of(priv),
+          PrivateDriverDataSize: priv_len,
+          VidPnSourceId: vidpn_src,
+          Flags: alloc_flags
+        )
+        mut cb_alloc = u_ddi.D3dDdiCbAllocate.new(
+          pPrivateDriverData: Mem.addr_of(priv),
+          PrivateDriverDataSize: priv_len,
+          hResource: h_rt_resource,
+          hKMResource: 0_u32,
+          NumAllocations: 1_u32,
+          pAllocationInfo: Mem.addr_of(alloc_info)
+        )
+        hr_alloc = u_hcmd.invoke_kt_cb!(p_kt, u_hcmd.KTCB_ALLOCATE, h_rt_dev, Mem.addr_of(cb_alloc))
+        if hr_alloc >= 0_i32 && alloc_info.hAllocation != 0_u32
+          kmt_alloc_h = alloc_info.hAllocation
+          km_res_h = cb_alloc.hKMResource
+          has_kmd_alloc = 1_u32
+          if gid == 0_u64 && priv.global_surf_id != 0_u64
+            gid = priv.global_surf_id
+          end
+        elsif hr_alloc < 0_i32
+          u_sm.device_set_error!(h_device, hr_alloc)
+        end
+      end
+    end
   end
 
   mut res = u_sm.Umd11Resource.new(
@@ -348,7 +413,12 @@ pub trusted def ddi_create_resource(h_device: RawPtr, p_create_res: RawPtr, h_re
     is_host_visible: is_hv,
     vk_layout: cc_gw.VK_IMAGE_LAYOUT_UNDEFINED,
     vk_buf_h: vk_buf_h, vk_img_h: vk_img_h, vk_mem_h: vk_mem_h,
-    host_handle: hh, global_surf_id: gid, d3dkmt_alloc_handle: hh.to_u32,
+    host_handle: hh, global_surf_id: gid,
+    h_rt_resource: h_rt_resource,
+    d3dkmt_alloc_handle: kmt_alloc_h,
+    h_km_resource: km_res_h,
+    has_kmd_alloc: has_kmd_alloc,
+    is_opened_res: 0_u32,
     keyed_mutex_sync_id_lo: 0_u32, keyed_mutex_sync_id_hi: 0_u32,
     dynamic_ring_off_lo: 0_u32, dynamic_ring_off_hi: 0_u32,
     allocation_size: alloc_sz, vk_mem_size: vk_mem_sz,
@@ -368,33 +438,79 @@ end
 
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_open_resource(h_device: RawPtr, p_open_res: RawPtr, h_resource: RawPtr, h_rt_resource: RawPtr)
-  _ = h_rt_resource
   return if Ffi.null?(h_device) || Ffi.null?(h_resource)
+  priv_sz = Mem.size_of[u_ddi.HeliosUmdPrivateDriverData]()
   mut priv = u_hcmd.build_umd_private_data(0_u64, 1_u32, 1_u32, 1_u32, 1_u32, u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM, 4_u32, 1_u32, u_ddi.HLPD_FLAG_SHARED, 0_u32, 4096_u64)
+  mut found_priv = false
+  mut kmt_alloc_h: UInt32 = 0_u32
+  mut km_res_h: UInt32 = 0_u32
+
   if !Ffi.null?(p_open_res)
-    mut cand = priv
-    u_hcmd.mem_copy!(Mem.addr_of(cand), p_open_res, Mem.size_of[u_ddi.HeliosUmdPrivateDriverData]())
-    if u_ddi.helios_umd_priv_header_valid?(cand.magic, cand.version, cand.sample_count)
-      priv = cand
+    # 1. Legacy direct-HLPD pointer compatibility (unit tests)
+    first_u32 = u_hcmd.read_u32_at(p_open_res, 0_u64)
+    if first_u32 == u_ddi.HELIOS_UMD_PRIVATE_DATA_MAGIC
+      mut cand = priv
+      u_hcmd.mem_copy!(Mem.addr_of(cand), p_open_res, priv_sz)
+      if u_ddi.helios_umd_priv_header_valid?(cand.magic, cand.version, cand.sample_count)
+        priv = cand
+        found_priv = true
+      end
+    else
+      # 2. Exact WDK D3D10DDIARG_OPENRESOURCE parsing (per-allocation pOpenAllocationInfo[0] + per-resource pPrivateDriverData)
+      num_allocs = u_hcmd.read_u32_at(p_open_res, Mem.offset_of[u_ddi.D3d10DdiArgOpenResource, :NumAllocations]())
+      p_alloc_arr = u_hcmd.read_ptr_at(p_open_res, Mem.offset_of[u_ddi.D3d10DdiArgOpenResource, :pOpenAllocationInfo]())
+      km_res_h = u_hcmd.read_u32_at(p_open_res, Mem.offset_of[u_ddi.D3d10DdiArgOpenResource, :hKMResource]())
+      res_priv_ptr = u_hcmd.read_ptr_at(p_open_res, Mem.offset_of[u_ddi.D3d10DdiArgOpenResource, :pPrivateDriverData]())
+      res_priv_len = u_hcmd.read_u32_at(p_open_res, Mem.offset_of[u_ddi.D3d10DdiArgOpenResource, :PrivateDriverDataSize]())
+
+      if num_allocs > 0_u32 && !Ffi.null?(p_alloc_arr)
+        kmt_alloc_h = u_hcmd.read_u32_at(p_alloc_arr, Mem.offset_of[u_ddi.D3dDdiOpenAllocationInfo, :hAllocation]())
+        alloc_priv_ptr = u_hcmd.read_ptr_at(p_alloc_arr, Mem.offset_of[u_ddi.D3dDdiOpenAllocationInfo, :pPrivateDriverData]())
+        alloc_priv_len = u_hcmd.read_u32_at(p_alloc_arr, Mem.offset_of[u_ddi.D3dDdiOpenAllocationInfo, :PrivateDriverDataSize]())
+        if !Ffi.null?(alloc_priv_ptr) && alloc_priv_len.to_u64 >= priv_sz
+          mut cand = priv
+          u_hcmd.mem_copy!(Mem.addr_of(cand), alloc_priv_ptr, priv_sz)
+          if u_ddi.helios_umd_priv_header_valid?(cand.magic, cand.version, cand.sample_count)
+            priv = cand
+            found_priv = true
+          end
+        end
+      end
+      if !found_priv && !Ffi.null?(res_priv_ptr) && res_priv_len.to_u64 >= priv_sz
+        mut cand = priv
+        u_hcmd.mem_copy!(Mem.addr_of(cand), res_priv_ptr, priv_sz)
+        if u_ddi.helios_umd_priv_header_valid?(cand.magic, cand.version, cand.sample_count)
+          priv = cand
+          found_priv = true
+        end
+      end
     end
   end
+
   mut hh = u_sm.device_alloc_host_handle!(h_device)
   mut vk_img_h: UInt64 = 0_u64
+  mut eff_w = priv.width
+  mut eff_h = priv.height
   if u_sm.device_gpu_ready?(h_device) && priv.global_surf_id != 0_u64
     mut cli = u_sm.device_load_gpu_cli(h_device)
     mut info = cc_vk.SharedSurfaceImportInfo.new(vk_result: -13_i32, width: 0_u32, height: 0_u32, vk_format: 0_i32, usage: 0_u32)
     if cli.import_shared_surface!(priv.global_surf_id, mut vk_img_h, mut info) == cc_gw.VK_SUCCESS && vk_img_h != 0_u64
       hh = vk_img_h
+      if info.width > 0_u32 && eff_w <= 1_u32 then eff_w = info.width end
+      if info.height > 0_u32 && eff_h <= 1_u32 then eff_h = info.height end
     end
     u_sm.device_store_gpu_cli!(h_device, cli)
   end
+  has_kmd = if kmt_alloc_h != 0_u32 then 1_u32 else 0_u32 end
+  eff_kmt = if kmt_alloc_h != 0_u32 then kmt_alloc_h else hh.to_u32 end
+
   mut res = u_sm.Umd11Resource.new(
     magic: u_sm.UMD11_RESOURCE_MAGIC, dimension: u_ddi.D3D10DDIRESOURCE_TEXTURE2D,
     usage: u_ddi.D3D10_DDI_USAGE_DEFAULT,
     bind_flags: u_ddi.D3D10_DDI_BIND_SHADER_RESOURCE | u_ddi.D3D10_DDI_BIND_RENDER_TARGET,
     map_flags: 0_u32,
     misc_flags: u_ddi.D3D10_DDI_RESOURCE_MISC_SHARED | u_ddi.D3D11_DDI_RESOURCE_MISC_SHARED_NTHANDLE,
-    dxgi_format: priv.dxgi_format, vk_format: priv.vk_format, width: priv.width, height: priv.height,
+    dxgi_format: priv.dxgi_format, vk_format: priv.vk_format, width: eff_w, height: eff_h,
     depth_or_layers: priv.depth_or_layers, mip_levels: priv.mip_levels, sample_count: priv.sample_count,
     row_pitch: priv.pitch, slice_pitch: priv.allocation_size.to_u32, min_lod_bits: 0_u32,
     priority: 0_u32, offered: 0_u32, staging_busy: 0_u32,
@@ -402,7 +518,12 @@ pub trusted def ddi_open_resource(h_device: RawPtr, p_open_res: RawPtr, h_resour
     is_buffer: 0_u32, is_staging: 0_u32, is_host_visible: 0_u32,
     vk_layout: cc_gw.VK_IMAGE_LAYOUT_UNDEFINED,
     vk_buf_h: 0_u64, vk_img_h: vk_img_h, vk_mem_h: 0_u64,
-    host_handle: hh, global_surf_id: priv.global_surf_id, d3dkmt_alloc_handle: hh.to_u32,
+    host_handle: hh, global_surf_id: priv.global_surf_id,
+    h_rt_resource: h_rt_resource,
+    d3dkmt_alloc_handle: eff_kmt,
+    h_km_resource: km_res_h,
+    has_kmd_alloc: has_kmd,
+    is_opened_res: 1_u32,
     keyed_mutex_sync_id_lo: 0_u32, keyed_mutex_sync_id_hi: 0_u32,
     dynamic_ring_off_lo: 0_u32, dynamic_ring_off_hi: 0_u32,
     allocation_size: priv.allocation_size, vk_mem_size: priv.allocation_size,
@@ -420,6 +541,28 @@ pub trusted def ddi_destroy_resource(h_device: RawPtr, h_resource: RawPtr)
     cc_heap.win_heap_free(mp, msz, 64_u64)
     u_hcmd.write_ptr_at!(h_resource, Mem.offset_of[u_sm.Umd11Resource, :map_cpu_ptr](), Ffi.null)
     u_hcmd.write_u64_at!(h_resource, Mem.offset_of[u_sm.Umd11Resource, :map_cpu_size](), 0_u64)
+  end
+  if !Ffi.null?(h_device)
+    has_kmd = u_hcmd.read_u32_at(h_resource, Mem.offset_of[u_sm.Umd11Resource, :has_kmd_alloc]())
+    if has_kmd != 0_u32
+      p_kt = u_hcmd.read_ptr_at(h_device, Mem.offset_of[u_sm.Umd11Device, :p_kt_callbacks]())
+      h_rt_dev = u_hcmd.read_ptr_at(h_device, Mem.offset_of[u_sm.Umd11Device, :h_rt_device]())
+      h_rt_res = u_hcmd.read_ptr_at(h_resource, Mem.offset_of[u_sm.Umd11Resource, :h_rt_resource]())
+      mut kmt_h = u_hcmd.read_u32_at(h_resource, Mem.offset_of[u_sm.Umd11Resource, :d3dkmt_alloc_handle]())
+      if !Ffi.null?(p_kt) && !Ffi.null?(h_rt_dev)
+        if !Ffi.null?(h_rt_res)
+          mut dealloc = u_ddi.D3dDdiCbDeallocate.new(hResource: h_rt_res, NumAllocations: 0_u32, HandleList: Ffi.null)
+          _ = u_hcmd.invoke_kt_cb!(p_kt, u_hcmd.KTCB_DEALLOCATE, h_rt_dev, Mem.addr_of(dealloc))
+        elsif kmt_h != 0_u32
+          mut dealloc = u_ddi.D3dDdiCbDeallocate.new(hResource: Ffi.null, NumAllocations: 1_u32, HandleList: Mem.addr_of(kmt_h))
+          _ = u_hcmd.invoke_kt_cb!(p_kt, u_hcmd.KTCB_DEALLOCATE, h_rt_dev, Mem.addr_of(dealloc))
+        end
+      end
+      u_hcmd.write_u32_at!(h_resource, Mem.offset_of[u_sm.Umd11Resource, :has_kmd_alloc](), 0_u32)
+      u_hcmd.write_u32_at!(h_resource, Mem.offset_of[u_sm.Umd11Resource, :d3dkmt_alloc_handle](), 0_u32)
+      u_hcmd.write_u32_at!(h_resource, Mem.offset_of[u_sm.Umd11Resource, :h_km_resource](), 0_u32)
+      u_hcmd.write_ptr_at!(h_resource, Mem.offset_of[u_sm.Umd11Resource, :h_rt_resource](), Ffi.null)
+    end
   end
   if !Ffi.null?(h_device) && u_sm.device_gpu_ready?(h_device)
     buf_h = u_hcmd.read_u64_at(h_resource, Mem.offset_of[u_sm.Umd11Resource, :vk_buf_h]())

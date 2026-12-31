@@ -422,7 +422,11 @@ pub struct Umd11Resource
   vk_mem_h: UInt64          # Real host VkDeviceMemory handle
   host_handle: UInt64
   global_surf_id: UInt64
+  h_rt_resource: RawPtr     # D3D11 runtime resource handle (for pfnAllocateCb / pfnDeallocateCb)
   d3dkmt_alloc_handle: UInt32
+  h_km_resource: UInt32     # Kernel-mode resource handle from pfnAllocateCb / OpenResource
+  has_kmd_alloc: UInt32     # 1 iff d3dkmt_alloc_handle is a real dxgkrnl D3DKMT_HANDLE
+  is_opened_res: UInt32     # 1 iff opened via ddi_open_resource
   keyed_mutex_sync_id_lo: UInt32
   keyed_mutex_sync_id_hi: UInt32
   dynamic_ring_off_lo: UInt32
@@ -1109,6 +1113,42 @@ pub trusted def init_device_in_place!(
   mut hb = u_hcmd.InlineHcmdBatch.create(is_deferred)
   u_hcmd.mem_copy!(Ffi.ptr_add(dev_ptr, Mem.offset_of[Umd11Device, :hcmd_batch]()), Mem.addr_of(hb), Mem.size_of[u_hcmd.InlineHcmdBatch]())
 
+  # Create real WDDM KMD execution context (required by DXGIDDICB_PRESENT.hContext for DWM/SwapChain scanout!)
+  if !Ffi.null?(p_kt_callbacks) && !Ffi.null?(h_rt_device)
+    mut h_kmd_ctx = Ffi.null
+    pfn_ccv = u_hcmd.read_vtable_slot(p_kt_callbacks, u_hcmd.KTCB_CREATE_CONTEXT_VIRTUAL)
+    if !Ffi.null?(pfn_ccv)
+      mut ccv = u_ddi.D3dDdiCbCreateContextVirtual.new(
+        NodeOrdinal: 0_u32, EngineAffinity: 1_u32, Flags: 0_u32,
+        pPrivateDriverData: Ffi.null, PrivateDriverDataSize: 0_u32, hContext: Ffi.null
+      )
+      hr_ccv = u_hcmd.invoke_kt_cb!(p_kt_callbacks, u_hcmd.KTCB_CREATE_CONTEXT_VIRTUAL, h_rt_device, Mem.addr_of(ccv))
+      if hr_ccv >= 0_i32 && !Ffi.null?(ccv.hContext)
+        h_kmd_ctx = ccv.hContext
+      end
+    end
+    if Ffi.null?(h_kmd_ctx)
+      pfn_cc = u_hcmd.read_vtable_slot(p_kt_callbacks, u_hcmd.KTCB_CREATE_CONTEXT)
+      if !Ffi.null?(pfn_cc)
+        mut cc = u_ddi.D3dDdiCbCreateContext.new(
+          NodeOrdinal: 0_u32, EngineAffinity: 1_u32, Flags: 0_u32,
+          pPrivateDriverData: Ffi.null, PrivateDriverDataSize: 0_u32, hContext: Ffi.null,
+          pCommandBuffer: Ffi.null, CommandBufferSize: 0_u32,
+          pAllocationList: Ffi.null, AllocationListSize: 0_u32,
+          pPatchLocationList: Ffi.null, PatchLocationListSize: 0_u32,
+          CommandBuffer: 0_u64
+        )
+        hr_cc = u_hcmd.invoke_kt_cb!(p_kt_callbacks, u_hcmd.KTCB_CREATE_CONTEXT, h_rt_device, Mem.addr_of(cc))
+        if hr_cc >= 0_i32 && !Ffi.null?(cc.hContext)
+          h_kmd_ctx = cc.hContext
+        end
+      end
+    end
+    if !Ffi.null?(h_kmd_ctx)
+      u_hcmd.write_ptr_at!(dev_ptr, Mem.offset_of[Umd11Device, :h_kmd_context](), h_kmd_ctx)
+    end
+  end
+
   # Live KMD SHM attach + real host-GPU Vulkan 1.3 session (`0x0004` + `0x0105`)
   if !Ffi.null?(p_kt_callbacks)
     pfn_esc = u_hcmd.read_vtable_slot(p_kt_callbacks, u_hcmd.KTCB_ESCAPE)
@@ -1236,26 +1276,34 @@ pub trusted def device_detach_shm!(dev_ptr: RawPtr)
     u_hcmd.write_u32_at!(dev_ptr, Mem.offset_of[Umd11Device, :gpu_ready](), 0_u32)
   end
 
-  return if u_hcmd.read_u32_at(dev_ptr, Mem.offset_of[Umd11Device, :shm_attached]()) == 0_u32
   p_kt = u_hcmd.read_ptr_at(dev_ptr, Mem.offset_of[Umd11Device, :p_kt_callbacks]())
-  if !Ffi.null?(p_kt)
-    pfn_esc = u_hcmd.read_vtable_slot(p_kt, u_hcmd.KTCB_ESCAPE)
-    if !Ffi.null?(pfn_esc)
-      adp_p = u_hcmd.read_ptr_at(dev_ptr, Mem.offset_of[Umd11Device, :adapter_ptr]())
-      h_rt_adp = if !Ffi.null?(adp_p) then u_hcmd.read_ptr_at(adp_p, Mem.offset_of[Umd11Adapter, :h_rt_adapter]()) else Ffi.null end
-      h_rt_dev = u_hcmd.read_ptr_at(dev_ptr, Mem.offset_of[Umd11Device, :h_rt_device]())
-      h_ctx = u_hcmd.read_ptr_at(dev_ptr, Mem.offset_of[Umd11Device, :h_kmd_context]())
-      tr_ptr = Ffi.ptr_add(dev_ptr, Mem.offset_of[Umd11Device, :shm_tr]())
-      shm_base = u_hcmd.read_u64_at(tr_ptr, Mem.offset_of[cc_tr.WinShmTransport, :shm_base]())
-      q_id = u_hcmd.read_u32_at(tr_ptr, Mem.offset_of[cc_tr.WinShmTransport, :queue_id]())
-      if shm_base != 0_u64
-        _ = cc_tr.escape_unmap_shm_user!(pfn_esc, h_rt_adp, h_rt_dev, h_ctx, shm_base)
-        _ = cc_tr.escape_release_shm_queue!(pfn_esc, h_rt_adp, h_rt_dev, h_ctx, q_id)
-        u_hcmd.write_u64_at!(tr_ptr, Mem.offset_of[cc_tr.WinShmTransport, :shm_base](), 0_u64)
+  h_rt_dev = u_hcmd.read_ptr_at(dev_ptr, Mem.offset_of[Umd11Device, :h_rt_device]())
+  h_ctx = u_hcmd.read_ptr_at(dev_ptr, Mem.offset_of[Umd11Device, :h_kmd_context]())
+
+  if u_hcmd.read_u32_at(dev_ptr, Mem.offset_of[Umd11Device, :shm_attached]()) != 0_u32
+    if !Ffi.null?(p_kt)
+      pfn_esc = u_hcmd.read_vtable_slot(p_kt, u_hcmd.KTCB_ESCAPE)
+      if !Ffi.null?(pfn_esc)
+        adp_p = u_hcmd.read_ptr_at(dev_ptr, Mem.offset_of[Umd11Device, :adapter_ptr]())
+        h_rt_adp = if !Ffi.null?(adp_p) then u_hcmd.read_ptr_at(adp_p, Mem.offset_of[Umd11Adapter, :h_rt_adapter]()) else Ffi.null end
+        tr_ptr = Ffi.ptr_add(dev_ptr, Mem.offset_of[Umd11Device, :shm_tr]())
+        shm_base = u_hcmd.read_u64_at(tr_ptr, Mem.offset_of[cc_tr.WinShmTransport, :shm_base]())
+        q_id = u_hcmd.read_u32_at(tr_ptr, Mem.offset_of[cc_tr.WinShmTransport, :queue_id]())
+        if shm_base != 0_u64
+          _ = cc_tr.escape_unmap_shm_user!(pfn_esc, h_rt_adp, h_rt_dev, h_ctx, shm_base)
+          _ = cc_tr.escape_release_shm_queue!(pfn_esc, h_rt_adp, h_rt_dev, h_ctx, q_id)
+          u_hcmd.write_u64_at!(tr_ptr, Mem.offset_of[cc_tr.WinShmTransport, :shm_base](), 0_u64)
+        end
       end
     end
+    u_hcmd.write_u32_at!(dev_ptr, Mem.offset_of[Umd11Device, :shm_attached](), 0_u32)
   end
-  u_hcmd.write_u32_at!(dev_ptr, Mem.offset_of[Umd11Device, :shm_attached](), 0_u32)
+
+  if !Ffi.null?(h_ctx) && !Ffi.null?(p_kt) && !Ffi.null?(h_rt_dev)
+    mut dc = u_ddi.D3dDdiCbDestroyContext.new(hContext: h_ctx)
+    _ = u_hcmd.invoke_kt_cb!(p_kt, u_hcmd.KTCB_DESTROY_CONTEXT, h_rt_dev, Mem.addr_of(dc))
+    u_hcmd.write_ptr_at!(dev_ptr, Mem.offset_of[Umd11Device, :h_kmd_context](), Ffi.null)
+  end
 end
 
 pub trusted def device_shm_base(dev_ptr: RawPtr) -> UInt64
