@@ -65,7 +65,7 @@ build_exe_x64() {
   local src="$2"
   shift 2
   "${DM}" build --freestanding --no-runtime-contracts -O2 --lto none \
-    --target x86_64-pc-windows-gnu \
+    --target x86_64-pc-windows-gnu --features +sse,+sse2 \
     -o "${OUT_DIR}/${name}_x64.o" "${src}"
   "${CC64}" -nostdlib -Wl,--subsystem,console -Wl,--entry,mainCRTStartup \
     -Wl,--dynamicbase,--nxcompat,--high-entropy-va \
