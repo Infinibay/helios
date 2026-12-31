@@ -84,14 +84,64 @@ PY
 python3 "${EXTRACT_ABI}" --check-invariants --diff-dm-json "${OUT_DIR}/dm_ogl_abi.json"
 
 echo "=== [4/5] Layer B2: Build & Gate helios_ogl.dll (x64 PE32+) ==="
+FS_DEFSYM_X64=(
+  -Wl,--defsym=dm_rt_str_slice=helios_fs_str_slice
+  -Wl,--defsym=dm_rt_str_eq=helios_fs_str_eq
+  -Wl,--defsym=dm_rt_string_new=helios_fs_string_new
+  -Wl,--defsym=dm_rt_string_with_capacity=helios_fs_string_with_capacity
+  -Wl,--defsym=dm_rt_string_clone=helios_fs_string_clone
+  -Wl,--defsym=dm_rt_string_drop=helios_fs_string_drop
+  -Wl,--defsym=dm_rt_string_push_byte=helios_fs_string_push_byte
+  -Wl,--defsym=dm_rt_string_push_str=helios_fs_string_push_str
+  -Wl,--defsym=dm_rt_str_to_string=helios_fs_str_to_string
+  -Wl,--defsym=dm_rt_array_new=helios_fs_array_new
+  -Wl,--defsym=dm_rt_array_with_capacity=helios_fs_array_with_capacity
+  -Wl,--defsym=dm_rt_array_filled_zero=helios_fs_array_filled_zero
+  -Wl,--defsym=dm_rt_array_grow_one=helios_fs_array_grow_one
+  -Wl,--defsym=dm_rt_array_push=helios_fs_array_push
+  -Wl,--defsym=dm_array_push=helios_fs_array_push
+  -Wl,--defsym=dm_rt_array_get_ptr=helios_fs_array_get_ptr
+  -Wl,--defsym=dm_array_get_ptr=helios_fs_array_get_ptr
+  -Wl,--defsym=dm_rt_array_free=helios_fs_array_free
+  -Wl,--defsym=dm_array_free=helios_fs_array_free
+  -Wl,--defsym=dm_rt_array_oob_abort=helios_fs_array_oob_abort
+  -Wl,--defsym=dm_array_oob_abort=helios_fs_array_oob_abort
+  -Wl,--defsym=dm_rt_contract_fail=helios_fs_contract_fail
+  -Wl,--defsym=__chkstk=___chkstk_ms
+)
+FS_DEFSYM_X86=(
+  -Wl,--defsym=_dm_rt_str_slice=_helios_fs_str_slice
+  -Wl,--defsym=_dm_rt_str_eq=_helios_fs_str_eq
+  -Wl,--defsym=_dm_rt_string_new=_helios_fs_string_new
+  -Wl,--defsym=_dm_rt_string_with_capacity=_helios_fs_string_with_capacity
+  -Wl,--defsym=_dm_rt_string_clone=_helios_fs_string_clone
+  -Wl,--defsym=_dm_rt_string_drop=_helios_fs_string_drop
+  -Wl,--defsym=_dm_rt_string_push_byte=_helios_fs_string_push_byte
+  -Wl,--defsym=_dm_rt_string_push_str=_helios_fs_string_push_str
+  -Wl,--defsym=_dm_rt_str_to_string=_helios_fs_str_to_string
+  -Wl,--defsym=_dm_rt_array_new=_helios_fs_array_new
+  -Wl,--defsym=_dm_rt_array_with_capacity=_helios_fs_array_with_capacity
+  -Wl,--defsym=_dm_rt_array_filled_zero=_helios_fs_array_filled_zero
+  -Wl,--defsym=_dm_rt_array_grow_one=_helios_fs_array_grow_one
+  -Wl,--defsym=_dm_rt_array_push=_helios_fs_array_push
+  -Wl,--defsym=_dm_array_push=_helios_fs_array_push
+  -Wl,--defsym=_dm_rt_array_get_ptr=_helios_fs_array_get_ptr
+  -Wl,--defsym=_dm_array_get_ptr=_helios_fs_array_get_ptr
+  -Wl,--defsym=_dm_rt_array_free=_helios_fs_array_free
+  -Wl,--defsym=_dm_array_free=_helios_fs_array_free
+  -Wl,--defsym=_dm_rt_array_oob_abort=_helios_fs_array_oob_abort
+  -Wl,--defsym=_dm_array_oob_abort=_helios_fs_array_oob_abort
+  -Wl,--defsym=_dm_rt_contract_fail=_helios_fs_contract_fail
+)
+
 "${DM_BIN}" build --freestanding --no-runtime-contracts -O2 --lto none \
   --target x86_64-pc-windows-gnu --features +sse,+sse2 -o "${OUT_DIR}/helios_ogl_x64.o" src/dll_entry.dm
 "${DM_BIN}" build --freestanding --no-runtime-contracts -O2 --lto none \
   --target x86_64-pc-windows-gnu --features +sse,+sse2 -o "${OUT_DIR}/fs_rt_shim_x64.o" src/fs_rt_shim.dm
 "${MINGW64_CC}" -shared -nostdlib \
-  -Wl,--entry,DllMain -Wl,--dynamicbase,--nxcompat,--high-entropy-va -Wl,--defsym=dm_rt_str_slice=helios_fs_str_slice \
+  -Wl,--entry,DllMain -Wl,--dynamicbase,--nxcompat,--high-entropy-va "${FS_DEFSYM_X64[@]}" \
   -o "${OUT_DIR}/helios_ogl.dll" "${OUT_DIR}/helios_ogl_x64.o" "${OUT_DIR}/fs_rt_shim_x64.o" "${SCRIPT_DIR}/helios_ogl.def" \
-  -lkernel32 -lntdll -lgdi32 -luser32
+  -lgcc -lkernel32 -lntdll -lgdi32 -luser32
 
 python3 "${VERIFY_PE}" --kind umd-ogl --arch x64 \
   --require-exports "${DRV_EXPORTS}" "${OUT_DIR}/helios_ogl.dll"
@@ -102,7 +152,7 @@ echo "=== [5/5] Layer B2: Build & Gate helios_ogl_32.dll (x86 WoW64 PE32, __stdc
 "${DM_BIN}" build --freestanding --no-runtime-contracts -O2 --lto none \
   --target i686-pc-windows-gnu -o "${OUT_DIR}/fs_rt_shim_x86.o" src/fs_rt_shim.dm
 "${MINGW32_CC}" -shared -nostdlib \
-  -Wl,--entry,_DllMain@12 -Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--dynamicbase,--nxcompat -Wl,--defsym=_dm_rt_str_slice=_helios_fs_str_slice \
+  -Wl,--entry,_DllMain@12 -Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--dynamicbase,--nxcompat "${FS_DEFSYM_X86[@]}" \
   -o "${OUT_DIR}/helios_ogl_32.dll" "${OUT_DIR}/helios_ogl_x86.o" "${OUT_DIR}/fs_rt_shim_x86.o" "${SCRIPT_DIR}/helios_ogl.def" \
   -lgcc -lkernel32 -lntdll -lgdi32 -luser32
 

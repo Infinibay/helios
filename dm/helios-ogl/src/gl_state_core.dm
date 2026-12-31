@@ -8,7 +8,7 @@ no_alloc
 
 import ogl_abi as oabi
 import gl_enums as gl
-import gl_wire as wire
+import gl_wire as gwire
 import gl_objects as objs
 
 # ============================================================================
@@ -156,8 +156,8 @@ pub struct GlContextState
   queries: FixedArray[objs.GlQueryObj, 32]
 
   # Command recording, Push-UBO ring, PSO cache & timeline tracking
-  hcmd: wire.GlHcmdBuffer
-  push_ubo_ring: wire.GlStreamRing
+  hcmd: gwire.GlHcmdBuffer
+  push_ubo_ring: gwire.GlStreamRing
   pso_cache: GlPsoCache
   host_sem_id: UInt64
   timeline_seq: UInt64
@@ -233,8 +233,8 @@ impl GlContextState
       vaos: FixedArray.filled(objs.GlVaoObj.empty),
       fbos: FixedArray.filled(objs.GlFboObj.empty),
       queries: FixedArray.filled(objs.GlQueryObj.empty),
-      hcmd: wire.GlHcmdBuffer.init,
-      push_ubo_ring: wire.GlStreamRing.init(wire.GL_STREAM_RING_CAP),
+      hcmd: gwire.GlHcmdBuffer.init,
+      push_ubo_ring: gwire.GlStreamRing.init(gwire.GL_STREAM_RING_CAP),
       pso_cache: GlPsoCache.init,
       host_sem_id: 0x9000_u64 + ctx_id.to_u64,
       timeline_seq: 0_u64,
@@ -289,7 +289,7 @@ impl GlContextState
       @enable_bits = @enable_bits & (bit ^ 0xFFFFFFFF_u32)
     end
     if cap == gl.GL_LINE_STIPPLE
-      _ = @hcmd.push_rec4!(wire.CMD_OP_SET_LINE_STIPPLE_ENABLE, if enabled then 1_u32 else 0_u32 end, 0_u32, 0_u32, 0_u32)
+      _ = @hcmd.push_rec4!(gwire.CMD_OP_SET_LINE_STIPPLE_ENABLE, if enabled then 1_u32 else 0_u32 end, 0_u32, 0_u32, 0_u32)
     end
   end
 
@@ -308,7 +308,7 @@ impl GlContextState
     ch = if h >= 0_i32 && h <= 16384_i32 then h.to_i64 else 0 end
     vk_y = gl.gl_yflip_viewport_y(is_def, fbo_h, cy).to_i32
     vk_h = gl.gl_yflip_viewport_h(is_def, ch).to_i32
-    _ = @hcmd.push_rec4!(wire.CMD_OP_SET_VIEWPORT_WITH_COUNT, x.to_u32, vk_y.to_u32, w.to_u32, vk_h.to_u32)
+    _ = @hcmd.push_rec4!(gwire.CMD_OP_SET_VIEWPORT_WITH_COUNT, x.to_u32, vk_y.to_u32, w.to_u32, vk_h.to_u32)
   end
 
   pub def scissor!(x: Int32, y: Int32, w: Int32, h: Int32)
@@ -320,7 +320,7 @@ impl GlContextState
     @scissor_y = y
     @scissor_w = w
     @scissor_h = h
-    _ = @hcmd.push_rec4!(wire.CMD_OP_SET_SCISSOR_WITH_COUNT, x.to_u32, y.to_u32, w.to_u32, h.to_u32)
+    _ = @hcmd.push_rec4!(gwire.CMD_OP_SET_SCISSOR_WITH_COUNT, x.to_u32, y.to_u32, w.to_u32, h.to_u32)
   end
 
   # GL 4.5 ARB_clip_control -> VK_EXT_depth_clip_control (CMD_OP_SET_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)
@@ -333,7 +333,7 @@ impl GlContextState
     @clip_origin = origin
     @clip_depth_mode = depth_mode
     neg_one = if gl.gl_clip_control_neg_one?(depth_mode) then 1_u32 else 0_u32 end
-    _ = @hcmd.push_rec4!(wire.CMD_OP_SET_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE, neg_one, origin, depth_mode, 0_u32)
+    _ = @hcmd.push_rec4!(gwire.CMD_OP_SET_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE, neg_one, origin, depth_mode, 0_u32)
   end
 
   pub def bind_buffer!(target: UInt32, buffer_name: UInt32)
@@ -377,7 +377,7 @@ impl GlContextState
       @bound_ssbo_slots[index.to_i64] = buffer_name
     elsif target == gl.GL_TRANSFORM_FEEDBACK_BUFFER && index < 4_u32
       @bound_xfb_slots[index.to_i64] = buffer_name
-      _ = @hcmd.push_rec4!(wire.CMD_OP_BIND_TRANSFORM_FEEDBACK_BUFFERS, index, buffer_name, 0_u32, 0_u32)
+      _ = @hcmd.push_rec4!(gwire.CMD_OP_BIND_TRANSFORM_FEEDBACK_BUFFERS, index, buffer_name, 0_u32, 0_u32)
     else
       set_error!(gl.GL_INVALID_VALUE)
     end
@@ -448,11 +448,11 @@ impl GlContextState
     topo = gl.gl_mode_to_vk_topology(mode)
     pso_key = (@bound_program.to_u64 << 32_u64) ^ (@bound_vao.to_u64 << 16_u64) ^ @enable_bits.to_u64 ^ topo.to_u64
     pipe_id = @pso_cache.lookup_or_insert!(pso_key)
-    _ = @hcmd.push_rec_u64x2!(wire.CMD_OP_BIND_PIPELINE, 0_u64, pipe_id)
-    _ = @hcmd.push_rec4!(wire.CMD_OP_SET_CULL_FRONT_TOPOLOGY, @enable_bits & 1_u32, 0_u32, topo, 0_u32)
-    _ = @hcmd.push_rec4!(wire.CMD_OP_BEGIN_RENDERING, @bound_draw_fbo, @vp_w.to_u32, @vp_h.to_u32, 0_u32)
-    _ = @hcmd.push_rec4!(wire.CMD_OP_DRAW, count.to_u32, instances.to_u32, first.to_u32, 0_u32)
-    _ = @hcmd.push_rec4!(wire.CMD_OP_END_RENDERING, 0_u32, 0_u32, 0_u32, 0_u32)
+    _ = @hcmd.push_rec_u64x2!(gwire.CMD_OP_BIND_PIPELINE, 0_u64, pipe_id)
+    _ = @hcmd.push_rec4!(gwire.CMD_OP_SET_CULL_FRONT_TOPOLOGY, @enable_bits & 1_u32, 0_u32, topo, 0_u32)
+    _ = @hcmd.push_rec4!(gwire.CMD_OP_BEGIN_RENDERING, @bound_draw_fbo, @vp_w.to_u32, @vp_h.to_u32, 0_u32)
+    _ = @hcmd.push_rec4!(gwire.CMD_OP_DRAW, count.to_u32, instances.to_u32, first.to_u32, 0_u32)
+    _ = @hcmd.push_rec4!(gwire.CMD_OP_END_RENDERING, 0_u32, 0_u32, 0_u32, 0_u32)
     @draw_calls += 1_u64
   end
 
@@ -465,16 +465,16 @@ impl GlContextState
     topo = gl.gl_mode_to_vk_topology(mode)
     pso_key = (@bound_program.to_u64 << 32_u64) ^ (@bound_vao.to_u64 << 16_u64) ^ @enable_bits.to_u64 ^ topo.to_u64 ^ idx_type.to_u64
     pipe_id = @pso_cache.lookup_or_insert!(pso_key)
-    _ = @hcmd.push_rec_u64x2!(wire.CMD_OP_BIND_PIPELINE, 0_u64, pipe_id)
-    _ = @hcmd.push_rec4!(wire.CMD_OP_BEGIN_RENDERING, @bound_draw_fbo, @vp_w.to_u32, @vp_h.to_u32, 0_u32)
-    _ = @hcmd.push_rec4!(wire.CMD_OP_DRAW_INDEXED, count.to_u32, instances.to_u32, base_vtx.to_u32, idx_type)
-    _ = @hcmd.push_rec4!(wire.CMD_OP_END_RENDERING, 0_u32, 0_u32, 0_u32, 0_u32)
+    _ = @hcmd.push_rec_u64x2!(gwire.CMD_OP_BIND_PIPELINE, 0_u64, pipe_id)
+    _ = @hcmd.push_rec4!(gwire.CMD_OP_BEGIN_RENDERING, @bound_draw_fbo, @vp_w.to_u32, @vp_h.to_u32, 0_u32)
+    _ = @hcmd.push_rec4!(gwire.CMD_OP_DRAW_INDEXED, count.to_u32, instances.to_u32, base_vtx.to_u32, idx_type)
+    _ = @hcmd.push_rec4!(gwire.CMD_OP_END_RENDERING, 0_u32, 0_u32, 0_u32, 0_u32)
     @draw_calls += 1_u64
   end
 
   # GL 4.3 / 4.6 MultiDrawIndirect & MultiDrawIndirectCount (VK_KHR_draw_indirect_count)
   pub def multi_draw_indirect_count!(indexed: Bool, indirect_off: UInt64, count_off: UInt64, max_draw_count: UInt32, stride: UInt32)
-    op = if indexed then wire.CMD_OP_DRAW_INDEXED_INDIRECT_COUNT else wire.CMD_OP_DRAW_INDIRECT_COUNT end
+    op = if indexed then gwire.CMD_OP_DRAW_INDEXED_INDIRECT_COUNT else gwire.CMD_OP_DRAW_INDIRECT_COUNT end
     _ = @hcmd.push_rec4!(op, indirect_off.to_u32, count_off.to_u32, max_draw_count, stride)
     @draw_calls += 1_u64
   end
@@ -482,12 +482,12 @@ impl GlContextState
   # GL 4.3 Compute Dispatch & Indirect Compute
   pub def dispatch_compute!(gx: UInt32, gy: UInt32, gz: UInt32)
     return if gx == 0_u32 || gy == 0_u32 || gz == 0_u32
-    _ = @hcmd.push_rec4!(wire.CMD_OP_DISPATCH, gx, gy, gz, @bound_program)
+    _ = @hcmd.push_rec4!(gwire.CMD_OP_DISPATCH, gx, gy, gz, @bound_program)
     @dispatch_calls += 1_u64
   end
 
   pub def dispatch_compute_indirect!(indirect_off: UInt64)
-    _ = @hcmd.push_rec_u64x2!(wire.CMD_OP_DISPATCH_INDIRECT, @bound_dispatch_indirect_buf.to_u64, indirect_off)
+    _ = @hcmd.push_rec_u64x2!(gwire.CMD_OP_DISPATCH_INDIRECT, @bound_dispatch_indirect_buf.to_u64, indirect_off)
     @dispatch_calls += 1_u64
   end
 
@@ -496,17 +496,17 @@ impl GlContextState
     vk_access = gl.gl_barrier_to_vk_access(barriers)
     return if vk_access == 0_u64
     flags: UInt64 = if by_region then 1_u64 else 0_u64 end
-    _ = @hcmd.push_rec_u64x2!(wire.CMD_OP_PIPELINE_BARRIER2, vk_access, flags)
+    _ = @hcmd.push_rec_u64x2!(gwire.CMD_OP_PIPELINE_BARRIER2, vk_access, flags)
   end
 
   pub def clear!(mask: UInt32)
     return if mask == 0_u32
-    _ = @hcmd.push_rec4!(wire.CMD_OP_CLEAR_ATTACHMENTS, mask, @bound_draw_fbo, @vp_w.to_u32, @vp_h.to_u32)
+    _ = @hcmd.push_rec4!(gwire.CMD_OP_CLEAR_ATTACHMENTS, mask, @bound_draw_fbo, @vp_w.to_u32, @vp_h.to_u32)
   end
 
   pub def blit_framebuffer!(sx0: Int32, sy0: Int32, sx1: Int32, sy1: Int32, mask: UInt32)
     _ = (sx0, sy0, sx1, sy1)
-    _ = @hcmd.push_rec4!(wire.CMD_OP_BLIT_IMAGE2, @bound_read_fbo, @bound_draw_fbo, mask, 0_u32)
+    _ = @hcmd.push_rec4!(gwire.CMD_OP_BLIT_IMAGE2, @bound_read_fbo, @bound_draw_fbo, mask, 0_u32)
   end
 
   pub def bind_image_texture!(unit: UInt32, tex_name: UInt32)
@@ -519,7 +519,7 @@ impl GlContextState
 
   pub def upload_uniform_bytes!(bytes: UInt64) -> UInt64
     off = @push_ubo_ring.alloc_aligned_256!(bytes)
-    _ = @hcmd.push_rec_u64x2!(wire.CMD_OP_PUSH_CONSTANTS, off, bytes)
+    _ = @hcmd.push_rec_u64x2!(gwire.CMD_OP_PUSH_CONSTANTS, off, bytes)
     off
   end
 
@@ -528,7 +528,7 @@ impl GlContextState
     @timeline_seq += 1_u64
     @present_count += 1_u64
     @hcmd.mark_flushed!
-    wire.build_wddm_present_info(
+    gwire.build_wddm_present_info(
       @ctx_id,
       sync_slot,
       @default_fbo_width,

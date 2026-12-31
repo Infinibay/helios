@@ -7,7 +7,7 @@ no_alloc
 
 import ogl_abi as oabi
 import gl_enums as gl
-import gl_wire as wire
+import gl_wire as gwire
 import gl_objects as objs
 import gl_state_core as core
 import gl_compat_ffp as ffp
@@ -100,15 +100,17 @@ pub verified total def verify_ogl_wire_and_ffp_invariants?(
   requires lights <= 8_u32
   ensures  res == true
 
-  off = wire.gl_ring_alloc_offset(ring_head, alloc_bytes, 4194304_u64)
+  off = gwire.gl_ring_alloc_offset(ring_head, alloc_bytes, 4194304_u64)
   tri_v = ffp.ffp_triangulated_vertex_count(gl.GL_QUADS, raw_quad_verts)
   spv_w = ffp.ffp_spirv_word_count(lights, 2_u32, 1_u32)
+  fs_w = ffp.ffp_fs_spirv_word_count()
   off + alloc_bytes <= 4194304_u64 &&
-  !wire.gl_wddm_present_opcode_allowed?(wire.OP_WSI_PRESENT_FORBIDDEN) &&
-  wire.gl_wddm_present_opcode_allowed?(wire.OP_VK_SYNC_SHARED_SURFACE) &&
-  wire.gl_hcmd_record_fits?(16_u64, 16_u64, 16384_u64) &&
+  !gwire.gl_wddm_present_opcode_allowed?(gwire.OP_WSI_PRESENT_FORBIDDEN) &&
+  gwire.gl_wddm_present_opcode_allowed?(gwire.OP_VK_SYNC_SHARED_SURFACE) &&
+  gwire.gl_hcmd_record_fits?(16_u64, 16_u64, 16384_u64) &&
   tri_v >= 6_u32 &&
-  spv_w >= 12_u32 && spv_w <= 64_u32 &&
+  spv_w >= 12_u32 && spv_w <= 128_u32 &&
+  fs_w >= 12_u32 && fs_w <= 128_u32 &&
   ffp.ffp_matrix_push_valid?(0_u32, ffp.MODELVIEW_STACK_MAX) &&
   ffp.ffp_matrix_pop_valid?(1_u32) &&
   objs.gl_obj_slot_valid?(1_u32, 128_u32) &&

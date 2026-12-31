@@ -12,6 +12,7 @@ import gl_enums as gl
 import wgl_pfd as wgl
 import dll_wgl_ext as ext
 import dll_gl_raster as rast
+import dll_gl_glsl as glsl
 import shm_bridge as shmb
 
 #[panic_handler]
@@ -67,6 +68,7 @@ static mut G_PRESENT_SEQ: UInt64 = 0_u64
 static mut G_SHM_SESSION_PTR: RawPtr = Ffi.null
 static mut G_GDI32_NAME: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
 static mut G_KMT_OPEN_NAME: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+static mut G_KMT_ENUM2_NAME: FixedArray[UInt8, 24] = FixedArray.filled(0_u8)
 static mut G_KMT_CLOSE_NAME: FixedArray[UInt8, 24] = FixedArray.filled(0_u8)
 static mut G_KMT_ESC_NAME: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
 static mut G_KMT_PRES_NAME: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
@@ -93,51 +95,28 @@ def write_raw_ptr_at(dst: RawPtr, val: RawPtr)
 end
 
 def ctx_flags_read(idx: Int64) -> UInt32
-  trusted(reason: "volatile read from G_CTX_FLAGS slot") do
-    Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_FLAGS), idx * 4))
-  end
+  trusted(reason: "volatile read G_CTX_FLAGS") do Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_FLAGS), idx * 4)) end
 end
-
 def ctx_flags_write(idx: Int64, val: UInt32)
-  trusted(reason: "volatile write to G_CTX_FLAGS slot") do
-    Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_FLAGS), idx * 4), val)
-  end
+  trusted(reason: "volatile write G_CTX_FLAGS") do Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_FLAGS), idx * 4), val) end
 end
-
 def ctx_share_read(idx: Int64) -> UInt32
-  trusted(reason: "volatile read from G_CTX_SHARE_GROUP slot") do
-    Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_SHARE_GROUP), idx * 4))
-  end
+  trusted(reason: "volatile read G_CTX_SHARE_GROUP") do Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_SHARE_GROUP), idx * 4)) end
 end
-
 def ctx_share_write(idx: Int64, val: UInt32)
-  trusted(reason: "volatile write to G_CTX_SHARE_GROUP slot") do
-    Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_SHARE_GROUP), idx * 4), val)
-  end
+  trusted(reason: "volatile write G_CTX_SHARE_GROUP") do Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_SHARE_GROUP), idx * 4), val) end
 end
-
 def ctx_vp_w_read(idx: Int64) -> Int32
-  trusted(reason: "volatile read from G_CTX_VIEWPORT_W slot") do
-    Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_VIEWPORT_W), idx * 4)).to_i32
-  end
+  trusted(reason: "volatile read G_CTX_VIEWPORT_W") do Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_VIEWPORT_W), idx * 4)).to_i32 end
 end
-
 def ctx_vp_w_write(idx: Int64, val: Int32)
-  trusted(reason: "volatile write to G_CTX_VIEWPORT_W slot") do
-    Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_VIEWPORT_W), idx * 4), val.to_u32)
-  end
+  trusted(reason: "volatile write G_CTX_VIEWPORT_W") do Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_VIEWPORT_W), idx * 4), val.to_u32) end
 end
-
 def ctx_vp_h_read(idx: Int64) -> Int32
-  trusted(reason: "volatile read from G_CTX_VIEWPORT_H slot") do
-    Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_VIEWPORT_H), idx * 4)).to_i32
-  end
+  trusted(reason: "volatile read G_CTX_VIEWPORT_H") do Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_VIEWPORT_H), idx * 4)).to_i32 end
 end
-
 def ctx_vp_h_write(idx: Int64, val: Int32)
-  trusted(reason: "volatile write to G_CTX_VIEWPORT_H slot") do
-    Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_VIEWPORT_H), idx * 4), val.to_u32)
-  end
+  trusted(reason: "volatile write G_CTX_VIEWPORT_H") do Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_CTX_VIEWPORT_H), idx * 4), val.to_u32) end
 end
 
 def ensure_gl_cstrings!
@@ -145,6 +124,7 @@ def ensure_gl_cstrings!
     return if Mem.volatile_read_u32(Mem.addr_of(G_STRINGS_READY)) != 0_u32
     ext.copy_sv_cstr(Mem.addr_of(G_GDI32_NAME), 16, "gdi32.dll")
     ext.copy_sv_cstr(Mem.addr_of(G_KMT_OPEN_NAME), 32, "D3DKMTOpenAdapterFromHdc")
+    ext.copy_sv_cstr(Mem.addr_of(G_KMT_ENUM2_NAME), 24, "D3DKMTEnumAdapters2")
     ext.copy_sv_cstr(Mem.addr_of(G_KMT_CLOSE_NAME), 24, "D3DKMTCloseAdapter")
     ext.copy_sv_cstr(Mem.addr_of(G_KMT_ESC_NAME), 16, "D3DKMTEscape")
     ext.copy_sv_cstr(Mem.addr_of(G_KMT_PRES_NAME), 16, "D3DKMTPresent")
@@ -159,11 +139,13 @@ def ensure_shm_session!(hdc: RawPtr)
     h_gdi = kernel32.get_module_handle_a(Mem.addr_of(G_GDI32_NAME))
     return if Ffi.null?(h_gdi)
     p_open = kernel32.get_proc_address(h_gdi, Mem.addr_of(G_KMT_OPEN_NAME))
+    p_enum2 = kernel32.get_proc_address(h_gdi, Mem.addr_of(G_KMT_ENUM2_NAME))
     p_close = kernel32.get_proc_address(h_gdi, Mem.addr_of(G_KMT_CLOSE_NAME))
     p_esc = kernel32.get_proc_address(h_gdi, Mem.addr_of(G_KMT_ESC_NAME))
     p_pres = kernel32.get_proc_address(h_gdi, Mem.addr_of(G_KMT_PRES_NAME))
     return if Ffi.null?(p_esc)
-    G_SHM_SESSION_PTR = shmb.attach_ogl_shm_session!(hdc, p_open, p_close, p_esc, p_pres)
+    G_SHM_SESSION_PTR = shmb.attach_ogl_shm_session!(hdc, p_open, p_enum2, p_close, p_esc, p_pres)
+    rast.bind_shm_session!(G_SHM_SESSION_PTR)
   end
 end
 
@@ -215,27 +197,22 @@ end
 
 #[extern_c(no_unwind, system)]
 def gl_end_thunk
-  trusted(reason: "rasterize queued FFP immediate primitive and record draw in SHM HCMD") do
-    emitted = rast.finish_immediate_primitive!
-    if emitted > 0_u32 && !Ffi.null?(G_SHM_SESSION_PTR)
-      _ = shmb.session_record_draw!(G_SHM_SESSION_PTR, emitted, 1_u32, 0_u32)
-    end
+  trusted(reason: "triangulate queued FFP vertices and dispatch real GPU draw on host RTX Vulkan 1.3") do
+    _ = rast.finish_immediate_primitive!
   end
 end
 
 #[extern_c(no_unwind, system)]
 def gl_flush_finish_thunk
-  trusted(reason: "flush live SHM HCMD stream and GDI") do
-    if !Ffi.null?(G_SHM_SESSION_PTR)
-      _ = shmb.session_flush_and_build_present_token!(G_SHM_SESSION_PTR, 0_u64, ext.wgl_get_swap_interval_ext)
-    end
+  trusted(reason: "flush and wait real host RTX GPU HCMD stream and GDI") do
+    _ = shmb.ogl_gpu_flush_and_wait!(G_SHM_SESSION_PTR) if !Ffi.null?(G_SHM_SESSION_PTR)
     _ = gdi32.gdi_flush
   end
 end
 
 #[extern_c(no_unwind, system)]
 def gl_clear_thunk(mask: UInt32)
-  trusted(reason: "clear active raster surface color buffer") do
+  trusted(reason: "dispatch real GPU vkCmdClearColorImage on host RTX") do
     rast.gl_clear_thunk(mask)
   end
 end
@@ -250,10 +227,16 @@ def gl_draw_arrays_thunk(mode: UInt32, first: Int32, count: Int32)
     return
   end
   if count > 0_i32
-    trusted(reason: "record draw into live helios-client-core HcmdRecorder") do
+    trusted(reason: "dispatch real GPU glDrawArrays through active GLSL program VkPipeline on host RTX") do
       if !Ffi.null?(G_SHM_SESSION_PTR)
+        mut d: FixedArray[UInt32, 6] = FixedArray.filled(0_u32)
+        b = Mem.addr_of(d)
+        rast.read_viewport_dims(b, Ffi.ptr_add(b, 4), Ffi.ptr_add(b, 8), Ffi.ptr_add(b, 12), Ffi.ptr_add(b, 16), Ffi.ptr_add(b, 20))
         f = if first >= 0_i32 then first.to_u32 else 0_u32 end
-        _ = shmb.session_record_draw!(G_SHM_SESSION_PTR, count.to_u32, 1_u32, f)
+        _ = shmb.ogl_gpu_draw_arrays!(
+          G_SHM_SESSION_PTR, glsl.active_program_vk_pipeline,
+          d[0], d[1], d[2].to_i32, d[3].to_i32, d[4].to_i32, d[5].to_i32, f, count.to_u32
+        )
       end
     end
   end
@@ -377,11 +360,13 @@ pub trusted def dll_main(hinst: RawPtr, reason: UInt32, reserved: RawPtr) -> Int
   elsif reason == DLL_PROCESS_DETACH
     trusted(reason: "DllMain detach: loader-lock-safe teardown (SHM escape only on FreeLibrary; KMD reclaims on ExitProcess)") do
       if Ffi.null?(reserved)
+        glsl.destroy_glsl_tables!
+        rast.destroy_gpu_state!
         if !Ffi.null?(G_SHM_SESSION_PTR)
           shmb.detach_ogl_shm_session!(G_SHM_SESSION_PTR)
           G_SHM_SESSION_PTR = Ffi.null
+          rast.bind_shm_session!(Ffi.null)
         end
-        rast.destroy_raster_surface!
       end
       slot = Mem.volatile_read_u32(Mem.addr_of(G_TLS_CTX_SLOT))
       if slot != TLS_OUT_OF_INDEXES
@@ -499,12 +484,12 @@ pub trusted def drv_set_context(hdc: RawPtr, dhglrc: RawPtr, pfn_set_proc_table:
           if w > 0_i32 && h > 0_i32
             ctx_vp_w_write(idx, w)
             ctx_vp_h_write(idx, h)
-            _ = rast.ensure_raster_surface!(w, h)
+            _ = rast.ensure_gpu_surface!(w, h)
           end
         end
       end
     end
-    _ = rast.ensure_raster_ready!
+    _ = rast.ensure_gpu_state_ready!
     tbl_ptr = Mem.addr_of(G_PROC_TABLE)
     if !Ffi.null?(pfn_set_proc_table)
       _ = Ffi.call_system[UInt32](pfn_set_proc_table, tbl_ptr)
@@ -582,6 +567,21 @@ pub trusted def drv_get_proc_address(lpsz_proc: RawPtr) -> RawPtr
   elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXUnlockObjectsNV") then Ffi.fn_addr(ext.wgl_dx_lock_unlock_objects_nv)
   elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXSetResourceShareHandleNV") then Ffi.fn_addr(ext.wgl_dx_set_share_handle_nv)
   elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXObjectAccessNV") then Ffi.fn_addr(ext.wgl_dx_object_access_nv)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "glCreateShader") then Ffi.fn_addr(glsl.gl_create_shader_thunk)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "glShaderSource") then Ffi.fn_addr(glsl.gl_shader_source_thunk)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "glCompileShader") then Ffi.fn_addr(glsl.gl_compile_shader_thunk)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "glGetShaderiv") then Ffi.fn_addr(glsl.gl_get_shaderiv_thunk)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "glDeleteShader") then Ffi.fn_addr(glsl.gl_delete_shader_thunk)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "glCreateProgram") then Ffi.fn_addr(glsl.gl_create_program_thunk)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "glAttachShader") then Ffi.fn_addr(glsl.gl_attach_shader_thunk)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "glLinkProgram") then Ffi.fn_addr(glsl.gl_link_program_thunk)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "glGetProgramiv") then Ffi.fn_addr(glsl.gl_get_programiv_thunk)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "glUseProgram") then Ffi.fn_addr(glsl.gl_use_program_thunk)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "glDeleteProgram") then Ffi.fn_addr(glsl.gl_delete_program_thunk)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "glGenVertexArrays") then Ffi.fn_addr(glsl.gl_gen_vertex_arrays_thunk)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "glBindVertexArray") then Ffi.fn_addr(glsl.gl_bind_vertex_array_thunk)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "glDeleteVertexArrays") then Ffi.fn_addr(glsl.gl_delete_vertex_arrays_thunk)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "glDrawArrays") then Ffi.fn_addr(gl_draw_arrays_thunk)
   elsif ext.cstr_starts_with_gl?(lpsz_proc) then Ffi.fn_addr(rast.gl_noop_0)
   else Ffi.null
   end

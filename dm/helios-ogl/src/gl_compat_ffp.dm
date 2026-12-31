@@ -25,21 +25,30 @@ pub const MAX_DISPLAY_LISTS: Int64 = 32
 # SPIR-V 1.5 constants (OpMemoryModel Logical GLSL450 ONLY — zero BDA!)
 pub const SPIRV_MAGIC: UInt32 = 0x07230203_u32
 pub const SPIRV_VERSION_1_5: UInt32 = 0x00010500_u32
+pub const SPIRV_OP_EXECUTION_MODE: UInt32 = 16_u32
 pub const SPIRV_OP_CAPABILITY: UInt32 = 17_u32
 pub const SPIRV_OP_MEMORY_MODEL: UInt32 = 14_u32
 pub const SPIRV_OP_ENTRY_POINT: UInt32 = 15_u32
 pub const SPIRV_OP_TYPE_VOID: UInt32 = 19_u32
 pub const SPIRV_OP_TYPE_INT: UInt32 = 21_u32
+pub const SPIRV_OP_TYPE_FLOAT: UInt32 = 22_u32
+pub const SPIRV_OP_TYPE_VECTOR: UInt32 = 23_u32
+pub const SPIRV_OP_TYPE_POINTER: UInt32 = 32_u32
 pub const SPIRV_OP_TYPE_FUNCTION: UInt32 = 33_u32
 pub const SPIRV_OP_CONSTANT: UInt32 = 43_u32
 pub const SPIRV_OP_FUNCTION: UInt32 = 54_u32
 pub const SPIRV_OP_FUNCTION_END: UInt32 = 56_u32
+pub const SPIRV_OP_VARIABLE: UInt32 = 59_u32
+pub const SPIRV_OP_LOAD: UInt32 = 61_u32
+pub const SPIRV_OP_STORE: UInt32 = 62_u32
+pub const SPIRV_OP_DECORATE: UInt32 = 71_u32
 pub const SPIRV_OP_LABEL: UInt32 = 248_u32
 pub const SPIRV_OP_RETURN: UInt32 = 253_u32
 pub const SPIRV_CAP_SHADER: UInt32 = 1_u32
 pub const SPIRV_ADDR_LOGICAL: UInt32 = 0_u32
 pub const SPIRV_MEM_GLSL450: UInt32 = 1_u32
-pub const FFP_SPIRV_EXACT_WORDS: UInt32 = 41_u32
+pub const FFP_SPIRV_EXACT_WORDS: UInt32 = 94_u32
+pub const FFP_FS_SPIRV_EXACT_WORDS: UInt32 = 72_u32
 
 # Proves matrix stack push stays strictly within [0, max_depth) without overflow.
 pub verified total def ffp_matrix_push_valid?(depth: UInt32, max_depth: UInt32) -> res: Bool
@@ -72,7 +81,7 @@ pub verified total def ffp_triangulated_vertex_count(gl_mode: UInt32, raw_verts:
   end
 end
 
-# Proves FFP SPIR-V synthesizer word count is always exact 41 valid words (<= 64 word buffer, zero trailing zeros).
+# Proves FFP Vertex SPIR-V synthesizer word count is always exact 94 valid words (<= 128 word buffer).
 pub verified total def ffp_spirv_word_count(
   light_count: UInt32,
   tex_unit_count: UInt32,
@@ -81,10 +90,17 @@ pub verified total def ffp_spirv_word_count(
   requires light_count <= 8_u32
   requires tex_unit_count <= 8_u32
   requires clip_plane_count <= 6_u32
-  ensures  res == 41_u32
+  ensures  res == 94_u32
 
   _ = (light_count, tex_unit_count, clip_plane_count)
   FFP_SPIRV_EXACT_WORDS
+end
+
+# Proves FFP Fragment SPIR-V synthesizer word count is always exact 72 valid words (<= 128 word buffer).
+pub verified total def ffp_fs_spirv_word_count -> res: UInt32
+  ensures res == 72_u32
+
+  FFP_FS_SPIRV_EXACT_WORDS
 end
 
 # ============================================================================
@@ -210,70 +226,97 @@ impl FfpShaderKey
 end
 
 pub struct FfpSynthesizedSpirv
-  words: FixedArray[UInt32, 64]
+  words: FixedArray[UInt32, 128]
   word_count: UInt32
   key_hash: UInt64
 end
 
-# Synthesizes a valid Logical GLSL450 SPIR-V 1.5 binary (passes spirv-val --target-env vulkan1.3, ZERO BDA!).
+def spv_op(nwords: UInt32, opcode: UInt32) -> UInt32
+  (nwords << 16_u32) | opcode
+end
+
+# Synthesizes a real Logical GLSL450 SPIR-V 1.5 Vertex Shader (passes spirv-val --target-env vulkan1.3, ZERO BDA!):
+#   layout(location = 0) in vec4 in_pos;
+#   layout(location = 1) in vec4 in_color;
+#   layout(location = 0) out vec4 v_color;
+#   void main() { gl_Position = in_pos; v_color = in_color; }
 pub def synthesize_ffp_spirv(key: FfpShaderKey) -> FfpSynthesizedSpirv
   mut w = FixedArray.filled(0_u32)
   kh = key.hash_u64
-  # 5-word SPIR-V 1.5 header (ID bound = 8: %1..%7)
-  w[0] = SPIRV_MAGIC
-  w[1] = SPIRV_VERSION_1_5
-  w[2] = 0x484C474C_u32 # 'HLGL' Helios OGL FFP generator
-  w[3] = 8_u32          # ID bound
-  w[4] = 0_u32          # Schema
-  # OpCapability Shader (2 words)
-  w[5] = (2_u32 << 16_u32) | SPIRV_OP_CAPABILITY
-  w[6] = SPIRV_CAP_SHADER
-  # OpMemoryModel Logical GLSL450 (3 words — ZERO PhysicalStorageBuffer64!)
-  w[7] = (3_u32 << 16_u32) | SPIRV_OP_MEMORY_MODEL
-  w[8] = SPIRV_ADDR_LOGICAL
-  w[9] = SPIRV_MEM_GLSL450
-  # OpEntryPoint Vertex %3 "main" (5 words: opcode, Vertex=0, %3, "main", "\0\0\0\0")
-  w[10] = (5_u32 << 16_u32) | SPIRV_OP_ENTRY_POINT
-  w[11] = 0_u32
-  w[12] = 3_u32
-  w[13] = 0x6E69616D_u32 # "main" LE
-  w[14] = 0x00000000_u32 # NUL terminator word
-  # OpTypeVoid %1 (2 words)
-  w[15] = (2_u32 << 16_u32) | SPIRV_OP_TYPE_VOID
-  w[16] = 1_u32
-  # OpTypeFunction %2 %1 (3 words)
-  w[17] = (3_u32 << 16_u32) | SPIRV_OP_TYPE_FUNCTION
-  w[18] = 2_u32
-  w[19] = 1_u32
-  # OpTypeInt %5 32 0 (4 words)
-  w[20] = (4_u32 << 16_u32) | SPIRV_OP_TYPE_INT
-  w[21] = 5_u32
-  w[22] = 32_u32
-  w[23] = 0_u32
-  # OpConstant %5 %6 <key_hash_lo> (4 words)
-  w[24] = (4_u32 << 16_u32) | SPIRV_OP_CONSTANT
-  w[25] = 5_u32
-  w[26] = 6_u32
-  w[27] = (kh & 0xFFFFFFFF_u64).to_u32
-  # OpConstant %5 %7 <key_hash_hi> (4 words)
-  w[28] = (4_u32 << 16_u32) | SPIRV_OP_CONSTANT
-  w[29] = 5_u32
-  w[30] = 7_u32
-  w[31] = ((kh >> 32_u64) & 0xFFFFFFFF_u64).to_u32
-  # OpFunction %1 None %2 (5 words)
-  w[32] = (5_u32 << 16_u32) | SPIRV_OP_FUNCTION
-  w[33] = 1_u32
-  w[34] = 3_u32
-  w[35] = 0_u32
-  w[36] = 2_u32
-  # OpLabel %4 (2 words)
-  w[37] = (2_u32 << 16_u32) | SPIRV_OP_LABEL
-  w[38] = 4_u32
-  # OpReturn (1 word)
-  w[39] = (1_u32 << 16_u32) | SPIRV_OP_RETURN
-  # OpFunctionEnd (1 word)
-  w[40] = (1_u32 << 16_u32) | SPIRV_OP_FUNCTION_END
+  # 5-word SPIR-V 1.5 header (ID bound = 15: %1..%14)
+  w[0] = SPIRV_MAGIC; w[1] = SPIRV_VERSION_1_5; w[2] = 0x484C474C_u32; w[3] = 15_u32; w[4] = 0_u32
+  # OpCapability Shader (2w) & OpMemoryModel Logical GLSL450 (3w — ZERO BDA!)
+  w[5] = spv_op(2_u32, SPIRV_OP_CAPABILITY); w[6] = SPIRV_CAP_SHADER
+  w[7] = spv_op(3_u32, SPIRV_OP_MEMORY_MODEL); w[8] = SPIRV_ADDR_LOGICAL; w[9] = SPIRV_MEM_GLSL450
+  # OpEntryPoint Vertex %3 "main" %9 %10 %11 %12 (9w)
+  w[10] = spv_op(9_u32, SPIRV_OP_ENTRY_POINT); w[11] = 0_u32; w[12] = 3_u32
+  w[13] = 0x6E69616D_u32; w[14] = 0_u32
+  w[15] = 9_u32; w[16] = 10_u32; w[17] = 11_u32; w[18] = 12_u32
+  # OpDecorate %9 Location 0, %10 Location 1, %11 BuiltIn Position, %12 Location 0 (4 * 4w = 16w)
+  w[19] = spv_op(4_u32, SPIRV_OP_DECORATE); w[20] = 9_u32; w[21] = 30_u32; w[22] = 0_u32
+  w[23] = spv_op(4_u32, SPIRV_OP_DECORATE); w[24] = 10_u32; w[25] = 30_u32; w[26] = 1_u32
+  w[27] = spv_op(4_u32, SPIRV_OP_DECORATE); w[28] = 11_u32; w[29] = 11_u32; w[30] = 0_u32
+  w[31] = spv_op(4_u32, SPIRV_OP_DECORATE); w[32] = 12_u32; w[33] = 30_u32; w[34] = 0_u32
+  # Types: %1=void, %2=fn(), %5=f32, %6=vec4, %7=ptr(Input,vec4), %8=ptr(Output,vec4) (20w)
+  w[35] = spv_op(2_u32, SPIRV_OP_TYPE_VOID); w[36] = 1_u32
+  w[37] = spv_op(3_u32, SPIRV_OP_TYPE_FUNCTION); w[38] = 2_u32; w[39] = 1_u32
+  w[40] = spv_op(3_u32, SPIRV_OP_TYPE_FLOAT); w[41] = 5_u32; w[42] = 32_u32
+  w[43] = spv_op(4_u32, SPIRV_OP_TYPE_VECTOR); w[44] = 6_u32; w[45] = 5_u32; w[46] = 4_u32
+  w[47] = spv_op(4_u32, SPIRV_OP_TYPE_POINTER); w[48] = 7_u32; w[49] = 1_u32; w[50] = 6_u32
+  w[51] = spv_op(4_u32, SPIRV_OP_TYPE_POINTER); w[52] = 8_u32; w[53] = 3_u32; w[54] = 6_u32
+  # Global I/O variables: %9=in_pos, %10=in_color, %11=gl_Position, %12=v_color (16w)
+  w[55] = spv_op(4_u32, SPIRV_OP_VARIABLE); w[56] = 7_u32; w[57] = 9_u32; w[58] = 1_u32
+  w[59] = spv_op(4_u32, SPIRV_OP_VARIABLE); w[60] = 7_u32; w[61] = 10_u32; w[62] = 1_u32
+  w[63] = spv_op(4_u32, SPIRV_OP_VARIABLE); w[64] = 8_u32; w[65] = 11_u32; w[66] = 3_u32
+  w[67] = spv_op(4_u32, SPIRV_OP_VARIABLE); w[68] = 8_u32; w[69] = 12_u32; w[70] = 3_u32
+  # Function main(): gl_Position = in_pos; v_color = in_color; return (23w)
+  w[71] = spv_op(5_u32, SPIRV_OP_FUNCTION); w[72] = 1_u32; w[73] = 3_u32; w[74] = 0_u32; w[75] = 2_u32
+  w[76] = spv_op(2_u32, SPIRV_OP_LABEL); w[77] = 4_u32
+  w[78] = spv_op(4_u32, SPIRV_OP_LOAD); w[79] = 6_u32; w[80] = 13_u32; w[81] = 9_u32
+  w[82] = spv_op(3_u32, SPIRV_OP_STORE); w[83] = 11_u32; w[84] = 13_u32
+  w[85] = spv_op(4_u32, SPIRV_OP_LOAD); w[86] = 6_u32; w[87] = 14_u32; w[88] = 10_u32
+  w[89] = spv_op(3_u32, SPIRV_OP_STORE); w[90] = 12_u32; w[91] = 14_u32
+  w[92] = spv_op(1_u32, SPIRV_OP_RETURN)
+  w[93] = spv_op(1_u32, SPIRV_OP_FUNCTION_END)
   FfpSynthesizedSpirv.new(words: w, word_count: FFP_SPIRV_EXACT_WORDS, key_hash: kh)
+end
+
+# Synthesizes a real Logical GLSL450 SPIR-V 1.5 Fragment Shader (passes spirv-val --target-env vulkan1.3, ZERO BDA!):
+#   layout(location = 0) in vec4 v_color;
+#   layout(location = 0) out vec4 out_color;
+#   void main() { out_color = v_color; }
+pub def synthesize_ffp_fs_spirv(key: FfpShaderKey) -> FfpSynthesizedSpirv
+  mut w = FixedArray.filled(0_u32)
+  kh = key.hash_u64
+  # 5-word SPIR-V 1.5 header (ID bound = 12: %1..%11)
+  w[0] = SPIRV_MAGIC; w[1] = SPIRV_VERSION_1_5; w[2] = 0x484C474C_u32; w[3] = 12_u32; w[4] = 0_u32
+  w[5] = spv_op(2_u32, SPIRV_OP_CAPABILITY); w[6] = SPIRV_CAP_SHADER
+  w[7] = spv_op(3_u32, SPIRV_OP_MEMORY_MODEL); w[8] = SPIRV_ADDR_LOGICAL; w[9] = SPIRV_MEM_GLSL450
+  # OpEntryPoint Fragment %3 "main" %9 %10 (7w) + OpExecutionMode %3 OriginUpperLeft (3w)
+  w[10] = spv_op(7_u32, SPIRV_OP_ENTRY_POINT); w[11] = 4_u32; w[12] = 3_u32
+  w[13] = 0x6E69616D_u32; w[14] = 0_u32; w[15] = 9_u32; w[16] = 10_u32
+  w[17] = spv_op(3_u32, SPIRV_OP_EXECUTION_MODE); w[18] = 3_u32; w[19] = 7_u32
+  # OpDecorate %9 Location 0, %10 Location 0 (8w)
+  w[20] = spv_op(4_u32, SPIRV_OP_DECORATE); w[21] = 9_u32; w[22] = 30_u32; w[23] = 0_u32
+  w[24] = spv_op(4_u32, SPIRV_OP_DECORATE); w[25] = 10_u32; w[26] = 30_u32; w[27] = 0_u32
+  # Types (20w)
+  w[28] = spv_op(2_u32, SPIRV_OP_TYPE_VOID); w[29] = 1_u32
+  w[30] = spv_op(3_u32, SPIRV_OP_TYPE_FUNCTION); w[31] = 2_u32; w[32] = 1_u32
+  w[33] = spv_op(3_u32, SPIRV_OP_TYPE_FLOAT); w[34] = 5_u32; w[35] = 32_u32
+  w[36] = spv_op(4_u32, SPIRV_OP_TYPE_VECTOR); w[37] = 6_u32; w[38] = 5_u32; w[39] = 4_u32
+  w[40] = spv_op(4_u32, SPIRV_OP_TYPE_POINTER); w[41] = 7_u32; w[42] = 1_u32; w[43] = 6_u32
+  w[44] = spv_op(4_u32, SPIRV_OP_TYPE_POINTER); w[45] = 8_u32; w[46] = 3_u32; w[47] = 6_u32
+  # Global I/O variables: %9=v_color, %10=out_color (8w)
+  w[48] = spv_op(4_u32, SPIRV_OP_VARIABLE); w[49] = 7_u32; w[50] = 9_u32; w[51] = 1_u32
+  w[52] = spv_op(4_u32, SPIRV_OP_VARIABLE); w[53] = 8_u32; w[54] = 10_u32; w[55] = 3_u32
+  # Function main(): out_color = v_color; return (16w)
+  w[56] = spv_op(5_u32, SPIRV_OP_FUNCTION); w[57] = 1_u32; w[58] = 3_u32; w[59] = 0_u32; w[60] = 2_u32
+  w[61] = spv_op(2_u32, SPIRV_OP_LABEL); w[62] = 4_u32
+  w[63] = spv_op(4_u32, SPIRV_OP_LOAD); w[64] = 6_u32; w[65] = 11_u32; w[66] = 9_u32
+  w[67] = spv_op(3_u32, SPIRV_OP_STORE); w[68] = 10_u32; w[69] = 11_u32
+  w[70] = spv_op(1_u32, SPIRV_OP_RETURN)
+  w[71] = spv_op(1_u32, SPIRV_OP_FUNCTION_END)
+  FfpSynthesizedSpirv.new(words: w, word_count: FFP_FS_SPIRV_EXACT_WORDS, key_hash: kh)
 end
 
 # ============================================================================

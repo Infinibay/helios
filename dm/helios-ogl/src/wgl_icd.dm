@@ -8,7 +8,7 @@ no_alloc
 
 import ogl_abi as oabi
 import gl_enums as gl
-import gl_wire as wire
+import gl_wire as gwire
 import gl_objects as objs
 import gl_state_core as core
 import gl_compat_ffp as ffp
@@ -285,6 +285,6 @@ impl WglIcdState
       end
       i += 1
     end
-    wire.build_wddm_present_info(0_u32, sync_slot, 1280_i32, 720_i32, @default_swap_interval, true, 0_u64, 0_u64, 0_u64, sync_slot, 0_u32)
+    gwire.build_wddm_present_info(0_u32, sync_slot, 1280_i32, 720_i32, @default_swap_interval, true, 0_u64, 0_u64, 0_u64, sync_slot, 0_u32)
   end
 end

@@ -7,18 +7,19 @@ module HeliosOglTest
 import std.test
 import ogl_abi as oabi
 import gl_enums as gl
-import gl_wire as wire
+import gl_wire as gwire
 import gl_objects as objs
 import gl_state_core as core
 import gl_compat_ffp as ffp
 import wgl_pfd as pfd
 import wgl_icd as wgl
 import dll_gl_raster as rast
+import shader_bridge as shb
 import shm_bridge as shmb
 import helios_client_core.win_heap as wheap
 import helios_client_core.wddm_abi as wabi
 import helios_client_core.win_shm_transport as tr
-import helios_client_core.vk_wire_client as vkw
+import helios_client_core.vk_gpu_wire as vgw
 import main as ogl_main
 
 static mut G_TEST_SHM_VA: UInt64 = 0_u64
@@ -212,7 +213,7 @@ describe "OGL-03 & OGL-04: GL 1.1-4.6 Core, Barriers, ClipControl, DSA, Sync & W
     expect(pres.dma_token.target_val).to_eq(1_u64)
     expect(pres.rect.right).to_eq(1920_i32)
     expect(pres.rect.bottom).to_eq(1080_i32)
-    expect(wire.gl_wddm_present_opcode_allowed?(wire.OP_WSI_PRESENT_FORBIDDEN)).to_eq(false)
+    expect(gwire.gl_wddm_present_opcode_allowed?(gwire.OP_WSI_PRESENT_FORBIDDEN)).to_eq(false)
   end
 
   it "supports immutable storage, texture views, sync fences, and verified format/stride math" do
@@ -277,9 +278,18 @@ describe "OGL-05: Compatibility Profile Immediate Mode, Matrix Stacks, Display L
     expect(spv.words[1]).to_eq(ffp.SPIRV_VERSION_1_5)
     expect(spv.words[8]).to_eq(ffp.SPIRV_ADDR_LOGICAL)
     expect(spv.words[9]).to_eq(ffp.SPIRV_MEM_GLSL450)
-    expect(spv.word_count).to_eq(41_u32)
-    expect(spv.words[39]).to_eq((1_u32 << 16_u32) | ffp.SPIRV_OP_RETURN)
-    expect(spv.words[40]).to_eq((1_u32 << 16_u32) | ffp.SPIRV_OP_FUNCTION_END)
+    expect(spv.word_count).to_eq(ffp.FFP_SPIRV_EXACT_WORDS)
+    expect(spv.words[92]).to_eq((1_u32 << 16_u32) | ffp.SPIRV_OP_RETURN)
+    expect(spv.words[93]).to_eq((1_u32 << 16_u32) | ffp.SPIRV_OP_FUNCTION_END)
+
+    fs_spv = ffp.synthesize_ffp_fs_spirv(key)
+    expect(fs_spv.words[0]).to_eq(ffp.SPIRV_MAGIC)
+    expect(fs_spv.words[1]).to_eq(ffp.SPIRV_VERSION_1_5)
+    expect(fs_spv.words[8]).to_eq(ffp.SPIRV_ADDR_LOGICAL)
+    expect(fs_spv.words[9]).to_eq(ffp.SPIRV_MEM_GLSL450)
+    expect(fs_spv.word_count).to_eq(ffp.FFP_FS_SPIRV_EXACT_WORDS)
+    expect(fs_spv.words[70]).to_eq((1_u32 << 16_u32) | ffp.SPIRV_OP_RETURN)
+    expect(fs_spv.words[71]).to_eq((1_u32 << 16_u32) | ffp.SPIRV_OP_FUNCTION_END)
   end
 
   it "passes deterministic PRNG fuzzing across barriers, pixel strides, rings, and malformed inputs" do
@@ -326,22 +336,17 @@ describe "OGL-SHM: Live helios-client-core KMD Escape & SPSC CmdRing Transport" 
 
     pfn_esc = Ffi.fn_addr(mock_ogl_kmt_escape)
     sess_ptr = trusted(reason: "attach OGL SHM session over mock D3DKMTEscape") do
-      shmb.attach_ogl_shm_session!(Ffi.null, Ffi.null, Ffi.null, pfn_esc, Ffi.null)
+      shmb.attach_ogl_shm_session!(Ffi.null, Ffi.null, Ffi.null, Ffi.null, pfn_esc, Ffi.null)
     end
     expect(Ffi.null?(sess_ptr)).to_eq(false)
 
-    # First CmdRing packet MUST be OP_CTRL_CREATE_CONTEXT (0x0004)
+    # First CmdRing packet MUST be OP_CTRL_CREATE_CONTEXT (0x0004) from VkGpuClient.init_vk_session!
     op0 = trusted(reason: "read first CmdRing packet opcode") do
       Mem.volatile_read_u16(Ffi.ptr_add(shm_ptr, (0x4000_u64 + 4_u64).to_i64))
     end
-    expect(op0).to_eq(shmb.OP_CTRL_CREATE_CONTEXT)
+    expect(op0).to_eq(vgw.OP_CTRL_CREATE_CONTEXT)
 
-    drew = trusted(reason: "record draw into OGL HcmdRecorder") do
-      shmb.session_record_draw!(sess_ptr, 36_u32, 1_u32, 0_u32)
-    end
-    expect(drew).to_eq(true)
-
-    tok = trusted(reason: "flush OGL HCMD batch and build 48B WDDM present token") do
+    tok = trusted(reason: "build 48B WDDM present token from live SHM session") do
       shmb.session_flush_and_build_present_token!(sess_ptr, 0x20001_u64, 1_i32)
     end
     expect(tok.valid?).to_eq(true)
@@ -350,12 +355,12 @@ describe "OGL-SHM: Live helios-client-core KMD Escape & SPSC CmdRing Transport" 
     expect(tok.sync_slot).to_eq(322_u32)
     expect(tok.target_val).to_eq(1_u64)
 
-    # Verify CmdRing head advanced past CREATE_CONTEXT + QUEUE_SUBMIT2 + SYNC_SHARED_SURFACE
+    # Verify CmdRing head advanced past OP_CTRL_CREATE_CONTEXT
     q1 = 0x2000_u64 + tr.SHM_QUEUE_PAIR_STRIDE
     cmd_head = trusted(reason: "read CmdRing head") do
       Mem.volatile_read_u64(Ffi.ptr_add(shm_ptr, (q1 + tr.QPC_OFF_CMD_HEAD).to_i64))
     end
-    expect(cmd_head > 64_u64).to_eq(true)
+    expect(cmd_head >= 32_u64).to_eq(true)
 
     trusted(reason: "detach OGL SHM session cleanly") do
       shmb.detach_ogl_shm_session!(sess_ptr)
@@ -373,8 +378,8 @@ describe "OGL-SHM: Live helios-client-core KMD Escape & SPSC CmdRing Transport" 
   end
 end
 
-describe "OGL-RASTER: Exact 336-Slot x86 __stdcall Table & FFP Clear/Triangle/ReadPixels" do
-  it "verifies key 336-slot x86 stack sizes and exact RGBA8 clear + triangle glReadPixels" do
+describe "OGL-RASTER: Exact 336-Slot x86 __stdcall Table, FFP Triangulation & Real GLSL 4.6 -> SPIR-V 1.5" do
+  it "verifies key 336-slot x86 stack sizes, GPU FFP vertex triangulation, and GLSL 4.6 compilation" do
     # Exact x86 __stdcall arg-word counts (stack_bytes / 4) matching libopengl32.a
     expect(rast.gl_slot_arg_words(7)).to_eq(1_u32)    # glBegin@4
     expect(rast.gl_slot_arg_words(29)).to_eq(4_u32)   # glColor4f@16
@@ -387,32 +392,33 @@ describe "OGL-RASTER: Exact 336-Slot x86 __stdcall Table & FFP Clear/Triangle/Re
     expect(rast.gl_slot_arg_words(275)).to_eq(1_u32)  # glGetString@4
     expect(rast.gl_slot_arg_words(305)).to_eq(4_u32)  # glViewport@16
 
-    # Execute exact test_ogl.dm Compat FFP clear + triangle + glReadPixels sequence!
-    trusted(reason: "run exact test_ogl.dm rasterization and readback sequence") do
+    # Verify GPU FFP frontend vertex staging & triangulation (NO CPU rasterizer!)
+    trusted(reason: "verify FFP immediate-mode vertex staging and triangulation") do
       rast.gl_viewport_thunk(0_i32, 0_i32, 256_i32, 256_i32)
       rast.gl_clear_color_thunk(0.1254902_f32, 0.5019608_f32, 0.7529412_f32, 1.0_f32)
-      rast.gl_clear_thunk(gl.GL_COLOR_BUFFER_BIT)
       rast.gl_begin_thunk(gl.GL_TRIANGLES)
       rast.gl_color4f_thunk(1.0_f32, 0.2509804_f32, 0.0_f32, 1.0_f32)
       rast.gl_vertex2f_thunk(0.0_f32, 0.8_f32)
       rast.gl_vertex2f_thunk(0.8_f32, -0.8_f32)
       rast.gl_vertex2f_thunk(-0.8_f32, -0.8_f32)
-      emitted = rast.finish_immediate_primitive!
-      expect(emitted).to_eq(3_u32)
+      expect(rast.finish_immediate_primitive!).to_eq(3_u32)
+      rast.destroy_gpu_state!
+    end
 
-      mut px_clr: UInt32 = 0_u32
-      mut px_tri: UInt32 = 0_u32
-      rast.gl_read_pixels_thunk(2_i32, 2_i32, 1_i32, 1_i32, 0x1908_u32, 0x1401_u32, Mem.addr_of(px_clr))
-      rast.gl_read_pixels_thunk(128_i32, 128_i32, 1_i32, 1_i32, 0x1908_u32, 0x1401_u32, Mem.addr_of(px_tri))
-      expect(px_clr).to_eq(0xFFC0_8020_u32)
-      expect(px_tri).to_eq(0xFF00_40FF_u32)
-
-      # Core 4.6 clear + readback
-      rast.gl_clear_thunk(gl.GL_COLOR_BUFFER_BIT)
-      mut px_core: UInt32 = 0_u32
-      rast.gl_read_pixels_thunk(2_i32, 2_i32, 1_i32, 1_i32, 0x1908_u32, 0x1401_u32, Mem.addr_of(px_core))
-      expect(px_core).to_eq(0xFFC0_8020_u32)
-      rast.destroy_raster_surface!
+    # Compile real GLSL 4.60 Core VS + FS via helios-shader-compiler -> Logical SPIR-V 1.5!
+    vs_src = "#version 460 core\nlayout(location=0) out vec3 v_col;\nvoid main(){\n  vec2 p = vec2(0.0, 0.0);\n  vec3 c = vec3(1.0, 0.0, 0.0);\n  if (gl_VertexID == 0) { p = vec2(-1.0, -1.0); c = vec3(1.0, 0.0, 0.0); }\n  else if (gl_VertexID == 1) { p = vec2(1.0, -1.0); c = vec3(0.0, 1.0, 0.0); }\n  else { p = vec2(-1.0, 1.0); c = vec3(0.0, 0.0, 1.0); }\n  gl_Position = vec4(p, 0.0, 1.0);\n  v_col = c;\n}\n"
+    fs_src = "#version 460 core\nlayout(location=0) in vec3 v_col;\nlayout(location=0) out vec4 o_col;\nvoid main(){ o_col = vec4(v_col, 1.0); }\n"
+    trusted(reason: "compile real GLSL 4.60 Core VS and FS to Logical SPIR-V 1.5") do
+      vs_spv = shb.compile_glsl_to_spirv(vs_src.as_ptr, vs_src.byte_len.to_u64, 0x8B31_u32)
+      fs_spv = shb.compile_glsl_to_spirv(fs_src.as_ptr, fs_src.byte_len.to_u64, 0x8B30_u32)
+      expect(vs_spv.ok).to_eq(true)
+      expect(fs_spv.ok).to_eq(true)
+      expect(vs_spv.byte_len >= 100_u64).to_eq(true)
+      expect(fs_spv.byte_len >= 100_u64).to_eq(true)
+      expect(Mem.volatile_read_u32(vs_spv.ptr)).to_eq(0x07230203_u32)
+      expect(Mem.volatile_read_u32(fs_spv.ptr)).to_eq(0x07230203_u32)
+      shb.free_compiled_spirv!(vs_spv.ptr, vs_spv.byte_len)
+      shb.free_compiled_spirv!(fs_spv.ptr, fs_spv.byte_len)
     end
   end
 end
