@@ -841,6 +841,45 @@ def test_dxvk_hcmd_exact_byte_layouts_and_blake3!
   test.eq!(cmain.verify_vk_gpu_client_wire_invariants?(7_u64, 1_u8, 1_u32, 1_u32, 128_u64), true)
   test.eq!(wire.dxvk_device_context_id(7_u64, 1_u8), 1793_u64)
   test.eq!(wire.queue_submit2_hdr_bytes(1_u32, 1_u32), 88_u64)
+
+  # 7d. MSAA rasterization_samples in VkGfxPipelineDynSpec & OP_VK_CREATE_GRAPHICS_PIPELINES wire encoding (#822/#823)
+  test.eq!(wire.normalize_rasterization_samples(0_u32), 1_u32)
+  test.eq!(wire.normalize_rasterization_samples(1_u32), 1_u32)
+  test.eq!(wire.normalize_rasterization_samples(2_u32), 2_u32)
+  test.eq!(wire.normalize_rasterization_samples(4_u32), 4_u32)
+  test.eq!(wire.normalize_rasterization_samples(8_u32), 8_u32)
+  test.eq!(wire.normalize_rasterization_samples(3_u32), 1_u32)
+  test.eq!(wire.normalize_rasterization_samples(128_u32), 1_u32)
+
+  mut spec1 = wire.VkGfxPipelineDynSpec.create(0x11_u64, 0x22_u64, 0x33_u64, 37_i32)
+  test.eq!(spec1.rasterization_samples, 1_u32)
+  mut spec4 = wire.VkGfxPipelineDynSpec.create(0x11_u64, 0x22_u64, 0x33_u64, 37_i32)
+  spec4.rasterization_samples = 4_u32
+  mut spec0 = wire.VkGfxPipelineDynSpec.create(0x11_u64, 0x22_u64, 0x33_u64, 37_i32)
+  spec0.rasterization_samples = 0_u32
+
+  mut pbuf1: FixedArray[UInt8, 1024] = FixedArray.filled(0_u8)
+  mut pbuf4: FixedArray[UInt8, 1024] = FixedArray.filled(0_u8)
+  mut pbuf0: FixedArray[UInt8, 1024] = FixedArray.filled(0_u8)
+  trusted(reason: "encode VkGfxPipelineDynSpec for 1x, 4x, and 0->1x MSAA wire parity") do
+    mut w1 = wire.WireBuf.create(Mem.addr_of(pbuf1), 1024_u64)
+    wire.encode_create_gfx_pipeline_dyn!(mut w1, 0x99_u64, spec1)
+    mut w4 = wire.WireBuf.create(Mem.addr_of(pbuf4), 1024_u64)
+    wire.encode_create_gfx_pipeline_dyn!(mut w4, 0x99_u64, spec4)
+    mut w0 = wire.WireBuf.create(Mem.addr_of(pbuf0), 1024_u64)
+    wire.encode_create_gfx_pipeline_dyn!(mut w0, 0x99_u64, spec0)
+    test.eq!(w1.ok?, true)
+    test.eq!(w4.ok?, true)
+    test.eq!(w0.ok?, true)
+    test.eq!(w1.byte_len, w4.byte_len)
+    test.eq!(w1.byte_len, w0.byte_len)
+    # Exact byte offset of rasterizationSamples in encode_create_gfx_pipeline_dyn! (2 stages, 0 vb, 0 va):
+    # 28B header + 2*36B stages (100) + 8B vb/va counts (108) + 9B ia (117) + 16B vp/sc (133) + 31B rast = 164
+    ms_off: Int64 = 164
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(pbuf1), ms_off)), 1_u32)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(pbuf4), ms_off)), 4_u32)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(pbuf0), ms_off)), 1_u32)
+  end
 end
 
 def main

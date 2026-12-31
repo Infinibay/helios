@@ -374,6 +374,19 @@ pub struct VkGfxPipelineDynSpec
   stencil_fmt: Int32
   dyn_viewport_scissor_with_count: Bool
   depth_clip_neg_one_to_one: Bool
+  rasterization_samples: UInt32
+end
+
+# Normalizes `VkSampleCountFlagBits` to a valid power-of-2 sample count in `{1, 2, 4, 8, 16, 32, 64}`.
+pub verified total def normalize_rasterization_samples(samples: UInt32) -> res: UInt32
+  ensures res >= 1_u32 && res <= 64_u32
+  ensures (res & (res - 1_u32)) == 0_u32
+
+  if samples >= 1_u32 && samples <= 64_u32 && (samples & (samples - 1_u32)) == 0_u32
+    samples
+  else
+    1_u32
+  end
 end
 
 impl VkGfxPipelineDynSpec
@@ -390,7 +403,8 @@ impl VkGfxPipelineDynSpec
       va_count: 0_u32, vas: FixedArray.filled(VkVertexAttr.new(location: 0_u32, binding: 0_u32, format: 0_i32, offset: 0_u32)),
       color_att_count: if color_fmt != 0_i32 then 1_u32 else 0_u32 end,
       color_fmts: cfmts, blend_atts: bls, depth_fmt: 0_i32, stencil_fmt: 0_i32,
-      dyn_viewport_scissor_with_count: false, depth_clip_neg_one_to_one: false
+      dyn_viewport_scissor_with_count: false, depth_clip_neg_one_to_one: false,
+      rasterization_samples: 1_u32
     )
   end
 end
@@ -494,8 +508,9 @@ def write_gfx_fixed_states!(mut w: WireBuf, spec: VkGfxPipelineDynSpec)
   w.write_bool!(false); w.write_bool!(false)
   w.write_i32!(spec.polygon_mode); w.write_u32!(spec.cull_mode); w.write_i32!(spec.front_face)
   w.write_bool!(false); w.write_u32!(0_u32); w.write_u32!(0_u32); w.write_u32!(0_u32); w.write_u32!(VK_F32_ONE_BITS)
-  # Multisample state (1x)
-  w.write_u32!(1_u32); w.write_bool!(false); w.write_u32!(0_u32); w.write_u32!(0_u32)
+  # Multisample state (honors spec.rasterization_samples; defaults/normalizes to 1x)
+  eff_samples = normalize_rasterization_samples(spec.rasterization_samples)
+  w.write_u32!(eff_samples); w.write_bool!(false); w.write_u32!(0_u32); w.write_u32!(0_u32)
   w.write_bool!(false); w.write_bool!(false)
   # Depth-stencil state
   w.write_bool!(spec.depth_test); w.write_bool!(spec.depth_write); w.write_i32!(spec.depth_compare_op)
