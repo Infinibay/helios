@@ -98,6 +98,16 @@ pub trusted def read_ptr_at(src: RawPtr) -> RawPtr
   end
 end
 
+pub trusted def write_ptr_at!(dst: RawPtr, val: RawPtr)
+  return if Ffi.null?(dst)
+  mut tmp: RawPtr = val
+  if Mem.size_of[RawPtr]() == 4_u64
+    Mem.volatile_write_u32(dst, Mem.volatile_read_u32(Mem.addr_of(tmp)))
+  else
+    Mem.volatile_write_u64(dst, Mem.volatile_read_u64(Mem.addr_of(tmp)))
+  end
+end
+
 pub trusted def com_vtable_fn(obj: RawPtr, slot_idx: Int64) -> RawPtr
   return Ffi.null if Ffi.null?(obj)
   vtbl = read_ptr_at(obj)

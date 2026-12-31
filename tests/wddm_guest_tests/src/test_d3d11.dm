@@ -59,16 +59,21 @@ struct D3d11RunState
   feature_level: UInt32
   clear_rgba: UInt32
   draw_rgba: UInt32
+  grad_r: UInt32
+  grad_g: UInt32
+  grad_b: UInt32
+  grad_c: UInt32
+  grad_ok: Bool
   present_hr: UInt32
   last_hr: UInt32
   stage_ok: UInt32
 end
 
 trusted def compile_hlsl_blob(src: StrView, entry: StrView, target: StrView) -> RawPtr
-  mut src_buf: FixedArray[UInt8, 160] = FixedArray.filled(0_u8)
+  mut src_buf: FixedArray[UInt8, 320] = FixedArray.filled(0_u8)
   mut entry_buf: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
   mut tgt_buf: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
-  wc.copy_sv_cstr!(Mem.addr_of(src_buf), 160, src)
+  wc.copy_sv_cstr!(Mem.addr_of(src_buf), 320, src)
   wc.copy_sv_cstr!(Mem.addr_of(entry_buf), 32, entry)
   wc.copy_sv_cstr!(Mem.addr_of(tgt_buf), 16, target)
   mut blob: RawPtr = Ffi.null
@@ -95,26 +100,28 @@ trusted def compile_hlsl_blob(src: StrView, entry: StrView, target: StrView) -> 
   end
 end
 
+trusted def write_vert_pos_col!(p: RawPtr, off: Int64, x: UInt32, y: UInt32, r: UInt32, g: UInt32, b: UInt32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p, off + 0), x)
+  Mem.volatile_write_u32(Ffi.ptr_add(p, off + 4), y)
+  Mem.volatile_write_u32(Ffi.ptr_add(p, off + 8), 0x0000_0000_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p, off + 12), 0x3F80_0000_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(p, off + 16), r)
+  Mem.volatile_write_u32(Ffi.ptr_add(p, off + 20), g)
+  Mem.volatile_write_u32(Ffi.ptr_add(p, off + 24), b)
+  Mem.volatile_write_u32(Ffi.ptr_add(p, off + 28), 0x3F80_0000_u32)
+end
+
 trusted def populate_dynamic_triangle_vb!(ctx: RawPtr, vb: RawPtr) -> Bool
   mut mapped = wabi.D3d11MappedSubresource.new(p_data: Ffi.null, row_pitch: 0_u32, depth_pitch: 0_u32)
   pfn_map = wc.com_vtable_fn(ctx, 14)
   hr = Ffi.call_system[Int32](pfn_map, ctx, vb, 0_u32, 4_u32, 0_u32, Mem.addr_of(mapped))
   return false if hr < 0_i32 || Ffi.null?(mapped.p_data)
-  # 3 vertices x float4 (x, y, z, w): (0,0.8,0,1), (0.8,-0.8,0,1), (-0.8,-0.8,0,1)
+  # 3 vertices x (float4 pos + float4 col): V0 Top Red, V1 BR Green, V2 BL Blue
   # IEEE 754 bits: 0.0=0x0, 0.8=0x3F4CCCCD, -0.8=0xBF4CCCCD, 1.0=0x3F800000
   p = mapped.p_data
-  Mem.volatile_write_u32(Ffi.ptr_add(p, 0), 0x0000_0000_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p, 4), 0x3F4C_CCCD_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p, 8), 0x0000_0000_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p, 12), 0x3F80_0000_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p, 16), 0x3F4C_CCCD_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p, 20), 0xBF4C_CCCD_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p, 24), 0x0000_0000_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p, 28), 0x3F80_0000_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p, 32), 0xBF4C_CCCD_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p, 36), 0xBF4C_CCCD_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p, 40), 0x0000_0000_u32)
-  Mem.volatile_write_u32(Ffi.ptr_add(p, 44), 0x3F80_0000_u32)
+  write_vert_pos_col!(p, 0, 0x0000_0000_u32, 0x3F4C_CCCD_u32, 0x3F80_0000_u32, 0x0000_0000_u32, 0x0000_0000_u32)
+  write_vert_pos_col!(p, 32, 0x3F4C_CCCD_u32, 0xBF4C_CCCD_u32, 0x0000_0000_u32, 0x3F80_0000_u32, 0x0000_0000_u32)
+  write_vert_pos_col!(p, 64, 0xBF4C_CCCD_u32, 0xBF4C_CCCD_u32, 0x0000_0000_u32, 0x0000_0000_u32, 0x3F80_0000_u32)
   Ffi.call_system[Void](wc.com_vtable_fn(ctx, 15), ctx, vb, 0_u32)
   true
 end
@@ -125,8 +132,9 @@ trusted def bind_and_draw_triangle!(
   rtv: RawPtr,
   vb: RawPtr
 )
-  vs_blob = compile_hlsl_blob("float4 VSMain(float4 p:POSITION):SV_POSITION{return p;}", "VSMain", "vs_4_0")
-  ps_blob = compile_hlsl_blob("float4 PSMain():SV_TARGET{return float4(0.0,1.0,0.0,1.0);}", "PSMain", "ps_4_0")
+  hlsl: StrView = "struct VI{float4 p:POSITION;float4 c:COLOR;};struct VO{float4 p:SV_POSITION;float4 c:COLOR;};VO VSMain(VI i){VO o;o.p=i.p;o.c=i.c;return o;}float4 PSMain(VO i):SV_TARGET{return i.c;}"
+  vs_blob = compile_hlsl_blob(hlsl, "VSMain", "vs_4_0")
+  ps_blob = compile_hlsl_blob(hlsl, "PSMain", "ps_4_0")
   mut vs: RawPtr = Ffi.null
   mut ps: RawPtr = Ffi.null
   mut il: RawPtr = Ffi.null
@@ -137,13 +145,20 @@ trusted def bind_and_draw_triangle!(
     ps_sz = Ffi.call_system[RawPtr](wc.com_vtable_fn(ps_blob, 4), ps_blob)
     _ = Ffi.call_system[Int32](wc.com_vtable_fn(dev, 12), dev, vs_ptr, vs_sz, Ffi.null, Mem.addr_of(vs))
     _ = Ffi.call_system[Int32](wc.com_vtable_fn(dev, 15), dev, ps_ptr, ps_sz, Ffi.null, Mem.addr_of(ps))
-    mut sem: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
-    wc.copy_sv_cstr!(Mem.addr_of(sem), 16, "POSITION")
-    mut ied = wabi.D3d11InputElementDesc.new(
-      semantic_name: Mem.addr_of(sem), semantic_index: 0_u32, format: 2_u32,
+    mut sem_pos: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+    mut sem_col: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+    wc.copy_sv_cstr!(Mem.addr_of(sem_pos), 16, "POSITION")
+    wc.copy_sv_cstr!(Mem.addr_of(sem_col), 16, "COLOR")
+    ied0 = wabi.D3d11InputElementDesc.new(
+      semantic_name: Mem.addr_of(sem_pos), semantic_index: 0_u32, format: 2_u32,
       input_slot: 0_u32, aligned_byte_offset: 0_u32, input_slot_class: 0_u32, instance_data_step_rate: 0_u32
     )
-    _ = Ffi.call_system[Int32](wc.com_vtable_fn(dev, 11), dev, Mem.addr_of(ied), 1_u32, vs_ptr, vs_sz, Mem.addr_of(il))
+    mut ieds: FixedArray[wabi.D3d11InputElementDesc, 2] = FixedArray.filled(ied0)
+    ieds[1] = wabi.D3d11InputElementDesc.new(
+      semantic_name: Mem.addr_of(sem_col), semantic_index: 0_u32, format: 2_u32,
+      input_slot: 0_u32, aligned_byte_offset: 16_u32, input_slot_class: 0_u32, instance_data_step_rate: 0_u32
+    )
+    _ = Ffi.call_system[Int32](wc.com_vtable_fn(dev, 11), dev, Mem.addr_of(ieds), 2_u32, vs_ptr, vs_sz, Mem.addr_of(il))
   end
 
   mut clr: FixedArray[UInt32, 4] = FixedArray.filled(0_u32)
@@ -155,7 +170,7 @@ trusted def bind_and_draw_triangle!(
   if !Ffi.null?(vs) && !Ffi.null?(ps) && !Ffi.null?(il)
     mut rtv_slot: RawPtr = rtv
     mut vb_slot: RawPtr = vb
-    mut stride: UInt32 = 16_u32
+    mut stride: UInt32 = 32_u32
     mut offset: UInt32 = 0_u32
     mut vp = wabi.D3d11Viewport.new(
       top_left_x: 0.0_f32, top_left_y: 0.0_f32, width: 256.0_f32, height: 256.0_f32,
@@ -204,7 +219,7 @@ trusted def draw_and_readback_d3d11!(
   mut stg_tex: RawPtr = Ffi.null
   hr_stg = Ffi.call_system[Int32](wc.com_vtable_fn(dev, 5), dev, Mem.addr_of(stg_desc), Ffi.null, Mem.addr_of(stg_tex))
   mut vb_desc = wabi.D3d11BufferDesc.new(
-    byte_width: 48_u32, usage: 2_u32, bind_flags: 1_u32,
+    byte_width: 96_u32, usage: 2_u32, bind_flags: 1_u32,
     cpu_access_flags: 0x10000_u32, misc_flags: 0_u32, structure_byte_stride: 0_u32
   )
   mut vb: RawPtr = Ffi.null
@@ -226,7 +241,12 @@ trusted def draw_and_readback_d3d11!(
   if hr_m >= 0_i32 && !Ffi.null?(mapped.p_data)
     rp = mapped.row_pitch.to_i64
     res.clear_rgba = Mem.volatile_read_u32(Ffi.ptr_add(mapped.p_data, 2 * rp + 8))
-    res.draw_rgba = Mem.volatile_read_u32(Ffi.ptr_add(mapped.p_data, 128 * rp + 512))
+    res.grad_r = Mem.volatile_read_u32(Ffi.ptr_add(mapped.p_data, 48 * rp + 512))
+    res.grad_g = Mem.volatile_read_u32(Ffi.ptr_add(mapped.p_data, 210 * rp + 800))
+    res.grad_b = Mem.volatile_read_u32(Ffi.ptr_add(mapped.p_data, 210 * rp + 224))
+    res.grad_c = Mem.volatile_read_u32(Ffi.ptr_add(mapped.p_data, 162 * rp + 512))
+    res.draw_rgba = res.grad_c
+    res.grad_ok = val.gradient_samples_valid?(res.grad_r, res.grad_g, res.grad_b, res.grad_c)
     Ffi.call_system[Void](wc.com_vtable_fn(ctx, 15), ctx, stg_tex, 0_u32)
     res.stage_ok = 1_u32
   else
@@ -243,7 +263,8 @@ end
 trusted def run_d3d11_suite -> D3d11RunState
   mut st = D3d11RunState.new(
     pass: false, vendor_id: 0_u32, device_id: 0_u32, feature_level: 0_u32,
-    clear_rgba: 0_u32, draw_rgba: 0_u32, present_hr: 0xFFFF_FFFF_u32, last_hr: 0_u32, stage_ok: 0_u32
+    clear_rgba: 0_u32, draw_rgba: 0_u32, grad_r: 0_u32, grad_g: 0_u32, grad_b: 0_u32, grad_c: 0_u32,
+    grad_ok: false, present_hr: 0xFFFF_FFFF_u32, last_hr: 0_u32, stage_ok: 0_u32
   )
   mut req_fls: FixedArray[UInt32, 2] = FixedArray.filled(0_u32)
   req_fls[0] = val.D3D_FEATURE_LEVEL_11_1
@@ -323,7 +344,7 @@ trusted def run_d3d11_suite -> D3d11RunState
     val.d3d11_feature_level_ok?(st.feature_level) &&
     st.stage_ok == 1_u32 &&
     val.rgba_pixel_matches?(st.clear_rgba, val.D3D11_CLEAR_RGBA, val.RGBA_CHANNEL_TOLERANCE) &&
-    val.rgba_pixel_matches?(st.draw_rgba, val.D3D11_TRI_RGBA, val.RGBA_CHANNEL_TOLERANCE) &&
+    st.grad_ok &&
     st.present_hr == 0_u32
   st
 end
@@ -347,6 +368,16 @@ pub def main_crt_startup
     jb.push_hex32_quoted!(st.clear_rgba)
     jb.push_str!(",\"draw_rgba\":")
     jb.push_hex32_quoted!(st.draw_rgba)
+    jb.push_str!(",\"grad_r\":")
+    jb.push_hex32_quoted!(st.grad_r)
+    jb.push_str!(",\"grad_g\":")
+    jb.push_hex32_quoted!(st.grad_g)
+    jb.push_str!(",\"grad_b\":")
+    jb.push_hex32_quoted!(st.grad_b)
+    jb.push_str!(",\"grad_c\":")
+    jb.push_hex32_quoted!(st.grad_c)
+    jb.push_str!(",\"grad_ok\":")
+    jb.push_bool!(st.grad_ok)
     jb.push_str!(",\"present_hr\":")
     jb.push_hex32_quoted!(st.present_hr)
     jb.push_str!(",\"last_hr\":")

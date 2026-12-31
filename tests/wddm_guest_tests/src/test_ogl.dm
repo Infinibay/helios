@@ -31,6 +31,7 @@ extern_spec("opengl32", link: "opengl32", allocator: :none, cc: :system)
   def gl_end as "glEnd"
   def gl_color4f(r: Float32, g: Float32, b: Float32, a: Float32) as "glColor4f"
   def gl_vertex2f(x: Float32, y: Float32) as "glVertex2f"
+  def gl_draw_arrays(mode: UInt32, first: Int32, count: Int32) as "glDrawArrays"
   def gl_finish as "glFinish"
   def gl_read_pixels(
     x: Int32, y: Int32, w: Int32, h: Int32,
@@ -55,15 +56,24 @@ const GL_COLOR_BUFFER_BIT: UInt32 = 0x4000_u32
 const GL_TRIANGLES: UInt32 = 0x0004_u32
 const GL_RGBA: UInt32 = 0x1908_u32
 const GL_UNSIGNED_BYTE: UInt32 = 0x1401_u32
+const GL_FRAGMENT_SHADER: UInt32 = 0x8B30_u32
+const GL_VERTEX_SHADER: UInt32 = 0x8B31_u32
+const GL_COMPILE_STATUS: UInt32 = 0x8B81_u32
+const GL_LINK_STATUS: UInt32 = 0x8B82_u32
 
 struct OglRunState
   pass: Bool
   pfd_flags: UInt32
   compat_ffp_ok: Bool
   core_46_ok: Bool
+  glsl_46_grad_ok: Bool
   clear_rgba: UInt32
   draw_rgba: UInt32
   core_clear_rgba: UInt32
+  grad_r: UInt32
+  grad_g: UInt32
+  grad_b: UInt32
+  grad_c: UInt32
   vendor_buf: FixedArray[UInt8, 64]
   renderer_buf: FixedArray[UInt8, 64]
   version_buf: FixedArray[UInt8, 64]
@@ -111,11 +121,127 @@ trusted def make_default_pfd -> wabi.WinPixelFormatDescriptor
   )
 end
 
+trusted def load_gl_proc(name: StrView) -> RawPtr
+  mut buf: FixedArray[UInt8, 40] = FixedArray.filled(0_u8)
+  wc.copy_sv_cstr!(Mem.addr_of(buf), 40, name)
+  opengl32.wgl_get_proc_address(Mem.addr_of(buf))
+end
+
+trusted def compile_glsl_stage(
+  pfn_create: RawPtr,
+  pfn_source: RawPtr,
+  pfn_compile: RawPtr,
+  pfn_get_iv: RawPtr,
+  pfn_delete: RawPtr,
+  stage: UInt32,
+  src: StrView
+) -> UInt32
+  sh = Ffi.call_system[UInt32](pfn_create, stage)
+  return 0_u32 if sh == 0_u32
+  mut src_buf: FixedArray[UInt8, 320] = FixedArray.filled(0_u8)
+  wc.copy_sv_cstr!(Mem.addr_of(src_buf), 320, src)
+  mut src_ptr: RawPtr = Mem.addr_of(src_buf)
+  mut src_len: Int32 = src.len.to_i32
+  Ffi.call_system[Void](pfn_source, sh, 1_i32, Mem.addr_of(src_ptr), Mem.addr_of(src_len))
+  Ffi.call_system[Void](pfn_compile, sh)
+  mut status: Int32 = 0_i32
+  Ffi.call_system[Void](pfn_get_iv, sh, GL_COMPILE_STATUS, Mem.addr_of(status))
+  if status == 0_i32
+    Ffi.call_system[Void](pfn_delete, sh)
+    0_u32
+  else
+    sh
+  end
+end
+
+trusted def run_glsl_46_gradient!(st: OglRunState) -> OglRunState
+  mut res = st
+  pfn_create_sh = load_gl_proc("glCreateShader")
+  pfn_sh_src = load_gl_proc("glShaderSource")
+  pfn_compile = load_gl_proc("glCompileShader")
+  pfn_sh_iv = load_gl_proc("glGetShaderiv")
+  pfn_del_sh = load_gl_proc("glDeleteShader")
+  pfn_create_prog = load_gl_proc("glCreateProgram")
+  pfn_attach = load_gl_proc("glAttachShader")
+  pfn_link = load_gl_proc("glLinkProgram")
+  pfn_prog_iv = load_gl_proc("glGetProgramiv")
+  pfn_use = load_gl_proc("glUseProgram")
+  pfn_del_prog = load_gl_proc("glDeleteProgram")
+  pfn_gen_vao = load_gl_proc("glGenVertexArrays")
+  pfn_bind_vao = load_gl_proc("glBindVertexArray")
+  pfn_del_vao = load_gl_proc("glDeleteVertexArrays")
+  if Ffi.null?(pfn_create_sh) || Ffi.null?(pfn_sh_src) || Ffi.null?(pfn_compile) ||
+     Ffi.null?(pfn_sh_iv) || Ffi.null?(pfn_del_sh) || Ffi.null?(pfn_create_prog) ||
+     Ffi.null?(pfn_attach) || Ffi.null?(pfn_link) || Ffi.null?(pfn_prog_iv) ||
+     Ffi.null?(pfn_use) || Ffi.null?(pfn_del_prog) || Ffi.null?(pfn_gen_vao) ||
+     Ffi.null?(pfn_bind_vao) || Ffi.null?(pfn_del_vao)
+    return res
+  end
+
+  vs_src: StrView = "#version 460 core\nout vec3 v_col;\nconst vec2 P[6]=vec2[6](vec2(-0.8,-0.8),vec2(0.8,-0.8),vec2(0.8,0.8),vec2(-0.8,-0.8),vec2(0.8,0.8),vec2(-0.8,0.8));\nconst vec3 C[6]=vec3[6](vec3(0,0,1),vec3(0,1,0),vec3(1,1,0),vec3(0,0,1),vec3(1,1,0),vec3(1,0,0));\nvoid main(){gl_Position=vec4(P[gl_VertexID],0.0,1.0);v_col=C[gl_VertexID];}\n"
+  fs_src: StrView = "#version 460 core\nin vec3 v_col;\nout vec4 o_col;\nvoid main(){o_col=vec4(v_col,1.0);}\n"
+  vs = compile_glsl_stage(pfn_create_sh, pfn_sh_src, pfn_compile, pfn_sh_iv, pfn_del_sh, GL_VERTEX_SHADER, vs_src)
+  fs = compile_glsl_stage(pfn_create_sh, pfn_sh_src, pfn_compile, pfn_sh_iv, pfn_del_sh, GL_FRAGMENT_SHADER, fs_src)
+  prog = if vs != 0_u32 && fs != 0_u32 then Ffi.call_system[UInt32](pfn_create_prog) else 0_u32 end
+  mut linked: Int32 = 0_i32
+  if prog != 0_u32
+    Ffi.call_system[Void](pfn_attach, prog, vs)
+    Ffi.call_system[Void](pfn_attach, prog, fs)
+    Ffi.call_system[Void](pfn_link, prog)
+    Ffi.call_system[Void](pfn_prog_iv, prog, GL_LINK_STATUS, Mem.addr_of(linked))
+  end
+
+  if linked != 0_i32
+    mut vao: UInt32 = 0_u32
+    Ffi.call_system[Void](pfn_gen_vao, 1_i32, Mem.addr_of(vao))
+    Ffi.call_system[Void](pfn_bind_vao, vao)
+    Ffi.call_system[Void](pfn_use, prog)
+    opengl32.gl_viewport(0_i32, 0_i32, 256_i32, 256_i32)
+    opengl32.gl_clear_color(0.1254902_f32, 0.5019608_f32, 0.7529412_f32, 1.0_f32)
+    opengl32.gl_clear(GL_COLOR_BUFFER_BIT)
+    opengl32.gl_draw_arrays(GL_TRIANGLES, 0_i32, 6_i32)
+    opengl32.gl_finish()
+
+    mut px_clr: UInt32 = 0_u32
+    mut px_r: UInt32 = 0_u32
+    mut px_g: UInt32 = 0_u32
+    mut px_b: UInt32 = 0_u32
+    mut px_c: UInt32 = 0_u32
+    opengl32.gl_read_pixels(2_i32, 2_i32, 1_i32, 1_i32, GL_RGBA, GL_UNSIGNED_BYTE, Mem.addr_of(px_clr))
+    opengl32.gl_read_pixels(40_i32, 216_i32, 1_i32, 1_i32, GL_RGBA, GL_UNSIGNED_BYTE, Mem.addr_of(px_r))
+    opengl32.gl_read_pixels(216_i32, 40_i32, 1_i32, 1_i32, GL_RGBA, GL_UNSIGNED_BYTE, Mem.addr_of(px_g))
+    opengl32.gl_read_pixels(40_i32, 40_i32, 1_i32, 1_i32, GL_RGBA, GL_UNSIGNED_BYTE, Mem.addr_of(px_b))
+    opengl32.gl_read_pixels(128_i32, 128_i32, 1_i32, 1_i32, GL_RGBA, GL_UNSIGNED_BYTE, Mem.addr_of(px_c))
+    res.core_clear_rgba = px_clr
+    res.grad_r = px_r
+    res.grad_g = px_g
+    res.grad_b = px_b
+    res.grad_c = px_c
+    res.glsl_46_grad_ok = val.gradient_samples_valid?(px_r, px_g, px_b, px_c)
+    res.core_46_ok = val.rgba_pixel_matches?(px_clr, val.OGL_CLEAR_RGBA, val.RGBA_CHANNEL_TOLERANCE) &&
+      res.glsl_46_grad_ok
+    Ffi.call_system[Void](pfn_use, 0_u32)
+    Ffi.call_system[Void](pfn_bind_vao, 0_u32)
+    if vao != 0_u32
+      Ffi.call_system[Void](pfn_del_vao, 1_i32, Mem.addr_of(vao))
+    end
+  end
+
+  if prog != 0_u32
+    Ffi.call_system[Void](pfn_del_prog, prog)
+  end
+  if fs != 0_u32
+    Ffi.call_system[Void](pfn_del_sh, fs)
+  end
+  if vs != 0_u32
+    Ffi.call_system[Void](pfn_del_sh, vs)
+  end
+  res
+end
+
 trusted def test_core_46_context!(hdc: RawPtr, st: OglRunState) -> OglRunState
   mut res = st
-  mut fn_name: FixedArray[UInt8, 40] = FixedArray.filled(0_u8)
-  wc.copy_sv_cstr!(Mem.addr_of(fn_name), 40, "wglCreateContextAttribsARB")
-  pfn_attribs = opengl32.wgl_get_proc_address(Mem.addr_of(fn_name))
+  pfn_attribs = load_gl_proc("wglCreateContextAttribsARB")
   return res if Ffi.null?(pfn_attribs)
 
   mut attribs: FixedArray[Int32, 7] = FixedArray.filled(0_i32)
@@ -132,13 +258,7 @@ trusted def test_core_46_context!(hdc: RawPtr, st: OglRunState) -> OglRunState
     if !Ffi.null?(core_ver)
       copy_cstr_into_buf!(Mem.addr_of(res.version_buf), 64, core_ver)
     end
-    opengl32.gl_clear_color(0.1254902_f32, 0.5019608_f32, 0.7529412_f32, 1.0_f32)
-    opengl32.gl_clear(GL_COLOR_BUFFER_BIT)
-    opengl32.gl_finish()
-    mut px_core: UInt32 = 0_u32
-    opengl32.gl_read_pixels(2_i32, 2_i32, 1_i32, 1_i32, GL_RGBA, GL_UNSIGNED_BYTE, Mem.addr_of(px_core))
-    res.core_clear_rgba = px_core
-    res.core_46_ok = val.rgba_pixel_matches?(px_core, val.OGL_CLEAR_RGBA, val.RGBA_CHANNEL_TOLERANCE)
+    res = run_glsl_46_gradient!(res)
     _ = gdi32.swap_buffers(hdc)
     _ = opengl32.wgl_make_current(Ffi.null, Ffi.null)
     _ = opengl32.wgl_delete_context(hglrc_core)
@@ -149,7 +269,8 @@ end
 trusted def run_ogl_suite -> OglRunState
   mut st = OglRunState.new(
     pass: false, pfd_flags: val.PFD_GENERIC_FORMAT, compat_ffp_ok: false, core_46_ok: false,
-    clear_rgba: 0_u32, draw_rgba: 0_u32, core_clear_rgba: 0_u32,
+    glsl_46_grad_ok: false, clear_rgba: 0_u32, draw_rgba: 0_u32, core_clear_rgba: 0_u32,
+    grad_r: 0_u32, grad_g: 0_u32, grad_b: 0_u32, grad_c: 0_u32,
     vendor_buf: FixedArray.filled(0_u8), renderer_buf: FixedArray.filled(0_u8), version_buf: FixedArray.filled(0_u8), hw_renderer: false
   )
   hwnd = wc.create_hidden_window("HeliosOglTestWnd", 256_i32, 256_i32)
@@ -215,7 +336,8 @@ trusted def run_ogl_suite -> OglRunState
   st.pass = val.pfd_hardware_accelerated?(st.pfd_flags) &&
     st.hw_renderer &&
     st.compat_ffp_ok &&
-    st.core_46_ok
+    st.core_46_ok &&
+    st.glsl_46_grad_ok
   st
 end
 
@@ -240,10 +362,20 @@ pub def main_crt_startup
     jb.push_bool!(st.compat_ffp_ok)
     jb.push_str!(",\"core_46_ok\":")
     jb.push_bool!(st.core_46_ok)
+    jb.push_str!(",\"glsl_46_grad_ok\":")
+    jb.push_bool!(st.glsl_46_grad_ok)
     jb.push_str!(",\"clear_rgba\":")
     jb.push_hex32_quoted!(st.clear_rgba)
     jb.push_str!(",\"draw_rgba\":")
     jb.push_hex32_quoted!(st.draw_rgba)
+    jb.push_str!(",\"grad_r\":")
+    jb.push_hex32_quoted!(st.grad_r)
+    jb.push_str!(",\"grad_g\":")
+    jb.push_hex32_quoted!(st.grad_g)
+    jb.push_str!(",\"grad_b\":")
+    jb.push_hex32_quoted!(st.grad_b)
+    jb.push_str!(",\"grad_c\":")
+    jb.push_hex32_quoted!(st.grad_c)
     jb.push_byte!(125_u8)
     wc.exit_with_json(st.pass, Mem.addr_of(jb.data), jb.len.to_u32)
   end

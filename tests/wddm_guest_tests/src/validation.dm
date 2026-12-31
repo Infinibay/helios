@@ -124,6 +124,78 @@ pub verified total def rgba_pixel_matches?(actual: UInt32, expected: UInt32, tol
   r_ok && g_ok && b_ok && a_ok
 end
 
+# Proves an RGBA8 pixel (0xAABBGGRR) is strongly red-dominant with opaque alpha.
+pub verified total def rgba_red_dominant?(px: UInt32) -> res: Bool
+  ensures res ==> ((px & 0xFF_u32) >= 180_u32 && ((px >> 8_u32) & 0xFF_u32) <= 65_u32 && ((px >> 16_u32) & 0xFF_u32) <= 65_u32)
+  ensures px == 0_u32 ==> !res
+
+  r = px & 0xFF_u32
+  g = (px >> 8_u32) & 0xFF_u32
+  b = (px >> 16_u32) & 0xFF_u32
+  a = (px >> 24_u32) & 0xFF_u32
+  r >= 180_u32 && g <= 65_u32 && b <= 65_u32 && a >= 245_u32
+end
+
+# Proves an RGBA8 pixel (0xAABBGGRR) is strongly green-dominant with opaque alpha.
+pub verified total def rgba_green_dominant?(px: UInt32) -> res: Bool
+  ensures res ==> (((px >> 8_u32) & 0xFF_u32) >= 175_u32 && (px & 0xFF_u32) <= 65_u32 && ((px >> 16_u32) & 0xFF_u32) <= 65_u32)
+  ensures px == 0_u32 ==> !res
+
+  r = px & 0xFF_u32
+  g = (px >> 8_u32) & 0xFF_u32
+  b = (px >> 16_u32) & 0xFF_u32
+  a = (px >> 24_u32) & 0xFF_u32
+  g >= 175_u32 && r <= 65_u32 && b <= 65_u32 && a >= 245_u32
+end
+
+# Proves an RGBA8 pixel (0xAABBGGRR) is strongly blue-dominant with opaque alpha.
+pub verified total def rgba_blue_dominant?(px: UInt32) -> res: Bool
+  ensures res ==> (((px >> 16_u32) & 0xFF_u32) >= 175_u32 && (px & 0xFF_u32) <= 65_u32 && ((px >> 8_u32) & 0xFF_u32) <= 65_u32)
+  ensures px == 0_u32 ==> !res
+
+  r = px & 0xFF_u32
+  g = (px >> 8_u32) & 0xFF_u32
+  b = (px >> 16_u32) & 0xFF_u32
+  a = (px >> 24_u32) & 0xFF_u32
+  b >= 175_u32 && r <= 65_u32 && g <= 65_u32 && a >= 245_u32
+end
+
+# Proves an interpolated gradient center pixel has non-trivial mixed RGB channels (cannot be pure R/G/B/black/white).
+pub verified total def rgba_mixed_center_ok?(px: UInt32) -> res: Bool
+  ensures res ==> ((px & 0xFF_u32) >= 55_u32 && (px & 0xFF_u32) <= 170_u32 && ((px >> 8_u32) & 0xFF_u32) >= 55_u32 && ((px >> 16_u32) & 0xFF_u32) >= 35_u32)
+  ensures px == 0_u32 ==> !res
+
+  r = px & 0xFF_u32
+  g = (px >> 8_u32) & 0xFF_u32
+  b = (px >> 16_u32) & 0xFF_u32
+  a = (px >> 24_u32) & 0xFF_u32
+  r >= 55_u32 && r <= 170_u32 && g >= 55_u32 && g <= 170_u32 && b >= 35_u32 && b <= 150_u32 && a >= 245_u32
+end
+
+# Proves 4 sampled pixels come from a genuine interpolated RGB shader gradient (rejects any constant-color fill).
+pub verified total def gradient_samples_valid?(
+  red_px: UInt32,
+  green_px: UInt32,
+  blue_px: UInt32,
+  center_px: UInt32
+) -> res: Bool
+  ensures (red_px == green_px || green_px == blue_px || red_px == blue_px) ==> !res
+  ensures (red_px == center_px || green_px == center_px || blue_px == center_px) ==> !res
+  ensures res ==> (rgba_red_dominant?(red_px) && rgba_green_dominant?(green_px) && rgba_blue_dominant?(blue_px) && rgba_mixed_center_ok?(center_px))
+
+  distinct = red_px != green_px &&
+    green_px != blue_px &&
+    red_px != blue_px &&
+    red_px != center_px &&
+    green_px != center_px &&
+    blue_px != center_px
+  distinct &&
+    rgba_red_dominant?(red_px) &&
+    rgba_green_dominant?(green_px) &&
+    rgba_blue_dominant?(blue_px) &&
+    rgba_mixed_center_ok?(center_px)
+end
+
 # Deterministic chaos swapchain width cycle (includes odd-pitch 1366x768 per TST-07).
 pub verified total def chaos_resize_dim_w(iter: UInt32) -> res: UInt32
   ensures res >= 640_u32 && res <= 2560_u32

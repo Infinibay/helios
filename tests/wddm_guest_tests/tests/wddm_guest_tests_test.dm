@@ -47,6 +47,25 @@ def test_rgba_pixel_tolerance -> Bool
     val.channel_abs_diff(255_u32, 0_u32) == 255_u32
 end
 
+def test_gradient_shader_predicates -> Bool
+  # Genuine interpolated RGB triangle (R=226,G=14,B=14; R=25,G=205,B=25; R=25,G=26,B=204; R=84,G=85,B=85)
+  ok_tri = val.gradient_samples_valid?(0xFF0E_0EE2_u32, 0xFF19_CD19_u32, 0xFFCC_1A19_u32, 0xFF55_5554_u32)
+  # Genuine interpolated GLSL 4.6 quad (R=238,G=19,B=17; R=17,G=236,B=19; R=18,G=18,B=219; R=128,G=128,B=128)
+  ok_quad = val.gradient_samples_valid?(0xFF11_13EE_u32, 0xFF13_EC11_u32, 0xFFDB_1212_u32, 0xFF80_8080_u32)
+  # Constant-color CPU shortcuts MUST fail
+  rej_const = !val.gradient_samples_valid?(0xFF00_FF00_u32, 0xFF00_FF00_u32, 0xFF00_FF00_u32, 0xFF00_FF00_u32) &&
+    !val.gradient_samples_valid?(0xFF80_8080_u32, 0xFF80_8080_u32, 0xFF80_8080_u32, 0xFF80_8080_u32) &&
+    !val.gradient_samples_valid?(0_u32, 0_u32, 0_u32, 0_u32)
+  # Out-of-range / wrong-channel / zero-alpha pixels MUST fail
+  rej_bad = !val.rgba_red_dominant?(0x0000_00FF_u32) &&
+    !val.rgba_red_dominant?(0xFFFF_FFFF_u32) &&
+    !val.rgba_green_dominant?(0xFF00_00FF_u32) &&
+    !val.rgba_blue_dominant?(0xFF00_FF00_u32) &&
+    !val.rgba_mixed_center_ok?(0xFF00_FF00_u32) &&
+    !val.rgba_mixed_center_ok?(0xFFFF_FFFF_u32)
+  ok_tri && ok_quad && rej_const && rej_bad
+end
+
 def test_chaos_resize_schedule -> Bool
   mut saw_odd_pitch = false
   mut all_valid = true
@@ -100,6 +119,7 @@ def main -> Int32
   ok = test_vendor_and_feature_levels() &&
     test_opengl_pfd_and_renderer() &&
     test_rgba_pixel_tolerance() &&
+    test_gradient_shader_predicates() &&
     test_chaos_resize_schedule() &&
     test_kmd_escape_validation() &&
     test_json_buf_and_abi()

@@ -77,6 +77,14 @@ pub def iid_id3d12_resource -> WinGuid
   guid_new(0x6964_42BE_u32, 0xA72E_u16, 0x4059_u16, 0xBC_u8, 0x79_u8, 0x5B_u8, 0x5C_u8, 0x98_u8, 0x04_u8, 0x0F_u8, 0xAD_u8)
 end
 
+pub def iid_id3d12_root_signature -> WinGuid
+  guid_new(0xC54A_6B66_u32, 0x72DF_u16, 0x4EE8_u16, 0x8B_u8, 0xE5_u8, 0xA9_u8, 0x46_u8, 0xA1_u8, 0x42_u8, 0x92_u8, 0x14_u8)
+end
+
+pub def iid_id3d12_pipeline_state -> WinGuid
+  guid_new(0x765A_30F3_u32, 0xF624_u16, 0x4C6F_u16, 0xA8_u8, 0x28_u8, 0xAC_u8, 0xE9_u8, 0x48_u8, 0x62_u8, 0x24_u8, 0x45_u8)
+end
+
 # ============================================================================
 # 2. Win32 Window, PixelFormat & Process Structs
 # ============================================================================
@@ -381,6 +389,25 @@ pub struct D3d12Range
   end_ptr: RawPtr
 end
 
+# RECT / D3D12_RECT: 16B on BOTH x64 & x86
+#[repr(C)]
+pub struct WinRect
+  left: Int32
+  top: Int32
+  right: Int32
+  bottom: Int32
+end
+
+# D3D12_ROOT_SIGNATURE_DESC: 40B on x64, 20B on x86
+#[repr(C)]
+pub struct D3d12RootSignatureDesc
+  num_parameters: UInt32
+  p_parameters: RawPtr
+  num_static_samplers: UInt32
+  p_static_samplers: RawPtr
+  flags: UInt32
+end
+
 # ============================================================================
 # 5. WDK D3DKMT & Helios KMD Escape Structs (Matches helios-client-core/wddm_abi.dm)
 # ============================================================================
@@ -449,6 +476,7 @@ pub def verify_win_abi_layouts -> Bool
     Mem.size_of[D3d12HeapProperties]() == 20_u64 &&
     Mem.size_of[D3d12ResourceDesc]() == 56_u64 &&
     Mem.size_of[D3d12DescriptorHeapDesc]() == 16_u64 &&
+    Mem.size_of[WinRect]() == 16_u64 &&
     Mem.size_of[D3dKmtOpenAdapterFromLuid]() == 12_u64 &&
     Mem.size_of[D3dKmtCloseAdapter]() == 4_u64 &&
     Mem.size_of[HeliosKmdEscapeHeader]() == 24_u64 &&
@@ -466,13 +494,15 @@ pub def verify_win_abi_layouts -> Bool
       Mem.size_of[D3d12ResourceTransitionBarrier]() == 32_u64 &&
       Mem.size_of[D3d12TextureCopyLocationPlaced]() == 48_u64 &&
       Mem.size_of[D3d12Range]() == 16_u64 &&
+      Mem.size_of[D3d12RootSignatureDesc]() == 40_u64 &&
       Mem.size_of[D3dKmtEscape]() == 32_u64 &&
       Mem.offset_of[DxgiAdapterDesc1]("vendor_id") == 256_u64 &&
       Mem.offset_of[DxgiAdapterDesc1]("adapter_luid") == 296_u64 &&
       Mem.offset_of[DxgiAdapterDesc1]("flags") == 304_u64 &&
       Mem.offset_of[DxgiSwapChainDesc]("output_window") == 48_u64 &&
       Mem.offset_of[D3d12TextureCopyLocationPlaced]("offset") == 16_u64 &&
-      Mem.offset_of[D3d12TextureCopyLocationPlaced]("row_pitch") == 40_u64
+      Mem.offset_of[D3d12TextureCopyLocationPlaced]("row_pitch") == 40_u64 &&
+      Mem.offset_of[D3d12RootSignatureDesc]("flags") == 32_u64
   else
     common_ok &&
       Mem.size_of[WinWndClassExA]() == 48_u64 &&
@@ -486,12 +516,14 @@ pub def verify_win_abi_layouts -> Bool
       Mem.size_of[D3d12ResourceTransitionBarrier]() == 24_u64 &&
       Mem.size_of[D3d12TextureCopyLocationPlaced]() == 40_u64 &&
       Mem.size_of[D3d12Range]() == 8_u64 &&
+      Mem.size_of[D3d12RootSignatureDesc]() == 20_u64 &&
       Mem.size_of[D3dKmtEscape]() == 28_u64 &&
       Mem.offset_of[DxgiAdapterDesc1]("vendor_id") == 256_u64 &&
       Mem.offset_of[DxgiAdapterDesc1]("adapter_luid") == 284_u64 &&
       Mem.offset_of[DxgiAdapterDesc1]("flags") == 292_u64 &&
       Mem.offset_of[DxgiSwapChainDesc]("output_window") == 44_u64 &&
       Mem.offset_of[D3d12TextureCopyLocationPlaced]("offset") == 8_u64 &&
-      Mem.offset_of[D3d12TextureCopyLocationPlaced]("row_pitch") == 32_u64
+      Mem.offset_of[D3d12TextureCopyLocationPlaced]("row_pitch") == 32_u64 &&
+      Mem.offset_of[D3d12RootSignatureDesc]("flags") == 16_u64
   end
 end

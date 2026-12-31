@@ -88,8 +88,8 @@ build_exe_x64 test_d3d11      src/test_d3d11.dm      -ld3d11 -ld3dcompiler_47 -l
 build_exe_x86 test_d3d11      src/test_d3d11.dm      -ld3d11 -ld3dcompiler_47 -luser32 -lkernel32
 build_exe_x64 test_ogl        src/test_ogl.dm        -lopengl32 -lgdi32 -luser32 -lkernel32
 build_exe_x86 test_ogl        src/test_ogl.dm        -lopengl32 -lgdi32 -luser32 -lkernel32
-build_exe_x64 test_d3d12      src/test_d3d12.dm      -ld3d12 -ldxgi -luser32 -lkernel32
-build_exe_x86 test_d3d12      src/test_d3d12.dm      -ld3d12 -ldxgi -luser32 -lkernel32
+build_exe_x64 test_d3d12      src/test_d3d12.dm      -ld3d12 -ld3dcompiler_47 -ldxgi -luser32 -lkernel32
+build_exe_x86 test_d3d12      src/test_d3d12.dm      -ld3d12 -ld3dcompiler_47 -ldxgi -luser32 -lkernel32
 build_exe_x64 test_wddm_chaos src/test_wddm_chaos.dm -ld3d11 -luser32 -lkernel32
 
 echo "=== [5/5] PE32+ / PE32 Header, Security & Import Allowlist Gate ==="
@@ -106,8 +106,8 @@ TARGETS = [
     ("test_d3d11_32.exe",   "x86", {"kernel32.dll", "user32.dll", "d3d11.dll", "d3dcompiler_47.dll"}),
     ("test_ogl.exe",        "x64", {"kernel32.dll", "user32.dll", "gdi32.dll", "opengl32.dll"}),
     ("test_ogl_32.exe",     "x86", {"kernel32.dll", "user32.dll", "gdi32.dll", "opengl32.dll"}),
-    ("test_d3d12.exe",      "x64", {"kernel32.dll", "user32.dll", "dxgi.dll", "d3d12.dll"}),
-    ("test_d3d12_32.exe",   "x86", {"kernel32.dll", "user32.dll", "dxgi.dll", "d3d12.dll"}),
+    ("test_d3d12.exe",      "x64", {"kernel32.dll", "user32.dll", "dxgi.dll", "d3d12.dll", "d3dcompiler_47.dll"}),
+    ("test_d3d12_32.exe",   "x86", {"kernel32.dll", "user32.dll", "dxgi.dll", "d3d12.dll", "d3dcompiler_47.dll"}),
     ("test_wddm_chaos.exe", "x64", {"kernel32.dll", "user32.dll", "d3d11.dll"}),
 ]
 

@@ -31,6 +31,8 @@ pub verified total def helios_vs_warp_separation_holds? -> res: Bool
     val.rgba_pixel_matches?(val.D3D11_CLEAR_RGBA, val.D3D11_CLEAR_RGBA, val.RGBA_CHANNEL_TOLERANCE) &&
     val.rgba_pixel_matches?(val.OGL_CLEAR_RGBA, val.OGL_CLEAR_RGBA, val.RGBA_CHANNEL_TOLERANCE) &&
     val.rgba_pixel_matches?(val.D3D12_CLEAR_RGBA, val.D3D12_CLEAR_RGBA, val.RGBA_CHANNEL_TOLERANCE) &&
+    val.gradient_samples_valid?(0xFF0E_0EE2_u32, 0xFF19_CD19_u32, 0xFFCC_1A19_u32, 0xFF55_5554_u32) &&
+    !val.gradient_samples_valid?(0xFF00_FF00_u32, 0xFF00_FF00_u32, 0xFF00_FF00_u32, 0xFF00_FF00_u32) &&
     val.escape_query_shm_valid?(0_i32, val.HELIOS_KMD_ESCAPE_MAGIC, 1_u32, 64_u32, 0_i32, 67108864_u64, 4_u32)
 end
 
@@ -52,5 +54,7 @@ def main -> Int32
   _g7 = wabi.iid_id3d12_descriptor_heap()
   _g8 = wabi.iid_id3d12_fence()
   _g9 = wabi.iid_id3d12_resource()
+  _g10 = wabi.iid_id3d12_root_signature()
+  _g11 = wabi.iid_id3d12_pipeline_state()
   if ok then 0_i32 else 1_i32 end
 end
