@@ -17,7 +17,7 @@ OUT_DIR="${SCRIPT_DIR}/build"
 mkdir -p "${OUT_DIR}"
 
 echo "=== [1/4] Compile freestanding Windows x64 helios_umd11.dll ==="
-"${DM}" build --freestanding --target x86_64-pc-windows-gnu -O2 --lto none \
+"${DM}" build --freestanding --target x86_64-pc-windows-gnu --features +sse,+sse2 -O2 --lto none \
   "${SCRIPT_DIR}/src/win32_dll.dm" -o "${OUT_DIR}/helios_umd11_x64.o"
 
 "${CC64}" -O2 -shared -nostdlib \
@@ -55,7 +55,7 @@ python3 "${VERIFY_PE}" --kind umd-d3d --arch x86 \
   "${OUT_DIR}/helios_umd11_32.dll"
 
 echo "=== [3/4] Extract Demantoid x64 + x86 ABI layouts & diff against wddm_ddi_ref.h ==="
-"${DM}" build --freestanding --target x86_64-pc-windows-gnu -O2 --lto none \
+"${DM}" build --freestanding --target x86_64-pc-windows-gnu --features +sse,+sse2 -O2 --lto none \
   --emit-llvm "${OUT_DIR}/abi_probe_x64.ll" \
   "${SCRIPT_DIR}/src/abi_probe.dm" -o "${OUT_DIR}/abi_probe_x64.o"
 

@@ -33,6 +33,7 @@ pub verified total def verify_umd11_abi_and_sync_invariants?(
   u_ddi.helios_fixed_struct_sizes_invariant?(64_u64, 48_u64, 24_u64, 64_u64) &&
   u_ddi.ddi_interface_supported?(u_ddi.D3D11_1_DDI_INTERFACE_VERSION) &&
   u_ddi.ddi_interface_supported?(u_ddi.D3DWDDM2_0_DDI_INTERFACE_VERSION) &&
+  u_ddi.ddi_version_pack(u_ddi.D3DWDDM2_0_DDI_INTERFACE_VERSION, u_ddi.D3DWDDM2_0_DDI_BUILD_VERSION) == u_ddi.D3DWDDM2_0_DDI_SUPPORTED &&
   u_ddi.ddi_version_pack(u_ddi.D3D11_1_DDI_INTERFACE_VERSION, u_ddi.D3D11_1_DDI_BUILD_VERSION) == u_ddi.D3D11_1_DDI_SUPPORTED &&
   u_ddi.helios_dma_token_valid?(u_ddi.HELIOS_DMA_PRIVATE_DATA_MAGIC, 1_u32, u_ddi.HLDT_OP_PRESENT_PRIMARY, sync_slot) &&
   u_hcmd.umd_opcode_allowed?(opcode) &&
@@ -93,7 +94,7 @@ pub verified total def verify_umd11_pipeline_and_ring_invariants?(
   nxt != rot_idx &&
   u_sm.topology_patch_control_points(u_sm.TOPO_1_CONTROL_POINT_PATCHLIST) == 1_u32 &&
   u_sm.topology_patch_control_points(u_sm.TOPO_32_CONTROL_POINT_PATCHLIST) == 32_u32 &&
-  u_adp.caps_3d_pipeline_level_value() == u_ddi.D3D11_1DDI_3DPIPELINELEVEL_11_1
+  u_adp.caps_3d_pipeline_level_value() == u_ddi.D3D11_1DDI_3DPIPELINESUPPORT_FL_11_1_MASK
 end
 
 #[cfg(not(test))]

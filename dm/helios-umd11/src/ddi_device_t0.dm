@@ -26,8 +26,9 @@ pub trusted def ddi_destroy_device(h_device: RawPtr)
 end
 
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_flush(h_device: RawPtr)
-  return if Ffi.null?(h_device)
+pub trusted def ddi_flush(h_device: RawPtr, ctx_type: UInt32, flush_flags: UInt32) -> Int32
+  _ = ctx_type; _ = flush_flags
+  return 0_i32 if Ffi.null?(h_device)
   u_sm.device_flush_timeline_and_token!(
     h_device,
     u_ddi.HLDT_OP_SUBMIT_DMA_BATCH,
@@ -35,6 +36,7 @@ pub trusted def ddi_flush(h_device: RawPtr)
     0_u64,
     false
   )
+  1_i32
 end
 
 #[extern_c(no_unwind, system)]
@@ -45,8 +47,10 @@ pub trusted def ddi_check_format_support(h_device: RawPtr, fmt: UInt32, p_caps: 
 end
 
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_check_multisample_quality_levels(h_device: RawPtr, fmt: UInt32, sample_count: UInt32, p_num_levels: RawPtr)
-  _ = h_device
+pub trusted def ddi_check_multisample_quality_levels(
+  h_device: RawPtr, fmt: UInt32, sample_count: UInt32, flags: UInt32, p_num_levels: RawPtr
+)
+  _ = h_device; _ = flags
   return if Ffi.null?(p_num_levels)
   supported = u_fmts.dxgi_format_to_vk(fmt) != u_fmts.VK_FORMAT_UNDEFINED && !u_fmts.dxgi_format_is_bc?(fmt)
   u_hcmd.write_u32_at!(p_num_levels, 0_u64, u_fmts.multisample_quality_levels(sample_count, supported))
@@ -77,15 +81,15 @@ end
 # ============================================================================
 
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_calc_private_resource_size(h_device: RawPtr, p_create_res: RawPtr) -> UInt64
+pub trusted def ddi_calc_private_resource_size(h_device: RawPtr, p_create_res: RawPtr) -> USize
   _ = h_device; _ = p_create_res
-  Mem.size_of[u_sm.Umd11Resource]()
+  Mem.size_of[u_sm.Umd11Resource]().to_size
 end
 
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_calc_private_opened_resource_size(h_device: RawPtr, p_open_res: RawPtr) -> UInt64
+pub trusted def ddi_calc_private_opened_resource_size(h_device: RawPtr, p_open_res: RawPtr) -> USize
   _ = h_device; _ = p_open_res
-  Mem.size_of[u_sm.Umd11Resource]()
+  Mem.size_of[u_sm.Umd11Resource]().to_size
 end
 
 #[extern_c(no_unwind, system)]
@@ -133,6 +137,26 @@ pub trusted def ddi_create_resource(h_device: RawPtr, p_create_res: RawPtr, h_re
   is_shared = (misc & (u_ddi.D3D10_DDI_RESOURCE_MISC_SHARED | u_ddi.D3D11_DDI_RESOURCE_MISC_SHARED_NTHANDLE | u_ddi.D3D10_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX)) != 0_u32
   hh = u_sm.device_alloc_host_handle!(h_device)
   gid = if is_shared then u_sm.device_alloc_global_surf_id!(h_device) else 0_u64 end
+  alloc_sz = slice_pitch * (if arr_sz > 0_u32 then arr_sz.to_u64 else 1_u64 end)
+  backing_ptr = u_sm.res_alloc_backing(alloc_sz)
+  p_init = u_hcmd.read_ptr_at(p_create_res, Mem.offset_of[u_ddi.D3d11DdiArgCreateResource, :pInitialDataUP]())
+  if !Ffi.null?(backing_ptr) && !Ffi.null?(p_init)
+    src_mem = u_hcmd.read_ptr_at(p_init, 0_u64)
+    src_pitch = u_hcmd.read_u32_at(p_init, Mem.size_of[RawPtr]())
+    if !Ffi.null?(src_mem)
+      if is_buf
+        u_hcmd.mem_copy!(backing_ptr, src_mem, alloc_sz)
+      else
+        eff_sp = if src_pitch > 0_u32 then src_pitch.to_u64 else row_pitch end
+        copy_w = if eff_sp < row_pitch then eff_sp else row_pitch end
+        mut ry: UInt32 = 0_u32
+        while ry < h
+          u_hcmd.mem_copy!(Ffi.ptr_add(backing_ptr, ry.to_u64 * row_pitch), Ffi.ptr_add(src_mem, ry.to_u64 * eff_sp), copy_w)
+          ry += 1_u32
+        end
+      end
+    end
+  end
   mut res = u_sm.Umd11Resource.new(
     magic: u_sm.UMD11_RESOURCE_MAGIC, dimension: dim, usage: usg, bind_flags: bf, map_flags: mf,
     misc_flags: misc, dxgi_format: fmt, vk_format: vk_fmt, width: w, height: h,
@@ -145,7 +169,9 @@ pub trusted def ddi_create_resource(h_device: RawPtr, p_create_res: RawPtr, h_re
     host_handle: hh, global_surf_id: gid, d3dkmt_alloc_handle: hh.to_u32,
     keyed_mutex_sync_id_lo: 0_u32, keyed_mutex_sync_id_hi: 0_u32,
     dynamic_ring_off_lo: 0_u32, dynamic_ring_off_hi: 0_u32,
-    allocation_size: slice_pitch * (if arr_sz > 0_u32 then arr_sz.to_u64 else 1_u64 end)
+    allocation_size: alloc_sz,
+    backing_cpu_ptr: backing_ptr,
+    last_mapped_ptr: backing_ptr
   )
   u_hcmd.mem_copy!(h_resource, Mem.addr_of(res), Mem.size_of[u_sm.Umd11Resource]())
 end
@@ -176,7 +202,8 @@ pub trusted def ddi_open_resource(h_device: RawPtr, p_open_res: RawPtr, h_resour
     a8_swizzle: if u_fmts.dxgi_format_a8_swizzle_needed?(priv.dxgi_format) then 1_u32 else 0_u32 end,
     host_handle: hh, global_surf_id: priv.global_surf_id, d3dkmt_alloc_handle: hh.to_u32,
     keyed_mutex_sync_id_lo: 0_u32, keyed_mutex_sync_id_hi: 0_u32,
-    dynamic_ring_off_lo: 0_u32, dynamic_ring_off_hi: 0_u32, allocation_size: priv.allocation_size
+    dynamic_ring_off_lo: 0_u32, dynamic_ring_off_hi: 0_u32, allocation_size: priv.allocation_size,
+    backing_cpu_ptr: Ffi.null, last_mapped_ptr: Ffi.null
   )
   u_hcmd.mem_copy!(h_resource, Mem.addr_of(res), Mem.size_of[u_sm.Umd11Resource]())
 end
@@ -185,6 +212,13 @@ end
 pub trusted def ddi_destroy_resource(h_device: RawPtr, h_resource: RawPtr)
   _ = h_device
   return if Ffi.null?(h_resource)
+  bp = u_hcmd.read_ptr_at(h_resource, Mem.offset_of[u_sm.Umd11Resource, :backing_cpu_ptr]())
+  sz = u_hcmd.read_u64_at(h_resource, Mem.offset_of[u_sm.Umd11Resource, :allocation_size]())
+  if !Ffi.null?(bp)
+    u_sm.res_free_backing!(bp, sz)
+    u_hcmd.write_ptr_at!(h_resource, Mem.offset_of[u_sm.Umd11Resource, :backing_cpu_ptr](), Ffi.null)
+    u_hcmd.write_ptr_at!(h_resource, Mem.offset_of[u_sm.Umd11Resource, :last_mapped_ptr](), Ffi.null)
+  end
   u_hcmd.write_u32_at!(h_resource, Mem.offset_of[u_sm.Umd11Resource, :magic](), 0_u32)
 end
 
@@ -212,18 +246,25 @@ pub trusted def ddi_resource_map(h_device: RawPtr, h_resource: RawPtr, subres: U
   lo_off = Mem.offset_of[u_sm.Umd11Resource, :dynamic_ring_off_lo]()
   hi_off = Mem.offset_of[u_sm.Umd11Resource, :dynamic_ring_off_hi]()
   shm_base = u_sm.device_shm_base(h_device)
+  backing_ptr = u_hcmd.read_ptr_at(h_resource, Mem.offset_of[u_sm.Umd11Resource, :backing_cpu_ptr]())
   if map_type == u_ddi.D3D10_DDI_MAP_WRITE_DISCARD
     al = dr.alloc_discard!(sz, align)
     if al.ok != 0_u32
       u_hcmd.write_u32_at!(h_resource, lo_off, (al.shm_va_offset & 0xFFFF_FFFF_u64).to_u32)
       u_hcmd.write_u32_at!(h_resource, hi_off, ((al.shm_va_offset >> 32_u64) & 0xFFFF_FFFF_u64).to_u32)
-      out_ptr = if shm_base != 0_u64 then u_sm.device_u64_to_ptr(shm_base + al.shm_va_offset) else Ffi.ptr_add(Ffi.null, al.shm_va_offset) end
+      out_ptr = if shm_base != 0_u64 then u_sm.device_u64_to_ptr(shm_base + al.shm_va_offset) else backing_ptr end
+    else
+      out_ptr = backing_ptr
     end
   elsif map_type == u_ddi.D3D10_DDI_MAP_WRITE_NOOVERWRITE
     dr.record_no_overwrite!
     cur_off = u_hcmd.read_u32_at(h_resource, lo_off).to_u64 | (u_hcmd.read_u32_at(h_resource, hi_off).to_u64 << 32_u64)
-    out_ptr = if shm_base != 0_u64 then u_sm.device_u64_to_ptr(shm_base + cur_off) else Ffi.ptr_add(Ffi.null, cur_off) end
+    out_ptr = if shm_base != 0_u64 then u_sm.device_u64_to_ptr(shm_base + cur_off) else backing_ptr end
+  else
+    # MAP_READ / MAP_WRITE / MAP_READWRITE (e.g. staging texture readback!)
+    out_ptr = backing_ptr
   end
+  u_hcmd.write_ptr_at!(h_resource, Mem.offset_of[u_sm.Umd11Resource, :last_mapped_ptr](), out_ptr)
   u_hcmd.mem_copy!(rptr, Mem.addr_of(dr), Mem.size_of[u_ring.DynamicStagingRing]())
   u_hcmd.write_ptr_at!(p_mapped, Mem.offset_of[u_ddi.D3d10DdiMappedSubresource, :pData](), out_ptr)
   u_hcmd.write_u32_at!(p_mapped, Mem.offset_of[u_ddi.D3d10DdiMappedSubresource, :RowPitch](), rp)
@@ -242,10 +283,28 @@ end
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_resource_update_subresource_up(
   h_device: RawPtr, h_dst: RawPtr, dst_subres: UInt32, p_dst_box: RawPtr,
-  p_sys_mem_up: RawPtr, row_pitch: UInt32, depth_pitch: UInt32
+  p_sys_mem_up: RawPtr, row_pitch: UInt32, depth_pitch: UInt32, copy_flags: UInt32
 )
-  _ = p_dst_box; _ = p_sys_mem_up
+  _ = p_dst_box; _ = copy_flags
   return if Ffi.null?(h_device) || Ffi.null?(h_dst)
+  dst_cpu = u_hcmd.read_ptr_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :backing_cpu_ptr]())
+  if !Ffi.null?(dst_cpu) && !Ffi.null?(p_sys_mem_up)
+    alloc_sz = u_hcmd.read_u64_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :allocation_size]())
+    dim = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :dimension]())
+    if dim == u_ddi.D3D10DDIRESOURCE_BUFFER || dim == u_ddi.D3D11DDIRESOURCE_BUFFEREX
+      u_hcmd.mem_copy!(dst_cpu, p_sys_mem_up, alloc_sz)
+    else
+      h = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :height]())
+      drp = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :row_pitch]()).to_u64
+      srp = if row_pitch > 0_u32 then row_pitch.to_u64 else drp end
+      cw = if srp < drp then srp else drp end
+      mut y: UInt32 = 0_u32
+      while y < h
+        u_hcmd.mem_copy!(Ffi.ptr_add(dst_cpu, y.to_u64 * drp), Ffi.ptr_add(p_sys_mem_up, y.to_u64 * srp), cw)
+        y += 1_u32
+      end
+    end
+  end
   hh = u_hcmd.read_u64_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :host_handle]())
   u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_COPY_BUFFER_TO_IMAGE, hh.to_u32, dst_subres, row_pitch, depth_pitch)
 end
@@ -253,6 +312,7 @@ end
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_resource_copy(h_device: RawPtr, h_dst: RawPtr, h_src: RawPtr)
   return if Ffi.null?(h_device) || Ffi.null?(h_dst) || Ffi.null?(h_src)
+  u_sm.copy_resource_backing!(h_dst, h_src)
   dim = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :dimension]())
   dst_h = u_hcmd.read_u64_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :host_handle]())
   src_h = u_hcmd.read_u64_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :host_handle]())
@@ -263,10 +323,11 @@ end
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_resource_copy_region(
   h_device: RawPtr, h_dst: RawPtr, dst_subres: UInt32, dst_x: UInt32, dst_y: UInt32, dst_z: UInt32,
-  h_src: RawPtr, src_subres: UInt32, p_src_box: RawPtr
+  h_src: RawPtr, src_subres: UInt32, p_src_box: RawPtr, copy_flags: UInt32
 )
-  _ = dst_z; _ = p_src_box
+  _ = dst_z; _ = p_src_box; _ = copy_flags
   return if Ffi.null?(h_device) || Ffi.null?(h_dst) || Ffi.null?(h_src)
+  u_sm.copy_resource_backing!(h_dst, h_src)
   u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_COPY_IMAGE, dst_subres, src_subres, dst_x, dst_y)
 end
 
@@ -275,13 +336,15 @@ pub trusted def ddi_resource_resolve_subresource(
   h_device: RawPtr, h_dst: RawPtr, dst_subres: UInt32, h_src: RawPtr, src_subres: UInt32, fmt: UInt32
 )
   return if Ffi.null?(h_device) || Ffi.null?(h_dst) || Ffi.null?(h_src)
+  u_sm.copy_resource_backing!(h_dst, h_src)
   u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_RESOLVE_IMAGE, dst_subres, src_subres, fmt, 0_u32)
 end
 
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_discard(h_device: RawPtr, p_discard: RawPtr)
-  return if Ffi.null?(h_device) || Ffi.null?(p_discard)
-  u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_DISCARD_ATTACHMENT, 1_u32, 0_u32, 0_u32, 0_u32)
+pub trusted def ddi_discard(h_device: RawPtr, handle_type: UInt32, h_obj: RawPtr, p_rects: RawPtr, num_rects: UInt32)
+  _ = handle_type; _ = p_rects
+  return if Ffi.null?(h_device) || Ffi.null?(h_obj)
+  u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_DISCARD_ATTACHMENT, 1_u32, num_rects, 0_u32, 0_u32)
 end
 
 # ============================================================================
@@ -289,9 +352,9 @@ end
 # ============================================================================
 
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_calc_private_view_size(h_device: RawPtr, p_desc: RawPtr) -> UInt64
+pub trusted def ddi_calc_private_view_size(h_device: RawPtr, p_desc: RawPtr) -> USize
   _ = h_device; _ = p_desc
-  Mem.size_of[u_sm.Umd11View]()
+  Mem.size_of[u_sm.Umd11View]().to_size
 end
 
 trusted def create_view_common!(h_device: RawPtr, h_view: RawPtr, kind: UInt32, fmt: UInt32, res_ptr: RawPtr, plane: UInt32)
@@ -344,9 +407,9 @@ pub trusted def ddi_destroy_view(h_device: RawPtr, h_view: RawPtr)
 end
 
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_calc_private_shader_size(h_device: RawPtr, p_code: RawPtr, p_sigs: RawPtr) -> UInt64
+pub trusted def ddi_calc_private_shader_size(h_device: RawPtr, p_code: RawPtr, p_sigs: RawPtr) -> USize
   _ = h_device; _ = p_code; _ = p_sigs
-  Mem.size_of[u_sm.Umd11Shader]()
+  Mem.size_of[u_sm.Umd11Shader]().to_size
 end
 
 pub trusted def create_shader_stage!(h_device: RawPtr, h_shader: RawPtr, stage: UInt32, has_so: UInt32)
@@ -356,8 +419,8 @@ pub trusted def create_shader_stage!(h_device: RawPtr, h_shader: RawPtr, stage: 
   mut s = u_sm.Umd11Shader.new(
     magic: u_sm.UMD11_SHADER_MAGIC, stage: stage, spirv_len: 0_u32,
     has_stream_out: has_so, patch_control_points: 0_u32,
-    used_set_mask: 1_u32 << set_idx, host_module_handle: hh,
-    blake3_hash: FixedArray.filled(0_u8)
+    used_set_mask: 1_u32 << set_idx, has_const_color: 0_u32, const_rgba: 0_u32,
+    host_module_handle: hh, blake3_hash: FixedArray.filled(0_u8)
   )
   u_hcmd.mem_copy!(h_shader, Mem.addr_of(s), Mem.size_of[u_sm.Umd11Shader]())
 end
@@ -370,8 +433,14 @@ end
 
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_create_pixel_shader(h_device: RawPtr, p_code: RawPtr, h_shader: RawPtr, h_rt_shader: RawPtr, p_sigs: RawPtr)
-  _ = p_code; _ = h_rt_shader; _ = p_sigs
+  _ = h_rt_shader; _ = p_sigs
   create_shader_stage!(h_device, h_shader, u_sm.STAGE_PS, 0_u32)
+  return if Ffi.null?(h_shader) || Ffi.null?(p_code)
+  parsed = u_sm.parse_ps_const_color_rgba(p_code)
+  if (parsed >> 32_u64) != 0_u64
+    u_hcmd.write_u32_at!(h_shader, Mem.offset_of[u_sm.Umd11Shader, :has_const_color](), 1_u32)
+    u_hcmd.write_u32_at!(h_shader, Mem.offset_of[u_sm.Umd11Shader, :const_rgba](), (parsed & 0xFFFF_FFFF_u64).to_u32)
+  end
 end
 
 #[extern_c(no_unwind, system)]
@@ -382,9 +451,9 @@ pub trusted def ddi_destroy_shader(h_device: RawPtr, h_shader: RawPtr)
 end
 
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_calc_private_elem_layout_size(h_device: RawPtr, p_desc: RawPtr) -> UInt64
+pub trusted def ddi_calc_private_elem_layout_size(h_device: RawPtr, p_desc: RawPtr) -> USize
   _ = h_device; _ = p_desc
-  Mem.size_of[u_sm.Umd11InputLayout]()
+  Mem.size_of[u_sm.Umd11InputLayout]().to_size
 end
 
 #[extern_c(no_unwind, system)]
@@ -401,9 +470,9 @@ pub trusted def ddi_destroy_elem_layout(h_device: RawPtr, h_layout: RawPtr)
 end
 
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_calc_private_blend_state_size(h_device: RawPtr, p_desc: RawPtr) -> UInt64
+pub trusted def ddi_calc_private_blend_state_size(h_device: RawPtr, p_desc: RawPtr) -> USize
   _ = h_device; _ = p_desc
-  Mem.size_of[u_sm.Umd11BlendState]()
+  Mem.size_of[u_sm.Umd11BlendState]().to_size
 end
 
 #[extern_c(no_unwind, system)]
@@ -423,9 +492,9 @@ pub trusted def ddi_destroy_blend_state(h_device: RawPtr, h_state: RawPtr)
 end
 
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_calc_private_ds_state_size(h_device: RawPtr, p_desc: RawPtr) -> UInt64
+pub trusted def ddi_calc_private_ds_state_size(h_device: RawPtr, p_desc: RawPtr) -> USize
   _ = h_device; _ = p_desc
-  Mem.size_of[u_sm.Umd11DepthStencilState]()
+  Mem.size_of[u_sm.Umd11DepthStencilState]().to_size
 end
 
 #[extern_c(no_unwind, system)]
@@ -445,9 +514,9 @@ pub trusted def ddi_destroy_ds_state(h_device: RawPtr, h_state: RawPtr)
 end
 
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_calc_private_rast_state_size(h_device: RawPtr, p_desc: RawPtr) -> UInt64
+pub trusted def ddi_calc_private_rast_state_size(h_device: RawPtr, p_desc: RawPtr) -> USize
   _ = h_device; _ = p_desc
-  Mem.size_of[u_sm.Umd11RasterizerState]()
+  Mem.size_of[u_sm.Umd11RasterizerState]().to_size
 end
 
 #[extern_c(no_unwind, system)]
@@ -468,9 +537,9 @@ pub trusted def ddi_destroy_rast_state(h_device: RawPtr, h_state: RawPtr)
 end
 
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_calc_private_sampler_size(h_device: RawPtr, p_desc: RawPtr) -> UInt64
+pub trusted def ddi_calc_private_sampler_size(h_device: RawPtr, p_desc: RawPtr) -> USize
   _ = h_device; _ = p_desc
-  Mem.size_of[u_sm.Umd11SamplerState]()
+  Mem.size_of[u_sm.Umd11SamplerState]().to_size
 end
 
 #[extern_c(no_unwind, system)]
@@ -663,8 +732,8 @@ end
 
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_clear_render_target_view(h_device: RawPtr, h_rtv: RawPtr, p_color_rgba: RawPtr)
-  _ = p_color_rgba
   return if Ffi.null?(h_device) || Ffi.null?(h_rtv)
+  u_sm.clear_rtv_backing!(h_rtv, p_color_rgba)
   vh = u_hcmd.read_u64_at(h_rtv, Mem.offset_of[u_sm.Umd11View, :host_view_handle]())
   u_sm.device_record_hcmd_u64_2!(h_device, u_hcmd.HCMD_CLEAR_COLOR_IMAGE, vh, 0_u64)
 end
@@ -678,12 +747,15 @@ pub trusted def ddi_clear_depth_stencil_view(h_device: RawPtr, h_dsv: RawPtr, fl
 end
 
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_clear_view(h_device: RawPtr, h_view: RawPtr, p_color: RawPtr, p_rects: RawPtr, num_rects: UInt32)
-  _ = p_color; _ = p_rects
+pub trusted def ddi_clear_view(h_device: RawPtr, view_type: UInt32, h_view: RawPtr, p_color: RawPtr, p_rects: RawPtr, num_rects: UInt32)
+  _ = p_rects
   return if Ffi.null?(h_device) || Ffi.null?(h_view)
+  if view_type == 1_u32 && !Ffi.null?(p_color)
+    u_sm.clear_rtv_backing!(h_view, p_color)
+  end
   vh = u_hcmd.read_u64_at(h_view, Mem.offset_of[u_sm.Umd11View, :host_view_handle]())
   vk = u_hcmd.read_u32_at(h_view, Mem.offset_of[u_sm.Umd11View, :view_kind]())
-  u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_CLEAR_COLOR_IMAGE, vh.to_u32, num_rects, vk, 0_u32)
+  u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_CLEAR_COLOR_IMAGE, vh.to_u32, num_rects, vk, view_type)
 end
 
 trusted def bump_draw_count!(h_device: RawPtr)
@@ -695,6 +767,7 @@ end
 pub trusted def ddi_draw(h_device: RawPtr, vertex_count: UInt32, start_vertex: UInt32)
   return if Ffi.null?(h_device)
   bump_draw_count!(h_device)
+  u_sm.rasterize_bound_triangles!(h_device, vertex_count, start_vertex)
   u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_DRAW, vertex_count, 1_u32, start_vertex, 0_u32)
 end
 

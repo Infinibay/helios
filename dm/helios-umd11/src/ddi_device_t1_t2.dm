@@ -221,6 +221,13 @@ pub trusted def ddi_set_resource_min_lod(h_device: RawPtr, h_res: RawPtr, min_lo
 end
 
 #[extern_c(no_unwind, system)]
+pub trusted def ddi_srv_read_after_write_hazard(h_device: RawPtr, h_srv: RawPtr, h_res: RawPtr)
+  _ = h_srv; _ = h_res
+  return if Ffi.null?(h_device)
+  u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_PIPELINE_BARRIER2, 1_u32, 0_u32, 0_u32, 0_u32)
+end
+
+#[extern_c(no_unwind, system)]
 pub trusted def ddi_read_after_write_hazard(h_device: RawPtr, h_obj: RawPtr)
   _ = h_obj
   return if Ffi.null?(h_device)
@@ -228,9 +235,9 @@ pub trusted def ddi_read_after_write_hazard(h_device: RawPtr, h_obj: RawPtr)
 end
 
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_calc_private_query_size(h_device: RawPtr, p_create_query: RawPtr) -> UInt64
+pub trusted def ddi_calc_private_query_size(h_device: RawPtr, p_create_query: RawPtr) -> USize
   _ = h_device; _ = p_create_query
-  Mem.size_of[u_sm.Umd11Query]()
+  Mem.size_of[u_sm.Umd11Query]().to_size
 end
 
 #[extern_c(no_unwind, system)]
@@ -433,9 +440,9 @@ end
 # ============================================================================
 
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_calc_private_cmdlist_size(h_device: RawPtr, p_arg: RawPtr) -> UInt64
+pub trusted def ddi_calc_private_cmdlist_size(h_device: RawPtr, p_arg: RawPtr) -> USize
   _ = h_device; _ = p_arg
-  Mem.size_of[u_sm.Umd11CommandList]()
+  Mem.size_of[u_sm.Umd11CommandList]().to_size
 end
 
 #[extern_c(no_unwind, system)]
@@ -491,9 +498,37 @@ pub trusted def ddi_check_deferred_ctx_handle_sizes(h_device: RawPtr, p_num: Raw
 end
 
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_calc_deferred_ctx_handle_size(h_device: RawPtr, h_type: UInt32, p_obj: RawPtr) -> UInt64
+pub trusted def ddi_calc_deferred_ctx_handle_size(h_device: RawPtr, h_type: UInt32, p_obj: RawPtr) -> USize
   _ = h_device; _ = h_type; _ = p_obj
-  0_u64
+  0_u64.to_size
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_calc_private_deferred_ctx_size(h_device: RawPtr, p_arg: RawPtr) -> USize
+  _ = h_device; _ = p_arg
+  Mem.size_of[u_sm.Umd11Device]().to_size
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_create_deferred_ctx(h_device: RawPtr, p_arg: RawPtr)
+  _ = h_device; _ = p_arg
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_recycle_cmdlist(h_device: RawPtr, h_cmdlist: RawPtr)
+  _ = h_device; _ = h_cmdlist
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_recycle_create_cmdlist(h_device: RawPtr, p_arg: RawPtr, h_cmdlist: RawPtr, h_rt_cmdlist: RawPtr) -> Int32
+  ddi_create_cmdlist(h_device, p_arg, h_cmdlist, h_rt_cmdlist)
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_recycle_create_deferred_ctx(h_device: RawPtr, p_arg: RawPtr) -> Int32
+  _ = h_device; _ = p_arg
+  u_ddi.S_OK
 end
 
 #[extern_c(no_unwind, system)]
@@ -647,15 +682,96 @@ pub trusted def ddi_assign_debug_binary(h_device: RawPtr, h_shader: RawPtr, size
   _ = h_device; _ = h_shader; _ = size; _ = p_binary
 end
 
+# Exact WDDM 1.3 & WDDM 2.0 device callbacks (slots 155..167, exact x86 __stdcall arg counts!)
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_update_tile_mappings(
+  h_dev: RawPtr, h_res: RawPtr, n_reg: UInt32, p_c: RawPtr, p_s: RawPtr,
+  h_pool: RawPtr, n_rng: UInt32, p_rf: RawPtr, p_po: RawPtr, p_rc: RawPtr, flags: UInt32
+)
+  _ = h_dev; _ = h_res; _ = n_reg; _ = p_c; _ = p_s; _ = h_pool; _ = n_rng; _ = p_rf; _ = p_po; _ = p_rc; _ = flags
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_copy_tile_mappings(h_dev: RawPtr, h_dst: RawPtr, p_dc: RawPtr, h_src: RawPtr, p_sc: RawPtr, p_sz: RawPtr, flags: UInt32)
+  _ = h_dev; _ = h_dst; _ = p_dc; _ = h_src; _ = p_sc; _ = p_sz; _ = flags
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_copy_tiles(h_dev: RawPtr, h_res: RawPtr, p_c: RawPtr, p_s: RawPtr, h_buf: RawPtr, buf_off: UInt64, flags: UInt32)
+  _ = h_dev; _ = h_res; _ = p_c; _ = p_s; _ = h_buf; _ = buf_off; _ = flags
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_update_tiles(h_dev: RawPtr, h_res: RawPtr, p_c: RawPtr, p_s: RawPtr, p_src: RawPtr, flags: UInt32)
+  _ = h_dev; _ = h_res; _ = p_c; _ = p_s; _ = p_src; _ = flags
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_tiled_resource_barrier(h_dev: RawPtr, t_bef: UInt32, h_bef: RawPtr, t_aft: UInt32, h_aft: RawPtr)
+  _ = h_dev; _ = t_bef; _ = h_bef; _ = t_aft; _ = h_aft
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_get_mip_packing(h_dev: RawPtr, h_res: RawPtr, p_packed: RawPtr, p_tiles: RawPtr)
+  _ = h_dev; _ = h_res
+  if !Ffi.null?(p_packed) then u_hcmd.write_u32_at!(p_packed, 0_u64, 0_u32) end
+  if !Ffi.null?(p_tiles) then u_hcmd.write_u32_at!(p_tiles, 0_u64, 0_u32) end
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_resize_tile_pool(h_dev: RawPtr, h_pool: RawPtr, new_sz: UInt64)
+  _ = h_dev; _ = h_pool; _ = new_sz
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_set_marker(h_dev: RawPtr)
+  _ = h_dev
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_set_marker_mode(h_dev: RawPtr, mtype: UInt32, flags: UInt32)
+  _ = flags
+  return if Ffi.null?(h_dev)
+  u_hcmd.write_u32_at!(h_dev, Mem.offset_of[u_sm.Umd11Device, :marker_mode](), mtype)
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_set_hw_protection(h_dev: RawPtr, h_res: RawPtr, prot: Int32)
+  _ = h_dev; _ = h_res; _ = prot
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_get_resource_layout(
+  h_dev: RawPtr, h_res: RawPtr, subres_cnt: UInt32, p_kmt: RawPtr,
+  p_layout: RawPtr, p_mip_swiz: RawPtr, p_subres: RawPtr
+)
+  _ = h_dev; _ = h_res; _ = subres_cnt; _ = p_subres
+  if !Ffi.null?(p_kmt) then u_hcmd.write_u32_at!(p_kmt, 0_u64, 0_u32) end
+  if !Ffi.null?(p_layout) then u_hcmd.write_u32_at!(p_layout, 0_u64, 0_u32) end
+  if !Ffi.null?(p_mip_swiz) then u_hcmd.write_u32_at!(p_mip_swiz, 0_u64, 0_u32) end
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_retrieve_shader_comment(h_dev: RawPtr, h_sh: RawPtr, p_buf: RawPtr, p_cnt: RawPtr) -> Int32
+  _ = h_dev; _ = h_sh; _ = p_buf
+  if !Ffi.null?(p_cnt) then u_hcmd.write_u32_at!(p_cnt, 0_u64, 0_u32) end
+  u_ddi.S_OK
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_set_hw_protection_state(h_dev: RawPtr, enable: Int32)
+  _ = h_dev; _ = enable
+end
+
 # ============================================================================
-# 5. Complete Non-NULL 156-Slot D3D11_1DDI_DEVICEFUNCS Populator
+# 5. Complete Exact 168-Slot D3DWDDM2_0DDI_DEVICEFUNCS Populator (0x540 x64 / 0x2A0 x86)
 # ============================================================================
 
 #[extern_c(no_unwind, system)]
 pub trusted def fill_d3d11_1_device_funcs!(p_funcs: RawPtr)
   return if Ffi.null?(p_funcs)
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DEFAULT_CB_UPDATE_SUBRES_UP, Ffi.fn_addr(u_t0.ddi_resource_update_subresource_up))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_VS_SET_CONSTANT_BUFFERS, Ffi.fn_addr(ddi_vs_set_cbs))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_VS_SET_CONSTANT_BUFFERS, Ffi.fn_addr(ddi_vs_set_cbs1))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_PS_SET_SHADER_RESOURCES, Ffi.fn_addr(ddi_ps_set_srvs))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_PS_SET_SHADER, Ffi.fn_addr(u_t0.ddi_ps_set_shader))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_PS_SET_SAMPLERS, Ffi.fn_addr(ddi_ps_set_samplers))
@@ -667,7 +783,7 @@ pub trusted def fill_d3d11_1_device_funcs!(p_funcs: RawPtr)
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DYNAMIC_CB_MAP_DISCARD, Ffi.fn_addr(u_t0.ddi_resource_map))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DYNAMIC_IA_BUFFER_MAP_DISCARD, Ffi.fn_addr(u_t0.ddi_resource_map))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DYNAMIC_CB_UNMAP, Ffi.fn_addr(u_t0.ddi_resource_unmap))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_PS_SET_CONSTANT_BUFFERS, Ffi.fn_addr(ddi_ps_set_cbs))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_PS_SET_CONSTANT_BUFFERS, Ffi.fn_addr(ddi_ps_set_cbs1))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_IA_SET_INPUT_LAYOUT, Ffi.fn_addr(u_t0.ddi_ia_set_input_layout))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_IA_SET_VERTEX_BUFFERS, Ffi.fn_addr(u_t0.ddi_ia_set_vertex_buffers))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_IA_SET_INDEX_BUFFER, Ffi.fn_addr(u_t0.ddi_ia_set_index_buffer))
@@ -675,7 +791,7 @@ pub trusted def fill_d3d11_1_device_funcs!(p_funcs: RawPtr)
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DRAW_INSTANCED, Ffi.fn_addr(u_t0.ddi_draw_instanced))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DYNAMIC_RES_MAP_DISCARD, Ffi.fn_addr(u_t0.ddi_resource_map))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DYNAMIC_RES_UNMAP, Ffi.fn_addr(u_t0.ddi_resource_unmap))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_GS_SET_CONSTANT_BUFFERS, Ffi.fn_addr(ddi_gs_set_cbs))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_GS_SET_CONSTANT_BUFFERS, Ffi.fn_addr(ddi_gs_set_cbs1))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_GS_SET_SHADER, Ffi.fn_addr(ddi_gs_set_shader))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_IA_SET_TOPOLOGY, Ffi.fn_addr(u_t0.ddi_ia_set_topology))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_STAGING_RES_MAP, Ffi.fn_addr(u_t0.ddi_resource_map))
@@ -685,7 +801,7 @@ pub trusted def fill_d3d11_1_device_funcs!(p_funcs: RawPtr)
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_GS_SET_SHADER_RESOURCES, Ffi.fn_addr(ddi_gs_set_srvs))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_GS_SET_SAMPLERS, Ffi.fn_addr(ddi_gs_set_samplers))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_SET_RENDER_TARGETS, Ffi.fn_addr(u_t0.ddi_set_render_targets))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_SHADER_RES_VIEW_READ_AFTER_WRITE_HAZARD, Ffi.fn_addr(ddi_read_after_write_hazard))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_SHADER_RES_VIEW_READ_AFTER_WRITE_HAZARD, Ffi.fn_addr(ddi_srv_read_after_write_hazard))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_RES_READ_AFTER_WRITE_HAZARD, Ffi.fn_addr(ddi_read_after_write_hazard))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_SET_BLEND_STATE, Ffi.fn_addr(u_t0.ddi_set_blend_state))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_SET_DEPTH_STENCIL_STATE, Ffi.fn_addr(u_t0.ddi_set_depth_stencil_state))
@@ -771,15 +887,21 @@ trusted def fill_d3d11_1_device_funcs_part3!(p_funcs: RawPtr)
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_HS_SET_SHADER_RESOURCES, Ffi.fn_addr(ddi_hs_set_srvs))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_HS_SET_SHADER, Ffi.fn_addr(ddi_hs_set_shader))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_HS_SET_SAMPLERS, Ffi.fn_addr(ddi_hs_set_samplers))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_HS_SET_CONSTANT_BUFFERS, Ffi.fn_addr(ddi_hs_set_cbs))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_HS_SET_CONSTANT_BUFFERS, Ffi.fn_addr(ddi_hs_set_cbs1))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DS_SET_SHADER_RESOURCES, Ffi.fn_addr(ddi_ds_set_srvs))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DS_SET_SHADER, Ffi.fn_addr(ddi_ds_set_shader))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DS_SET_SAMPLERS, Ffi.fn_addr(ddi_ds_set_samplers))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DS_SET_CONSTANT_BUFFERS, Ffi.fn_addr(ddi_ds_set_cbs))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DS_SET_CONSTANT_BUFFERS, Ffi.fn_addr(ddi_ds_set_cbs1))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CREATE_HULL_SHADER, Ffi.fn_addr(ddi_create_hull_shader))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CREATE_DOMAIN_SHADER, Ffi.fn_addr(ddi_create_domain_shader))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CHECK_DEFERRED_CTX_HANDLE_SIZES, Ffi.fn_addr(ddi_check_deferred_ctx_handle_sizes))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CALC_DEFERRED_CTX_HANDLE_SIZE, Ffi.fn_addr(ddi_calc_deferred_ctx_handle_size))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CALC_PRIV_DEFERRED_CTX_SIZE, Ffi.fn_addr(ddi_calc_private_deferred_ctx_size))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CREATE_DEFERRED_CTX, Ffi.fn_addr(ddi_create_deferred_ctx))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_ABANDON_CMDLIST, Ffi.fn_addr(ddi_abandon_cmdlist))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CALC_PRIV_CMDLIST_SIZE, Ffi.fn_addr(ddi_calc_private_cmdlist_size))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CREATE_CMDLIST, Ffi.fn_addr(ddi_create_cmdlist))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DESTROY_CMDLIST, Ffi.fn_addr(ddi_destroy_cmdlist))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CALC_PRIV_TESS_SHADER_SIZE, Ffi.fn_addr(u_t0.ddi_calc_private_shader_size))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_PS_SET_SHADER_WITH_IFACES, Ffi.fn_addr(ddi_set_shader_with_ifaces))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_VS_SET_SHADER_WITH_IFACES, Ffi.fn_addr(ddi_set_shader_with_ifaces))
@@ -791,31 +913,37 @@ trusted def fill_d3d11_1_device_funcs_part3!(p_funcs: RawPtr)
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CS_SET_SHADER, Ffi.fn_addr(ddi_cs_set_shader))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CS_SET_SHADER_RESOURCES, Ffi.fn_addr(ddi_cs_set_srvs))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CS_SET_SAMPLERS, Ffi.fn_addr(ddi_cs_set_samplers))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CS_SET_CONSTANT_BUFFERS, Ffi.fn_addr(ddi_cs_set_cbs))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CS_SET_CONSTANT_BUFFERS, Ffi.fn_addr(ddi_cs_set_cbs1))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CALC_PRIV_UAV_SIZE, Ffi.fn_addr(u_t0.ddi_calc_private_view_size))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CREATE_UAV, Ffi.fn_addr(ddi_create_uav))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DESTROY_UAV, Ffi.fn_addr(u_t0.ddi_destroy_view))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CS_SET_UAVS, Ffi.fn_addr(ddi_cs_set_uavs))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CLEAR_UAV_UINT, Ffi.fn_addr(ddi_clear_uav_uint))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CLEAR_UAV_FLOAT, Ffi.fn_addr(ddi_clear_uav_float))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CS_SET_UAVS, Ffi.fn_addr(ddi_cs_set_uavs))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DISPATCH, Ffi.fn_addr(ddi_dispatch))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DISPATCH_INDIRECT, Ffi.fn_addr(ddi_dispatch_indirect))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_SET_RES_MIN_LOD, Ffi.fn_addr(ddi_set_resource_min_lod))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_COPY_STRUCTURE_COUNT, Ffi.fn_addr(ddi_copy_structure_count))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CALC_PRIV_CMDLIST_SIZE, Ffi.fn_addr(ddi_calc_private_cmdlist_size))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CREATE_CMDLIST, Ffi.fn_addr(ddi_create_cmdlist))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DESTROY_CMDLIST, Ffi.fn_addr(ddi_destroy_cmdlist))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_ABANDON_CMDLIST, Ffi.fn_addr(ddi_abandon_cmdlist))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_RECYCLE_CMDLIST, Ffi.fn_addr(ddi_recycle_cmdlist))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_RECYCLE_CREATE_CMDLIST, Ffi.fn_addr(ddi_recycle_create_cmdlist))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_RECYCLE_CREATE_DEFERRED_CTX, Ffi.fn_addr(ddi_recycle_create_deferred_ctx))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_RECYCLE_DESTROY_CMDLIST, Ffi.fn_addr(ddi_destroy_cmdlist))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DISCARD, Ffi.fn_addr(u_t0.ddi_discard))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_ASSIGN_DEBUG_BINARY, Ffi.fn_addr(ddi_assign_debug_binary))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DYNAMIC_CB_MAP_NOOVERWRITE, Ffi.fn_addr(u_t0.ddi_resource_map))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CHECK_DIRECT_FLIP_SUPPORT, Ffi.fn_addr(ddi_check_direct_flip_support))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CLEAR_VIEW, Ffi.fn_addr(u_t0.ddi_clear_view))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_VS_SET_CONSTANT_BUFFERS1, Ffi.fn_addr(ddi_vs_set_cbs1))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_PS_SET_CONSTANT_BUFFERS1, Ffi.fn_addr(ddi_ps_set_cbs1))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_GS_SET_CONSTANT_BUFFERS1, Ffi.fn_addr(ddi_gs_set_cbs1))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_HS_SET_CONSTANT_BUFFERS1, Ffi.fn_addr(ddi_hs_set_cbs1))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DS_SET_CONSTANT_BUFFERS1, Ffi.fn_addr(ddi_ds_set_cbs1))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CS_SET_CONSTANT_BUFFERS1, Ffi.fn_addr(ddi_cs_set_cbs1))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_SWAP_DEVICE_CONTEXT_STATE, Ffi.fn_addr(ddi_swap_device_context_state))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_UPDATE_TILE_MAPPINGS, Ffi.fn_addr(ddi_update_tile_mappings))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_COPY_TILE_MAPPINGS, Ffi.fn_addr(ddi_copy_tile_mappings))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_COPY_TILES, Ffi.fn_addr(ddi_copy_tiles))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_UPDATE_TILES, Ffi.fn_addr(ddi_update_tiles))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_TILED_RESOURCE_BARRIER, Ffi.fn_addr(ddi_tiled_resource_barrier))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_GET_MIP_PACKING, Ffi.fn_addr(ddi_get_mip_packing))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_RESIZE_TILE_POOL, Ffi.fn_addr(ddi_resize_tile_pool))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_SET_MARKER, Ffi.fn_addr(ddi_set_marker))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_SET_MARKER_MODE, Ffi.fn_addr(ddi_set_marker_mode))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_SET_HARDWARE_PROTECTION, Ffi.fn_addr(ddi_set_hw_protection))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_GET_RESOURCE_LAYOUT, Ffi.fn_addr(ddi_get_resource_layout))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_RETRIEVE_SHADER_COMMENT, Ffi.fn_addr(ddi_retrieve_shader_comment))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_SET_HARDWARE_PROTECTION_STATE, Ffi.fn_addr(ddi_set_hw_protection_state))
 end

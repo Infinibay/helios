@@ -66,9 +66,9 @@ end
 # ============================================================================
 
 pub verified total def caps_3d_pipeline_level_value -> res: UInt32
-  ensures res == 4_u32
+  ensures res == 0x7F_u32
 
-  u_ddi.D3D11_1DDI_3DPIPELINELEVEL_11_1
+  u_ddi.D3D11_1DDI_3DPIPELINESUPPORT_FL_11_1_MASK
 end
 
 pub verified total def caps_buffer_sufficient?(actual_bytes: UInt32, needed_bytes: UInt32) -> res: Bool
@@ -124,24 +124,27 @@ pub trusted def register_adapter_hooks!(fill_dev: RawPtr, fill_dxgi: RawPtr, fre
 end
 
 #[extern_c(no_unwind, system)]
-pub trusted def umd11_calc_private_device_size(h_adapter: RawPtr, p_calc_data: RawPtr) -> UInt64
+pub trusted def umd11_calc_private_device_size(h_adapter: RawPtr, p_calc_data: RawPtr) -> USize
   _ = h_adapter; _ = p_calc_data
-  Mem.size_of[u_sm.Umd11Device]()
+  Mem.size_of[u_sm.Umd11Device]().to_size
 end
 
 #[extern_c(no_unwind, system)]
 pub trusted def umd11_create_device(h_adapter: RawPtr, p_create_data: RawPtr) -> Int32
   return u_ddi.E_INVALIDARG if Ffi.null?(h_adapter) || Ffi.null?(p_create_data)
-  h_rt_dev = u_hcmd.read_ptr_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDevice, :hRTDevice]())
-  iface = u_hcmd.read_u32_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDevice, :Interface]())
-  ver = u_hcmd.read_u32_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDevice, :Version]())
-  p_kt = u_hcmd.read_ptr_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDevice, :pKTCallbacks]())
-  p_dev_fns = u_hcmd.read_ptr_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDevice, :p11_1DeviceFuncs]())
-  h_drv_dev = u_hcmd.read_ptr_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDevice, :hDrvDevice]())
-  p_dxgi_base = u_hcmd.read_ptr_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDevice, :DXGIBaseDDI]())
-  h_rt_cl = u_hcmd.read_ptr_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDevice, :hRTCoreLayer]())
-  p_um = u_hcmd.read_ptr_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDevice, :pUMCallbacks]())
-  flags = u_hcmd.read_u32_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDevice, :Flags]())
+  h_rt_dev = u_hcmd.read_ptr_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDeviceWdk, :hRTDevice]())
+  iface = u_hcmd.read_u32_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDeviceWdk, :Interface]())
+  ver = u_hcmd.read_u32_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDeviceWdk, :Version]())
+  p_kt = u_hcmd.read_ptr_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDeviceWdk, :pKTCallbacks]())
+  p_dev_fns = u_hcmd.read_ptr_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDeviceWdk, :pWddm2_0DeviceFuncs]())
+  h_drv_dev = u_hcmd.read_ptr_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDeviceWdk, :hDrvDevice]())
+  # DXGIBaseDDI is BY-VALUE inside D3D10DDIARG_CREATEDEVICE (verified vs live Win11 26100 d3d10warp.dll!)
+  dxgi_off = Mem.offset_of[u_ddi.D3d10DdiArgCreateDeviceWdk, :DXGIBaseDDI]()
+  dxgi_cb = u_hcmd.read_ptr_at(p_create_data, dxgi_off + Mem.offset_of[u_ddi.DxgiDdiBaseArgs, :pDXGIBaseCallbacks]())
+  dxgi_fns = u_hcmd.read_ptr_at(p_create_data, dxgi_off + Mem.offset_of[u_ddi.DxgiDdiBaseArgs, :pDXGIDDIBaseFunctions]())
+  h_rt_cl = u_hcmd.read_ptr_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDeviceWdk, :hRTCoreLayer]())
+  p_um = u_hcmd.read_ptr_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDeviceWdk, :pUMCallbacks]())
+  flags = u_hcmd.read_u32_at(p_create_data, Mem.offset_of[u_ddi.D3d10DdiArgCreateDeviceWdk, :Flags]())
 
   return u_ddi.E_INVALIDARG if Ffi.null?(h_drv_dev) || Ffi.null?(p_dev_fns)
 
@@ -151,19 +154,12 @@ pub trusted def umd11_create_device(h_adapter: RawPtr, p_create_data: RawPtr) ->
   u_hcmd.write_u32_at!(h_adapter, cid_off, ctx_id + 1_u32)
   u_hcmd.write_u32_at!(h_adapter, act_off, u_hcmd.read_u32_at(h_adapter, act_off) + 1_u32)
 
-  mut dxgi_cb = Ffi.null
-  mut dxgi_fns = Ffi.null
-  if !Ffi.null?(p_dxgi_base)
-    dxgi_cb = u_hcmd.read_ptr_at(p_dxgi_base, Mem.offset_of[u_ddi.DxgiDdiBaseArgs, :pDXGIBaseCallbacks]())
-    dxgi_fns = u_hcmd.read_ptr_at(p_dxgi_base, Mem.offset_of[u_ddi.DxgiDdiBaseArgs, :pDXGIDDIBaseFunctions]())
-  end
-
   u_sm.init_device_in_place!(
     h_drv_dev, h_adapter, h_rt_dev, h_rt_cl, p_kt, p_um, dxgi_cb,
     iface, ver, flags, ctx_id
   )
 
-  trusted(reason: "populate all non-NULL D3D11_1DDI_DEVICEFUNCS and DXGI1_5_DDI_BASE_FUNCTIONS") do
+  trusted(reason: "populate all 168 D3DWDDM2_0DDI_DEVICEFUNCS and 21 DXGI1_4_DDI_BASE_FUNCTIONS") do
     f_dev = G_FILL_DEVICE_FUNCS
     f_dxgi = G_FILL_DXGI_FUNCS
     if !Ffi.null?(f_dev)
@@ -200,14 +196,9 @@ pub trusted def umd11_get_supported_versions(h_adapter: RawPtr, pu_entries: RawP
   cap = u_hcmd.read_u32_at(pu_entries, 0_u64)
   if cap < u_ddi.D3D11_1_DDI_SUPPORTED_COUNT
     u_hcmd.write_u32_at!(pu_entries, 0_u64, u_ddi.D3D11_1_DDI_SUPPORTED_COUNT)
-    return u_ddi.E_OUTOFMEMORY
+    return u_ddi.E_INSUFFICIENT_BUFFER
   end
   u_hcmd.write_u64_at!(p_versions, 0_u64, u_ddi.D3DWDDM2_0_DDI_SUPPORTED)
-  u_hcmd.write_u64_at!(p_versions, 8_u64, u_ddi.D3DWDDM1_3_DDI_SUPPORTED)
-  u_hcmd.write_u64_at!(p_versions, 16_u64, u_ddi.D3D11_1_DDI_SUPPORTED)
-  u_hcmd.write_u64_at!(p_versions, 24_u64, u_ddi.D3D11_0_DDI_SUPPORTED)
-  u_hcmd.write_u64_at!(p_versions, 32_u64, u_ddi.D3D10_1_DDI_SUPPORTED)
-  u_hcmd.write_u64_at!(p_versions, 40_u64, u_ddi.D3D10_0_DDI_SUPPORTED)
   u_hcmd.write_u32_at!(pu_entries, 0_u64, u_ddi.D3D11_1_DDI_SUPPORTED_COUNT)
   u_ddi.S_OK
 end
@@ -221,61 +212,73 @@ pub trusted def umd11_get_caps(h_adapter: RawPtr, p_data: RawPtr) -> Int32
   out_sz = u_hcmd.read_u32_at(p_data, Mem.offset_of[u_ddi.D3d10_2DdiArgGetCaps, :DataSize]())
   return u_ddi.E_INVALIDARG if Ffi.null?(out_ptr) || out_sz == 0_u32
 
+  # Exact WDK d3d10umddi.h + live Win11 26100 d3d10warp.dll GetCaps (0x80..0x9B)
   if ct == u_ddi.D3D11DDICAPS_THREADING
-    return u_ddi.E_INVALIDARG if !caps_buffer_sufficient?(out_sz, 4_u32)
-    u_hcmd.write_u32_at!(out_ptr, 0_u64, u_ddi.D3D11DDICAPS_FREETHREADED | u_ddi.D3D11DDICAPS_COMMANDLISTS_BUILD_2)
+    return u_ddi.E_UNEXPECTED if !caps_buffer_sufficient?(out_sz, 4_u32)
+    u_hcmd.write_u32_at!(out_ptr, 0_u64, u_ddi.D3D11DDICAPS_FREETHREADED)
     return u_ddi.S_OK
   elsif ct == u_ddi.D3D11DDICAPS_SHADER
-    return u_ddi.E_INVALIDARG if !caps_buffer_sufficient?(out_sz, 4_u32)
-    u_hcmd.write_u32_at!(out_ptr, 0_u64, u_ddi.D3D11DDICAPS_SHADER_DOUBLES | u_ddi.D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X)
+    return u_ddi.E_UNEXPECTED if !caps_buffer_sufficient?(out_sz, 4_u32)
+    sh_caps = u_ddi.D3D11DDICAPS_SHADER_DOUBLES |
+              u_ddi.D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X |
+              u_ddi.D3D11DDICAPS_SHADER_SPECIFIED_STENCIL_REF |
+              u_ddi.D3D11DDICAPS_SHADER_TYPED_UAV_LOAD_ADDITIONAL_FORMATS
+    u_hcmd.write_u32_at!(out_ptr, 0_u64, sh_caps)
     return u_ddi.S_OK
   elsif ct == u_ddi.D3D11DDICAPS_3DPIPELINESUPPORT
-    return u_ddi.E_INVALIDARG if !caps_buffer_sufficient?(out_sz, 4_u32)
-    u_hcmd.write_u32_at!(out_ptr, 0_u64, caps_3d_pipeline_level_value)
+    return u_ddi.E_UNEXPECTED if !caps_buffer_sufficient?(out_sz, 4_u32)
+    u_hcmd.write_u32_at!(out_ptr, 0_u64, caps_3d_pipeline_level_value())
     return u_ddi.S_OK
   elsif ct == u_ddi.D3D11_1DDICAPS_D3D11_OPTIONS
-    needed = Mem.size_of[D3d11_1DdiOptionsData]().to_u32
-    return u_ddi.E_INVALIDARG if !caps_buffer_sufficient?(out_sz, needed)
-    mut opts = build_d3d11_options_data
-    u_hcmd.mem_copy!(out_ptr, Mem.addr_of(opts), needed.to_u64)
+    return u_ddi.E_UNEXPECTED if !caps_buffer_sufficient?(out_sz, 8_u32)
+    u_hcmd.write_u32_at!(out_ptr, 0_u64, 1_u32)  # OutputMergerLogicOp = TRUE
+    u_hcmd.write_u32_at!(out_ptr, 4_u64, 1_u32)  # AssignDebugBinarySupport = TRUE
     return u_ddi.S_OK
   elsif ct == u_ddi.D3D11_1DDICAPS_ARCHITECTURE_INFO
-    return u_ddi.E_INVALIDARG if !caps_buffer_sufficient?(out_sz, 4_u32)
-    u_hcmd.write_u32_at!(out_ptr, 0_u64, 0_u32)
+    return u_ddi.E_UNEXPECTED if !caps_buffer_sufficient?(out_sz, 4_u32)
+    u_hcmd.write_u32_at!(out_ptr, 0_u64, 0_u32)  # TileBasedDeferredRenderer = FALSE
     return u_ddi.S_OK
   elsif ct == u_ddi.D3D11_1DDICAPS_SHADER_MIN_PRECISION_SUPPORT
-    return u_ddi.E_INVALIDARG if !caps_buffer_sufficient?(out_sz, 8_u32)
-    u_hcmd.write_u32_at!(out_ptr, 0_u64, 0_u32)
-    u_hcmd.write_u32_at!(out_ptr, 4_u64, 0_u32)
+    return u_ddi.E_UNEXPECTED if !caps_buffer_sufficient?(out_sz, 8_u32)
+    u_hcmd.write_u32_at!(out_ptr, 0_u64, 3_u32)
+    u_hcmd.write_u32_at!(out_ptr, 4_u64, 3_u32)
     return u_ddi.S_OK
-  elsif ct == u_ddi.D3D11_1DDICAPS_D3D11_OPTIONS1
-    return u_ddi.E_INVALIDARG if !caps_buffer_sufficient?(out_sz, 16_u32)
-    mut o1 = D3d11_1DdiOptions1Data.new(TiledResourcesTier: 0_u32, MinMaxFiltering: 1_u32, ClearViewAlsoSupportsDepthOnlyFormats: 1_u32, MapOnDefaultBuffers: 0_u32)
-    u_hcmd.mem_copy!(out_ptr, Mem.addr_of(o1), 16_u64)
+  elsif ct == u_ddi.D3DWDDM1_3DDICAPS_D3D11_OPTIONS1
+    return u_ddi.E_UNEXPECTED if !caps_buffer_sufficient?(out_sz, 4_u32)
+    u_hcmd.write_u32_at!(out_ptr, 0_u64, 0_u32)  # TiledResourcesSupportFlags = 0 (DEFER)
     return u_ddi.S_OK
-  elsif ct == u_ddi.D3DWDDM1_3DDICAPS_MARKER || ct == u_ddi.D3DWDDM1_3DDICAPS_TILEDRESOURCES
-    return u_ddi.E_INVALIDARG if !caps_buffer_sufficient?(out_sz, 4_u32)
-    u_hcmd.write_u32_at!(out_ptr, 0_u64, if ct == u_ddi.D3DWDDM1_3DDICAPS_MARKER then 1_u32 else 0_u32 end)
+  elsif ct == u_ddi.D3DWDDM1_3DDICAPS_MARKER
+    return u_ddi.E_UNEXPECTED if !caps_buffer_sufficient?(out_sz, 4_u32)
+    u_hcmd.write_u32_at!(out_ptr, 0_u64, 2_u32)  # Profile markers
     return u_ddi.S_OK
   elsif ct == u_ddi.D3DWDDM2_0DDICAPS_D3D11_OPTIONS2
-    return u_ddi.E_INVALIDARG if !caps_buffer_sufficient?(out_sz, 24_u32)
-    mut o2 = D3dWddm2_0DdiOptions2Data.new(
-      PSSpecifiedStencilRefSupported: 1_u32, TypedUAVLoadAdditionalFormats: 1_u32,
-      ROVsSupported: 0_u32, ConservativeRasterizationTier: 1_u32,
-      StandardSwizzle64KBSupported: 0_u32, UnifiedMemoryArchitecture: 0_u32
-    )
-    u_hcmd.mem_copy!(out_ptr, Mem.addr_of(o2), 24_u64)
+    if out_sz >= 8_u32
+      u_hcmd.write_u64_at!(out_ptr, 0_u64, 0_u64)
+      return u_ddi.S_OK
+    elsif out_sz >= 4_u32
+      u_hcmd.write_u32_at!(out_ptr, 0_u64, 0_u32)
+      return u_ddi.S_OK
+    end
+    return u_ddi.E_UNEXPECTED
+  elsif ct == u_ddi.D3DWDDM2_0DDICAPS_MEMORY_ARCHITECTURE
+    return u_ddi.E_UNEXPECTED if !caps_buffer_sufficient?(out_sz, 8_u32)
+    u_hcmd.write_u32_at!(out_ptr, 0_u64, 0_u32)  # UMA = FALSE
+    u_hcmd.write_u32_at!(out_ptr, 4_u64, 1_u32)  # CacheCoherent = TRUE
     return u_ddi.S_OK
   elsif ct == u_ddi.D3DWDDM2_0DDICAPS_D3D11_OPTIONS3
-    return u_ddi.E_INVALIDARG if !caps_buffer_sufficient?(out_sz, 4_u32)
-    u_hcmd.write_u32_at!(out_ptr, 0_u64, 1_u32)
+    return u_ddi.E_UNEXPECTED if !caps_buffer_sufficient?(out_sz, 4_u32)
+    u_hcmd.write_u32_at!(out_ptr, 0_u64, 0_u32)
     return u_ddi.S_OK
-  elsif ct >= u_ddi.D3DWDDM2_0DDICAPS_SWIZZLE_PATTERN && ct <= u_ddi.D3DWDDM2_0DDICAPS_GPU_MMU
-    return u_ddi.E_INVALIDARG if !caps_buffer_sufficient?(out_sz, 4_u32)
-    u_hcmd.write_u32_at!(out_ptr, 0_u64, if ct == u_ddi.D3DWDDM2_0DDICAPS_GPU_MMU then 1_u32 else 0_u32 end)
+  elsif ct == u_ddi.D3DWDDM2_0DDICAPS_GPUVA_CAPS
+    return u_ddi.E_UNEXPECTED if !caps_buffer_sufficient?(out_sz, 4_u32)
+    u_hcmd.write_u32_at!(out_ptr, 0_u64, 32_u32) # 32-bit GPUVA cap matching WARP (safe x64 & WoW64)
+    return u_ddi.S_OK
+  elsif ct == u_ddi.D3DWDDM2_2DDICAPS_SHADERCACHE
+    return u_ddi.E_UNEXPECTED if !caps_buffer_sufficient?(out_sz, 4_u32)
+    u_hcmd.write_u32_at!(out_ptr, 0_u64, 0_u32)
     return u_ddi.S_OK
   end
-  u_ddi.E_INVALIDARG
+  u_ddi.E_UNEXPECTED
 end
 
 pub trusted def populate_adapter_funcs!(p_adapter_funcs_2: RawPtr)

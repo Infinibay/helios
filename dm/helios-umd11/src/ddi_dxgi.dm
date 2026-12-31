@@ -151,6 +151,8 @@ pub trusted def dxgi_present1(p_arg: RawPtr) -> Int32
   fl = u_hcmd.read_u32_at(p_arg, Mem.offset_of[u_ddi.DxgiDdiArgPresent1, :Flags]())
   fi = u_hcmd.read_u32_at(p_arg, Mem.offset_of[u_ddi.DxgiDdiArgPresent1, :FlipInterval]())
   h_src = if !Ffi.null?(ph_s) && cnt > 0_u32 then u_hcmd.read_vtable_slot(ph_s, 0_u32) else Ffi.null end
+  # WDDM 2.0+ out parameter: 1 physical backbuffer per logical backbuffer
+  u_hcmd.write_u32_at!(p_arg, Mem.offset_of[u_ddi.DxgiDdiArgPresent1, :BackBufferMultiplicity](), 1_u32)
   emit_wddm_present_token!(h_dev, h_src, fl, fi)
 end
 
@@ -403,6 +405,4 @@ pub trusted def fill_dxgi1_5_base_funcs!(p_funcs: RawPtr)
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_TRIM_RESIDENCY_SET, Ffi.fn_addr(dxgi_trim_residency_set))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_CHECK_MPO_COLORSPACE, Ffi.fn_addr(dxgi_check_mpo_colorspace_support))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_PRESENT_MPO1, Ffi.fn_addr(dxgi_present_mpo1))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_OFFER_RESOURCES1, Ffi.fn_addr(dxgi_offer_resources1))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DXGI_FN_RECLAIM_RESOURCES1, Ffi.fn_addr(dxgi_reclaim_resources1))
 end

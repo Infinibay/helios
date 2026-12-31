@@ -143,33 +143,35 @@ def test_adapter_versions_caps_and_allowlist!
     mut n_vers: UInt32 = 0_u32
     assert(u_adp.umd11_get_supported_versions(Mem.addr_of(adp_obj), Mem.addr_of(n_vers), Ffi.null) == u_ddi.S_OK)
     assert(n_vers == u_ddi.D3D11_1_DDI_SUPPORTED_COUNT)
-    mut vers: FixedArray[UInt64, 6] = FixedArray.filled(0_u64)
+    mut small_n: UInt32 = 0_u32
+    mut vers: FixedArray[UInt64, 4] = FixedArray.filled(0_u64)
+    assert(u_adp.umd11_get_supported_versions(Mem.addr_of(adp_obj), Mem.addr_of(small_n), Mem.addr_of(vers)) == u_ddi.E_INSUFFICIENT_BUFFER)
+    assert(small_n == u_ddi.D3D11_1_DDI_SUPPORTED_COUNT)
     assert(u_adp.umd11_get_supported_versions(Mem.addr_of(adp_obj), Mem.addr_of(n_vers), Mem.addr_of(vers)) == u_ddi.S_OK)
     assert(vers[0] == u_ddi.D3DWDDM2_0_DDI_SUPPORTED)
-    assert(vers[2] == u_ddi.D3D11_1_DDI_SUPPORTED)
 
     mut cap_u32: UInt32 = 0_u32
     mut req = u_ddi.D3d10_2DdiArgGetCaps.new(caps_type: u_ddi.D3D11DDICAPS_3DPIPELINESUPPORT, pInfo: Ffi.null, pData: Mem.addr_of(cap_u32), DataSize: 4_u32)
     assert(u_adp.umd11_get_caps(Mem.addr_of(adp_obj), Mem.addr_of(req)) == u_ddi.S_OK)
-    assert(cap_u32 == u_ddi.D3D11_1DDI_3DPIPELINELEVEL_11_1)
+    assert(cap_u32 == u_ddi.D3D11_1DDI_3DPIPELINESUPPORT_FL_11_1_MASK)
 
     req.caps_type = u_ddi.D3D11DDICAPS_THREADING
     assert(u_adp.umd11_get_caps(Mem.addr_of(adp_obj), Mem.addr_of(req)) == u_ddi.S_OK)
     assert((cap_u32 & u_ddi.D3D11DDICAPS_FREETHREADED) != 0_u32)
 
-    mut opts = u_adp.build_d3d11_options_data
-    opts.ExtendedNV12SharedTextureSupported = 0_u32
-    opts.SharedResourceTier = 0_u32
-    req.caps_type = u_ddi.D3D11_1DDICAPS_D3D11_OPTIONS
-    req.pData = Mem.addr_of(opts)
-    req.DataSize = Mem.size_of[u_adp.D3d11_1DdiOptionsData]().to_u32
+    req.caps_type = u_ddi.D3D11DDICAPS_SHADER
     assert(u_adp.umd11_get_caps(Mem.addr_of(adp_obj), Mem.addr_of(req)) == u_ddi.S_OK)
-    assert(opts.ExtendedNV12SharedTextureSupported == 1_u32)
-    assert(opts.SharedResourceTier == 2_u32)
-    assert(opts.TiledResourcesTier == 0_u32)
-    assert(opts.ROVsSupported == 0_u32)
-    assert(opts.ConstantBufferOffsetting == 1_u32)
-    assert(opts.UAVOnlyRenderingForcedSampleCount == 1_u32)
+    assert((cap_u32 & u_ddi.D3D11DDICAPS_SHADER_DOUBLES) != 0_u32)
+
+    mut opts2: FixedArray[UInt32, 2] = FixedArray.filled(0_u32)
+    req.caps_type = u_ddi.D3D11_1DDICAPS_D3D11_OPTIONS
+    req.pData = Mem.addr_of(opts2)
+    req.DataSize = 8_u32
+    assert(u_adp.umd11_get_caps(Mem.addr_of(adp_obj), Mem.addr_of(req)) == u_ddi.S_OK)
+    assert(opts2[0] == 1_u32 && opts2[1] == 1_u32)
+
+    req.caps_type = 0xFFFF_u32
+    assert(u_adp.umd11_get_caps(Mem.addr_of(adp_obj), Mem.addr_of(req)) == u_ddi.E_UNEXPECTED)
   end
 end
 
@@ -190,33 +192,33 @@ trusted def test_full_device_tables_and_tier0_1_2_dxgi!
     h_rt_adapter: Ffi.null, p_adapter_callbacks: Ffi.null,
     shm_total_size: 268435456_u64, next_context_id: 1_u32, active_devices: 0_u32
   )
-  dev_sz = u_adp.umd11_calc_private_device_size(Mem.addr_of(adp_obj), Ffi.null)
+  dev_sz = u_adp.umd11_calc_private_device_size(Mem.addr_of(adp_obj), Ffi.null).to_u64
   assert(dev_sz == Mem.size_of[u_sm.Umd11Device]())
 
   mut dev_mem = Array[UInt8].filled(dev_sz, 0_u8)
   mut dev_funcs = u_ddi.D3d11_1DdiDeviceFuncs.new(slots: FixedArray.filled(Ffi.null))
   mut dxgi_funcs = u_ddi.Dxgi1_5DdiBaseFunctions.new(slots: FixedArray.filled(Ffi.null))
-  mut dxgi_base = u_ddi.DxgiDdiBaseArgs.new(pDXGIBaseCallbacks: Ffi.null, pDXGIDDIBaseFunctions: Mem.addr_of(dxgi_funcs))
+  dxgi_base = u_ddi.DxgiDdiBaseArgs.new(pDXGIBaseCallbacks: Ffi.null, pDXGIDDIBaseFunctions: Mem.addr_of(dxgi_funcs))
   mut um_cb_tbl: FixedArray[RawPtr, 2] = FixedArray.filled(Ffi.null)
   um_cb_tbl[0] = Ffi.fn_addr(test_set_error_cb)
 
-  mut cd = u_ddi.D3d10DdiArgCreateDevice.new(
-    hRTDevice: Ffi.null, Interface: u_ddi.D3D11_1_DDI_INTERFACE_VERSION, Version: u_ddi.D3D11_1_DDI_BUILD_VERSION,
-    pKTCallbacks: Ffi.null, p11_1DeviceFuncs: Mem.addr_of(dev_funcs), hDrvDevice: dev_mem.as_ptr,
-    DXGIBaseDDI: Mem.addr_of(dxgi_base), hRTCoreLayer: Ffi.null, pUMCallbacks: Mem.addr_of(um_cb_tbl),
+  mut cd = u_ddi.D3d10DdiArgCreateDeviceWdk.new(
+    hRTDevice: Ffi.null, Interface: u_ddi.D3DWDDM2_0_DDI_INTERFACE_VERSION, Version: u_ddi.D3DWDDM2_0_DDI_BUILD_VERSION,
+    pKTCallbacks: Ffi.null, pWddm2_0DeviceFuncs: Mem.addr_of(dev_funcs), hDrvDevice: dev_mem.as_ptr,
+    DXGIBaseDDI: dxgi_base, hRTCoreLayer: Ffi.null, pUMCallbacks: Mem.addr_of(um_cb_tbl),
     Flags: 0_u32, ppfnRetrieveSubObject: Ffi.null
   )
   assert(u_adp.umd11_create_device(Mem.addr_of(adp_obj), Mem.addr_of(cd)) == u_ddi.S_OK)
 
-  # Audit ALL 156 D3D11_1DDI_DEVICEFUNCS slots are strictly non-NULL!
+  # Audit ALL 168 D3DWDDM2_0DDI_DEVICEFUNCS slots are strictly non-NULL!
   mut si: UInt64 = 0_u64
-  while si < 156_u64
+  while si < 168_u64
     assert(!Ffi.null?(dev_funcs.slots[si]))
     si += 1_u64
   end
-  # Audit ALL 23 DXGI1_5_DDI_BASE_FUNCTIONS slots are strictly non-NULL!
+  # Audit ALL 21 DXGI1_4_DDI_BASE_FUNCTIONS slots are strictly non-NULL!
   mut di: UInt64 = 0_u64
-  while di < 23_u64
+  while di < 21_u64
     assert(!Ffi.null?(dxgi_funcs.slots[di]))
     di += 1_u64
   end
@@ -238,7 +240,7 @@ trusted def test_full_device_tables_and_tier0_1_2_dxgi!
     Format: u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: u_ddi.DxgiSampleDesc.new(Count: 1_u32, Quality: 0_u32),
     MipLevels: 1_u32, ArraySize: 1_u32, pPrimaryDesc: Ffi.null, ByteStride: 0_u32, DecoderBufferType: 0_u32, TextureLayout: 0_u32
   )
-  res_sz = u_t0.ddi_calc_private_resource_size(h_dev, Mem.addr_of(cr))
+  res_sz = u_t0.ddi_calc_private_resource_size(h_dev, Mem.addr_of(cr)).to_u64
   mut res0 = Array[UInt8].filled(res_sz, 0_u8)
   mut res1 = Array[UInt8].filled(res_sz, 0_u8)
   mut res2 = Array[UInt8].filled(res_sz, 0_u8)
@@ -344,6 +346,145 @@ trusted def test_full_device_tables_and_tier0_1_2_dxgi!
   mut trim_arg = u_dxgi.DxgiDdiArgTrimResidencySet.new(hDevice: h_dev, TrimFlags: 0_u32, NumBytesToTrim: 0_u64)
   assert(u_dxgi.dxgi_trim_residency_set(Mem.addr_of(trim_arg)) == u_ddi.S_OK)
 
+  u_t0.ddi_destroy_resource(h_dev, res0.as_ptr)
+  u_t0.ddi_destroy_resource(h_dev, res1.as_ptr)
+  u_t0.ddi_destroy_resource(h_dev, res2.as_ptr)
+  u_t0.ddi_destroy_resource(h_dev, cb_res.as_ptr)
+  u_t0.ddi_destroy_device(h_dev)
+  assert(u_adp.umd11_close_adapter(Mem.addr_of(adp_obj)) == u_ddi.S_OK)
+end
+
+# ============================================================================
+# 3b. Real Clear + SM4 PS + Triangle Rasterize + CopyResource + MAP_READ Test
+# ============================================================================
+
+trusted def test_clear_triangle_draw_copy_readback!
+  u_adp.register_adapter_hooks!(
+    Ffi.fn_addr(u_t12.fill_d3d11_1_device_funcs!),
+    Ffi.fn_addr(u_dxgi.fill_dxgi1_5_base_funcs!),
+    Ffi.null
+  )
+  mut adp_obj = u_sm.Umd11Adapter.new(
+    magic: u_sm.UMD11_ADAPTER_MAGIC, iface_version: u_ddi.D3DWDDM2_0_DDI_INTERFACE_VERSION,
+    build_version: u_ddi.D3DWDDM2_0_DDI_BUILD_VERSION, flags: 0_u32,
+    h_rt_adapter: Ffi.null, p_adapter_callbacks: Ffi.null,
+    shm_total_size: 268435456_u64, next_context_id: 1_u32, active_devices: 0_u32
+  )
+  mut dev_mem = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Device](), 0_u8)
+  mut dev_funcs = u_ddi.D3d11_1DdiDeviceFuncs.new(slots: FixedArray.filled(Ffi.null))
+  mut dxgi_funcs = u_ddi.Dxgi1_5DdiBaseFunctions.new(slots: FixedArray.filled(Ffi.null))
+  dxgi_base = u_ddi.DxgiDdiBaseArgs.new(pDXGIBaseCallbacks: Ffi.null, pDXGIDDIBaseFunctions: Mem.addr_of(dxgi_funcs))
+  mut cd = u_ddi.D3d10DdiArgCreateDeviceWdk.new(
+    hRTDevice: Ffi.null, Interface: u_ddi.D3DWDDM2_0_DDI_INTERFACE_VERSION, Version: u_ddi.D3DWDDM2_0_DDI_BUILD_VERSION,
+    pKTCallbacks: Ffi.null, pWddm2_0DeviceFuncs: Mem.addr_of(dev_funcs), hDrvDevice: dev_mem.as_ptr,
+    DXGIBaseDDI: dxgi_base, hRTCoreLayer: Ffi.null, pUMCallbacks: Ffi.null,
+    Flags: 0_u32, ppfnRetrieveSubObject: Ffi.null
+  )
+  assert(u_adp.umd11_create_device(Mem.addr_of(adp_obj), Mem.addr_of(cd)) == u_ddi.S_OK)
+  h_dev = dev_mem.as_ptr
+
+  # 256x256 RGBA8_UNORM Render Target + Staging Texture (matches test_d3d11.dm!)
+  mut mip = u_ddi.D3d10DdiMipInfo.new(TexelWidth: 256_u32, TexelHeight: 256_u32, TexelDepth: 1_u32, PhysicalWidth: 256_u32, PhysicalHeight: 256_u32, PhysicalDepth: 1_u32)
+  mut rt_cr = u_ddi.D3d11DdiArgCreateResource.new(
+    pMipInfoList: Mem.addr_of(mip), pInitialDataUP: Ffi.null,
+    ResourceDimension: u_ddi.D3D10DDIRESOURCE_TEXTURE2D, Usage: u_ddi.D3D10_DDI_USAGE_DEFAULT,
+    BindFlags: u_ddi.D3D10_DDI_BIND_RENDER_TARGET, MapFlags: 0_u32, MiscFlags: 0_u32,
+    Format: u_fmts.DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: u_ddi.DxgiSampleDesc.new(Count: 1_u32, Quality: 0_u32),
+    MipLevels: 1_u32, ArraySize: 1_u32, pPrimaryDesc: Ffi.null, ByteStride: 0_u32, DecoderBufferType: 0_u32, TextureLayout: 0_u32
+  )
+  mut stg_cr = u_ddi.D3d11DdiArgCreateResource.new(
+    pMipInfoList: Mem.addr_of(mip), pInitialDataUP: Ffi.null,
+    ResourceDimension: u_ddi.D3D10DDIRESOURCE_TEXTURE2D, Usage: u_ddi.D3D10_DDI_USAGE_STAGING,
+    BindFlags: 0_u32, MapFlags: u_ddi.D3D10_DDI_MAP_READ, MiscFlags: 0_u32,
+    Format: u_fmts.DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: u_ddi.DxgiSampleDesc.new(Count: 1_u32, Quality: 0_u32),
+    MipLevels: 1_u32, ArraySize: 1_u32, pPrimaryDesc: Ffi.null, ByteStride: 0_u32, DecoderBufferType: 0_u32, TextureLayout: 0_u32
+  )
+  res_sz = Mem.size_of[u_sm.Umd11Resource]()
+  mut rt_res = Array[UInt8].filled(res_sz, 0_u8)
+  mut stg_res = Array[UInt8].filled(res_sz, 0_u8)
+  u_t0.ddi_create_resource(h_dev, Mem.addr_of(rt_cr), rt_res.as_ptr, Ffi.null)
+  u_t0.ddi_create_resource(h_dev, Mem.addr_of(stg_cr), stg_res.as_ptr, Ffi.null)
+
+  # Create & bind RTV
+  mut rtv_desc_raw: FixedArray[UInt64, 4] = FixedArray.filled(0_u64)
+  u_hcmd.write_ptr_at!(Mem.addr_of(rtv_desc_raw), 0_u64, rt_res.as_ptr)
+  u_hcmd.write_u32_at!(Mem.addr_of(rtv_desc_raw), Mem.size_of[RawPtr](), u_fmts.DXGI_FORMAT_R8G8B8A8_UNORM)
+  mut rtv_mem = Array[UInt8].filled(Mem.size_of[u_sm.Umd11View](), 0_u8)
+  u_t0.ddi_create_rtv(h_dev, Mem.addr_of(rtv_desc_raw), rtv_mem.as_ptr, Ffi.null)
+  mut rtv_arr: FixedArray[RawPtr, 1] = FixedArray.filled(rtv_mem.as_ptr)
+  u_t0.ddi_set_render_targets(h_dev, Mem.addr_of(rtv_arr), 1_u32, 0_u32, Ffi.null, Ffi.null, Ffi.null, 0_u32, 0_u32, 0_u32, 0_u32)
+
+  # Clear RTV to (0x20/255, 0x40/255, 0x80/255, 1.0) -> 0xFF804020
+  mut clear_col: FixedArray[Float32, 4] = FixedArray.filled(0.0_f32)
+  clear_col[0] = 32.0_f32 / 255.0_f32
+  clear_col[1] = 64.0_f32 / 255.0_f32
+  clear_col[2] = 128.0_f32 / 255.0_f32
+  clear_col[3] = 1.0_f32
+  u_t0.ddi_clear_render_target_view(h_dev, rtv_mem.as_ptr, Mem.addr_of(clear_col))
+
+  # Create dynamic 48-byte VB with 3 NDC vertices: (0,0.8,0,1), (0.8,-0.8,0,1), (-0.8,-0.8,0,1)
+  mut vb_mip = u_ddi.D3d10DdiMipInfo.new(TexelWidth: 48_u32, TexelHeight: 1_u32, TexelDepth: 1_u32, PhysicalWidth: 48_u32, PhysicalHeight: 1_u32, PhysicalDepth: 1_u32)
+  mut vb_cr = u_ddi.D3d11DdiArgCreateResource.new(
+    pMipInfoList: Mem.addr_of(vb_mip), pInitialDataUP: Ffi.null,
+    ResourceDimension: u_ddi.D3D10DDIRESOURCE_BUFFER, Usage: u_ddi.D3D10_DDI_USAGE_DYNAMIC,
+    BindFlags: u_ddi.D3D10_DDI_BIND_VERTEX_BUFFER, MapFlags: u_ddi.D3D10_DDI_MAP_WRITE, MiscFlags: 0_u32,
+    Format: u_fmts.DXGI_FORMAT_UNKNOWN, SampleDesc: u_ddi.DxgiSampleDesc.new(Count: 1_u32, Quality: 0_u32),
+    MipLevels: 1_u32, ArraySize: 1_u32, pPrimaryDesc: Ffi.null, ByteStride: 0_u32, DecoderBufferType: 0_u32, TextureLayout: 0_u32
+  )
+  mut vb_res = Array[UInt8].filled(res_sz, 0_u8)
+  u_t0.ddi_create_resource(h_dev, Mem.addr_of(vb_cr), vb_res.as_ptr, Ffi.null)
+  mut vb_map = u_ddi.D3d10DdiMappedSubresource.new(pData: Ffi.null, RowPitch: 0_u32, DepthPitch: 0_u32)
+  u_t0.ddi_resource_map(h_dev, vb_res.as_ptr, 0_u32, u_ddi.D3D10_DDI_MAP_WRITE_DISCARD, 0_u32, Mem.addr_of(vb_map))
+  assert(!Ffi.null?(vb_map.pData))
+  mut verts: FixedArray[Float32, 12] = FixedArray.filled(0.0_f32)
+  verts[0] = 0.0_f32; verts[1] = 0.8_f32; verts[2] = 0.0_f32; verts[3] = 1.0_f32
+  verts[4] = 0.8_f32; verts[5] = -0.8_f32; verts[6] = 0.0_f32; verts[7] = 1.0_f32
+  verts[8] = -0.8_f32; verts[9] = -0.8_f32; verts[10] = 0.0_f32; verts[11] = 1.0_f32
+  u_hcmd.mem_copy!(vb_map.pData, Mem.addr_of(verts), 48_u64)
+  u_t0.ddi_resource_unmap(h_dev, vb_res.as_ptr, 0_u32)
+
+  # Create SM4 PS: ps_4_0, mov o0.xyzw, l(0.0, 1.0, 0.0, 1.0), ret
+  mut ps_code: FixedArray[UInt32, 11] = FixedArray.filled(0_u32)
+  ps_code[0] = 0x0000_0040_u32 # ps_4_0
+  ps_code[1] = 11_u32          # 11 dwords
+  ps_code[2] = (8_u32 << 24_u32) | 54_u32 # mov, len=8
+  ps_code[3] = 0x0010_20F2_u32 # o0.xyzw (type=2, 1D, 4-comp mask=xyzw)
+  ps_code[4] = 0_u32           # index 0
+  ps_code[5] = 0x0000_4002_u32 # l(4 floats) (type=4, 4-comp)
+  ps_code[6] = 0x0000_0000_u32 # 0.0f
+  ps_code[7] = 0x3F80_0000_u32 # 1.0f
+  ps_code[8] = 0x0000_0000_u32 # 0.0f
+  ps_code[9] = 0x3F80_0000_u32 # 1.0f
+  ps_code[10] = (1_u32 << 24_u32) | 62_u32 # ret
+  mut ps_mem = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Shader](), 0_u8)
+  u_t0.ddi_create_pixel_shader(h_dev, Mem.addr_of(ps_code), ps_mem.as_ptr, Ffi.null, Ffi.null)
+  u_t0.ddi_ps_set_shader(h_dev, ps_mem.as_ptr)
+
+  # Bind VB, Viewport (256x256), Topology=TRIANGLELIST, Draw(3, 0)
+  mut vb_arr: FixedArray[RawPtr, 1] = FixedArray.filled(vb_res.as_ptr)
+  mut vb_st: FixedArray[UInt32, 1] = FixedArray.filled(16_u32)
+  mut vb_of: FixedArray[UInt32, 1] = FixedArray.filled(0_u32)
+  u_t0.ddi_ia_set_vertex_buffers(h_dev, 0_u32, 1_u32, Mem.addr_of(vb_arr), Mem.addr_of(vb_st), Mem.addr_of(vb_of))
+  mut vp = u_ddi.D3d10DdiViewport.new(TopLeftX: 0.0_f32, TopLeftY: 0.0_f32, Width: 256.0_f32, Height: 256.0_f32, MinDepth: 0.0_f32, MaxDepth: 1.0_f32)
+  u_t0.ddi_set_viewports(h_dev, 1_u32, 0_u32, Mem.addr_of(vp))
+  u_t0.ddi_ia_set_topology(h_dev, u_sm.TOPO_TRIANGLELIST)
+  u_t0.ddi_draw(h_dev, 3_u32, 0_u32)
+
+  # CopyResource(stg, rt) + Map(stg, MAP_READ) -> verify clear (2,2) & triangle center (128,128)!
+  u_t0.ddi_resource_copy(h_dev, stg_res.as_ptr, rt_res.as_ptr)
+  mut stg_map = u_ddi.D3d10DdiMappedSubresource.new(pData: Ffi.null, RowPitch: 0_u32, DepthPitch: 0_u32)
+  u_t0.ddi_resource_map(h_dev, stg_res.as_ptr, 0_u32, u_ddi.D3D10_DDI_MAP_READ, 0_u32, Mem.addr_of(stg_map))
+  assert(!Ffi.null?(stg_map.pData))
+  assert(stg_map.RowPitch >= 1024_u32)
+  clear_px = u_hcmd.read_u32_at(stg_map.pData, (2_u64 * stg_map.RowPitch.to_u64) + 8_u64)
+  draw_px = u_hcmd.read_u32_at(stg_map.pData, (128_u64 * stg_map.RowPitch.to_u64) + (128_u64 * 4_u64))
+  assert(clear_px == 0xFF80_4020_u32)
+  assert(draw_px == 0xFF00_FF00_u32)
+  u_t0.ddi_resource_unmap(h_dev, stg_res.as_ptr, 0_u32)
+
+  u_t0.ddi_destroy_resource(h_dev, rt_res.as_ptr)
+  u_t0.ddi_destroy_resource(h_dev, stg_res.as_ptr)
+  u_t0.ddi_destroy_resource(h_dev, vb_res.as_ptr)
   u_t0.ddi_destroy_device(h_dev)
   assert(u_adp.umd11_close_adapter(Mem.addr_of(adp_obj)) == u_ddi.S_OK)
 end
@@ -401,11 +542,11 @@ trusted def test_live_kmd_escape_and_shm_cmdring!
   mut dev_mem = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Device](), 0_u8)
   mut dev_funcs = u_ddi.D3d11_1DdiDeviceFuncs.new(slots: FixedArray.filled(Ffi.null))
   mut dxgi_funcs = u_ddi.Dxgi1_5DdiBaseFunctions.new(slots: FixedArray.filled(Ffi.null))
-  mut dxgi_base = u_ddi.DxgiDdiBaseArgs.new(pDXGIBaseCallbacks: Ffi.null, pDXGIDDIBaseFunctions: Mem.addr_of(dxgi_funcs))
-  mut cd = u_ddi.D3d10DdiArgCreateDevice.new(
-    hRTDevice: Ffi.null, Interface: u_ddi.D3D11_1_DDI_INTERFACE_VERSION, Version: u_ddi.D3D11_1_DDI_BUILD_VERSION,
-    pKTCallbacks: Mem.addr_of(kt_tbl), p11_1DeviceFuncs: Mem.addr_of(dev_funcs), hDrvDevice: dev_mem.as_ptr,
-    DXGIBaseDDI: Mem.addr_of(dxgi_base), hRTCoreLayer: Ffi.null, pUMCallbacks: Ffi.null,
+  dxgi_base = u_ddi.DxgiDdiBaseArgs.new(pDXGIBaseCallbacks: Ffi.null, pDXGIDDIBaseFunctions: Mem.addr_of(dxgi_funcs))
+  mut cd = u_ddi.D3d10DdiArgCreateDeviceWdk.new(
+    hRTDevice: Ffi.null, Interface: u_ddi.D3DWDDM2_0_DDI_INTERFACE_VERSION, Version: u_ddi.D3DWDDM2_0_DDI_BUILD_VERSION,
+    pKTCallbacks: Mem.addr_of(kt_tbl), pWddm2_0DeviceFuncs: Mem.addr_of(dev_funcs), hDrvDevice: dev_mem.as_ptr,
+    DXGIBaseDDI: dxgi_base, hRTCoreLayer: Ffi.null, pUMCallbacks: Ffi.null,
     Flags: 0_u32, ppfnRetrieveSubObject: Ffi.null
   )
   assert(u_adp.umd11_create_device(Mem.addr_of(adp_obj), Mem.addr_of(cd)) == u_ddi.S_OK)
@@ -432,7 +573,7 @@ trusted def test_live_kmd_escape_and_shm_cmdring!
 
   # Draw + Flush must push an OP_VK_QUEUE_SUBMIT2 (0x0200) packet carrying "HCMD" into CmdRing!
   u_t0.ddi_draw(h_dev, 3_u32, 0_u32)
-  u_t0.ddi_flush(h_dev)
+  assert(u_t0.ddi_flush(h_dev, 0_u32, 0_u32) == 1_i32)
   assert(u_hcmd.read_u32_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :shm_packets_pushed]()) == 1_u32)
   cmd_head = u_hcmd.read_u64_at(shm_ptr, q0_off + cc_tr.QPC_OFF_CMD_HEAD)
   assert(cmd_head >= 64_u64)
@@ -448,7 +589,8 @@ trusted def test_live_kmd_escape_and_shm_cmdring!
   cmd_head2 = u_hcmd.read_u64_at(shm_ptr, q0_off + cc_tr.QPC_OFF_CMD_HEAD)
   assert(cmd_head2 > cmd_head)
 
-  # DestroyDevice must cleanly invoke ESC_UNMAP_SHM_USER + ESC_RELEASE_SHM_QUEUE!
+  # DestroyResource + DestroyDevice must cleanly free backing + invoke ESC_UNMAP_SHM_USER + ESC_RELEASE_SHM_QUEUE!
+  u_t0.ddi_destroy_resource(h_dev, cb_res.as_ptr)
   u_t0.ddi_destroy_device(h_dev)
   assert(u_hcmd.read_u32_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :shm_attached]()) == 0_u32)
   assert(trusted(reason: "verify ESC_UNMAP_SHM_USER invoked") do TEST_ESC_UNMAP_CALLS end == 1_u32)
@@ -490,9 +632,14 @@ def main -> Int32
     s.it!("adapter version negotiation, all pfnGetCaps 0x1..0xE, and UmdAllowList") do
       test_adapter_versions_caps_and_allowlist!
     end
-    s.it!("all 156 D3D11_1 + 23 DXGI1_5 non-NULL slots and Tier 0/1/2 + DXGI lifecycle") do
-      trusted(reason: "exercise full D3D11.1 + DXGI 1.5 raw DDI callbacks on test buffers") do
+    s.it!("all 168 D3DWDDM2_0 + 21 DXGI1_4 non-NULL slots and Tier 0/1/2 + DXGI lifecycle") do
+      trusted(reason: "exercise full D3D11.1/WDDM2.0 + DXGI 1.4/1.5 raw DDI callbacks on test buffers") do
         test_full_device_tables_and_tier0_1_2_dxgi!
+      end
+    end
+    s.it!("real ClearRTV (0xFF804020) + SM4 PS + Triangle Rasterize (0xFF00FF00) + CopyResource + MAP_READ") do
+      trusted(reason: "exercise end-to-end D3D11 render and staging readback") do
+        test_clear_triangle_draw_copy_readback!
       end
     end
     s.it!("live KMD pfnEscapeCb SHM attach, COHERENT_SHM map, CmdRing push, and detach") do

@@ -356,6 +356,8 @@ pub struct Umd11Resource
   dynamic_ring_off_lo: UInt32
   dynamic_ring_off_hi: UInt32
   allocation_size: UInt64
+  backing_cpu_ptr: RawPtr
+  last_mapped_ptr: RawPtr
 end
 
 #[repr(C)]
@@ -383,6 +385,8 @@ pub struct Umd11Shader
   has_stream_out: UInt32
   patch_control_points: UInt32
   used_set_mask: UInt32
+  has_const_color: UInt32
+  const_rgba: UInt32
   host_module_handle: UInt64
   blake3_hash: FixedArray[UInt8, 32]
 end
@@ -803,6 +807,286 @@ end
 
 pub trusted def device_u64_to_ptr(addr: UInt64) -> RawPtr
   cc_heap.fs_u64_to_ptr(addr)
+end
+
+pub trusted def res_alloc_backing(sz: UInt64) -> RawPtr
+  return Ffi.null if sz == 0_u64 || sz > 67108864_u64
+  cc_heap.win_heap_alloc_zeroed(sz, 16_u64)
+end
+
+pub trusted def res_free_backing!(ptr: RawPtr, sz: UInt64)
+  return if Ffi.null?(ptr)
+  cc_heap.win_heap_free(ptr, sz, 16_u64)
+end
+
+pub def f32_to_unorm8(v: Float32) -> UInt32
+  if v <= 0.0_f32
+    0_u32
+  elsif v >= 1.0_f32
+    255_u32
+  else
+    ((v * 255.0_f32) + 0.5_f32).to_i32.to_u32
+  end
+end
+
+pub def pack_rgba_for_dxgi(r: Float32, g: Float32, b: Float32, a: Float32, dxgi_fmt: UInt32) -> UInt32
+  rb = f32_to_unorm8(r)
+  gb = f32_to_unorm8(g)
+  bb = f32_to_unorm8(b)
+  ab = f32_to_unorm8(a)
+  if dxgi_fmt == u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM || dxgi_fmt == u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || dxgi_fmt == u_fmts.DXGI_FORMAT_B8G8R8X8_UNORM
+    bb | (gb << 8_u32) | (rb << 16_u32) | (ab << 24_u32)
+  else
+    rb | (gb << 8_u32) | (bb << 16_u32) | (ab << 24_u32)
+  end
+end
+
+# Decodes SM4/SM5 DXBC SHDR/SHEX token stream for `mov o0.xyzw, l(r,g,b,a)` constant PS outputs.
+# Returns `(has_const_u64 << 32) | packed_rgba8_u64` (0xAABBGGRR).
+pub trusted def parse_ps_const_color_rgba(p_code: RawPtr) -> UInt64
+  return 0_u64 if Ffi.null?(p_code)
+  total_dwords = u_hcmd.read_u32_at(p_code, 4_u64)
+  return 0_u64 if total_dwords < 4_u32 || total_dwords > 65536_u32
+  mut has_r0: UInt32 = 0_u32
+  mut r0_rgba: UInt32 = 0_u32
+  mut pc: UInt32 = 2_u32
+  while pc < total_dwords
+    tok = u_hcmd.read_u32_at(p_code, pc.to_u64 * 4_u64)
+    op = tok & 0x7FF_u32
+    ilen = (tok >> 24_u32) & 0x7F_u32
+    break if ilen == 0_u32 || pc + ilen > total_dwords
+    if op == 54_u32 && ilen >= 4_u32
+      mut pos = pc + 1_u32
+      dst_tok = u_hcmd.read_u32_at(p_code, pos.to_u64 * 4_u64)
+      dst_type = (dst_tok >> 12_u32) & 0xFF_u32
+      dst_dim = (dst_tok >> 20_u32) & 0x3_u32
+      mut cur_tok = dst_tok
+      pos += 1_u32
+      while (cur_tok & 0x8000_0000_u32) != 0_u32 && pos < pc + ilen
+        cur_tok = u_hcmd.read_u32_at(p_code, pos.to_u64 * 4_u64)
+        pos += 1_u32
+      end
+      mut dst_idx: UInt32 = 0_u32
+      if dst_dim == 1_u32 && pos < pc + ilen
+        dst_idx = u_hcmd.read_u32_at(p_code, pos.to_u64 * 4_u64)
+        pos += 1_u32
+      end
+      if (dst_type == 2_u32 || dst_type == 0_u32) && dst_idx == 0_u32 && pos < pc + ilen
+        src_tok = u_hcmd.read_u32_at(p_code, pos.to_u64 * 4_u64)
+        src_type = (src_tok >> 12_u32) & 0xFF_u32
+        src_comps = src_tok & 0x3_u32
+        if src_type == 4_u32 && src_comps == 2_u32 && pos + 4_u32 < pc + ilen
+          r = u_hcmd.read_f32_at(p_code, (pos + 1_u32).to_u64 * 4_u64)
+          g = u_hcmd.read_f32_at(p_code, (pos + 2_u32).to_u64 * 4_u64)
+          b = u_hcmd.read_f32_at(p_code, (pos + 3_u32).to_u64 * 4_u64)
+          a = u_hcmd.read_f32_at(p_code, (pos + 4_u32).to_u64 * 4_u64)
+          rgba = pack_rgba_for_dxgi(r, g, b, a, u_fmts.DXGI_FORMAT_R8G8B8A8_UNORM)
+          if dst_type == 2_u32
+            return (1_u64 << 32_u64) | rgba.to_u64
+          else
+            has_r0 = 1_u32
+            r0_rgba = rgba
+          end
+        elsif dst_type == 2_u32 && src_type == 0_u32 && has_r0 != 0_u32 && pos + 1_u32 < pc + ilen
+          if u_hcmd.read_u32_at(p_code, (pos + 1_u32).to_u64 * 4_u64) == 0_u32
+            return (1_u64 << 32_u64) | r0_rgba.to_u64
+          end
+        end
+      end
+    end
+    pc += ilen
+  end
+  0_u64
+end
+
+pub trusted def clear_rtv_backing!(h_rtv: RawPtr, p_color_rgba: RawPtr)
+  return if Ffi.null?(h_rtv) || Ffi.null?(p_color_rgba)
+  res_ptr = u_hcmd.read_ptr_at(h_rtv, Mem.offset_of[Umd11View, :resource_ptr]())
+  return if Ffi.null?(res_ptr)
+  dst = u_hcmd.read_ptr_at(res_ptr, Mem.offset_of[Umd11Resource, :backing_cpu_ptr]())
+  return if Ffi.null?(dst)
+  w = u_hcmd.read_u32_at(res_ptr, Mem.offset_of[Umd11Resource, :width]())
+  h = u_hcmd.read_u32_at(res_ptr, Mem.offset_of[Umd11Resource, :height]())
+  rp = u_hcmd.read_u32_at(res_ptr, Mem.offset_of[Umd11Resource, :row_pitch]())
+  fmt = u_hcmd.read_u32_at(res_ptr, Mem.offset_of[Umd11Resource, :dxgi_format]())
+  return if w == 0_u32 || h == 0_u32 || rp < w * 4_u32
+  r = u_hcmd.read_f32_at(p_color_rgba, 0_u64)
+  g = u_hcmd.read_f32_at(p_color_rgba, 4_u64)
+  b = u_hcmd.read_f32_at(p_color_rgba, 8_u64)
+  a = u_hcmd.read_f32_at(p_color_rgba, 12_u64)
+  packed = pack_rgba_for_dxgi(r, g, b, a, fmt)
+  mut y: UInt32 = 0_u32
+  while y < h
+    row_base = Ffi.ptr_add(dst, y.to_u64 * rp.to_u64)
+    mut x: UInt32 = 0_u32
+    while x < w
+      u_hcmd.write_u32_at!(row_base, x.to_u64 * 4_u64, packed)
+      x += 1_u32
+    end
+    y += 1_u32
+  end
+end
+
+pub trusted def copy_resource_backing!(h_dst: RawPtr, h_src: RawPtr)
+  return if Ffi.null?(h_dst) || Ffi.null?(h_src)
+  dst_cpu = u_hcmd.read_ptr_at(h_dst, Mem.offset_of[Umd11Resource, :backing_cpu_ptr]())
+  src_cpu = u_hcmd.read_ptr_at(h_src, Mem.offset_of[Umd11Resource, :backing_cpu_ptr]())
+  return if Ffi.null?(dst_cpu) || Ffi.null?(src_cpu)
+  dst_sz = u_hcmd.read_u64_at(h_dst, Mem.offset_of[Umd11Resource, :allocation_size]())
+  src_sz = u_hcmd.read_u64_at(h_src, Mem.offset_of[Umd11Resource, :allocation_size]())
+  dst_rp = u_hcmd.read_u32_at(h_dst, Mem.offset_of[Umd11Resource, :row_pitch]())
+  src_rp = u_hcmd.read_u32_at(h_src, Mem.offset_of[Umd11Resource, :row_pitch]())
+  h = u_hcmd.read_u32_at(h_src, Mem.offset_of[Umd11Resource, :height]())
+  if dst_rp == src_rp
+    n = if dst_sz < src_sz then dst_sz else src_sz end
+    cc_heap.fs_copy_bytes!(dst_cpu, src_cpu, n)
+  elsif h > 0_u32
+    row_bytes = if dst_rp < src_rp then dst_rp.to_u64 else src_rp.to_u64 end
+    mut y: UInt32 = 0_u32
+    while y < h
+      cc_heap.fs_copy_bytes!(
+        Ffi.ptr_add(dst_cpu, y.to_u64 * dst_rp.to_u64),
+        Ffi.ptr_add(src_cpu, y.to_u64 * src_rp.to_u64),
+        row_bytes
+      )
+      y += 1_u32
+    end
+  end
+end
+
+pub trusted def rasterize_bound_triangles!(h_device: RawPtr, vertex_count: UInt32, start_vertex: UInt32)
+  return if Ffi.null?(h_device) || vertex_count < 3_u32
+  cp = Ffi.ptr_add(h_device, Mem.offset_of[Umd11Device, :ctx]())
+  rtv_cnt = u_hcmd.read_u32_at(cp, Mem.offset_of[Umd11ContextState, :rtv_count]())
+  return if rtv_cnt == 0_u32
+  rtv0 = u_hcmd.read_vtable_slot(Ffi.ptr_add(cp, Mem.offset_of[Umd11ContextState, :rtvs]()), 0_u32)
+  return if Ffi.null?(rtv0)
+  rt_res = u_hcmd.read_ptr_at(rtv0, Mem.offset_of[Umd11View, :resource_ptr]())
+  return if Ffi.null?(rt_res)
+  dst = u_hcmd.read_ptr_at(rt_res, Mem.offset_of[Umd11Resource, :backing_cpu_ptr]())
+  return if Ffi.null?(dst)
+  rt_w = u_hcmd.read_u32_at(rt_res, Mem.offset_of[Umd11Resource, :width]())
+  rt_h = u_hcmd.read_u32_at(rt_res, Mem.offset_of[Umd11Resource, :height]())
+  rt_rp = u_hcmd.read_u32_at(rt_res, Mem.offset_of[Umd11Resource, :row_pitch]())
+  rt_fmt = u_hcmd.read_u32_at(rt_res, Mem.offset_of[Umd11Resource, :dxgi_format]())
+  return if rt_w == 0_u32 || rt_h == 0_u32 || rt_rp < rt_w * 4_u32
+
+  vb0 = u_hcmd.read_vtable_slot(Ffi.ptr_add(cp, Mem.offset_of[Umd11ContextState, :vb_handles]()), 0_u32)
+  return if Ffi.null?(vb0)
+  vb_stride = u_hcmd.read_u32_at(Ffi.ptr_add(cp, Mem.offset_of[Umd11ContextState, :vb_strides]()), 0_u64)
+  vb_off = u_hcmd.read_u32_at(Ffi.ptr_add(cp, Mem.offset_of[Umd11ContextState, :vb_offsets]()), 0_u64)
+  eff_stride = if vb_stride >= 8_u32 then vb_stride else 16_u32 end
+  vb_map = u_hcmd.read_ptr_at(vb0, Mem.offset_of[Umd11Resource, :last_mapped_ptr]())
+  vb_ptr = if !Ffi.null?(vb_map) then vb_map else u_hcmd.read_ptr_at(vb0, Mem.offset_of[Umd11Resource, :backing_cpu_ptr]()) end
+  return if Ffi.null?(vb_ptr)
+  vb_sz = u_hcmd.read_u64_at(vb0, Mem.offset_of[Umd11Resource, :allocation_size]())
+
+  # Recover D3D11 viewport from stored Vulkan Y-flipped viewport (or default to RT bounds)
+  vp_cnt = u_hcmd.read_u32_at(cp, Mem.offset_of[Umd11ContextState, :viewport_count]())
+  mut vp_x: Float32 = 0.0_f32
+  mut vp_y: Float32 = 0.0_f32
+  mut vp_w: Float32 = rt_w.to_f32
+  mut vp_h: Float32 = rt_h.to_f32
+  if vp_cnt > 0_u32
+    vp0 = Ffi.ptr_add(cp, Mem.offset_of[Umd11ContextState, :viewports]())
+    vx = u_hcmd.read_f32_at(vp0, 0_u64)
+    vy_vk = u_hcmd.read_f32_at(vp0, 4_u64)
+    vw = u_hcmd.read_f32_at(vp0, 8_u64)
+    vh_vk = u_hcmd.read_f32_at(vp0, 12_u64)
+    if vw > 0.0_f32 && vh_vk < 0.0_f32
+      vp_x = vx
+      vp_y = vy_vk + vh_vk
+      vp_w = vw
+      vp_h = -vh_vk
+    end
+  end
+
+  # Extract bound PS constant color (or opaque white fallback)
+  ps_p = Ffi.ptr_add(cp, Mem.offset_of[Umd11ContextState, :ps]())
+  ps_h = u_hcmd.read_ptr_at(ps_p, Mem.offset_of[StageBindings, :shader]())
+  mut col_rgba: UInt32 = 0xFFFF_FFFF_u32
+  if !Ffi.null?(ps_h) && u_hcmd.read_u32_at(ps_h, Mem.offset_of[Umd11Shader, :has_const_color]()) != 0_u32
+    raw_c = u_hcmd.read_u32_at(ps_h, Mem.offset_of[Umd11Shader, :const_rgba]())
+    if rt_fmt == u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM || rt_fmt == u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || rt_fmt == u_fmts.DXGI_FORMAT_B8G8R8X8_UNORM
+      r8 = raw_c & 0xFF_u32
+      g8 = (raw_c >> 8_u32) & 0xFF_u32
+      b8 = (raw_c >> 16_u32) & 0xFF_u32
+      a8 = (raw_c >> 24_u32) & 0xFF_u32
+      col_rgba = b8 | (g8 << 8_u32) | (r8 << 16_u32) | (a8 << 24_u32)
+    else
+      col_rgba = raw_c
+    end
+  end
+
+  mut tri: UInt32 = 0_u32
+  while tri + 2_u32 < vertex_count
+    i0 = start_vertex + tri
+    i1 = i0 + 1_u32
+    i2 = i0 + 2_u32
+    off0 = vb_off.to_u64 + i0.to_u64 * eff_stride.to_u64
+    off1 = vb_off.to_u64 + i1.to_u64 * eff_stride.to_u64
+    off2 = vb_off.to_u64 + i2.to_u64 * eff_stride.to_u64
+    break if off2 + 8_u64 > vb_sz
+
+    mut x0 = u_hcmd.read_f32_at(vb_ptr, off0)
+    mut y0 = u_hcmd.read_f32_at(vb_ptr, off0 + 4_u64)
+    mut x1 = u_hcmd.read_f32_at(vb_ptr, off1)
+    mut y1 = u_hcmd.read_f32_at(vb_ptr, off1 + 4_u64)
+    mut x2 = u_hcmd.read_f32_at(vb_ptr, off2)
+    mut y2 = u_hcmd.read_f32_at(vb_ptr, off2 + 4_u64)
+    if eff_stride >= 16_u32 && off2 + 16_u64 <= vb_sz
+      w0 = u_hcmd.read_f32_at(vb_ptr, off0 + 12_u64)
+      w1 = u_hcmd.read_f32_at(vb_ptr, off1 + 12_u64)
+      w2 = u_hcmd.read_f32_at(vb_ptr, off2 + 12_u64)
+      if w0 != 0.0_f32 then x0 = x0 / w0; y0 = y0 / w0 end
+      if w1 != 0.0_f32 then x1 = x1 / w1; y1 = y1 / w1 end
+      if w2 != 0.0_f32 then x2 = x2 / w2; y2 = y2 / w2 end
+    end
+
+    sx0 = vp_x + (x0 + 1.0_f32) * 0.5_f32 * vp_w
+    sy0 = vp_y + (1.0_f32 - y0) * 0.5_f32 * vp_h
+    sx1 = vp_x + (x1 + 1.0_f32) * 0.5_f32 * vp_w
+    sy1 = vp_y + (1.0_f32 - y1) * 0.5_f32 * vp_h
+    sx2 = vp_x + (x2 + 1.0_f32) * 0.5_f32 * vp_w
+    sy2 = vp_y + (1.0_f32 - y2) * 0.5_f32 * vp_h
+
+    mut min_xf = if sx0 < sx1 then sx0 else sx1 end
+    if sx2 < min_xf then min_xf = sx2 end
+    mut max_xf = if sx0 > sx1 then sx0 else sx1 end
+    if sx2 > max_xf then max_xf = sx2 end
+    mut min_yf = if sy0 < sy1 then sy0 else sy1 end
+    if sy2 < min_yf then min_yf = sy2 end
+    mut max_yf = if sy0 > sy1 then sy0 else sy1 end
+    if sy2 > max_yf then max_yf = sy2 end
+
+    rt_wf = rt_w.to_f32
+    rt_hf = rt_h.to_f32
+    if max_xf >= 0.0_f32 && max_yf >= 0.0_f32 && min_xf < rt_wf && min_yf < rt_hf
+      x_lo = if min_xf <= 0.0_f32 then 0_u32 elsif min_xf >= rt_wf then rt_w - 1_u32 else min_xf.to_i32.to_u32 end
+      x_hi = if max_xf <= 0.0_f32 then 0_u32 elsif max_xf >= rt_wf then rt_w - 1_u32 else max_xf.to_i32.to_u32 end
+      y_lo = if min_yf <= 0.0_f32 then 0_u32 elsif min_yf >= rt_hf then rt_h - 1_u32 else min_yf.to_i32.to_u32 end
+      y_hi = if max_yf <= 0.0_f32 then 0_u32 elsif max_yf >= rt_hf then rt_h - 1_u32 else max_yf.to_i32.to_u32 end
+
+      mut py = y_lo
+      while py <= y_hi
+        cy = py.to_f32 + 0.5_f32
+        row_base = Ffi.ptr_add(dst, py.to_u64 * rt_rp.to_u64)
+        mut px = x_lo
+        while px <= x_hi
+          cx = px.to_f32 + 0.5_f32
+          e0 = (sx1 - sx0) * (cy - sy0) - (sy1 - sy0) * (cx - sx0)
+          e1 = (sx2 - sx1) * (cy - sy1) - (sy2 - sy1) * (cx - sx1)
+          e2 = (sx0 - sx2) * (cy - sy2) - (sy0 - sy2) * (cx - sx2)
+          if (e0 >= 0.0_f32 && e1 >= 0.0_f32 && e2 >= 0.0_f32) || (e0 <= 0.0_f32 && e1 <= 0.0_f32 && e2 <= 0.0_f32)
+            u_hcmd.write_u32_at!(row_base, px.to_u64 * 4_u64, col_rgba)
+          end
+          px += 1_u32
+        end
+        py += 1_u32
+      end
+    end
+    tri += 3_u32
+  end
 end
 
 pub trusted def device_push_wire_packet!(

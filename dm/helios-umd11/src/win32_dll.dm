@@ -195,20 +195,31 @@ def check_umd_allowlist_for_current_process? -> Bool
     return true if qst != u_ddi.STATUS_SUCCESS || res_len <= 12_u32
 
     # KEY_VALUE_PARTIAL_INFORMATION: u32 TitleIndex (0), u32 Type (4), u32 DataLength (8), u8 Data[12..]
+    val_type = Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(info_buf), 4_u64))
     data_len = Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(info_buf), 8_u64))
     return true if data_len < 2_u32
 
-    # Convert UTF-16LE registry REG_SZ into ASCII buffer for umd_allowlist_permits?
+    # Convert UTF-16LE REG_SZ (Type=1) or REG_MULTI_SZ (Type=7) into ';'-delimited ASCII for umd_allowlist_permits_raw?
     mut ascii_allow: FixedArray[UInt8, 256] = FixedArray.filled(0_u8)
     mut a_len: UInt64 = 0_u64
     mut off: UInt64 = 12_u64
-    max_off = if (12_u64 + data_len.to_u64) < 510_u64 then 12_u64 + data_len.to_u64 else 510_u64 end
+    mut prev_nul = false
+    max_off = if (12_u64 + data_len.to_u64) <= 512_u64 then 12_u64 + data_len.to_u64 else 512_u64 end
     while off + 1_u64 < max_off && a_len < 255_u64
       lo = info_buf[off]
       hi = info_buf[off + 1_u64]
-      break if lo == 0_u8 && hi == 0_u8
-      ascii_allow[a_len] = lo
-      a_len += 1_u64
+      if lo == 0_u8 && hi == 0_u8
+        break if val_type != 7_u32 || prev_nul
+        prev_nul = true
+        if a_len > 0_u64
+          ascii_allow[a_len] = 59_u8  # ';'
+          a_len += 1_u64
+        end
+      else
+        prev_nul = false
+        ascii_allow[a_len] = lo
+        a_len += 1_u64
+      end
       off += 2_u64
     end
     return true if a_len == 0_u64

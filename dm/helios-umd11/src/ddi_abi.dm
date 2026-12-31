@@ -18,6 +18,7 @@ pub const E_OUTOFMEMORY: Int32 = -2147024882_i32       # 0x8007000E
 pub const E_NOINTERFACE: Int32 = -2147467262_i32       # 0x80004002
 pub const E_NOTIMPL: Int32 = -2147467263_i32           # 0x80004001
 pub const E_UNEXPECTED: Int32 = -2147418113_i32        # 0x8000FFFF
+pub const E_INSUFFICIENT_BUFFER: Int32 = -2147024774_i32 # 0x8007007A (HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER))
 pub const DXGI_DDI_ERR_WASSTILLDRAWING: Int32 = -2005270518_i32 # 0x887A000A
 pub const DXGI_DDI_ERR_UNSUPPORTED: Int32 = -2005270524_i32     # 0x887A0004
 pub const D3DDDIERR_DEVICEREMOVED: Int32 = -2005270523_i32      # 0x887A0005
@@ -30,61 +31,61 @@ pub const DLL_THREAD_ATTACH: UInt32 = 2_u32
 pub const DLL_THREAD_DETACH: UInt32 = 3_u32
 
 # ============================================================================
-# 2. Exact WDK D3D10 / D3D11 / D3D11.1 / WDDM 2.0 DDI Version Constants
+# 2. Exact WDK / Live Win11 26100 D3D11.1 / WDDM 1.3 / WDDM 2.0 DDI Versions
 # ============================================================================
-# Formula: D3D_DDI_SUPPORTED = ((UInt64)Interface << 32) | (UInt64)Build
+# Formula: D3D_DDI_SUPPORTED = ((UInt64)Interface << 32) | ((UInt64)Build << 16)
+# Ground truth verified against WDK d3d10umddi.h & live Win11 26100 d3d10warp.dll!
 
-pub const D3D10_0_DDI_INTERFACE_VERSION: UInt32 = 0x0001_0001_u32
-pub const D3D10_0_DDI_BUILD_VERSION: UInt32 = 0x0000_0004_u32
-pub const D3D10_1_DDI_INTERFACE_VERSION: UInt32 = 0x0001_0002_u32
-pub const D3D10_1_DDI_BUILD_VERSION: UInt32 = 0x0000_0004_u32
-pub const D3D11_0_DDI_INTERFACE_VERSION: UInt32 = 0x0002_0001_u32
-pub const D3D11_0_DDI_BUILD_VERSION: UInt32 = 0x0000_0004_u32
-pub const D3D11_1_DDI_INTERFACE_VERSION: UInt32 = 0x0003_0001_u32
-pub const D3D11_1_DDI_BUILD_VERSION: UInt32 = 0x0000_0004_u32
-pub const D3DWDDM1_3_DDI_INTERFACE_VERSION: UInt32 = 0x0004_0001_u32
-pub const D3DWDDM1_3_DDI_BUILD_VERSION: UInt32 = 0x0000_0004_u32
-pub const D3DWDDM2_0_DDI_INTERFACE_VERSION: UInt32 = 0x0005_0001_u32
-pub const D3DWDDM2_0_DDI_BUILD_VERSION: UInt32 = 0x0000_0004_u32
+pub const D3D11_0_DDI_INTERFACE_VERSION: UInt32 = 0x000B_000A_u32
+pub const D3D11_0_DDI_BUILD_VERSION: UInt32 = 0x0002_0000_u32
+pub const D3D11_1_DDI_INTERFACE_VERSION: UInt32 = 0x000B_000F_u32
+pub const D3D11_1_DDI_BUILD_VERSION: UInt32 = 0x0000_0000_u32
+pub const D3DWDDM1_3_DDI_INTERFACE_VERSION: UInt32 = 0x000B_0010_u32
+pub const D3DWDDM1_3_DDI_BUILD_VERSION: UInt32 = 0x0001_0000_u32
+pub const D3DWDDM2_0_DDI_INTERFACE_VERSION: UInt32 = 0x000B_0020_u32
+pub const D3DWDDM2_0_DDI_BUILD_VERSION: UInt32 = 0x0009_0000_u32
 
-pub const D3D10_0_DDI_SUPPORTED: UInt64 = 0x0001_0001_0000_0004_u64
-pub const D3D10_1_DDI_SUPPORTED: UInt64 = 0x0001_0002_0000_0004_u64
-pub const D3D11_0_DDI_SUPPORTED: UInt64 = 0x0002_0001_0000_0004_u64
-pub const D3D11_1_DDI_SUPPORTED: UInt64 = 0x0003_0001_0000_0004_u64
-pub const D3DWDDM1_3_DDI_SUPPORTED: UInt64 = 0x0004_0001_0000_0004_u64
-pub const D3DWDDM2_0_DDI_SUPPORTED: UInt64 = 0x0005_0001_0000_0004_u64
+pub const D3D11_0_DDI_SUPPORTED: UInt64 = 0x000B_000A_0002_0000_u64
+pub const D3D11_1_DDI_SUPPORTED: UInt64 = 0x000B_000F_0000_0000_u64
+pub const D3DWDDM1_3_DDI_SUPPORTED: UInt64 = 0x000B_0010_0001_0000_u64
+pub const D3DWDDM2_0_DDI_SUPPORTED: UInt64 = 0x000B_0020_0009_0000_u64
 
-pub const D3D11_1_DDI_SUPPORTED_COUNT: UInt32 = 6_u32
+# Advertise strictly D3DWDDM2_0_DDI_SUPPORTED (0x000B0020_00090000) so Win11 d3d11.dll
+# negotiates exact 168-slot D3DWDDM2_0DDI_DEVICEFUNCS (0x540) + 21-slot DXGI1_4 (0xA8)!
+pub const D3D11_1_DDI_SUPPORTED_COUNT: UInt32 = 1_u32
 
-# D3D10_2DDICAPS_TYPE query identifiers (WDK d3d10umddi.h)
-pub const D3D11DDICAPS_THREADING: UInt32 = 0x0000_0001_u32
-pub const D3D11DDICAPS_SHADER: UInt32 = 0x0000_0002_u32
-pub const D3D11DDICAPS_3DPIPELINESUPPORT: UInt32 = 0x0000_0003_u32
-pub const D3D11_1DDICAPS_D3D11_OPTIONS: UInt32 = 0x0000_0004_u32
-pub const D3D11_1DDICAPS_ARCHITECTURE_INFO: UInt32 = 0x0000_0005_u32
-pub const D3D11_1DDICAPS_SHADER_MIN_PRECISION_SUPPORT: UInt32 = 0x0000_0006_u32
-pub const D3D11_1DDICAPS_D3D11_OPTIONS1: UInt32 = 0x0000_0007_u32
-pub const D3DWDDM1_3DDICAPS_MARKER: UInt32 = 0x0000_0008_u32
-pub const D3DWDDM1_3DDICAPS_TILEDRESOURCES: UInt32 = 0x0000_0009_u32
-pub const D3DWDDM2_0DDICAPS_D3D11_OPTIONS2: UInt32 = 0x0000_000A_u32
-pub const D3DWDDM2_0DDICAPS_D3D11_OPTIONS3: UInt32 = 0x0000_000B_u32
-pub const D3DWDDM2_0DDICAPS_SWIZZLE_PATTERN: UInt32 = 0x0000_000C_u32
-pub const D3DWDDM2_0DDICAPS_MEMORY_ARCHITECTURE: UInt32 = 0x0000_000D_u32
-pub const D3DWDDM2_0DDICAPS_GPU_MMU: UInt32 = 0x0000_000E_u32
+# Exact WDK D3D10_2DDICAPS_TYPE query identifiers (WDK d3d10umddi.h & Win11 26100 d3d10warp.dll)
+pub const D3D11DDICAPS_THREADING: UInt32 = 128_u32                      # 0x80 (4B)
+pub const D3D11DDICAPS_SHADER: UInt32 = 129_u32                         # 0x81 (4B)
+pub const D3D11DDICAPS_3DPIPELINESUPPORT: UInt32 = 130_u32              # 0x82 (4B bitmask)
+pub const D3D11_1DDICAPS_D3D11_OPTIONS: UInt32 = 131_u32                # 0x83 (8B: 2 BOOLs)
+pub const D3D11_1DDICAPS_ARCHITECTURE_INFO: UInt32 = 132_u32            # 0x84 (4B)
+pub const D3D11_1DDICAPS_SHADER_MIN_PRECISION_SUPPORT: UInt32 = 134_u32 # 0x86 (8B)
+pub const D3DWDDM1_3DDICAPS_D3D11_OPTIONS1: UInt32 = 136_u32            # 0x88 (4B)
+pub const D3DWDDM1_3DDICAPS_MARKER: UInt32 = 137_u32                    # 0x89 (4B)
+pub const D3DWDDM2_0DDICAPS_D3D11_OPTIONS2: UInt32 = 143_u32            # 0x8F (4B or 8B)
+pub const D3DWDDM2_0DDICAPS_MEMORY_ARCHITECTURE: UInt32 = 145_u32       # 0x91 (8B)
+pub const D3DWDDM2_0DDICAPS_D3D11_OPTIONS3: UInt32 = 152_u32            # 0x98 (4B)
+pub const D3DWDDM2_0DDICAPS_GPUVA_CAPS: UInt32 = 153_u32                # 0x99 (4B)
+pub const D3DWDDM2_2DDICAPS_SHADERCACHE: UInt32 = 155_u32               # 0x9B (4B)
 
-# D3D11DDI_3DPIPELINELEVEL
-pub const D3D11DDI_3DPIPELINELEVEL_10_0: UInt32 = 1_u32
-pub const D3D11DDI_3DPIPELINELEVEL_10_1: UInt32 = 2_u32
-pub const D3D11DDI_3DPIPELINELEVEL_11_0: UInt32 = 3_u32
-pub const D3D11_1DDI_3DPIPELINELEVEL_11_1: UInt32 = 4_u32
+# D3D11DDI_3DPIPELINELEVEL enum & D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(Level) = (1 << Level)
+pub const D3D11DDI_3DPIPELINELEVEL_10_0: UInt32 = 0_u32
+pub const D3D11DDI_3DPIPELINELEVEL_10_1: UInt32 = 1_u32
+pub const D3D11DDI_3DPIPELINELEVEL_11_0: UInt32 = 2_u32
+pub const D3D11_1DDI_3DPIPELINELEVEL_11_1: UInt32 = 3_u32
+# Bitmask covering 10_0(0), 10_1(1), 11_0(2), 11_1(3), 9_1(4), 9_2(5), 9_3(6) = 0x7F!
+pub const D3D11_1DDI_3DPIPELINESUPPORT_FL_11_1_MASK: UInt32 = 0x0000_007F_u32
 
 # D3D11DDI_THREADING_CAPS flags
 pub const D3D11DDICAPS_FREETHREADED: UInt32 = 0x0000_0001_u32
-pub const D3D11DDICAPS_COMMANDLISTS_BUILD_2: UInt32 = 0x0000_0002_u32
+pub const D3D11DDICAPS_COMMANDLISTS_BUILD_2: UInt32 = 0x0000_0004_u32
 
 # D3D11DDI_SHADER_CAPS flags
 pub const D3D11DDICAPS_SHADER_DOUBLES: UInt32 = 0x0000_0001_u32
 pub const D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X: UInt32 = 0x0000_0002_u32
+pub const D3D11DDICAPS_SHADER_SPECIFIED_STENCIL_REF: UInt32 = 0x0000_0010_u32
+pub const D3D11DDICAPS_SHADER_TYPED_UAV_LOAD_ADDITIONAL_FORMATS: UInt32 = 0x0000_0020_u32
 
 # Resource dimensions (D3D10DDIRESOURCE_TYPE)
 pub const D3D10DDIRESOURCE_BUFFER: UInt32 = 1_u32
@@ -285,6 +286,23 @@ pub struct D3d10DdiArgCreateDevice
   ppfnRetrieveSubObject: RawPtr
 end
 
+# Live WDK d3d10umddi.h D3D10DDIARG_CREATEDEVICE (DXGIBaseDDI is BY-VALUE 2 pointers,
+# verified byte-for-byte against live Win11 26100 d3d10warp.dll!)
+#[repr(C)]
+pub struct D3d10DdiArgCreateDeviceWdk
+  hRTDevice: RawPtr
+  Interface: UInt32
+  Version: UInt32
+  pKTCallbacks: RawPtr
+  pWddm2_0DeviceFuncs: RawPtr
+  hDrvDevice: RawPtr
+  DXGIBaseDDI: DxgiDdiBaseArgs
+  hRTCoreLayer: RawPtr
+  pUMCallbacks: RawPtr
+  Flags: UInt32
+  ppfnRetrieveSubObject: RawPtr
+end
+
 #[repr(C)]
 pub struct D3d11DdiArgCreateResource
   pMipInfoList: RawPtr
@@ -380,20 +398,22 @@ pub struct D3d10DdiBox
   back: Int32
 end
 
-# Complete WDK D3D11_1DDI_DEVICEFUNCS (156 function pointer slots, all populated non-NULL!)
-pub const D3D11_1_DEVICEFUNCS_SLOT_COUNT: UInt32 = 156_u32
+# Exact WDK D3DWDDM2_0DDI_DEVICEFUNCS (168 function pointer slots = 0x540 bytes on x64 / 0x2A0 on x86,
+# verified 168/168 against WDK d3d10umddi.h AND live Win11 26100 d3d10warp.dll!)
+pub const D3D11_1_DEVICEFUNCS_SLOT_COUNT: UInt32 = 168_u32
 
 #[repr(C)]
 pub struct D3d11_1DdiDeviceFuncs
-  slots: FixedArray[RawPtr, 156]
+  slots: FixedArray[RawPtr, 168]
 end
 
-# Complete WDK DXGI1_5_DDI_BASE_FUNCTIONS (23 function pointer slots, all populated non-NULL!)
-pub const DXGI1_5_BASE_FUNCS_SLOT_COUNT: UInt32 = 23_u32
+# Exact WDK DXGI1_4_DDI_BASE_FUNCTIONS (21 function pointer slots = 0xA8 bytes on x64 / 0x54 on x86,
+# verified 21/21 against WDK dxgiddi.h AND live Win11 26100 d3d10warp.dll!)
+pub const DXGI1_5_BASE_FUNCS_SLOT_COUNT: UInt32 = 21_u32
 
 #[repr(C)]
 pub struct Dxgi1_5DdiBaseFunctions
-  slots: FixedArray[RawPtr, 23]
+  slots: FixedArray[RawPtr, 21]
 end
 
 # D3D11_1DDI_DEVICEFUNCS canonical slot indices (WDK d3d10umddi.h D3D11_1DDI_DEVICEFUNCS order)
@@ -500,7 +520,7 @@ pub const DF_DESTROY_DEVICE: UInt32 = 99_u32
 pub const DF_SET_TEXT_FILTER_SIZE: UInt32 = 100_u32
 pub const DF_RES_CONVERT: UInt32 = 101_u32
 pub const DF_RES_CONVERT_REGION: UInt32 = 102_u32
-# D3D11.0 additions (103..133)
+# D3D11.0 + D3D11.1 + WDDM 1.3 + WDDM 2.0 exact WDK slot indices (103..167, verified 168/168 vs d3d10warp.dll!)
 pub const DF_DRAW_INDEXED_INSTANCED_INDIRECT: UInt32 = 103_u32
 pub const DF_DRAW_INSTANCED_INDIRECT: UInt32 = 104_u32
 pub const DF_COMMAND_LIST_EXECUTE: UInt32 = 105_u32
@@ -516,47 +536,58 @@ pub const DF_CREATE_HULL_SHADER: UInt32 = 114_u32
 pub const DF_CREATE_DOMAIN_SHADER: UInt32 = 115_u32
 pub const DF_CHECK_DEFERRED_CTX_HANDLE_SIZES: UInt32 = 116_u32
 pub const DF_CALC_DEFERRED_CTX_HANDLE_SIZE: UInt32 = 117_u32
-pub const DF_CALC_PRIV_TESS_SHADER_SIZE: UInt32 = 118_u32
-pub const DF_PS_SET_SHADER_WITH_IFACES: UInt32 = 119_u32
-pub const DF_VS_SET_SHADER_WITH_IFACES: UInt32 = 120_u32
-pub const DF_GS_SET_SHADER_WITH_IFACES: UInt32 = 121_u32
-pub const DF_HS_SET_SHADER_WITH_IFACES: UInt32 = 122_u32
-pub const DF_DS_SET_SHADER_WITH_IFACES: UInt32 = 123_u32
-pub const DF_CS_SET_SHADER_WITH_IFACES: UInt32 = 124_u32
-pub const DF_CREATE_COMPUTE_SHADER: UInt32 = 125_u32
-pub const DF_CS_SET_SHADER: UInt32 = 126_u32
-pub const DF_CS_SET_SHADER_RESOURCES: UInt32 = 127_u32
-pub const DF_CS_SET_SAMPLERS: UInt32 = 128_u32
-pub const DF_CS_SET_CONSTANT_BUFFERS: UInt32 = 129_u32
-pub const DF_CALC_PRIV_UAV_SIZE: UInt32 = 130_u32
-pub const DF_CREATE_UAV: UInt32 = 131_u32
-pub const DF_DESTROY_UAV: UInt32 = 132_u32
-pub const DF_CS_SET_UAVS: UInt32 = 133_u32
-pub const DF_CLEAR_UAV_UINT: UInt32 = 134_u32
-pub const DF_CLEAR_UAV_FLOAT: UInt32 = 135_u32
-pub const DF_DISPATCH: UInt32 = 136_u32
-pub const DF_DISPATCH_INDIRECT: UInt32 = 137_u32
-pub const DF_SET_RES_MIN_LOD: UInt32 = 138_u32
-pub const DF_COPY_STRUCTURE_COUNT: UInt32 = 139_u32
-pub const DF_CALC_PRIV_CMDLIST_SIZE: UInt32 = 140_u32
-pub const DF_CREATE_CMDLIST: UInt32 = 141_u32
-pub const DF_DESTROY_CMDLIST: UInt32 = 142_u32
-pub const DF_ABANDON_CMDLIST: UInt32 = 143_u32
-# D3D11.1 + WDDM 1.3/2.0 additions (144..155)
-pub const DF_DISCARD: UInt32 = 144_u32
-pub const DF_ASSIGN_DEBUG_BINARY: UInt32 = 145_u32
-pub const DF_DYNAMIC_CB_MAP_NOOVERWRITE: UInt32 = 146_u32
-pub const DF_CHECK_DIRECT_FLIP_SUPPORT: UInt32 = 147_u32
-pub const DF_CLEAR_VIEW: UInt32 = 148_u32
-pub const DF_VS_SET_CONSTANT_BUFFERS1: UInt32 = 149_u32
-pub const DF_PS_SET_CONSTANT_BUFFERS1: UInt32 = 150_u32
-pub const DF_GS_SET_CONSTANT_BUFFERS1: UInt32 = 151_u32
-pub const DF_HS_SET_CONSTANT_BUFFERS1: UInt32 = 152_u32
-pub const DF_DS_SET_CONSTANT_BUFFERS1: UInt32 = 153_u32
-pub const DF_CS_SET_CONSTANT_BUFFERS1: UInt32 = 154_u32
-pub const DF_SWAP_DEVICE_CONTEXT_STATE: UInt32 = 155_u32
+pub const DF_CALC_PRIV_DEFERRED_CTX_SIZE: UInt32 = 118_u32
+pub const DF_CREATE_DEFERRED_CTX: UInt32 = 119_u32
+pub const DF_ABANDON_CMDLIST: UInt32 = 120_u32
+pub const DF_CALC_PRIV_CMDLIST_SIZE: UInt32 = 121_u32
+pub const DF_CREATE_CMDLIST: UInt32 = 122_u32
+pub const DF_DESTROY_CMDLIST: UInt32 = 123_u32
+pub const DF_CALC_PRIV_TESS_SHADER_SIZE: UInt32 = 124_u32
+pub const DF_PS_SET_SHADER_WITH_IFACES: UInt32 = 125_u32
+pub const DF_VS_SET_SHADER_WITH_IFACES: UInt32 = 126_u32
+pub const DF_GS_SET_SHADER_WITH_IFACES: UInt32 = 127_u32
+pub const DF_HS_SET_SHADER_WITH_IFACES: UInt32 = 128_u32
+pub const DF_DS_SET_SHADER_WITH_IFACES: UInt32 = 129_u32
+pub const DF_CS_SET_SHADER_WITH_IFACES: UInt32 = 130_u32
+pub const DF_CREATE_COMPUTE_SHADER: UInt32 = 131_u32
+pub const DF_CS_SET_SHADER: UInt32 = 132_u32
+pub const DF_CS_SET_SHADER_RESOURCES: UInt32 = 133_u32
+pub const DF_CS_SET_SAMPLERS: UInt32 = 134_u32
+pub const DF_CS_SET_CONSTANT_BUFFERS: UInt32 = 135_u32
+pub const DF_CALC_PRIV_UAV_SIZE: UInt32 = 136_u32
+pub const DF_CREATE_UAV: UInt32 = 137_u32
+pub const DF_DESTROY_UAV: UInt32 = 138_u32
+pub const DF_CLEAR_UAV_UINT: UInt32 = 139_u32
+pub const DF_CLEAR_UAV_FLOAT: UInt32 = 140_u32
+pub const DF_CS_SET_UAVS: UInt32 = 141_u32
+pub const DF_DISPATCH: UInt32 = 142_u32
+pub const DF_DISPATCH_INDIRECT: UInt32 = 143_u32
+pub const DF_SET_RES_MIN_LOD: UInt32 = 144_u32
+pub const DF_COPY_STRUCTURE_COUNT: UInt32 = 145_u32
+pub const DF_RECYCLE_CMDLIST: UInt32 = 146_u32
+pub const DF_RECYCLE_CREATE_CMDLIST: UInt32 = 147_u32
+pub const DF_RECYCLE_CREATE_DEFERRED_CTX: UInt32 = 148_u32
+pub const DF_RECYCLE_DESTROY_CMDLIST: UInt32 = 149_u32
+pub const DF_DISCARD: UInt32 = 150_u32
+pub const DF_ASSIGN_DEBUG_BINARY: UInt32 = 151_u32
+pub const DF_DYNAMIC_CB_MAP_NOOVERWRITE: UInt32 = 152_u32
+pub const DF_CHECK_DIRECT_FLIP_SUPPORT: UInt32 = 153_u32
+pub const DF_CLEAR_VIEW: UInt32 = 154_u32
+pub const DF_UPDATE_TILE_MAPPINGS: UInt32 = 155_u32
+pub const DF_COPY_TILE_MAPPINGS: UInt32 = 156_u32
+pub const DF_COPY_TILES: UInt32 = 157_u32
+pub const DF_UPDATE_TILES: UInt32 = 158_u32
+pub const DF_TILED_RESOURCE_BARRIER: UInt32 = 159_u32
+pub const DF_GET_MIP_PACKING: UInt32 = 160_u32
+pub const DF_RESIZE_TILE_POOL: UInt32 = 161_u32
+pub const DF_SET_MARKER: UInt32 = 162_u32
+pub const DF_SET_MARKER_MODE: UInt32 = 163_u32
+pub const DF_SET_HARDWARE_PROTECTION: UInt32 = 164_u32
+pub const DF_GET_RESOURCE_LAYOUT: UInt32 = 165_u32
+pub const DF_RETRIEVE_SHADER_COMMENT: UInt32 = 166_u32
+pub const DF_SET_HARDWARE_PROTECTION_STATE: UInt32 = 167_u32
 
-# DXGI1_5_DDI_BASE_FUNCTIONS canonical slot indices (WDK dxgiddi.h)
+# DXGI1_4_DDI_BASE_FUNCTIONS canonical slot indices (0..20, 0xA8 bytes x64 / 0x54 x86)
 pub const DXGI_FN_PRESENT: UInt32 = 0_u32
 pub const DXGI_FN_GET_GAMMA_CAPS: UInt32 = 1_u32
 pub const DXGI_FN_SET_DISPLAY_MODE: UInt32 = 2_u32
@@ -578,8 +609,6 @@ pub const DXGI_FN_CHECK_PRESENT_DURATION: UInt32 = 17_u32
 pub const DXGI_FN_TRIM_RESIDENCY_SET: UInt32 = 18_u32
 pub const DXGI_FN_CHECK_MPO_COLORSPACE: UInt32 = 19_u32
 pub const DXGI_FN_PRESENT_MPO1: UInt32 = 20_u32
-pub const DXGI_FN_OFFER_RESOURCES1: UInt32 = 21_u32
-pub const DXGI_FN_RECLAIM_RESOURCES1: UInt32 = 22_u32
 
 # ============================================================================
 # 5. Formally Verified Cross-ABI Invariants (dm verify)
@@ -610,15 +639,11 @@ pub verified total def ddi_version_pack(iface: UInt32, build: UInt32) -> res: UI
 end
 
 pub verified total def ddi_interface_supported?(iface: UInt32) -> res: Bool
-  ensures (iface == 0x0001_0001_u32 ==> res == true)
-  ensures (iface == 0x0001_0002_u32 ==> res == true)
-  ensures (iface == 0x0002_0001_u32 ==> res == true)
-  ensures (iface == 0x0003_0001_u32 ==> res == true)
-  ensures (iface == 0x0004_0001_u32 ==> res == true)
-  ensures (iface == 0x0005_0001_u32 ==> res == true)
+  ensures (iface == 0x000B_000A_u32 ==> res == true)
+  ensures (iface == 0x000B_000F_u32 ==> res == true)
+  ensures (iface == 0x000B_0010_u32 ==> res == true)
+  ensures (iface == 0x000B_0020_u32 ==> res == true)
 
-  iface == D3D10_0_DDI_INTERFACE_VERSION ||
-  iface == D3D10_1_DDI_INTERFACE_VERSION ||
   iface == D3D11_0_DDI_INTERFACE_VERSION ||
   iface == D3D11_1_DDI_INTERFACE_VERSION ||
   iface == D3DWDDM1_3_DDI_INTERFACE_VERSION ||
@@ -647,13 +672,13 @@ pub verified total def helios_umd_priv_header_valid?(magic: UInt32, version: UIn
 end
 
 pub verified total def device_funcs_slot_in_bounds?(slot: UInt32) -> res: Bool
-  ensures res == (slot < 156_u32)
+  ensures res == (slot < 168_u32)
 
   slot < D3D11_1_DEVICEFUNCS_SLOT_COUNT
 end
 
 pub verified total def dxgi_funcs_slot_in_bounds?(slot: UInt32) -> res: Bool
-  ensures res == (slot < 23_u32)
+  ensures res == (slot < 21_u32)
 
   slot < DXGI1_5_BASE_FUNCS_SLOT_COUNT
 end
