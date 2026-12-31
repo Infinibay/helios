@@ -1,6 +1,8 @@
 /target
 **/.dm-cache/
 dm/*/target/
+dm/*/build/
+tests/*/build/
 *.swp
 .DS_Store
 
