@@ -1,6 +1,6 @@
 [package]
 name = "helios-client-core"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2026"
 description = "Freestanding pure-Demantoid Windows WDDM 2.x client core (Win32 HeapAlloc hooks, fixed-width WDDM ABI, KMD Escape SHM transport, HCMD recorder, HostShadow, DynamicStagingRing, DXGI formats)"
 authors = ["Infinibay Contributors"]

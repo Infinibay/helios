@@ -1,6 +1,6 @@
 [package]
 name = "helios-umd12"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2026"
 description = "100% pure-Demantoid Windows D3D12 FL 12_0 / WebGPU Dawn User-Mode Driver (WDDM 2.0/2.1, x64 + WoW64 x86) wired to helios-client-core KMD SHM transport"
 authors = ["Infinibay Contributors"]

@@ -1,6 +1,6 @@
 [package]
 name = "helios-guest-agent"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2026"
 description = "Multi-process SHM queue and COHERENT_SHM super-slab lease broker for Helios guests (pure Demantoid)"
 authors = ["Infinibay Contributors"]

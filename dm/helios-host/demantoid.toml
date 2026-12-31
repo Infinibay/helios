@@ -1,6 +1,6 @@
 [package]
 name = "helios_host"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2026"
 description = "Helios Host GPU virtualization daemon (multi-vendor Vulkan/CUDA, verified slab/VRAM ledger/DRR scheduler, SHM/TCP transport, HTTP control plane) in Demantoid"
 authors = ["Infinibay Contributors"]

@@ -1,6 +1,6 @@
 [package]
 name = "helios-shader-compiler"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2026"
 description = "100% pure-Demantoid DXBC, GLSL/ESSL, and DXIL to Logical SPIR-V 1.5/1.6 shader compiler with 3-tier BLAKE3 cache"
 authors = ["Infinibay Contributors"]

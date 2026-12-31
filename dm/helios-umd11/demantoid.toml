@@ -1,6 +1,6 @@
 [package]
 name = "helios-umd11"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2026"
 description = "Pure-Demantoid Windows 11 D3D11.1 + DXGI 1.5 WDDM 2.x User-Mode Display Driver (x64 helios_umd11.dll + x86 WoW64 helios_umd11_32.dll)"
 authors = ["Infinibay Contributors"]
