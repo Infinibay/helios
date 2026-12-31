@@ -52,7 +52,7 @@ pub trusted def ddi_check_multisample_quality_levels(
 )
   _ = h_device; _ = flags
   return if Ffi.null?(p_num_levels)
-  supported = u_fmts.dxgi_format_to_vk(fmt) != u_fmts.VK_FORMAT_UNDEFINED && !u_fmts.dxgi_format_is_bc?(fmt)
+  supported = u_fmts.dxgi_format_supports_msaa?(fmt)
   u_hcmd.write_u32_at!(p_num_levels, 0_u64, u_fmts.multisample_quality_levels(sample_count, supported))
 end
 

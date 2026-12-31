@@ -225,6 +225,32 @@ trusted def test_full_device_tables_and_tier0_1_2_dxgi!
 
   h_dev = dev_mem.as_ptr
 
+  # Verify Win11 d3d11.dll format-support + MSAA consistency across all 133 DXGI formats (0..132)
+  mut f_idx: UInt32 = 0_u32
+  while f_idx <= 132_u32
+    mut caps_out: UInt32 = 0_u32
+    mut msaa_out: UInt32 = 99_u32
+    u_t0.ddi_check_format_support(h_dev, f_idx, Mem.addr_of(caps_out))
+    u_t0.ddi_check_multisample_quality_levels(h_dev, f_idx, 4_u32, 0_u32, Mem.addr_of(msaa_out))
+    if u_fmts.dxgi_format_is_typeless_non_bc?(f_idx)
+      assert((caps_out & u_fmts.D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) == 0_u32)
+      assert(msaa_out == 1_u32)
+    elsif (caps_out & u_fmts.D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) == 0_u32
+      assert(msaa_out == 0_u32)
+    else
+      assert(msaa_out == 1_u32)
+    end
+    f_idx += 1_u32
+  end
+  # Explicitly check DS SRV views {21,22,46,47}, R9G9B9E5 (67), and planar YUV {103,104}
+  assert((u_fmts.check_format_support_flags(21_u32) & u_fmts.D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) == 0_u32)
+  assert((u_fmts.check_format_support_flags(46_u32) & u_fmts.D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) == 0_u32)
+  assert((u_fmts.check_format_support_flags(67_u32) & u_fmts.D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) == 0_u32)
+  assert(!u_fmts.dxgi_format_supports_msaa?(21_u32))
+  assert(!u_fmts.dxgi_format_supports_msaa?(47_u32))
+  assert(!u_fmts.dxgi_format_supports_msaa?(103_u32))
+  assert(!u_fmts.dxgi_format_supports_msaa?(104_u32))
+
   # Verify pfnSetErrorCb forwarding via CheckCounter
   u_t0.ddi_check_counter(h_dev, 0_u32, Ffi.null, Ffi.null, Ffi.null, Ffi.null, Ffi.null, Ffi.null, Ffi.null, Ffi.null)
   got_hr = trusted(reason: "read recorded test error HRESULT") do TEST_LAST_ERR_HR end

@@ -234,6 +234,24 @@ pub verified total def dxgi_format_is_depth_stencil?(fmt: UInt32) -> res: Bool
   fmt == DXGI_FORMAT_D16_UNORM
 end
 
+pub verified total def dxgi_format_is_typeless_non_bc?(fmt: UInt32) -> res: Bool
+  ensures (fmt == 1_u32 || fmt == 27_u32 || fmt == 90_u32 || fmt == 92_u32) ==> res == true
+  ensures (fmt == 28_u32 || fmt == 87_u32) ==> res == false
+
+  fmt == 1_u32 || fmt == 5_u32 || fmt == 9_u32 || fmt == 15_u32 || fmt == 19_u32 ||
+  fmt == 23_u32 || fmt == 27_u32 || fmt == 33_u32 || fmt == 39_u32 || fmt == 44_u32 ||
+  fmt == 48_u32 || fmt == 53_u32 || fmt == 60_u32 || fmt == 90_u32 || fmt == 92_u32
+end
+
+pub verified total def dxgi_format_is_ds_srv_view?(fmt: UInt32) -> res: Bool
+  ensures res == (fmt == 21_u32 || fmt == 22_u32 || fmt == 46_u32 || fmt == 47_u32)
+
+  fmt == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ||
+  fmt == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT ||
+  fmt == DXGI_FORMAT_R24_UNORM_X8_TYPELESS ||
+  fmt == DXGI_FORMAT_X24_TYPELESS_G8_UINT
+end
+
 # Planar YUV view mapping: NV12 plane 0 = R8_UNORM, plane 1 = R8G8_UNORM; P010 plane 0 = R16_UNORM, plane 1 = R16G16_UNORM.
 pub verified total def dxgi_planar_plane_vk_format(fmt: UInt32, plane: UInt32) -> res: UInt32
   requires fmt == 103_u32 || fmt == 104_u32
@@ -359,15 +377,23 @@ pub def dxgi_format_bytes_per_block(fmt: UInt32) -> UInt32
   end
 end
 
-# 0-RTT CheckFormatSupport flags
+# 0-RTT CheckFormatSupport flags (matches Win11 d3d11.dll FL 11_1/11_0 validation table)
 pub def check_format_support_flags(fmt: UInt32) -> UInt32
   vk = dxgi_format_to_vk(fmt)
   return D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED if vk == VK_FORMAT_UNDEFINED
-  if dxgi_format_is_bc?(fmt)
+  if dxgi_format_is_typeless_non_bc?(fmt)
+    return 0_u32
+  end
+  if dxgi_format_is_bc?(fmt) || fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP
     return D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE | D3D11_DDI_FORMAT_SUPPORT_SHADER_GATHER
   end
   if dxgi_format_is_planar_yuv?(fmt)
     return D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE | D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET
+  end
+  if dxgi_format_is_ds_srv_view?(fmt)
+    return D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
+           D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD |
+           D3D11_DDI_FORMAT_SUPPORT_SHADER_GATHER
   end
   if dxgi_format_is_depth_stencil?(fmt)
     return D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
@@ -391,6 +417,15 @@ pub def check_format_support_flags(fmt: UInt32) -> UInt32
   else
     base
   end
+end
+
+# Matches d3d11.dll+0x9cd8f/0x9cda4 invariants:
+# - Non-typeless formats support MSAA iff CheckFormatSupport sets MULTISAMPLE_RENDERTARGET (0x8).
+# - Pure non-BC _TYPELESS parents match their MSAA-capable concrete children.
+pub def dxgi_format_supports_msaa?(fmt: UInt32) -> Bool
+  return false if dxgi_format_to_vk(fmt) == VK_FORMAT_UNDEFINED
+  return true if dxgi_format_is_typeless_non_bc?(fmt)
+  (check_format_support_flags(fmt) & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) != 0_u32
 end
 
 pub verified total def multisample_quality_levels(sample_count: UInt32, format_supported: Bool) -> res: UInt32
