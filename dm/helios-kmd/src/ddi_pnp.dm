@@ -157,6 +157,8 @@ def init_shm_superblock(adp_addr: UInt64)
   q0_va = bar4_va + eff_qt
   r_off = Mem.volatile_read_u64(q0_va + wire.QPC_OFF_CMD_RING_OFFSET)
   r_cap = Mem.volatile_read_u64(q0_va + wire.QPC_OFF_CMD_RING_CAP)
+  c_off = Mem.volatile_read_u64(q0_va + wire.QPC_OFF_COMP_RING_OFFSET)
+  c_cap = Mem.volatile_read_u64(q0_va + wire.QPC_OFF_COMP_RING_CAP)
 
   # Exclude KMD private Q0 cmd ring from user ESC_MAP_SHM_USER views!
   Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :shm_total_size](), eff_sz)
@@ -169,6 +171,9 @@ def init_shm_superblock(adp_addr: UInt64)
   Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :kmd_q_ctrl_va](), q0_va)
   Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :kmd_ring_off](), r_off)
   Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :kmd_ring_cap](), r_cap)
+  Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :kmd_comp_off](), c_off)
+  Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :kmd_comp_cap](), c_cap)
+  Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :kmd_sync_rpc_lock](), 0_u64)
   # Flat BAR4 SHM aperture [0..eff_sz) contains Superblock(0x0000), HostStatusBlock(0x1000),
   # QueueTable(0x2000), Queues 0..N-1, BulkArena, and CoherentHeap. Queue 0 exclusivity is enforced
   # by ESC_LEASE_SHM_QUEUE (which strictly forbids queue 0), so UMDs map [0..map_len) cleanly.

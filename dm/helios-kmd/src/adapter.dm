@@ -109,6 +109,9 @@ pub struct HeliosKmdAdapter
   kmd_q_ctrl_va: UInt64
   kmd_ring_off: UInt64
   kmd_ring_cap: UInt64
+  kmd_comp_off: UInt64
+  kmd_comp_cap: UInt64
+  kmd_sync_rpc_lock: UInt64
   status_block_va: UInt64
   host_vram_budget: UInt64
   kmd_seq_counter: UInt64
@@ -223,6 +226,87 @@ pub def adapter_send_wddm_cmd(
     end
   end
   ok
+end
+
+# Synchronous Q_KMD RPC returning host u64 payload (e.g. OP_WDDM_CREATE_STANDARD_SURFACE -> host SharedResourceTable gid).
+# Must be called at PASSIVE_LEVEL; serializes CompRing consumption via kmd_sync_rpc_lock (0 allocs).
+pub def adapter_call_wddm_rpc_u64(
+  adp_addr: UInt64,
+  opcode: UInt16,
+  context_id: UInt64,
+  payload: wire.EncodedWddmPayload
+) -> UInt64
+  return 0_u64 if adp_addr == 0_u64 || nt.current_irql != 0_u8
+  shm_ready = Mem.volatile_read_u8(adp_addr + Mem.offset_of[HeliosKmdAdapter, :shm_ready]())
+  return 0_u64 if shm_ready == 0_u8
+
+  comp_off = Mem.volatile_read_u64(adp_addr + Mem.offset_of[HeliosKmdAdapter, :kmd_comp_off]())
+  comp_cap = Mem.volatile_read_u64(adp_addr + Mem.offset_of[HeliosKmdAdapter, :kmd_comp_cap]())
+  return 0_u64 if comp_cap < 65536_u64
+
+  # Acquire PASSIVE_LEVEL sync-RPC serializer (bounded wait so we never deadlock on host outage)
+  rpc_lock_addr = adp_addr + Mem.offset_of[HeliosKmdAdapter, :kmd_sync_rpc_lock]()
+  mut acquired = false
+  mut wait_lock: UInt32 = 0_u32
+  while wait_lock < 10000_u32
+    if Atomic.cas_u64(rpc_lock_addr, 0_u64, 1_u64)
+      acquired = true
+      break
+    end
+    nt.hal.ke_stall_execution_processor(10_u32)
+    wait_lock += 1_u32
+  end
+  return 0_u64 if !acquired
+
+  lock_addr = adp_addr + Mem.offset_of[HeliosKmdAdapter, :kmd_spinlock]()
+  old_irql = trusted(reason: "serializing Q_KMD SPSC producer with adapter KSPIN_LOCK for sync RPC") do
+    nt.ntoskrnl.ke_acquire_spin_lock_raise_to_dpc(nt.u64_to_ptr(lock_addr))
+  end
+
+  shm_va = Mem.volatile_read_u64(adp_addr + Mem.offset_of[HeliosKmdAdapter, :bar4_va]())
+  shm_sz = Mem.volatile_read_u64(adp_addr + Mem.offset_of[HeliosKmdAdapter, :shm_total_size]())
+  q_ctrl = Mem.volatile_read_u64(adp_addr + Mem.offset_of[HeliosKmdAdapter, :kmd_q_ctrl_va]())
+  r_off = Mem.volatile_read_u64(adp_addr + Mem.offset_of[HeliosKmdAdapter, :kmd_ring_off]())
+  r_cap = Mem.volatile_read_u64(adp_addr + Mem.offset_of[HeliosKmdAdapter, :kmd_ring_cap]())
+
+  seq_addr = adp_addr + Mem.offset_of[HeliosKmdAdapter, :kmd_seq_counter]()
+  seq = Mem.volatile_read_u64(seq_addr) + 1_u64
+  Mem.volatile_write_u64(seq_addr, seq)
+
+  ok = wire.shm_enqueue_kmd_packet(
+    shm_va, shm_sz, q_ctrl, r_off, r_cap, opcode, wire.FLAG_SYNC_REPLY, seq, context_id, payload
+  )
+
+  trusted(reason: "releasing adapter KSPIN_LOCK after Q_KMD sync RPC enqueue") do
+    nt.ntoskrnl.ke_release_spin_lock(nt.u64_to_ptr(lock_addr), old_irql)
+  end
+
+  if !ok
+    Atomic.store_u64_release(rpc_lock_addr, 0_u64)
+    return 0_u64
+  end
+
+  ring_kmd_doorbell(adp_addr, seq.to_u32)
+
+  # Poll Q_KMD CompRing for matching seq reply (~50 us typical, 500 ms hard cap)
+  mut result_val: UInt64 = 0_u64
+  mut iter: UInt32 = 0_u32
+  while iter < 50000_u32
+    rep = wire.shm_try_pop_kmd_reply_u64(shm_va, shm_sz, q_ctrl, comp_off, comp_cap, seq)
+    if rep.found
+      if rep.rc == 0_i32
+        result_val = rep.val
+      end
+      break
+    end
+    if iter >= 64_u32
+      nt.hal.ke_stall_execution_processor(10_u32)
+    end
+    iter += 1_u32
+  end
+
+  Atomic.store_u64_release(rpc_lock_addr, 0_u64)
+  result_val
 end
 
 # Reads CL3 HostStatusBlock monotonic completed fence for engine node 0 or 1.

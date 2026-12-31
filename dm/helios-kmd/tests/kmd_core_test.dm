@@ -282,10 +282,50 @@ def test_segment4_stride_win10_and_win11!
   test.eq!(gpuva.effective_segment_descriptor_stride(0xFFFFFFFF_u64, desc_sz), 0x60_u64)
 end
 
+def test_kmd_compring_sync_reply_u64!
+  # Synthetic SHM buffer: Q0 ctrl at 0x2000, CompRing at 0x3000 (64 KiB)
+  shm_sz: UInt64 = 0x13000_u64
+  mut buf: FixedArray[UInt8, 77824] = FixedArray.filled(0_u8)
+  base = trusted(reason: "obtain test synthetic SHM address") do
+    mut p: RawPtr = Mem.addr_of(buf)
+    Mem.volatile_read_u64(Mem.addr_of(p))
+  end
+  q_ctrl = base + 0x2000_u64
+  comp_off: UInt64 = 0x3000_u64
+  comp_cap: UInt64 = 65536_u64
+  ring = base + comp_off
+
+  # Packet 0: OP_NOP_PAD (32 B)
+  wire.shm_write_pkt_header(ring + 0_u64, 32_u32, wire.OP_NOP_PAD, 0_u16, 0_u64, 0_u64, 0_u32)
+  # Packet 1: Stale seq 41 reply (48 B)
+  wire.shm_write_pkt_header(ring + 32_u64, 48_u32, wire.OP_WDDM_CREATE_STANDARD_SURFACE, 0_u16, 41_u64, 0_u64, 12_u32)
+  Mem.volatile_write_u32(ring + 32_u64 + 32_u64, 0_u32)
+  Mem.volatile_write_u32(ring + 32_u64 + 36_u64, 999_u32)
+  Mem.volatile_write_u32(ring + 32_u64 + 40_u64, 0_u32)
+  # Packet 2: Matching seq 42 reply with rc=0, gid=0x0000_0001_0000_0042 (48 B)
+  wire.shm_write_pkt_header(ring + 80_u64, 48_u32, wire.OP_WDDM_CREATE_STANDARD_SURFACE, 0_u16, 42_u64, 0_u64, 12_u32)
+  Mem.volatile_write_u32(ring + 80_u64 + 32_u64, 0_u32)          # rc = VK_SUCCESS (0)
+  Mem.volatile_write_u32(ring + 80_u64 + 36_u64, 0x00000042_u32) # gid lo
+  Mem.volatile_write_u32(ring + 80_u64 + 40_u64, 0x00000001_u32) # gid hi
+  Atomic.store_u64_release(q_ctrl + wire.QPC_OFF_COMP_TAIL, 0_u64)
+  Atomic.store_u64_release(q_ctrl + wire.QPC_OFF_COMP_HEAD, 128_u64)
+
+  rep = wire.shm_try_pop_kmd_reply_u64(base, shm_sz, q_ctrl, comp_off, comp_cap, 42_u64)
+  test.eq!(rep.found, true)
+  test.eq!(rep.rc, 0_i32)
+  test.eq!(rep.val, 0x0000_0001_0000_0042_u64)
+  test.eq!(Atomic.load_u64_acquire(q_ctrl + wire.QPC_OFF_COMP_TAIL), 128_u64)
+
+  # Empty ring -> not found
+  rep2 = wire.shm_try_pop_kmd_reply_u64(base, shm_sz, q_ctrl, comp_off, comp_cap, 43_u64)
+  test.eq!(rep2.found, false)
+end
+
 def main
   test_abi_and_bar2_isolation!
   test_driver_init_data_wddm20_layout!
   test_segment4_stride_win10_and_win11!
+  test_kmd_compring_sync_reply_u64!
   test_gpuva_and_shadow_page_table!
   test_shm_ring_slots_and_wire_encoders!
   test_sync_irq_coalescing_and_tdr!

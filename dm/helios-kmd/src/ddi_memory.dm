@@ -433,18 +433,23 @@ pub trusted def ddi_create_allocation(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> 
     if alloc_bytes < 4096_u64 then alloc_bytes = 4096_u64 end
     alloc_bytes = ((alloc_bytes + 4095_u64) / 4096_u64) * 4096_u64
 
-    # Host backing: if global_surf_id == 0 -> OP_WDDM_CREATE_STANDARD_SURFACE (0x0B00),
+    # Host backing: if global_surf_id == 0 -> synchronous OP_WDDM_CREATE_STANDARD_SURFACE (0x0B00)
+    # so KMD receives the authoritative host SharedResourceTable gid (zero ID desync with UMD 0x0160!);
     # else -> OP_WDDM_PIN_SHARED_SURFACE (0x0B01) (RFC-0003 KMD-07)!
     if global_id == 0_u64
-      sid_slot = adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :next_std_surf_id]()
-      global_id = Mem.volatile_read_u64(sid_slot)
-      Mem.volatile_write_u64(sid_slot, global_id + 1_u64)
-      Mem.volatile_write_u64(umd_dst + Mem.offset_of[abi.HeliosUmdPrivateDriverData, :global_surf_id](), global_id)
-      Mem.volatile_write_u8(a_addr + Mem.offset_of[adp.HeliosKmdAllocation, :is_standard_surface](), 1_u8)
       ew = if width > 0_u32 then width else 64_u32 end
       eh = if height > 0_u32 then height else 64_u32 end
       pay = wire.encode_create_standard_surface(ew, eh, if vk_fmt != 0_i32 then vk_fmt else 44_i32 end, 0_u32)
-      _ = adp.adapter_send_wddm_cmd(adp_addr, wire.OP_WDDM_CREATE_STANDARD_SURFACE, 0_u16, 0_u64, pay, false)
+      host_gid = adp.adapter_call_wddm_rpc_u64(adp_addr, wire.OP_WDDM_CREATE_STANDARD_SURFACE, 0_u64, pay)
+      if host_gid != 0_u64
+        global_id = host_gid
+      else
+        sid_slot = adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :next_std_surf_id]()
+        global_id = Mem.volatile_read_u64(sid_slot)
+        Mem.volatile_write_u64(sid_slot, global_id + 1_u64)
+      end
+      Mem.volatile_write_u64(umd_dst + Mem.offset_of[abi.HeliosUmdPrivateDriverData, :global_surf_id](), global_id)
+      Mem.volatile_write_u8(a_addr + Mem.offset_of[adp.HeliosKmdAllocation, :is_standard_surface](), 1_u8)
     else
       pay = wire.encode_surface_id(global_id)
       _ = adp.adapter_send_wddm_cmd(adp_addr, wire.OP_WDDM_PIN_SHARED_SURFACE, 0_u16, 0_u64, pay, false)

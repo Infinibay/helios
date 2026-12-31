@@ -60,6 +60,8 @@ pub const QPC_OFF_PRODUCED_CMD_SEQ: UInt64 = 0x048_u64
 pub const QPC_OFF_CMD_TAIL: UInt64         = 0x080_u64
 pub const QPC_OFF_CMD_CONS_STATE: UInt64   = 0x090_u64
 pub const QPC_OFF_CMD_DOORBELL_KICKS: UInt64 = 0x0C0_u64
+pub const QPC_OFF_COMP_HEAD: UInt64        = 0x100_u64
+pub const QPC_OFF_COMP_TAIL: UInt64        = 0x140_u64
 
 # Disjoint sync_slots[0..479] partitions (RFC-0003 HOST-01)
 pub const SYNC_SLOT_UMD_START: UInt16 = 0_u16
@@ -401,4 +403,67 @@ pub def shm_enqueue_kmd_packet(
   Atomic.store_u64_release(q_ctrl_addr + QPC_OFF_CMD_HEAD, plan.new_head)
   Atomic.store_u64_release(q_ctrl_addr + QPC_OFF_PRODUCED_CMD_SEQ, seq_id)
   true
+end
+
+pub struct ShmReplyU64Result
+  found: Bool
+  rc: Int32
+  val: UInt64
+end
+
+# Lock-free SPSC CompRing consumer for Q_KMD sync RPC replies (wddm_rc_u64_reply: [rc: i32, val: u64]).
+# Drains OP_NOP_PAD and stale sequence IDs until `expected_seq` is observed or ring is empty.
+pub def shm_try_pop_kmd_reply_u64(
+  shm_base: UInt64,
+  shm_size: UInt64,
+  q_ctrl_addr: UInt64,
+  comp_off: UInt64,
+  comp_cap: UInt64,
+  expected_seq: UInt64
+) -> ShmReplyU64Result
+  not_found = ShmReplyU64Result.new(found: false, rc: 0_i32, val: 0_u64)
+  return not_found if shm_base == 0_u64 || comp_cap < 65536_u64 || comp_cap > 67108864_u64
+  return not_found if (comp_cap % 8_u64) != 0_u64
+  return not_found if comp_off > shm_size || comp_cap > shm_size - comp_off
+
+  mut tail = Atomic.load_u64_relaxed(q_ctrl_addr + QPC_OFF_COMP_TAIL)
+  head = Atomic.load_u64_acquire(q_ctrl_addr + QPC_OFF_COMP_HEAD)
+  return not_found if head < tail || head - tail > comp_cap
+
+  ring_base = shm_base + comp_off
+  mut steps: UInt32 = 0_u32
+  while tail < head && steps < 64_u32
+    steps += 1_u32
+    off = tail % comp_cap
+    rem = comp_cap - off
+    if rem < 32_u64
+      tail += rem
+      Atomic.store_u64_release(q_ctrl_addr + QPC_OFF_COMP_TAIL, tail)
+      next
+    end
+    pkt = ring_base + off
+    total_len = Mem.volatile_read_u32(pkt + 0_u64).to_u64
+    op = Mem.volatile_read_u16(pkt + 4_u64)
+    seq = Mem.volatile_read_u64(pkt + 8_u64)
+    pay_len = Mem.volatile_read_u32(pkt + 24_u64)
+    if total_len < 32_u64 || total_len > rem || total_len > head - tail
+      break
+    end
+    tail += total_len
+    Atomic.store_u64_release(q_ctrl_addr + QPC_OFF_COMP_TAIL, tail)
+    if op == OP_NOP_PAD
+      next
+    end
+    if seq == expected_seq
+      if pay_len >= 12_u32 && total_len >= 44_u64
+        rc = Mem.volatile_read_u32(pkt + 32_u64).to_i32
+        lo = Mem.volatile_read_u32(pkt + 36_u64).to_u64
+        hi = Mem.volatile_read_u32(pkt + 40_u64).to_u64
+        return ShmReplyU64Result.new(found: true, rc: rc, val: lo | (hi << 32_u64))
+      else
+        return ShmReplyU64Result.new(found: true, rc: -1_i32, val: 0_u64)
+      end
+    end
+  end
+  not_found
 end
