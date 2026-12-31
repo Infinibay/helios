@@ -38,6 +38,7 @@ pub struct Umd12ShmSession
   pfn_escape_cb: RawPtr
   h_rt_adapter: RawPtr
   h_rt_device: RawPtr
+  rpc_lock_ptr: RawPtr
   vk: vgc.VkGpuClient
   hcmd_buf_ptr: RawPtr
   hcmd_rec: vkw.HcmdRecorder
@@ -66,17 +67,9 @@ pub def bits_to_f32(b: UInt32) -> Float32
 end
 
 def load_session(sess_ptr: RawPtr) -> Umd12ShmSession
-  mut empty_tr = tr.WinShmTransport.new(
-    shm_base: 0_u64, shm_len: 0_u64, queue_id: 0_u32, max_inline: 0_u32,
-    status_off: 0_u64, qt_off: 0_u64, cmd_off: 0_u64, cmd_cap: 0_u64, comp_off: 0_u64, comp_cap: 0_u64,
-    ba_off: 0_u64, ba_sz: 0_u64, g2h_off: 0_u64, g2h_cap: 0_u64, h2g_off: 0_u64, h2g_cap: 0_u64,
-    coh_heap_off: 0_u64, coh_heap_sz: 0_u64, slab_size: 0_u64, slab_count: 0_u32, active_features: 0_u64,
-    context_id: 0_u32, next_seq_id: 1_u64, host_sem_id: 0_u64, next_timeline_val: 1_u64,
-    last_submitted_val: 0_u64, kmd_sync_slot: wabi.DMA_SYNC_SLOT_NONE
-  )
   mut out = Umd12ShmSession.new(
     attached: false, pfn_escape_cb: Ffi.null, h_rt_adapter: Ffi.null, h_rt_device: Ffi.null,
-    vk: vgc.VkGpuClient.create(empty_tr, 1_u8), hcmd_buf_ptr: Ffi.null,
+    rpc_lock_ptr: Ffi.null, vk: vgc.VkGpuClient.create(tr.WinShmTransport.empty, 1_u8), hcmd_buf_ptr: Ffi.null,
     hcmd_rec: trusted(reason: "init placeholder HcmdRecorder before overwrite") do
       vkw.HcmdRecorder.create(Ffi.null, 0_u64, false)
     end,
@@ -129,19 +122,22 @@ pub trusted def attach_umd12_shm_session!(
 
   hcmd_buf = wheap.win_heap_alloc_zeroed(UMD12_HCMD_SCRATCH_BYTES, 16_u64)
   sess_ptr = wheap.win_heap_alloc_zeroed(Mem.size_of[Umd12ShmSession](), 8_u64)
-  if Ffi.null?(hcmd_buf) || Ffi.null?(sess_ptr)
+  rpc_lock_ptr = wheap.win_heap_alloc_zeroed(64_u64, 64_u64)
+  if Ffi.null?(hcmd_buf) || Ffi.null?(sess_ptr) || Ffi.null?(rpc_lock_ptr)
     wheap.win_heap_free(hcmd_buf, UMD12_HCMD_SCRATCH_BYTES, 16_u64) if !Ffi.null?(hcmd_buf)
     wheap.win_heap_free(sess_ptr, Mem.size_of[Umd12ShmSession](), 8_u64) if !Ffi.null?(sess_ptr)
+    wheap.win_heap_free(rpc_lock_ptr, 64_u64, 64_u64) if !Ffi.null?(rpc_lock_ptr)
     transport.detach_via_escape!(pfn_escape_cb, h_rt_adapter, h_rt_device, Ffi.null)
     return Ffi.null
   end
+  transport.set_rpc_lock_addr!(wheap.fs_ptr_to_u64(rpc_lock_ptr))
 
   dev_slot: UInt8 = if transport.queue_id < 254_u32 then (transport.queue_id + 1_u32).to_u8 else 1_u8 end
   mut rec = vkw.HcmdRecorder.create(hcmd_buf, UMD12_HCMD_SCRATCH_BYTES, false)
   _ = rec.begin!
   mut sess = Umd12ShmSession.new(
     attached: true, pfn_escape_cb: pfn_escape_cb, h_rt_adapter: h_rt_adapter, h_rt_device: h_rt_device,
-    vk: vgc.VkGpuClient.create(transport, dev_slot), hcmd_buf_ptr: hcmd_buf, hcmd_rec: rec,
+    rpc_lock_ptr: rpc_lock_ptr, vk: vgc.VkGpuClient.create(transport, dev_slot), hcmd_buf_ptr: hcmd_buf, hcmd_rec: rec,
     sync_slot: sync_slot, fence_h: 0_u64, fence_epoch: 0_u64, empty_layout_h: 0_u64,
     has_pending_cmds: false, submitted_batches: 0_u64
   )
@@ -173,27 +169,26 @@ pub trusted def umd12_gpu_create_texture2d!(
   usage = vgw.VK_IMAGE_USAGE_COLOR_ATTACHMENT | vgw.VK_IMAGE_USAGE_TRANSFER_SRC | vgw.VK_IMAGE_USAGE_TRANSFER_DST | vgw.VK_IMAGE_USAGE_SAMPLED
   mut img_h: UInt64 = 0_u64
   if s.vk.create_image!(0_u32, 1_i32, eff_fmt, w, h, 1_u32, 1_u32, 1_u32, 1_u32, 0_i32, usage, 0_i32, mut img_h) != vgw.VK_SUCCESS
-    store_session!(sess_ptr, s); return false
+    return false
   end
   mut ireqs = vgw.VkMemReqs.empty
   if s.vk.get_image_mem_reqs!(img_h, mut ireqs) != vgw.VK_SUCCESS
-    _ = s.vk.destroy_image!(img_h); store_session!(sess_ptr, s); return false
+    _ = s.vk.destroy_image!(img_h); return false
   end
   imt = s.vk.find_device_local_mt(ireqs.memory_type_bits)
   mut mem_h: UInt64 = 0_u64
   if s.vk.allocate_memory!(ireqs.size, imt, 0_u32, img_h, 0_u64, mut mem_h) != vgw.VK_SUCCESS ||
      s.vk.bind_image_memory2!(img_h, mem_h, 0_u64) != vgw.VK_SUCCESS
     _ = s.vk.free_memory!(mem_h) if mem_h != 0_u64
-    _ = s.vk.destroy_image!(img_h); store_session!(sess_ptr, s); return false
+    _ = s.vk.destroy_image!(img_h); return false
   end
   mut iv_h: UInt64 = 0_u64
   if s.vk.create_image_view!(img_h, 1_i32, eff_fmt, vgw.VK_IMAGE_ASPECT_COLOR, 0_u32, 1_u32, 0_u32, 1_u32, mut iv_h) != vgw.VK_SUCCESS
-    _ = s.vk.free_memory!(mem_h); _ = s.vk.destroy_image!(img_h); store_session!(sess_ptr, s); return false
+    _ = s.vk.free_memory!(mem_h); _ = s.vk.destroy_image!(img_h); return false
   end
   Mem.volatile_write_u64(out_img, img_h)
   Mem.volatile_write_u64(out_mem, mem_h)
   Mem.volatile_write_u64(out_iv, iv_h)
-  store_session!(sess_ptr, s)
   true
 end
 
@@ -205,7 +200,6 @@ pub trusted def umd12_gpu_destroy_texture2d!(sess_ptr: RawPtr, img_h: UInt64, me
     if img_h != 0_u64 then _ = s.vk.destroy_image!(img_h) end
     if mem_h != 0_u64 then _ = s.vk.free_memory!(mem_h) end
   end
-  store_session!(sess_ptr, s)
 end
 
 pub trusted def umd12_gpu_create_buffer!(
@@ -218,22 +212,21 @@ pub trusted def umd12_gpu_create_buffer!(
           vgw.VK_BUFFER_USAGE_VERTEX_BUFFER | vgw.VK_BUFFER_USAGE_INDEX_BUFFER | vgw.VK_BUFFER_USAGE_UNIFORM_BUFFER
   mut buf_h: UInt64 = 0_u64
   if s.vk.create_buffer!(byte_size, usage, 0_u32, mut buf_h) != vgw.VK_SUCCESS
-    store_session!(sess_ptr, s); return false
+    return false
   end
   mut breqs = vgw.VkMemReqs.empty
   if s.vk.get_buffer_mem_reqs!(buf_h, mut breqs) != vgw.VK_SUCCESS
-    _ = s.vk.destroy_buffer!(buf_h); store_session!(sess_ptr, s); return false
+    _ = s.vk.destroy_buffer!(buf_h); return false
   end
   bmt = s.vk.find_host_visible_mt(breqs.memory_type_bits)
   mut mem_h: UInt64 = 0_u64
   if s.vk.allocate_memory!(breqs.size, bmt, 0_u32, 0_u64, buf_h, mut mem_h) != vgw.VK_SUCCESS ||
      s.vk.bind_buffer_memory2!(buf_h, mem_h, 0_u64) != vgw.VK_SUCCESS
     _ = s.vk.free_memory!(mem_h) if mem_h != 0_u64
-    _ = s.vk.destroy_buffer!(buf_h); store_session!(sess_ptr, s); return false
+    _ = s.vk.destroy_buffer!(buf_h); return false
   end
   Mem.volatile_write_u64(out_buf, buf_h)
   Mem.volatile_write_u64(out_mem, mem_h)
-  store_session!(sess_ptr, s)
   true
 end
 
@@ -244,7 +237,6 @@ pub trusted def umd12_gpu_destroy_buffer!(sess_ptr: RawPtr, buf_h: UInt64, mem_h
     if buf_h != 0_u64 then _ = s.vk.destroy_buffer!(buf_h) end
     if mem_h != 0_u64 then _ = s.vk.free_memory!(mem_h) end
   end
-  store_session!(sess_ptr, s)
 end
 
 pub trusted def umd12_gpu_read_mem!(sess_ptr: RawPtr, mem_h: UInt64, offset: UInt64, dst_ptr: RawPtr, byte_len: UInt64) -> Bool
@@ -263,7 +255,6 @@ pub trusted def umd12_gpu_read_mem!(sess_ptr: RawPtr, mem_h: UInt64, offset: UIn
       pos += chunk
     end
   end
-  store_session!(sess_ptr, s)
   rc == vgw.VK_SUCCESS
 end
 
@@ -283,7 +274,6 @@ pub trusted def umd12_gpu_write_mem!(sess_ptr: RawPtr, mem_h: UInt64, offset: UI
       pos += chunk
     end
   end
-  store_session!(sess_ptr, s)
   rc == vgw.VK_SUCCESS
 end
 
@@ -293,7 +283,6 @@ pub trusted def umd12_gpu_create_shader!(sess_ptr: RawPtr, spv_ptr: RawPtr, spv_
   return 0_u64 if !s.vk.alive?
   mut h: UInt64 = 0_u64
   rc = s.vk.create_shader_module_cached!(spv_ptr, spv_len, mut h)
-  store_session!(sess_ptr, s)
   if rc == vgw.VK_SUCCESS then h else 0_u64 end
 end
 
@@ -301,7 +290,6 @@ pub trusted def umd12_gpu_destroy_shader!(sess_ptr: RawPtr, sh_h: UInt64)
   return if Ffi.null?(sess_ptr) || sh_h == 0_u64
   mut s = load_session(sess_ptr)
   if s.vk.alive? then _ = s.vk.destroy_shader_module!(sh_h) end
-  store_session!(sess_ptr, s)
 end
 
 pub trusted def umd12_gpu_create_gfx_pso!(sess_ptr: RawPtr, vs_h: UInt64, ps_h: UInt64, rtv_vk_fmt: Int32) -> UInt64
@@ -312,7 +300,6 @@ pub trusted def umd12_gpu_create_gfx_pso!(sess_ptr: RawPtr, vs_h: UInt64, ps_h: 
   spec = vgw.VkGfxPipelineDynSpec.create(vs_h, ps_h, s.empty_layout_h, eff_fmt)
   mut pipe_h: UInt64 = 0_u64
   rc = s.vk.create_graphics_pipeline_dyn!(spec, mut pipe_h)
-  store_session!(sess_ptr, s)
   if rc == vgw.VK_SUCCESS then pipe_h else 0_u64 end
 end
 
@@ -320,7 +307,6 @@ pub trusted def umd12_gpu_destroy_pso!(sess_ptr: RawPtr, pipe_h: UInt64)
   return if Ffi.null?(sess_ptr) || pipe_h == 0_u64
   mut s = load_session(sess_ptr)
   if s.vk.alive? then _ = s.vk.destroy_pipeline!(pipe_h) end
-  store_session!(sess_ptr, s)
 end
 
 # ============================================================================
@@ -550,5 +536,6 @@ pub trusted def detach_umd12_shm_session!(sess_ptr: RawPtr)
     s.vk.tr.detach_via_escape!(s.pfn_escape_cb, s.h_rt_adapter, s.h_rt_device, Ffi.null)
   end
   wheap.win_heap_free(s.hcmd_buf_ptr, UMD12_HCMD_SCRATCH_BYTES, 16_u64) if !Ffi.null?(s.hcmd_buf_ptr)
+  wheap.win_heap_free(s.rpc_lock_ptr, 64_u64, 64_u64) if !Ffi.null?(s.rpc_lock_ptr)
   wheap.win_heap_free(sess_ptr, Mem.size_of[Umd12ShmSession](), 8_u64)
 end

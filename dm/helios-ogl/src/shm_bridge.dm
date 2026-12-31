@@ -79,6 +79,7 @@ pub struct OglShmSession
   pfn_close_adapter: RawPtr
   pfn_kmt_escape: RawPtr
   pfn_kmt_present: RawPtr
+  rpc_lock_ptr: RawPtr
   vk: vgc.VkGpuClient
   hcmd_buf_ptr: RawPtr
   hcmd_rec: vkw.HcmdRecorder
@@ -295,17 +296,10 @@ trusted def vk_write_mem_safe!(mut s: OglShmSession, mem_h: UInt64, off: UInt64,
 end
 
 trusted def load_session(sess_ptr: RawPtr) -> OglShmSession
-  mut empty_tr = tr.WinShmTransport.new(
-    shm_base: 0_u64, shm_len: 0_u64, queue_id: 0_u32, max_inline: 0_u32,
-    status_off: 0_u64, qt_off: 0_u64, cmd_off: 0_u64, cmd_cap: 0_u64, comp_off: 0_u64, comp_cap: 0_u64,
-    ba_off: 0_u64, ba_sz: 0_u64, g2h_off: 0_u64, g2h_cap: 0_u64, h2g_off: 0_u64, h2g_cap: 0_u64,
-    coh_heap_off: 0_u64, coh_heap_sz: 0_u64, slab_size: 0_u64, slab_count: 0_u32, active_features: 0_u64,
-    context_id: 0_u32, next_seq_id: 1_u64, host_sem_id: 0_u64, next_timeline_val: 1_u64,
-    last_submitted_val: 0_u64, kmd_sync_slot: wabi.DMA_SYNC_SLOT_NONE
-  )
   mut out = OglShmSession.new(
     kmt_adapter: 0_u32, attached: false, pfn_close_adapter: Ffi.null, pfn_kmt_escape: Ffi.null, pfn_kmt_present: Ffi.null,
-    vk: vgc.VkGpuClient.create(empty_tr, 1_u8), hcmd_buf_ptr: Ffi.null, hcmd_rec: vkw.HcmdRecorder.create(Ffi.null, 0_u64, false),
+    rpc_lock_ptr: Ffi.null, vk: vgc.VkGpuClient.create(tr.WinShmTransport.empty, 1_u8), hcmd_buf_ptr: Ffi.null,
+    hcmd_rec: vkw.HcmdRecorder.create(Ffi.null, 0_u64, false),
     sync_slot: wabi.DMA_SYNC_SLOT_NONE, fence_h: 0_u64, fence_epoch: 0_u64, empty_layout_h: 0_u64,
     ffp_vs_h: 0_u64, ffp_fs_h: 0_u64, ffp_pipe_h: 0_u64, ffp_vb_h: 0_u64, ffp_vb_mem_h: 0_u64,
     fbo_w: 0_u32, fbo_h: 0_u32, fbo_img_h: 0_u64, fbo_mem_h: 0_u64, fbo_iv_h: 0_u64, fbo_layout: vgw.VK_IMAGE_LAYOUT_UNDEFINED,
@@ -365,18 +359,21 @@ pub trusted def attach_ogl_shm_session!(
 
   hcmd_buf = wheap.win_heap_alloc_zeroed(OGL_HCMD_SCRATCH_BYTES, 16_u64)
   sess_ptr = wheap.win_heap_alloc_zeroed(Mem.size_of[OglShmSession](), 8_u64)
-  if Ffi.null?(hcmd_buf) || Ffi.null?(sess_ptr)
+  rpc_lock_ptr = wheap.win_heap_alloc_zeroed(64_u64, 64_u64)
+  if Ffi.null?(hcmd_buf) || Ffi.null?(sess_ptr) || Ffi.null?(rpc_lock_ptr)
     wheap.win_heap_free(hcmd_buf, OGL_HCMD_SCRATCH_BYTES, 16_u64) if !Ffi.null?(hcmd_buf)
     wheap.win_heap_free(sess_ptr, Mem.size_of[OglShmSession](), 8_u64) if !Ffi.null?(sess_ptr)
+    wheap.win_heap_free(rpc_lock_ptr, 64_u64, 64_u64) if !Ffi.null?(rpc_lock_ptr)
     return Ffi.null
   end
+  transport.set_rpc_lock_addr!(wheap.fs_ptr_to_u64(rpc_lock_ptr))
 
   dev_slot: UInt8 = if lease.queue_id < 254_u32 then (lease.queue_id + 1_u32).to_u8 else 1_u8 end
   mut rec = vkw.HcmdRecorder.create(hcmd_buf, OGL_HCMD_SCRATCH_BYTES, false)
   _ = rec.begin!
   mut sess = OglShmSession.new(
     kmt_adapter: h_adapter, attached: true, pfn_close_adapter: pfn_close_adapter,
-    pfn_kmt_escape: pfn_kmt_escape, pfn_kmt_present: pfn_kmt_present,
+    pfn_kmt_escape: pfn_kmt_escape, pfn_kmt_present: pfn_kmt_present, rpc_lock_ptr: rpc_lock_ptr,
     vk: vgc.VkGpuClient.create(transport, dev_slot),
     hcmd_buf_ptr: hcmd_buf, hcmd_rec: rec, sync_slot: sync_slot,
     fence_h: 0_u64, fence_epoch: 0_u64, empty_layout_h: 0_u64,
@@ -462,7 +459,6 @@ pub trusted def ogl_gpu_create_shader!(sess_ptr: RawPtr, spv_ptr: RawPtr, spv_le
   return 0_u64 if !s.vk.alive?
   mut h: UInt64 = 0_u64
   rc = s.vk.create_shader_module_cached!(spv_ptr, spv_len, mut h)
-  store_session!(sess_ptr, s)
   if rc == vgw.VK_SUCCESS then h else 0_u64 end
 end
 
@@ -470,7 +466,6 @@ pub trusted def ogl_gpu_destroy_shader!(sess_ptr: RawPtr, sh_h: UInt64)
   return if Ffi.null?(sess_ptr) || sh_h == 0_u64
   mut s = load_session(sess_ptr)
   if s.vk.alive? then _ = s.vk.destroy_shader_module!(sh_h) end
-  store_session!(sess_ptr, s)
 end
 
 pub trusted def ogl_gpu_create_program_pipeline!(sess_ptr: RawPtr, vs_h: UInt64, fs_h: UInt64) -> UInt64
@@ -481,7 +476,6 @@ pub trusted def ogl_gpu_create_program_pipeline!(sess_ptr: RawPtr, vs_h: UInt64,
   spec.depth_clip_neg_one_to_one = true
   mut pipe_h: UInt64 = 0_u64
   rc = s.vk.create_graphics_pipeline_dyn!(spec, mut pipe_h)
-  store_session!(sess_ptr, s)
   if rc == vgw.VK_SUCCESS then pipe_h else 0_u64 end
 end
 
@@ -489,7 +483,6 @@ pub trusted def ogl_gpu_destroy_pipeline!(sess_ptr: RawPtr, pipe_h: UInt64)
   return if Ffi.null?(sess_ptr) || pipe_h == 0_u64
   mut s = load_session(sess_ptr)
   if s.vk.alive? then _ = s.vk.destroy_pipeline!(pipe_h) end
-  store_session!(sess_ptr, s)
 end
 
 pub trusted def ogl_gpu_draw_arrays!(
@@ -646,5 +639,6 @@ pub trusted def detach_ogl_shm_session!(sess_ptr: RawPtr)
     close_kmt_adapter!(s.pfn_close_adapter, s.kmt_adapter)
   end
   wheap.win_heap_free(s.hcmd_buf_ptr, OGL_HCMD_SCRATCH_BYTES, 16_u64) if !Ffi.null?(s.hcmd_buf_ptr)
+  wheap.win_heap_free(s.rpc_lock_ptr, 64_u64, 64_u64) if !Ffi.null?(s.rpc_lock_ptr)
   wheap.win_heap_free(sess_ptr, Mem.size_of[OglShmSession](), 8_u64)
 end
