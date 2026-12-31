@@ -60,6 +60,7 @@ pub verified total def opcode_needs_shared_services?(opcode: UInt16) -> res: Boo
   opcode == op.OP_VK_DESTROY_DEVICE ||
   opcode == op.OP_VK_ALLOCATE_MEMORY ||
   opcode == op.OP_VK_FREE_MEMORY ||
+  opcode == op.OP_VK_DESTROY_IMAGE ||
   opcode == op.OP_VK_CREATE_SHADER_MODULE ||
   opcode == op.OP_VK_CREATE_SHADER_MODULE_BY_HASH ||
   opcode == op.OP_VK_QUEUE_SUBMIT2 ||
@@ -85,6 +86,19 @@ pub verified total def clamp_spin_budget_ns(raw_ns: UInt64) -> res: UInt64
   else
     raw_ns
   end
+end
+
+pub verified total def queue_fault_mask_mark(mask: UInt64, q_idx: UInt64) -> res: UInt64
+  ensures (q_idx >= 64_u64 ==> res == mask)
+
+  if q_idx < 64_u64 then mask | (1_u64 << q_idx) else mask end
+end
+
+pub verified total def queue_is_quarantined?(mask: UInt64, q_idx: UInt64) -> res: Bool
+  ensures (q_idx >= 64_u64 ==> res == false)
+  ensures (mask == 0_u64 ==> res == false)
+
+  mask != 0_u64 && q_idx < 64_u64 && ((mask >> q_idx) & 1_u64) != 0_u64
 end
 
 # ============================================================================
@@ -609,6 +623,7 @@ pub def serve_vm_shm_session_locked!(
   mut idle_sleep_ns: Int64 = 50000
   mut rx_scratch = Array[UInt8].with_capacity(4096_u64)
   mut bulk_scratch = Array[UInt8].new
+  mut faulted_queues_mask: UInt64 = 0_u64
 
   while true
     now_ns = Clock.monotonic_ns
@@ -619,12 +634,14 @@ pub def serve_vm_shm_session_locked!(
       _ = host_sess.poll_guest_handshake
       if host_sess.superblock.load_host_state != hs
         state_changed = true
+        faulted_queues_mask = 0_u64
         dt.trace_category_line(debug_mask, dt.TRACE_SHM, "helios-host", "handshake", "vm=#{vm_id} state=#{hs}->#{host_sess.superblock.load_host_state}")
       end
     end
 
     mut round_pkts: UInt64 = 0_u64
     for ci in 0_u64...channels.size.to_u64
+      next if queue_is_quarantined?(faulted_queues_mask, ci)
       match pump_shm_queue_burst_locked_with_scratch!(mut channels[ci], region, q_cnt, SHM_MAX_BURST_PACKETS, debug_mask, mut vm_sess, mut locked_reg, mut rx_scratch, mut bulk_scratch)
         when Ok(st)
           round_pkts += st.packets_processed
@@ -633,7 +650,9 @@ pub def serve_vm_shm_session_locked!(
           totals.events_sent += st.events_sent
           totals.bulk_rx_packets += st.bulk_rx_packets
           totals.bulk_tx_packets += st.bulk_tx_packets
-        when Err(err_msg) then dt.log_error_line(err_msg)
+        when Err(err_msg)
+          dt.log_error_line("#{err_msg}; quarantining q=#{ci}")
+          faulted_queues_mask = queue_fault_mask_mark(faulted_queues_mask, ci)
       end
     end
     vm_sess.poll_pending_sync_slots!(Some(sb_view))

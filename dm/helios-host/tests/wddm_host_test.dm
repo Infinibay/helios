@@ -28,6 +28,7 @@ import session as sess
 import session_auth as sa
 import shared_res as sres
 import wddm_dispatch as wddm
+import shm_poller as shmp
 
 def call_pkt!(
   mut vm: sess.VmSession,
@@ -71,6 +72,13 @@ def test_verified_shared_refcount_and_hirq_kernels
   assert(wddm.wddm_should_pulse_fence_irq?(true, true))
   assert(!wddm.wddm_should_pulse_fence_irq?(false, true))
   assert(!wddm.wddm_should_pulse_fence_irq?(true, false))
+  m0 = shmp.queue_fault_mask_mark(0_u64, 3_u64)
+  assert(shmp.queue_is_quarantined?(m0, 3_u64))
+  assert(!shmp.queue_is_quarantined?(m0, 2_u64))
+  m1 = shmp.queue_fault_mask_mark(m0, 63_u64)
+  assert(shmp.queue_is_quarantined?(m1, 63_u64))
+  t.eq!(shmp.queue_fault_mask_mark(m1, 64_u64), m1)
+  assert(!shmp.queue_is_quarantined?(m1, 64_u64))
 end
 
 def test_control_api_wddm_mode_and_irq_sock_path
