@@ -154,8 +154,9 @@ def test_alloc_pins_escape_bounds_and_process_reclaim!
   # Overlapping KMD private Q0 pages MUST be rejected!
   test.eq!(astate.escape_map_shm_range_valid?(0x10000_u64, 4096_u64, shm_sz, kstart, klen, false), false)
   test.eq!(astate.escape_map_shm_range_valid?(0x0_u64, 0x20000_u64, shm_sz, kstart, klen, false), false)
-  # WoW64 sub-range > 64 MiB rejected!
-  test.eq!(astate.escape_map_shm_range_valid?(0x300000_u64, 134217728_u64, shm_sz, kstart, klen, true), false)
+  # WoW64 sub-range up to 128 MiB accepted (Q0..Q15 fit), > 128 MiB rejected!
+  test.eq!(astate.escape_map_shm_range_valid?(0x300000_u64, 134217728_u64, shm_sz, kstart, klen, true), true)
+  test.eq!(astate.escape_map_shm_range_valid?(0x300000_u64, 134221824_u64, shm_sz, kstart, klen, true), false)
   # Queue 0 never leased to UMD!
   test.eq!(astate.umd_queue_id_valid?(0_u32, 4_u32), false)
   test.eq!(astate.umd_queue_id_valid?(1_u32, 4_u32), true)

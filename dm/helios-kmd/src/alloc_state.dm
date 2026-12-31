@@ -15,9 +15,9 @@ no_alloc
 
 pub const SHM_PAGE_SIZE: UInt64 = 4096_u64
 
-# Maximum allowed single user view (4 GiB for x64; WoW64 sub-range capped at 64 MiB).
+# Maximum allowed single user view (4 GiB for x64; WoW64 sub-range capped at 128 MiB so Q0..Q15 fit).
 pub const MAX_USER_SHM_VIEW_X64: UInt64   = 4294967296_u64
-pub const MAX_USER_SHM_VIEW_WOW64: UInt64 = 67108864_u64
+pub const MAX_USER_SHM_VIEW_WOW64: UInt64 = 134217728_u64
 
 # Validates an ESC_MAP_SHM_USER request against total BAR4 SHM size AND excludes any
 # KMD-private reserved region [kmd_priv_start, kmd_priv_start + kmd_priv_len).
@@ -40,7 +40,7 @@ pub verified total def escape_map_shm_range_valid?(
   ensures  ((length % 4096_u64) != 0_u64 ==> !res)
   ensures  res ==> (offset <= total_shm_size && length <= total_shm_size - offset)
   ensures  res ==> (kmd_priv_len == 0_u64 || offset + length <= kmd_priv_start || kmd_priv_start + kmd_priv_len <= offset)
-  ensures  (res && wow64_subrange) ==> length <= 67108864_u64
+  ensures  (res && wow64_subrange) ==> length <= 134217728_u64
 
   return false if length == 0_u64
   return false if (offset % SHM_PAGE_SIZE) != 0_u64
