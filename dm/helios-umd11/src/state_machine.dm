@@ -42,8 +42,11 @@ pub const MAX_SCISSORS: UInt32 = 16_u32
 
 pub const HCMD_STREAM_CAP: UInt64 = 65536_u64
 pub const GPU_FENCE_TIMEOUT_NS: UInt64 = 5_000_000_000_u64
+pub const PIPE_CACHE_CAP: UInt32 = 64_u32
 
 # Vulkan 1.3 Synchronization2 stage & access bitmasks
+pub const VK_STAGE2_EARLY_FRAGMENT_TESTS: UInt64 = 0x0000_0100_u64
+pub const VK_STAGE2_LATE_FRAGMENT_TESTS: UInt64 = 0x0000_0200_u64
 pub const VK_STAGE2_ALL_COMMANDS: UInt64 = 0x0001_0000_u64
 pub const VK_STAGE2_COLOR_ATTACHMENT_OUTPUT: UInt64 = 0x0000_0400_u64
 pub const VK_STAGE2_TRANSFER: UInt64 = 0x0000_1000_u64
@@ -51,6 +54,8 @@ pub const VK_STAGE2_HOST: UInt64 = 0x0000_4000_u64
 
 pub const VK_ACCESS2_COLOR_ATTACHMENT_READ: UInt64 = 0x0000_0080_u64
 pub const VK_ACCESS2_COLOR_ATTACHMENT_WRITE: UInt64 = 0x0000_0100_u64
+pub const VK_ACCESS2_DEPTH_STENCIL_ATTACHMENT_READ: UInt64 = 0x0000_0200_u64
+pub const VK_ACCESS2_DEPTH_STENCIL_ATTACHMENT_WRITE: UInt64 = 0x0000_0400_u64
 pub const VK_ACCESS2_TRANSFER_READ: UInt64 = 0x0000_0800_u64
 pub const VK_ACCESS2_TRANSFER_WRITE: UInt64 = 0x0000_1000_u64
 pub const VK_ACCESS2_HOST_READ: UInt64 = 0x0000_2000_u64
@@ -684,7 +689,7 @@ pub struct Umd11Device
   shm_tr: cc_tr.WinShmTransport
   gpu_cli: cc_gpu.VkGpuClient
   hcmd_rec: cc_vk.HcmdRecorder
-  pipe_cache: FixedArray[Umd11PipeCacheEntry, 16]
+  pipe_cache: FixedArray[Umd11PipeCacheEntry, 64]
   last_dma_token: u_ddi.HeliosDmaPrivateData
   dyn_ring: u_ring.DynamicStagingRing
   hcmd_batch: u_hcmd.InlineHcmdBatch
@@ -922,13 +927,14 @@ pub trusted def device_submit_hcmd_and_wait!(dev_ptr: RawPtr, wait_gpu: Bool) ->
 end
 
 # Looks up or compiles a real host-GPU Vulkan 1.3 Dynamic Rendering graphics pipeline via
-# OP_VK_CREATE_GRAPHICS_PIPELINES (0x0196) matching the currently bound shaders, IA layout & states.
+# OP_VK_CREATE_GRAPHICS_PIPELINES (0x0196) matching the currently bound shaders, IA layout, MSAA & states.
 pub trusted def device_get_or_create_gfx_pipeline!(
   dev_ptr: RawPtr,
   vs_vk_h: UInt64,
   ps_vk_h: UInt64,
   rtv_vk_fmt: UInt32,
-  dsv_vk_fmt: UInt32
+  dsv_vk_fmt: UInt32,
+  rt_samples: UInt32
 ) -> UInt64
   return 0_u64 if Ffi.null?(dev_ptr) || !device_gpu_ready?(dev_ptr) || vs_vk_h == 0_u64
   cp = Ffi.ptr_add(dev_ptr, Mem.offset_of[Umd11Device, :ctx]())
@@ -937,12 +943,14 @@ pub trusted def device_get_or_create_gfx_pipeline!(
   topo = u_hcmd.read_u32_at(cp, Mem.offset_of[Umd11ContextState, :topology]())
   vb0_stride = u_hcmd.read_u32_at(Ffi.ptr_add(cp, Mem.offset_of[Umd11ContextState, :vb_strides]()), 0_u64)
 
-  # Rasterizer state (D3D11 default: Fill=Solid, Cull=BACK(3)->2, FrontCCW=0->CW(1))
+  eff_samples = if rt_samples == 2_u32 || rt_samples == 4_u32 || rt_samples == 8_u32 then rt_samples else 1_u32 end
+
+  # Rasterizer state + MSAA sample count (D3D11 default: Fill=Solid, Cull=BACK(3)->2, FrontCCW=0->CW(1))
   rs_ptr = u_hcmd.read_ptr_at(cp, Mem.offset_of[Umd11ContextState, :rast_state]())
   cull_d3d = if !Ffi.null?(rs_ptr) then u_hcmd.read_u32_at(rs_ptr, Mem.offset_of[Umd11RasterizerState, :cull_mode]()) else 3_u32 end
   front_ccw = if !Ffi.null?(rs_ptr) then u_hcmd.read_u32_at(rs_ptr, Mem.offset_of[Umd11RasterizerState, :front_ccw]()) else 0_u32 end
   fill_d3d = if !Ffi.null?(rs_ptr) then u_hcmd.read_u32_at(rs_ptr, Mem.offset_of[Umd11RasterizerState, :fill_mode]()) else 3_u32 end
-  rast_key = (cull_d3d & 0xF_u32) | ((front_ccw & 1_u32) << 4_u32) | ((fill_d3d & 0xF_u32) << 8_u32)
+  rast_key = (cull_d3d & 0xF_u32) | ((front_ccw & 1_u32) << 4_u32) | ((fill_d3d & 0xF_u32) << 8_u32) | ((eff_samples & 0xF_u32) << 12_u32)
 
   # Blend state (D3D11 default: blend disabled, write mask 0xF)
   bs_ptr = u_hcmd.read_ptr_at(cp, Mem.offset_of[Umd11ContextState, :blend_state]())
@@ -956,11 +964,11 @@ pub trusted def device_get_or_create_gfx_pipeline!(
   d_wr = if dsv_vk_fmt != 0_u32 && !Ffi.null?(ds_ptr) then u_hcmd.read_u32_at(ds_ptr, Mem.offset_of[Umd11DepthStencilState, :depth_write_mask]()) else 0_u32 end
   ds_key = (d_en & 1_u32) | ((d_wr & 1_u32) << 1_u32)
 
-  # Check 16-entry cache
+  # Check 64-entry cache
   cnt = u_hcmd.read_u32_at(dev_ptr, Mem.offset_of[Umd11Device, :pipe_cache_count]())
   cache_base = Ffi.ptr_add(dev_ptr, Mem.offset_of[Umd11Device, :pipe_cache]())
   esize = Mem.size_of[Umd11PipeCacheEntry]()
-  n_chk = if cnt <= 16_u32 then cnt else 16_u32 end
+  n_chk = if cnt <= PIPE_CACHE_CAP then cnt else PIPE_CACHE_CAP end
   mut ci: UInt32 = 0_u32
   while ci < n_chk
     ep = Ffi.ptr_add(cache_base, ci.to_u64 * esize)
@@ -987,6 +995,7 @@ pub trusted def device_get_or_create_gfx_pipeline!(
   spec.cull_mode = d3d11_cull_mode_to_vk(cull_d3d)
   # Under negative-height Vulkan viewport, D3D11 FrontCounterClockwise=FALSE maps directly to VK_FRONT_FACE_CLOCKWISE (1)!
   spec.front_face = if front_ccw != 0_u32 then 0_i32 else 1_i32 end
+  spec.rasterization_samples = eff_samples
   spec.depth_fmt = dsv_vk_fmt.to_i32
   spec.depth_test = d_en != 0_u32
   spec.depth_write = d_wr != 0_u32
@@ -1043,12 +1052,13 @@ pub trusted def device_get_or_create_gfx_pipeline!(
   device_store_gpu_cli!(dev_ptr, cli)
   return 0_u64 if rc != cc_gw.VK_SUCCESS || pipe_h == 0_u64
 
-  # Insert into cache (or evict slot 0 if full)
+  # Insert into cache (flush & wait BEFORE evicting slot 0 so in-flight HCMD never UAFs old_ph!)
   mut dst_slot = n_chk
-  if dst_slot >= 16_u32
+  if dst_slot >= PIPE_CACHE_CAP
     ev_p = Ffi.ptr_add(cache_base, 0_u64)
     old_ph = u_hcmd.read_u64_at(ev_p, Mem.offset_of[Umd11PipeCacheEntry, :vk_pipe_h]())
     if old_ph != 0_u64
+      _ = device_submit_hcmd_and_wait!(dev_ptr, true)
       mut cli2 = device_load_gpu_cli(dev_ptr)
       _ = cli2.destroy_pipeline!(old_ph)
       device_store_gpu_cli!(dev_ptr, cli2)
@@ -1249,7 +1259,7 @@ pub trusted def device_detach_shm!(dev_ptr: RawPtr)
     _ = device_submit_hcmd_and_wait!(dev_ptr, true)
     mut cli = device_load_gpu_cli(dev_ptr)
     cnt = u_hcmd.read_u32_at(dev_ptr, Mem.offset_of[Umd11Device, :pipe_cache_count]())
-    n = if cnt <= 16_u32 then cnt else 16_u32 end
+    n = if cnt <= PIPE_CACHE_CAP then cnt else PIPE_CACHE_CAP end
     cbase = Ffi.ptr_add(dev_ptr, Mem.offset_of[Umd11Device, :pipe_cache]())
     esize = Mem.size_of[Umd11PipeCacheEntry]()
     mut i: UInt32 = 0_u32
