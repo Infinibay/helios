@@ -11,6 +11,7 @@ import ogl_abi as oabi
 import gl_enums as gl
 import wgl_pfd as wgl
 import dll_wgl_ext as ext
+import dll_gl_raster as rast
 import shm_bridge as shmb
 
 #[panic_handler]
@@ -75,11 +76,6 @@ static mut G_CTX_FLAGS: FixedArray[UInt32, 64] = FixedArray.filled(0_u32)
 static mut G_CTX_SHARE_GROUP: FixedArray[UInt32, 64] = FixedArray.filled(0_u32)
 static mut G_CTX_VIEWPORT_W: FixedArray[Int32, 64] = FixedArray.filled(1280_i32)
 static mut G_CTX_VIEWPORT_H: FixedArray[Int32, 64] = FixedArray.filled(720_i32)
-
-static mut G_GL_VENDOR_CSTR: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
-static mut G_GL_RENDERER_CSTR: FixedArray[UInt8, 96] = FixedArray.filled(0_u8)
-static mut G_GL_VERSION_CSTR: FixedArray[UInt8, 96] = FixedArray.filled(0_u8)
-static mut G_GL_SL_CSTR: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
 static mut G_STRINGS_READY: UInt32 = 0_u32
 
 # Width-safe raw pointer store into memory (4B on i686, 8B on x86_64)
@@ -145,12 +141,8 @@ def ctx_vp_h_write(idx: Int64, val: Int32)
 end
 
 def ensure_gl_cstrings!
-  trusted(reason: "initialize static ASCII GL & D3DKMT lookup string tables once") do
+  trusted(reason: "initialize static ASCII D3DKMT lookup string tables once") do
     return if Mem.volatile_read_u32(Mem.addr_of(G_STRINGS_READY)) != 0_u32
-    ext.copy_sv_cstr(Mem.addr_of(G_GL_VENDOR_CSTR), 64, wgl.GL_VENDOR_STR)
-    ext.copy_sv_cstr(Mem.addr_of(G_GL_RENDERER_CSTR), 96, wgl.GL_RENDERER_STR)
-    ext.copy_sv_cstr(Mem.addr_of(G_GL_VERSION_CSTR), 96, wgl.GL_VERSION_STR)
-    ext.copy_sv_cstr(Mem.addr_of(G_GL_SL_CSTR), 64, wgl.GL_SL_VERSION_STR)
     ext.copy_sv_cstr(Mem.addr_of(G_GDI32_NAME), 16, "gdi32.dll")
     ext.copy_sv_cstr(Mem.addr_of(G_KMT_OPEN_NAME), 32, "D3DKMTOpenAdapterFromHdc")
     ext.copy_sv_cstr(Mem.addr_of(G_KMT_CLOSE_NAME), 24, "D3DKMTCloseAdapter")
@@ -175,33 +167,6 @@ def ensure_shm_session!(hdc: RawPtr)
   end
 end
 
-def cstr_eq_sv?(cstr: RawPtr, expected: StrView) -> Bool
-  return false if Ffi.null?(cstr)
-  n = expected.size
-  i: Int64 = 0
-  while i < n
-    b = trusted(reason: "read proc name byte") do
-      Mem.volatile_read_u8(Ffi.ptr_add(cstr, i))
-    end
-    return false if b != expected.byte_at(i)
-    i += 1
-  end
-  end_b = trusted(reason: "check NUL terminator") do
-    Mem.volatile_read_u8(Ffi.ptr_add(cstr, n))
-  end
-  end_b == 0_u8
-end
-
-def cstr_starts_with_gl?(cstr: RawPtr) -> Bool
-  return false if Ffi.null?(cstr)
-  trusted(reason: "check 'gl' prefix on proc name") do
-    b0 = Mem.volatile_read_u8(cstr)
-    b1 = Mem.volatile_read_u8(Ffi.ptr_add(cstr, 1))
-    b2 = Mem.volatile_read_u8(Ffi.ptr_add(cstr, 2))
-    b0 == 0x67_u8 && b1 == 0x6C_u8 && b2 != 0_u8
-  end
-end
-
 def rawptr_to_u32_id(p: RawPtr) -> UInt32
   return 0_u32 if Ffi.null?(p)
   v = p
@@ -219,9 +184,6 @@ end
 # ============================================================================
 
 #[extern_c(no_unwind, system)]
-def gl_noop_0 -> UInt32 = 0_u32
-
-#[extern_c(no_unwind, system)]
 def gl_get_error_thunk -> UInt32
   trusted(reason: "read and clear GL error latch") do
     e = Mem.volatile_read_u32(Mem.addr_of(G_GL_LAST_ERROR))
@@ -231,28 +193,15 @@ def gl_get_error_thunk -> UInt32
 end
 
 #[extern_c(no_unwind, system)]
-def gl_get_string_thunk(name: UInt32) -> RawPtr
-  ensure_gl_cstrings!
-  trusted(reason: "return static NUL-terminated GL string") do
-    if name == gl.GL_VENDOR then Mem.addr_of(G_GL_VENDOR_CSTR)
-    elsif name == gl.GL_RENDERER then Mem.addr_of(G_GL_RENDERER_CSTR)
-    elsif name == gl.GL_VERSION then Mem.addr_of(G_GL_VERSION_CSTR)
-    elsif name == gl.GL_SHADING_LANGUAGE_VERSION then Mem.addr_of(G_GL_SL_CSTR)
-    else ext.get_wgl_ext_cstr_ptr
-    end
-  end
-end
-
-#[extern_c(no_unwind, system)]
 def gl_viewport_thunk(x: Int32, y: Int32, w: Int32, h: Int32)
-  _ = (x, y)
   if w < 0_i32 || h < 0_i32
     trusted(reason: "latch GL_INVALID_VALUE") do
       Mem.volatile_write_u32(Mem.addr_of(G_GL_LAST_ERROR), gl.GL_INVALID_VALUE)
     end
     return
   end
-  trusted(reason: "update current TLS context viewport") do
+  trusted(reason: "update current TLS context viewport and raster surface") do
+    rast.gl_viewport_thunk(x, y, w, h)
     slot = Mem.volatile_read_u32(Mem.addr_of(G_TLS_CTX_SLOT))
     if slot != TLS_OUT_OF_INDEXES
       cid = rawptr_to_u32_id(kernel32.tls_get_value(slot))
@@ -260,6 +209,16 @@ def gl_viewport_thunk(x: Int32, y: Int32, w: Int32, h: Int32)
         ctx_vp_w_write((cid - 1_u32).to_i64, w)
         ctx_vp_h_write((cid - 1_u32).to_i64, h)
       end
+    end
+  end
+end
+
+#[extern_c(no_unwind, system)]
+def gl_end_thunk
+  trusted(reason: "rasterize queued FFP immediate primitive and record draw in SHM HCMD") do
+    emitted = rast.finish_immediate_primitive!
+    if emitted > 0_u32 && !Ffi.null?(G_SHM_SESSION_PTR)
+      _ = shmb.session_record_draw!(G_SHM_SESSION_PTR, emitted, 1_u32, 0_u32)
     end
   end
 end
@@ -276,7 +235,9 @@ end
 
 #[extern_c(no_unwind, system)]
 def gl_clear_thunk(mask: UInt32)
-  _ = mask
+  trusted(reason: "clear active raster surface color buffer") do
+    rast.gl_clear_thunk(mask)
+  end
 end
 
 #[extern_c(no_unwind, system)]
@@ -311,6 +272,27 @@ end
 #[extern_c(no_unwind, system)]
 trusted def wgl_create_context_attribs_arb(hdc: RawPtr, h_share_ctx: RawPtr, attrib_list: RawPtr) -> RawPtr
   _ = attrib_list
+  # Windows ICD convention: allocate public HGLRC via opengl32!wglCreateContext so opengl32!wglMakeCurrent recognizes it!
+  mut mod_name: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  ext.copy_sv_cstr(Mem.addr_of(mod_name), 16, "opengl32.dll")
+  h_ogl = kernel32.get_module_handle_a(Mem.addr_of(mod_name))
+  if !Ffi.null?(h_ogl)
+    mut fn_name: FixedArray[UInt8, 24] = FixedArray.filled(0_u8)
+    ext.copy_sv_cstr(Mem.addr_of(fn_name), 24, "wglCreateContext")
+    pfn_create = kernel32.get_proc_address(h_ogl, Mem.addr_of(fn_name))
+    if !Ffi.null?(pfn_create)
+      hglrc = Ffi.call_system[RawPtr](pfn_create, hdc)
+      if !Ffi.null?(hglrc) && !Ffi.null?(h_share_ctx)
+        mut sh_name: FixedArray[UInt8, 20] = FixedArray.filled(0_u8)
+        ext.copy_sv_cstr(Mem.addr_of(sh_name), 20, "wglShareLists")
+        pfn_share = kernel32.get_proc_address(h_ogl, Mem.addr_of(sh_name))
+        if !Ffi.null?(pfn_share)
+          _ = Ffi.call_system[Int32](pfn_share, h_share_ctx, hglrc)
+        end
+      end
+      return hglrc
+    end
+  end
   ctx = drv_create_context(hdc)
   if !Ffi.null?(ctx) && !Ffi.null?(h_share_ctx)
     _ = drv_share_lists(h_share_ctx, ctx)
@@ -321,6 +303,17 @@ end
 #[extern_c(no_unwind, system)]
 trusted def wgl_make_context_current_arb(draw_hdc: RawPtr, read_hdc: RawPtr, hglrc: RawPtr) -> Int32
   ext.set_current_read_dc!(read_hdc)
+  mut mod_name: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  ext.copy_sv_cstr(Mem.addr_of(mod_name), 16, "opengl32.dll")
+  h_ogl = kernel32.get_module_handle_a(Mem.addr_of(mod_name))
+  if !Ffi.null?(h_ogl)
+    mut fn_name: FixedArray[UInt8, 20] = FixedArray.filled(0_u8)
+    ext.copy_sv_cstr(Mem.addr_of(fn_name), 20, "wglMakeCurrent")
+    pfn_mc = kernel32.get_proc_address(h_ogl, Mem.addr_of(fn_name))
+    if !Ffi.null?(pfn_mc)
+      return Ffi.call_system[Int32](pfn_mc, draw_hdc, hglrc)
+    end
+  end
   if Ffi.null?(hglrc)
     drv_release_context(hglrc)
   else
@@ -336,21 +329,32 @@ def set_proc_table_slot(tbl_base: RawPtr, slot: Int64, fp: RawPtr)
 end
 
 def ensure_proc_table!
-  trusted(reason: "populate all 336 entries of GLCLTPROCTABLE in static memory") do
+  trusted(reason: "populate all 336 entries of GLCLTPROCTABLE with exact x86 __stdcall arg byte counts") do
     return if Mem.volatile_read_u32(Mem.addr_of(G_PROC_TABLE_READY)) != 0_u32
     tbl_base = Mem.addr_of(G_PROC_TABLE)
     Mem.volatile_write_u32(tbl_base, oabi.OPENGL_VERSION_110_ENTRIES)
-    noop_fp = Ffi.fn_addr(gl_noop_0)
     i: Int64 = 0
     while i < 336
-      set_proc_table_slot(tbl_base, i, noop_fp)
+      set_proc_table_slot(tbl_base, i, rast.gl_noop_fn_for_slot(i))
       i += 1
     end
+    set_proc_table_slot(tbl_base, 7, Ffi.fn_addr(rast.gl_begin_thunk))
+    set_proc_table_slot(tbl_base, 13, Ffi.fn_addr(rast.gl_color3f_thunk))
+    set_proc_table_slot(tbl_base, 29, Ffi.fn_addr(rast.gl_color4f_thunk))
+    set_proc_table_slot(tbl_base, 35, Ffi.fn_addr(rast.gl_color4ub_thunk))
+    set_proc_table_slot(tbl_base, 43, Ffi.fn_addr(gl_end_thunk))
+    set_proc_table_slot(tbl_base, 128, Ffi.fn_addr(rast.gl_vertex2f_thunk))
+    set_proc_table_slot(tbl_base, 136, Ffi.fn_addr(rast.gl_vertex3f_thunk))
+    set_proc_table_slot(tbl_base, 144, Ffi.fn_addr(rast.gl_vertex4f_thunk))
     set_proc_table_slot(tbl_base, 203, Ffi.fn_addr(gl_clear_thunk))
+    set_proc_table_slot(tbl_base, 206, Ffi.fn_addr(rast.gl_clear_color_thunk))
     set_proc_table_slot(tbl_base, 216, Ffi.fn_addr(gl_flush_finish_thunk))
     set_proc_table_slot(tbl_base, 217, Ffi.fn_addr(gl_flush_finish_thunk))
+    set_proc_table_slot(tbl_base, 250, Ffi.fn_addr(rast.gl_pixel_storei_thunk))
+    set_proc_table_slot(tbl_base, 256, Ffi.fn_addr(rast.gl_read_pixels_thunk))
     set_proc_table_slot(tbl_base, 261, Ffi.fn_addr(gl_get_error_thunk))
-    set_proc_table_slot(tbl_base, 275, Ffi.fn_addr(gl_get_string_thunk))
+    set_proc_table_slot(tbl_base, 263, Ffi.fn_addr(rast.gl_get_integerv_thunk))
+    set_proc_table_slot(tbl_base, 275, Ffi.fn_addr(ext.gl_get_string_thunk))
     set_proc_table_slot(tbl_base, 305, Ffi.fn_addr(gl_viewport_thunk))
     set_proc_table_slot(tbl_base, 310, Ffi.fn_addr(gl_draw_arrays_thunk))
     set_proc_table_slot(tbl_base, 311, Ffi.fn_addr(gl_draw_elements_thunk))
@@ -372,9 +376,12 @@ pub trusted def dll_main(hinst: RawPtr, reason: UInt32, reserved: RawPtr) -> Int
     end
   elsif reason == DLL_PROCESS_DETACH
     trusted(reason: "DllMain detach: loader-lock-safe teardown (SHM escape only on FreeLibrary; KMD reclaims on ExitProcess)") do
-      if Ffi.null?(reserved) && !Ffi.null?(G_SHM_SESSION_PTR)
-        shmb.detach_ogl_shm_session!(G_SHM_SESSION_PTR)
-        G_SHM_SESSION_PTR = Ffi.null
+      if Ffi.null?(reserved)
+        if !Ffi.null?(G_SHM_SESSION_PTR)
+          shmb.detach_ogl_shm_session!(G_SHM_SESSION_PTR)
+          G_SHM_SESSION_PTR = Ffi.null
+        end
+        rast.destroy_raster_surface!
       end
       slot = Mem.volatile_read_u32(Mem.addr_of(G_TLS_CTX_SLOT))
       if slot != TLS_OUT_OF_INDEXES
@@ -492,10 +499,12 @@ pub trusted def drv_set_context(hdc: RawPtr, dhglrc: RawPtr, pfn_set_proc_table:
           if w > 0_i32 && h > 0_i32
             ctx_vp_w_write(idx, w)
             ctx_vp_h_write(idx, h)
+            _ = rast.ensure_raster_surface!(w, h)
           end
         end
       end
     end
+    _ = rast.ensure_raster_ready!
     tbl_ptr = Mem.addr_of(G_PROC_TABLE)
     if !Ffi.null?(pfn_set_proc_table)
       _ = Ffi.call_system[UInt32](pfn_set_proc_table, tbl_ptr)
@@ -550,30 +559,30 @@ end
 #[export("DrvGetProcAddress", cc: "system")]
 pub trusted def drv_get_proc_address(lpsz_proc: RawPtr) -> RawPtr
   return Ffi.null if Ffi.null?(lpsz_proc)
-  if cstr_eq_sv?(lpsz_proc, "wglGetExtensionsStringARB") then Ffi.fn_addr(ext.wgl_get_extensions_string_arb)
-  elsif cstr_eq_sv?(lpsz_proc, "wglGetExtensionsStringEXT") then Ffi.fn_addr(ext.wgl_get_extensions_string_ext)
-  elsif cstr_eq_sv?(lpsz_proc, "wglChoosePixelFormatARB") then Ffi.fn_addr(ext.wgl_choose_pixel_format_arb)
-  elsif cstr_eq_sv?(lpsz_proc, "wglGetPixelFormatAttribivARB") then Ffi.fn_addr(ext.wgl_get_pixel_format_attrib_iv_arb)
-  elsif cstr_eq_sv?(lpsz_proc, "wglGetPixelFormatAttribfvARB") then Ffi.fn_addr(ext.wgl_get_pixel_format_attrib_fv_arb)
-  elsif cstr_eq_sv?(lpsz_proc, "wglCreateContextAttribsARB") then Ffi.fn_addr(wgl_create_context_attribs_arb)
-  elsif cstr_eq_sv?(lpsz_proc, "wglSwapIntervalEXT") then Ffi.fn_addr(ext.wgl_swap_interval_ext)
-  elsif cstr_eq_sv?(lpsz_proc, "wglGetSwapIntervalEXT") then Ffi.fn_addr(ext.wgl_get_swap_interval_ext)
-  elsif cstr_eq_sv?(lpsz_proc, "wglCreatePbufferARB") then Ffi.fn_addr(ext.wgl_create_pbuffer_arb)
-  elsif cstr_eq_sv?(lpsz_proc, "wglGetPbufferDCARB") then Ffi.fn_addr(ext.wgl_get_pbuffer_dc_arb)
-  elsif cstr_eq_sv?(lpsz_proc, "wglReleasePbufferDCARB") then Ffi.fn_addr(ext.wgl_release_pbuffer_dc_arb)
-  elsif cstr_eq_sv?(lpsz_proc, "wglDestroyPbufferARB") then Ffi.fn_addr(ext.wgl_destroy_pbuffer_arb)
-  elsif cstr_eq_sv?(lpsz_proc, "wglQueryPbufferARB") then Ffi.fn_addr(ext.wgl_query_pbuffer_arb)
-  elsif cstr_eq_sv?(lpsz_proc, "wglMakeContextCurrentARB") then Ffi.fn_addr(wgl_make_context_current_arb)
-  elsif cstr_eq_sv?(lpsz_proc, "wglGetCurrentReadDCARB") then Ffi.fn_addr(ext.wgl_get_current_read_dc_arb)
-  elsif cstr_eq_sv?(lpsz_proc, "wglDXOpenDeviceNV") then Ffi.fn_addr(ext.wgl_dx_open_device_nv)
-  elsif cstr_eq_sv?(lpsz_proc, "wglDXCloseDeviceNV") then Ffi.fn_addr(ext.wgl_dx_close_device_nv)
-  elsif cstr_eq_sv?(lpsz_proc, "wglDXRegisterObjectNV") then Ffi.fn_addr(ext.wgl_dx_register_object_nv)
-  elsif cstr_eq_sv?(lpsz_proc, "wglDXUnregisterObjectNV") then Ffi.fn_addr(ext.wgl_dx_unregister_object_nv)
-  elsif cstr_eq_sv?(lpsz_proc, "wglDXLockObjectsNV") then Ffi.fn_addr(ext.wgl_dx_lock_unlock_objects_nv)
-  elsif cstr_eq_sv?(lpsz_proc, "wglDXUnlockObjectsNV") then Ffi.fn_addr(ext.wgl_dx_lock_unlock_objects_nv)
-  elsif cstr_eq_sv?(lpsz_proc, "wglDXSetResourceShareHandleNV") then Ffi.fn_addr(ext.wgl_dx_set_share_handle_nv)
-  elsif cstr_eq_sv?(lpsz_proc, "wglDXObjectAccessNV") then Ffi.fn_addr(ext.wgl_dx_object_access_nv)
-  elsif cstr_starts_with_gl?(lpsz_proc) then Ffi.fn_addr(gl_noop_0)
+  if ext.cstr_eq_sv?(lpsz_proc, "wglGetExtensionsStringARB") then Ffi.fn_addr(ext.wgl_get_extensions_string_arb)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglGetExtensionsStringEXT") then Ffi.fn_addr(ext.wgl_get_extensions_string_ext)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglChoosePixelFormatARB") then Ffi.fn_addr(ext.wgl_choose_pixel_format_arb)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglGetPixelFormatAttribivARB") then Ffi.fn_addr(ext.wgl_get_pixel_format_attrib_iv_arb)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglGetPixelFormatAttribfvARB") then Ffi.fn_addr(ext.wgl_get_pixel_format_attrib_fv_arb)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglCreateContextAttribsARB") then Ffi.fn_addr(wgl_create_context_attribs_arb)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglSwapIntervalEXT") then Ffi.fn_addr(ext.wgl_swap_interval_ext)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglGetSwapIntervalEXT") then Ffi.fn_addr(ext.wgl_get_swap_interval_ext)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglCreatePbufferARB") then Ffi.fn_addr(ext.wgl_create_pbuffer_arb)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglGetPbufferDCARB") then Ffi.fn_addr(ext.wgl_get_pbuffer_dc_arb)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglReleasePbufferDCARB") then Ffi.fn_addr(ext.wgl_release_pbuffer_dc_arb)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglDestroyPbufferARB") then Ffi.fn_addr(ext.wgl_destroy_pbuffer_arb)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglQueryPbufferARB") then Ffi.fn_addr(ext.wgl_query_pbuffer_arb)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglMakeContextCurrentARB") then Ffi.fn_addr(wgl_make_context_current_arb)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglGetCurrentReadDCARB") then Ffi.fn_addr(ext.wgl_get_current_read_dc_arb)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXOpenDeviceNV") then Ffi.fn_addr(ext.wgl_dx_open_device_nv)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXCloseDeviceNV") then Ffi.fn_addr(ext.wgl_dx_close_device_nv)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXRegisterObjectNV") then Ffi.fn_addr(ext.wgl_dx_register_object_nv)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXUnregisterObjectNV") then Ffi.fn_addr(ext.wgl_dx_unregister_object_nv)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXLockObjectsNV") then Ffi.fn_addr(ext.wgl_dx_lock_unlock_objects_nv)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXUnlockObjectsNV") then Ffi.fn_addr(ext.wgl_dx_lock_unlock_objects_nv)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXSetResourceShareHandleNV") then Ffi.fn_addr(ext.wgl_dx_set_share_handle_nv)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXObjectAccessNV") then Ffi.fn_addr(ext.wgl_dx_object_access_nv)
+  elsif ext.cstr_starts_with_gl?(lpsz_proc) then Ffi.fn_addr(rast.gl_noop_0)
   else Ffi.null
   end
 end

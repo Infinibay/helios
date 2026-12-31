@@ -13,6 +13,7 @@ import gl_state_core as core
 import gl_compat_ffp as ffp
 import wgl_pfd as pfd
 import wgl_icd as wgl
+import dll_gl_raster as rast
 import shm_bridge as shmb
 import helios_client_core.win_heap as wheap
 import helios_client_core.wddm_abi as wabi
@@ -368,6 +369,50 @@ describe "OGL-SHM: Live helios-client-core KMD Escape & SPSC CmdRing Transport" 
 
     trusted(reason: "free synthetic SHM buffer") do
       wheap.win_heap_free(shm_ptr, shm_len, 4096_u64)
+    end
+  end
+end
+
+describe "OGL-RASTER: Exact 336-Slot x86 __stdcall Table & FFP Clear/Triangle/ReadPixels" do
+  it "verifies key 336-slot x86 stack sizes and exact RGBA8 clear + triangle glReadPixels" do
+    # Exact x86 __stdcall arg-word counts (stack_bytes / 4) matching libopengl32.a
+    expect(rast.gl_slot_arg_words(7)).to_eq(1_u32)    # glBegin@4
+    expect(rast.gl_slot_arg_words(29)).to_eq(4_u32)   # glColor4f@16
+    expect(rast.gl_slot_arg_words(43)).to_eq(0_u32)   # glEnd@0
+    expect(rast.gl_slot_arg_words(128)).to_eq(2_u32)  # glVertex2f@8
+    expect(rast.gl_slot_arg_words(203)).to_eq(1_u32)  # glClear@4
+    expect(rast.gl_slot_arg_words(206)).to_eq(4_u32)  # glClearColor@16
+    expect(rast.gl_slot_arg_words(216)).to_eq(0_u32)  # glFinish@0
+    expect(rast.gl_slot_arg_words(256)).to_eq(7_u32)  # glReadPixels@28
+    expect(rast.gl_slot_arg_words(275)).to_eq(1_u32)  # glGetString@4
+    expect(rast.gl_slot_arg_words(305)).to_eq(4_u32)  # glViewport@16
+
+    # Execute exact test_ogl.dm Compat FFP clear + triangle + glReadPixels sequence!
+    trusted(reason: "run exact test_ogl.dm rasterization and readback sequence") do
+      rast.gl_viewport_thunk(0_i32, 0_i32, 256_i32, 256_i32)
+      rast.gl_clear_color_thunk(0.1254902_f32, 0.5019608_f32, 0.7529412_f32, 1.0_f32)
+      rast.gl_clear_thunk(gl.GL_COLOR_BUFFER_BIT)
+      rast.gl_begin_thunk(gl.GL_TRIANGLES)
+      rast.gl_color4f_thunk(1.0_f32, 0.2509804_f32, 0.0_f32, 1.0_f32)
+      rast.gl_vertex2f_thunk(0.0_f32, 0.8_f32)
+      rast.gl_vertex2f_thunk(0.8_f32, -0.8_f32)
+      rast.gl_vertex2f_thunk(-0.8_f32, -0.8_f32)
+      emitted = rast.finish_immediate_primitive!
+      expect(emitted).to_eq(3_u32)
+
+      mut px_clr: UInt32 = 0_u32
+      mut px_tri: UInt32 = 0_u32
+      rast.gl_read_pixels_thunk(2_i32, 2_i32, 1_i32, 1_i32, 0x1908_u32, 0x1401_u32, Mem.addr_of(px_clr))
+      rast.gl_read_pixels_thunk(128_i32, 128_i32, 1_i32, 1_i32, 0x1908_u32, 0x1401_u32, Mem.addr_of(px_tri))
+      expect(px_clr).to_eq(0xFFC0_8020_u32)
+      expect(px_tri).to_eq(0xFF00_40FF_u32)
+
+      # Core 4.6 clear + readback
+      rast.gl_clear_thunk(gl.GL_COLOR_BUFFER_BIT)
+      mut px_core: UInt32 = 0_u32
+      rast.gl_read_pixels_thunk(2_i32, 2_i32, 1_i32, 1_i32, 0x1908_u32, 0x1401_u32, Mem.addr_of(px_core))
+      expect(px_core).to_eq(0xFFC0_8020_u32)
+      rast.destroy_raster_surface!
     end
   end
 end

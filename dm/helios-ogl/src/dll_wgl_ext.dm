@@ -10,6 +10,10 @@ import gl_enums as gl
 import wgl_pfd as wgl
 
 static mut G_WGL_EXT_BUF: FixedArray[UInt8, 512] = FixedArray.filled(0_u8)
+static mut G_GL_VENDOR_CSTR: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
+static mut G_GL_RENDERER_CSTR: FixedArray[UInt8, 96] = FixedArray.filled(0_u8)
+static mut G_GL_VERSION_CSTR: FixedArray[UInt8, 96] = FixedArray.filled(0_u8)
+static mut G_GL_SL_CSTR: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
 static mut G_WGL_EXT_INIT: UInt32 = 0_u32
 static mut G_SWAP_INT: Int32 = 1_i32
 static mut G_PBUF_SEQ: UInt32 = 1_u32
@@ -40,10 +44,47 @@ pub trusted def get_wgl_ext_cstr_ptr -> RawPtr
   trusted(reason: "initialize and return static WGL extensions string") do
     if Mem.volatile_read_u32(Mem.addr_of(G_WGL_EXT_INIT)) == 0_u32
       copy_sv_cstr(Mem.addr_of(G_WGL_EXT_BUF), 512, wgl.WGL_EXTENSIONS_STR)
+      copy_sv_cstr(Mem.addr_of(G_GL_VENDOR_CSTR), 64, wgl.GL_VENDOR_STR)
+      copy_sv_cstr(Mem.addr_of(G_GL_RENDERER_CSTR), 96, wgl.GL_RENDERER_STR)
+      copy_sv_cstr(Mem.addr_of(G_GL_VERSION_CSTR), 96, wgl.GL_VERSION_STR)
+      copy_sv_cstr(Mem.addr_of(G_GL_SL_CSTR), 64, wgl.GL_SL_VERSION_STR)
       Mem.volatile_write_u32(Mem.addr_of(G_WGL_EXT_INIT), 1_u32)
     end
     Mem.addr_of(G_WGL_EXT_BUF)
   end
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def gl_get_string_thunk(name: UInt32) -> RawPtr
+  _ = get_wgl_ext_cstr_ptr
+  trusted(reason: "return static NUL-terminated GL string") do
+    if name == gl.GL_VENDOR then Mem.addr_of(G_GL_VENDOR_CSTR)
+    elsif name == gl.GL_RENDERER then Mem.addr_of(G_GL_RENDERER_CSTR)
+    elsif name == gl.GL_VERSION then Mem.addr_of(G_GL_VERSION_CSTR)
+    elsif name == gl.GL_SHADING_LANGUAGE_VERSION then Mem.addr_of(G_GL_SL_CSTR)
+    else Mem.addr_of(G_WGL_EXT_BUF)
+    end
+  end
+end
+
+pub trusted def cstr_eq_sv?(cstr: RawPtr, expected: StrView) -> Bool
+  return false if Ffi.null?(cstr)
+  n = expected.size
+  i: Int64 = 0
+  while i < n
+    b = Mem.volatile_read_u8(Ffi.ptr_add(cstr, i))
+    return false if b != expected.byte_at(i)
+    i += 1
+  end
+  Mem.volatile_read_u8(Ffi.ptr_add(cstr, n)) == 0_u8
+end
+
+pub trusted def cstr_starts_with_gl?(cstr: RawPtr) -> Bool
+  return false if Ffi.null?(cstr)
+  b0 = Mem.volatile_read_u8(cstr)
+  b1 = Mem.volatile_read_u8(Ffi.ptr_add(cstr, 1))
+  b2 = Mem.volatile_read_u8(Ffi.ptr_add(cstr, 2))
+  b0 == 0x67_u8 && b1 == 0x6C_u8 && b2 != 0_u8
 end
 
 # Converts an Int32 pixel format attribute value to IEEE 754 binary32 bits without broken Float32.to_bits.
