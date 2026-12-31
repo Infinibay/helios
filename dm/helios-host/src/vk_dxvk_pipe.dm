@@ -126,6 +126,12 @@ def dispatch_dxvk_create_compute_pipelines!(mut contexts: Array[res.VmContextEnt
       log_err(contexts[ctx_idx].context_id, "vkCreateComputePipelines(DXVK)", slab.VK_ERROR_UNKNOWN, "null shader module or pipeline layout rejected")
       return vk_res_reply(slab.VK_ERROR_UNKNOWN)
     end
+    req_sets = contexts[ctx_idx].dxvk.shader_req_sets.get(mod_h)
+    layout_sets = contexts[ctx_idx].dxvk.layout_set_counts.get(pl_h)
+    if vk_dev.alive? && req_sets > layout_sets
+      log_err(contexts[ctx_idx].context_id, "vkCreateComputePipelines(DXVK)", slab.VK_ERROR_UNKNOWN, "shader DescriptorSet exceeds PipelineLayout setLayoutCount")
+      return vk_res_reply(slab.VK_ERROR_UNKNOWN)
+    end
     mut vk_p: UInt64 = 0_u64
     if vk_dev.alive? && vk_mod != 0_u64 && vk_pl != 0_u64
       name_z = make_cstr_bytes(ename)

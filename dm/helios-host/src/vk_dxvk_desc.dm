@@ -29,6 +29,26 @@ def log_err(ctx_id: UInt64, label: StrView, rc: Int32, detail: StrView)
   dt.log_error_line(dt.format_vk_error("helios-host/dxvk-desc", ctx_id, label, rc, detail))
 end
 
+# Scans validated SPIR-V words for `OpDecorate (71) DescriptorSet (34)` to return minimum required set count.
+pub def spirv_required_descriptor_sets(words: Array[UInt32]) -> UInt64
+  n = words.size.to_u64
+  return 0_u64 if n < 5_u64 || words[0] != 0x0723_0203_u32
+  mut max_sets: UInt64 = 0_u64
+  mut i: UInt64 = 5_u64
+  while i < n
+    w = words[i]
+    wc = (w >> 16_u32).to_u64
+    opc = w & 0xFFFF_u32
+    break if wc == 0_u64 || (i + wc) > n
+    if opc == 71_u32 && wc >= 4_u64 && words[i + 2_u64] == 34_u32
+      need = words[i + 3_u64].to_u64 + 1_u64
+      if need > max_sets then max_sets = need end
+    end
+    i += wc
+  end
+  max_sets
+end
+
 pub def dispatch_dxvk_create_shader!(
   mut contexts: Array[res.VmContextEntry],
   ctx_idx: UInt64,
@@ -43,7 +63,7 @@ pub def dispatch_dxvk_create_shader!(
     h32[hi] = match r.read_u8! when Ok(v) then v when Err(_) then return vk_res_reply(slab.VK_ERROR_UNKNOWN) end
   end
   spirv = match r.read_bytes_capped!(sa.MAX_SHADER_UPLOAD_BYTES) when Ok(b) then b when Err(_) then return vk_res_reply(slab.VK_ERROR_UNKNOWN) end
-  _entry = match spirv_cas.insert_and_validate!(h32, spirv)
+  entry = match spirv_cas.insert_and_validate!(h32, spirv)
     when Ok(e) then e
     when Err(_) then return vk_res_reply(-3_i32)
   end
@@ -57,6 +77,7 @@ pub def dispatch_dxvk_create_shader!(
     end
   end
   contexts[ctx_idx].dxvk.shaders.put!(sh, vk_sm)
+  contexts[ctx_idx].dxvk.shader_req_sets.put!(sh, spirv_required_descriptor_sets(entry.words))
   vk_res_reply(gpu.VK_SUCCESS)
 end
 
@@ -101,6 +122,7 @@ pub def dispatch_dxvk_create_shader_by_hash!(
     end
   end
   contexts[ctx_idx].dxvk.shaders.put!(sh, vk_sm)
+  contexts[ctx_idx].dxvk.shader_req_sets.put!(sh, spirv_required_descriptor_sets(validated.words))
   vk_res_reply(gpu.VK_SUCCESS)
 end
 
@@ -478,6 +500,7 @@ def dispatch_dxvk_create_pipeline_layout!(mut contexts: Array[res.VmContextEntry
     end
   end
   contexts[ctx_idx].dxvk.pipeline_layouts.put!(plh, vk_pl)
+  contexts[ctx_idx].dxvk.layout_set_counts.put!(plh, scnt.to_u64)
   if vk_pl != 0_u64 then contexts[ctx_idx].replay_table.add_pipeline_layout!(plh, vk_pl) end
   vk_res_reply(gpu.VK_SUCCESS)
 end
@@ -496,6 +519,7 @@ pub def dispatch_dxvk_desc_op!(
     mut r = codec.BinReader.from_bytes(payload)
     h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
     old = contexts[ctx_idx].dxvk.shaders.remove_val!(h)
+    _ = contexts[ctx_idx].dxvk.shader_req_sets.remove_val!(h)
     if vk_dev.alive? && old != 0_u64 then vk_dev.destroy_shader_module!(old) end
     Some(vk_res_reply(gpu.VK_SUCCESS))
   elsif opcode == op.OP_VK_CREATE_DESC_SET_LAYOUT
@@ -548,6 +572,7 @@ pub def dispatch_dxvk_desc_op!(
     mut r = codec.BinReader.from_bytes(payload)
     h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
     old = contexts[ctx_idx].dxvk.pipeline_layouts.remove_val!(h)
+    _ = contexts[ctx_idx].dxvk.layout_set_counts.remove_val!(h)
     _ = contexts[ctx_idx].replay_table.pipeline_layouts.remove_val!(h)
     if vk_dev.alive? && old != 0_u64 then vk_dev.destroy_pipeline_layout!(old) end
     Some(vk_res_reply(gpu.VK_SUCCESS))

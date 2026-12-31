@@ -562,6 +562,18 @@ def test_live_dxvk_wire_compute_graphics_wsi_end_to_end
   r_zero_gp = call_pkt!(mut vm, op.OP_VK_CREATE_GRAPHICS_PIPELINES, dev_ctx, w_zero_gp.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
   t.eq!(endian.read_le_i32(r_zero_gp.reply_payload.as_bytes, 0_u64) != 0_i32, true)
 
+  # Regression (#844): compute shader requiring DescriptorSet 0 rejected cleanly against 0-set PipelineLayout (prevents Xid 31)!
+  empty_pl_h: UInt64 = 0x10020001_00000099_u64
+  mut w_epl = codec.BinWriter.create; w_epl.write_u64!(empty_pl_h); w_epl.write_u32!(0_u32); w_epl.write_u32!(0_u32); w_epl.write_u32!(0_u32)
+  assert_vk_ok("s27b", call_pkt!(mut vm, op.OP_VK_CREATE_PIPELINE_LAYOUT, dev_ctx, w_epl.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
+  mut w_bad_cp = codec.BinWriter.create
+  w_bad_cp.write_u64!(0_u64); w_bad_cp.write_u32!(1_u32)
+  w_bad_cp.write_u64!(0x0E020001_0000009B_u64); w_bad_cp.write_u32!(0_u32)
+  w_bad_cp.write_u32!(0_u32); w_bad_cp.write_u32!(0x0000_0020_u32); w_bad_cp.write_u64!(cs_h); w_bad_cp.write_str!("main"); w_bad_cp.write_u32!(0_u32); _ = w_bad_cp.write_bytes!(Array[UInt8].new.as_bytes); w_bad_cp.write_u32!(0_u32)
+  w_bad_cp.write_u64!(empty_pl_h); w_bad_cp.write_u64!(0_u64)
+  r_bad_cp = call_pkt!(mut vm, op.OP_VK_CREATE_COMPUTE_PIPELINES, dev_ctx, w_bad_cp.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
+  t.eq!(endian.read_le_i32(r_bad_cp.reply_payload.as_bytes, 0_u64) != 0_i32, true)
+
   # 6. Sync: Timeline Semaphore (sync_slot=11), Binary Acquire Semaphore, Guest Fence (sync_slot=10), Event, QueryPool, Calibrated Timestamps
   sem_h: UInt64 = 0x16020001_00000001_u64
   mut w_sem = codec.BinWriter.create; w_sem.write_u64!(sem_h); w_sem.write_bool!(true); w_sem.write_u64!(5_u64); w_sem.write_u16!(11_u16)

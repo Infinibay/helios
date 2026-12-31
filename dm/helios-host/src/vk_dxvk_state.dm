@@ -58,10 +58,12 @@ pub struct DxvkHandleTables
   buffer_views: replay.VkHandleMap
   samplers: replay.VkHandleMap
   shaders: replay.VkHandleMap
+  shader_req_sets: replay.VkHandleMap
   desc_set_layouts: replay.VkHandleMap
   desc_pools: replay.VkHandleMap
   desc_sets: replay.VkHandleMap
   pipeline_layouts: replay.VkHandleMap
+  layout_set_counts: replay.VkHandleMap
   pipeline_caches: replay.VkHandleMap
   pipelines: replay.VkHandleMap
   render_passes: replay.VkHandleMap
@@ -93,10 +95,12 @@ impl DxvkHandleTables
       buffer_views: replay.VkHandleMap.create,
       samplers: replay.VkHandleMap.create,
       shaders: replay.VkHandleMap.create,
+      shader_req_sets: replay.VkHandleMap.create,
       desc_set_layouts: replay.VkHandleMap.create,
       desc_pools: replay.VkHandleMap.create,
       desc_sets: replay.VkHandleMap.create,
       pipeline_layouts: replay.VkHandleMap.create,
+      layout_set_counts: replay.VkHandleMap.create,
       pipeline_caches: replay.VkHandleMap.create,
       pipelines: replay.VkHandleMap.create,
       render_passes: replay.VkHandleMap.create,

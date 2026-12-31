@@ -41,23 +41,25 @@ end
 
 struct ParsedGfxStages
   count: UInt32
+  max_req_sets: UInt64
   buf: Array[UInt8]
   keep: Array[Array[UInt8]]
   ok: Bool
 end
 
 def decode_gfx_stages!(mut r: codec.BinReader, contexts: Array[res.VmContextEntry], ctx_idx: UInt64, vk_dev_alive: Bool) -> ParsedGfxStages
-  scnt = match r.read_u32! when Ok(v) then v when Err(_) then return ParsedGfxStages.new(count: 0_u32, buf: Array[UInt8].new, keep: Array[Array[UInt8]].new, ok: false) end
-  if scnt == 0_u32 || scnt > 16_u32 then return ParsedGfxStages.new(count: 0_u32, buf: Array[UInt8].new, keep: Array[Array[UInt8]].new, ok: false) end
+  scnt = match r.read_u32! when Ok(v) then v when Err(_) then return ParsedGfxStages.new(count: 0_u32, max_req_sets: 0_u64, buf: Array[UInt8].new, keep: Array[Array[UInt8]].new, ok: false) end
+  if scnt == 0_u32 || scnt > 16_u32 then return ParsedGfxStages.new(count: 0_u32, max_req_sets: 0_u64, buf: Array[UInt8].new, keep: Array[Array[UInt8]].new, ok: false) end
   mut buf = Array[UInt8].filled(scnt.to_u64 * 48_u64, 0_u8)
   mut keep = Array[Array[UInt8]].new
+  mut max_req_sets: UInt64 = 0_u64
   for i in 0_u32...scnt
     sflags = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
     stage = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
     mod_h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
     ename = match r.read_str_capped!(256_u64) when Ok(v) then v when Err(_) then "main" end
     mcnt = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
-    if mcnt > 4096_u32 then return ParsedGfxStages.new(count: 0_u32, buf: take buf, keep: take keep, ok: false) end
+    if mcnt > 4096_u32 then return ParsedGfxStages.new(count: 0_u32, max_req_sets: 0_u64, buf: take buf, keep: take keep, ok: false) end
     mut smap = Array[UInt8].filled(if mcnt == 0_u32 then 16_u64 else mcnt.to_u64 * 16_u64 end, 0_u8)
     for mi in 0_u32...mcnt
       cid = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
@@ -67,7 +69,7 @@ def decode_gfx_stages!(mut r: codec.BinReader, contexts: Array[res.VmContextEntr
       abi.put_u32!(mut smap, mi.to_int * 16 + 4, off)
       abi.put_u64!(mut smap, mi.to_int * 16 + 8, sz.to_u64)
     end
-    sdata_b = match r.read_bytes_capped!(65536_u64) when Ok(b) then b when Err(_) then return ParsedGfxStages.new(count: 0_u32, buf: take buf, keep: take keep, ok: false) end
+    sdata_b = match r.read_bytes_capped!(65536_u64) when Ok(b) then b when Err(_) then return ParsedGfxStages.new(count: 0_u32, max_req_sets: 0_u64, buf: take buf, keep: take keep, ok: false) end
     req_sg = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
     name_z = make_cstr_bytes(ename)
     mut sdata = Array[UInt8].with_capacity(if sdata_b.size == 0_u64 then 4_u64 else sdata_b.size end)
@@ -93,8 +95,10 @@ def decode_gfx_stages!(mut r: codec.BinReader, contexts: Array[res.VmContextEntr
     vk_mod = contexts[ctx_idx].dxvk.shaders.get(mod_h)
     if vk_dev_alive && vk_mod == 0_u64
       dt.log_error_line(dt.format_vk_error("helios-host/dxvk-gfx", contexts[ctx_idx].context_id, "vkCreateGraphicsPipelines(DXVK)", slab.VK_ERROR_UNKNOWN, "null shader module handle rejected"))
-      return ParsedGfxStages.new(count: 0_u32, buf: take buf, keep: take keep, ok: false)
+      return ParsedGfxStages.new(count: 0_u32, max_req_sets: 0_u64, buf: take buf, keep: take keep, ok: false)
     end
+    req_s = contexts[ctx_idx].dxvk.shader_req_sets.get(mod_h)
+    if req_s > max_req_sets then max_req_sets = req_s end
     so = i.to_int * 48
     abi.put_u32!(mut buf, so, abi.VK_STYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
     abi.put_u64!(mut buf, so + 8, pnext)
@@ -105,7 +109,7 @@ def decode_gfx_stages!(mut r: codec.BinReader, contexts: Array[res.VmContextEntr
     if has_spec then abi.put_u64!(mut buf, so + 40, ffi.ptr_to_u64(spec_info.as_ptr)) end
     keep.push!(take name_z); keep.push!(take smap); keep.push!(take sdata); keep.push!(take spec_info)
   end
-  ParsedGfxStages.new(count: scnt, buf: take buf, keep: take keep, ok: true)
+  ParsedGfxStages.new(count: scnt, max_req_sets: max_req_sets, buf: take buf, keep: take keep, ok: true)
 end
 
 struct ParsedGfxTail
@@ -519,6 +523,11 @@ def decode_and_create_one_gfx_pipe!(
   tail = match decode_gfx_tail!(mut r) when Ok(t) then t when Err(_) then return slab.VK_ERROR_UNKNOWN end
   vk_pl = contexts[ctx_idx].dxvk.pipeline_layouts.get(tail.layout_h)
   vk_rp = contexts[ctx_idx].dxvk.render_passes.get(tail.rp_h)
+  layout_sets = contexts[ctx_idx].dxvk.layout_set_counts.get(tail.layout_h)
+  if vk_dev.alive? && stages.max_req_sets > layout_sets
+    dt.log_error_line(dt.format_vk_error("helios-host/dxvk-gfx", contexts[ctx_idx].context_id, "vkCreateGraphicsPipelines(DXVK)", slab.VK_ERROR_UNKNOWN, "shader DescriptorSet exceeds PipelineLayout setLayoutCount"))
+    return slab.VK_ERROR_UNKNOWN
+  end
   mut vk_p: UInt64 = 0_u64
   if vk_dev.alive? && vk_pl != 0_u64
     vk_p = match create_gfx_pipe_vk!(vk_dev.device_ptr, contexts[ctx_idx].context_id, vk_cache, vk_pl, vk_rp, pflags, stages, mut st, tail)
