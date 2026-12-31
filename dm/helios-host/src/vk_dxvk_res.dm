@@ -122,7 +122,13 @@ def build_dxvk_image_ci(spec: DxvkImageSpec, mut vf_buf: Array[UInt8], mut fl_ci
   abi.put_u32!(mut ci, 44, if spec.array_layers == 0_u32 then 1_u32 else spec.array_layers end)
   abi.put_u32!(mut ci, 48, if spec.samples == 0_u32 then 1_u32 else spec.samples end)
   abi.put_u32!(mut ci, 52, spec.tiling.to_u32)
-  abi.put_u32!(mut ci, 56, spec.usage)
+  # Ensure non-transient color attachments can be copied into HPRS scanout on OP_WDDM_PRESENT_PRIMARY (0x0B04).
+  eff_usage = if (spec.usage & abi.VK_IMAGE_USAGE_COLOR_ATTACHMENT) != 0_u32 && (spec.usage & 0x40_u32) == 0_u32
+    spec.usage | abi.VK_IMAGE_USAGE_TRANSFER_SRC
+  else
+    spec.usage
+  end
+  abi.put_u32!(mut ci, 56, eff_usage)
   abi.put_u32!(mut ci, 60, 0_u32)
   abi.put_u32!(mut ci, 80, spec.initial_layout.to_u32)
   ci

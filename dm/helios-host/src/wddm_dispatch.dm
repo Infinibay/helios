@@ -319,6 +319,56 @@ def handle_wddm_create_standard_surface!(
   wddm_rc_u64_reply(gpu.VK_SUCCESS, gid)
 end
 
+def ensure_wddm_scanout_exported!(
+  vm_id: StrView,
+  mut vk_dev: vk_exec.VkExecDevice,
+  mut present_ipc: pipc.PresentIpcClient,
+  mut scanout: WddmScanoutState,
+  w_px: UInt32,
+  h_px: UInt32,
+  vk_fmt: Int32
+) -> Bool
+  return false if !abi.vk_image_extent_valid?(w_px, h_px, 1_u32) || !vk_dev.alive? || !vk_dev.supports_external_memory_fd?
+  if !present_ipc.connected? then _ = present_ipc.try_reconnect! end
+  return false if !present_ipc.connected?
+  bpp = pipc.vk_format_bpp(vk_fmt)
+  match vk_dev.create_exported_linear_surface!(w_px, h_px, bpp)
+    when Ok(exp)
+      mut magic: FixedArray[UInt8, 4] = FixedArray.filled(0_u8)
+      magic[0] = present.HELIOS_PRESENT_MAGIC_0; magic[1] = present.HELIOS_PRESENT_MAGIC_1
+      magic[2] = present.HELIOS_PRESENT_MAGIC_2; magic[3] = present.HELIOS_PRESENT_MAGIC_3
+      mut vm_id_fixed: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
+      vn = if vm_id.size < 63 then vm_id.size else 63 end
+      for vi in 0...vn
+        vm_id_fixed[vi] = vm_id.byte_at(vi)
+      end
+      pad3: FixedArray[UInt8, 3] = FixedArray.filled(0_u8)
+      reg_msg = shm_layout.RegisterSwapchainImage.new(
+        magic: magic, msg_type: present.HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE,
+        flags: present.REG_FLAG_OPAQUE_FD | present.REG_FLAG_HAS_DEVICE_UUID,
+        vm_id_hash: 0_u32, vm_id: vm_id_fixed, surface_id: shm_c.WDDM_DESKTOP_SURFACE_ID, image_index: 0_u32,
+        width: w_px, height: h_px, vk_format: vk_fmt,
+        drm_fourcc: pipc.vk_format_to_drm_fourcc(vk_fmt), _pad_fourcc: 0_u32,
+        drm_modifier: 0_u64, stride: exp.stride, plane_count: 1_u8, _pad_stride: pad3,
+        offset: 0_u64, allocation_size: exp.allocation_size,
+        memory_type_index: exp.memory_type_index, gpu_index: vk_dev.gpu_index, device_uuid: vk_dev.device_uuid
+      )
+      send_res = present_ipc.send_register_swapchain_image!(reg_msg, exp.fd)
+      pipc.close_exported_fd!(exp.fd)
+      match send_res
+        when Ok(_)
+          scanout.export_buf = exp.buf; scanout.export_mem = exp.mem
+          scanout.width = w_px; scanout.height = h_px; scanout.vk_format = vk_fmt
+          scanout.active = true; scanout.direct_exported = true
+          true
+        when Err(_)
+          vk_dev.destroy_exported_linear_surface!(exp.buf, exp.mem)
+          false
+      end
+    when Err(_) then false
+  end
+end
+
 def handle_wddm_set_scanout_mode!(
   vm_id: StrView,
   mut vk_dev: vk_exec.VkExecDevice,
@@ -332,41 +382,7 @@ def handle_wddm_set_scanout_mode!(
   vk_fmt = match r.read_i32! when Ok(v) then v when Err(_) then 44_i32 end
   return wddm_rc_reply(slab.VK_ERROR_UNKNOWN) if !abi.vk_image_extent_valid?(w_px, h_px, 1_u32)
   scanout.teardown!(mut vk_dev, mut present_ipc)
-  mut direct_ok = false
-  if vk_dev.alive? && vk_dev.supports_external_memory_fd? && present_ipc.connected?
-    bpp = pipc.vk_format_bpp(vk_fmt)
-    match vk_dev.create_exported_linear_surface!(w_px, h_px, bpp)
-      when Ok(exp)
-        mut magic: FixedArray[UInt8, 4] = FixedArray.filled(0_u8)
-        magic[0] = present.HELIOS_PRESENT_MAGIC_0; magic[1] = present.HELIOS_PRESENT_MAGIC_1
-        magic[2] = present.HELIOS_PRESENT_MAGIC_2; magic[3] = present.HELIOS_PRESENT_MAGIC_3
-        mut vm_id_fixed: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
-        vn = if vm_id.size < 63 then vm_id.size else 63 end
-        for vi in 0...vn
-          vm_id_fixed[vi] = vm_id.byte_at(vi)
-        end
-        pad3: FixedArray[UInt8, 3] = FixedArray.filled(0_u8)
-        reg_msg = shm_layout.RegisterSwapchainImage.new(
-          magic: magic, msg_type: present.HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE,
-          flags: present.REG_FLAG_OPAQUE_FD | present.REG_FLAG_HAS_DEVICE_UUID,
-          vm_id_hash: 0_u32, vm_id: vm_id_fixed, surface_id: shm_c.WDDM_DESKTOP_SURFACE_ID, image_index: 0_u32,
-          width: w_px, height: h_px, vk_format: vk_fmt,
-          drm_fourcc: pipc.vk_format_to_drm_fourcc(vk_fmt), _pad_fourcc: 0_u32,
-          drm_modifier: 0_u64, stride: exp.stride, plane_count: 1_u8, _pad_stride: pad3,
-          offset: 0_u64, allocation_size: exp.allocation_size,
-          memory_type_index: exp.memory_type_index, gpu_index: vk_dev.gpu_index, device_uuid: vk_dev.device_uuid
-        )
-        send_res = present_ipc.send_register_swapchain_image!(reg_msg, exp.fd)
-        pipc.close_exported_fd!(exp.fd)
-        match send_res
-          when Ok(_)
-            scanout.export_buf = exp.buf; scanout.export_mem = exp.mem
-            direct_ok = true
-          when Err(_) then vk_dev.destroy_exported_linear_surface!(exp.buf, exp.mem)
-        end
-      when Err(_) then ()
-    end
-  end
+  direct_ok = ensure_wddm_scanout_exported!(vm_id, mut vk_dev, mut present_ipc, mut scanout, w_px, h_px, vk_fmt)
   scanout.active = true; scanout.width = w_px; scanout.height = h_px
   scanout.vk_format = vk_fmt; scanout.direct_exported = direct_ok
   mut w = codec.BinWriter.create
@@ -377,6 +393,7 @@ def handle_wddm_set_scanout_mode!(
 end
 
 def handle_wddm_present_primary!(
+  vm_id: StrView,
   mut vk_dev: vk_exec.VkExecDevice,
   mut present_ipc: pipc.PresentIpcClient,
   shared_res: shres.SharedResourceTable,
@@ -400,13 +417,29 @@ def handle_wddm_present_primary!(
     mut vals = Array[UInt64].new; vals.push!(entry.last_write_val)
     _ = vk_dev.wait_semaphores!(sems, vals, 0_u32, 25_000_000_u64)
   end
-  if scanout.direct_exported && present_ipc.connected? && scanout.export_buf != 0_u64 && vk_dev.alive? && entry.vk_image != 0_u64
-    cp_w = if entry.width > 0_u32 && entry.width <= scanout.width then entry.width else scanout.width end
-    cp_h = if entry.height > 0_u32 && entry.height <= scanout.height then entry.height else scanout.height end
-    _ = vk_dev.copy_image_to_buffer_with_waits!(entry.vk_image, scanout.export_buf, cp_w, cp_h, dffi.VK_IMAGE_LAYOUT_GENERAL, Array[abi.VkSemSubmitEntry].new)
-    pflags = extra_flags | shm_c.HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP
-    slot_msg = present.present_slot_new(pflags, 0_u32, shm_c.WDDM_DESKTOP_SURFACE_ID, 0_u32, 0_u64, pid, pid, 0_u64)
-    _ = present_ipc.send_present_slot!(slot_msg)
+  if vk_dev.alive? && entry.vk_image != 0_u64
+    if !scanout.direct_exported || scanout.export_buf == 0_u64 || !present_ipc.connected?
+      exp_w = if scanout.active && scanout.width > 0_u32 then scanout.width else entry.width end
+      exp_h = if scanout.active && scanout.height > 0_u32 then scanout.height else entry.height end
+      exp_fmt = if scanout.active then scanout.vk_format else entry.vk_format end
+      if scanout.export_buf != 0_u64 || scanout.export_mem != 0_u64
+        was_active = scanout.active
+        scanout.teardown!(mut vk_dev, mut present_ipc)
+        scanout.active = was_active; scanout.width = exp_w; scanout.height = exp_h; scanout.vk_format = exp_fmt
+      end
+      _ = ensure_wddm_scanout_exported!(vm_id, mut vk_dev, mut present_ipc, mut scanout, exp_w, exp_h, exp_fmt)
+    end
+    if scanout.direct_exported && present_ipc.connected? && scanout.export_buf != 0_u64
+      cp_w = if entry.width > 0_u32 && entry.width <= scanout.width then entry.width else scanout.width end
+      cp_h = if entry.height > 0_u32 && entry.height <= scanout.height then entry.height else scanout.height end
+      _ = vk_dev.copy_image_to_buffer_with_waits!(entry.vk_image, scanout.export_buf, cp_w, cp_h, dffi.VK_IMAGE_LAYOUT_GENERAL, Array[abi.VkSemSubmitEntry].new)
+      pflags = extra_flags | shm_c.HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP
+      slot_msg = present.present_slot_new(pflags, 0_u32, shm_c.WDDM_DESKTOP_SURFACE_ID, 0_u32, 0_u64, pid, pid, 0_u64)
+      match present_ipc.send_present_slot!(slot_msg)
+        when Ok(_)  then ()
+        when Err(_) then if !present_ipc.connected? then scanout.direct_exported = false end
+      end
+    end
   end
   match sb
     when Some(sv)
@@ -485,7 +518,7 @@ pub def dispatch_wddm_op!(
   elsif opcode == op.OP_WDDM_SET_SCANOUT_MODE
     Some(handle_wddm_set_scanout_mode!(vm_id, mut vk_dev, mut present_ipc, mut scanout, payload))
   elsif opcode == op.OP_WDDM_PRESENT_PRIMARY
-    Some(handle_wddm_present_primary!(mut vk_dev, mut present_ipc, shared_res, mut scanout, sb, payload))
+    Some(handle_wddm_present_primary!(vm_id, mut vk_dev, mut present_ipc, shared_res, mut scanout, sb, payload))
   elsif opcode == op.OP_WDDM_SUBMIT_DMA_BATCH
     mut r = codec.BinReader.from_bytes(payload)
     node_ord = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end

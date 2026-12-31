@@ -642,6 +642,12 @@ impl VmSession
     end
   end
 
+  def record_wddm_counter!(opcode: UInt16, out: sa.DispatchOutcome)
+    if opcode == op.OP_WDDM_PRESENT_PRIMARY && (out.reply_flags & op.FLAG_ERROR) == 0_u16 && out.reply_payload.size >= 4_u64 && endian.read_le_i32(out.reply_payload.as_bytes, 0_u64) == 0_i32
+      @gpu_counters.wddm_presents_executed += 1_u64
+    end
+  end
+
   def dispatch_context_vk_local_op!(ctx_idx: UInt64, opcode: UInt16, sb: Option[shm_layout.StatusBlockView], payload: Bytes) -> sa.DispatchOutcome
     eff_sb = resolve_sb(sb)
     if @contexts[ctx_idx].dxvk_proto_mode
@@ -722,6 +728,7 @@ impl VmSession
       match wddm.dispatch_wddm_op!(opcode, @vm_id, mut @vk_dev, mut @present_ipc, mut @shared_res, @shared_syncs, mut @wddm_scanout, mut @wddm_irq, mut dummy_vram, resolve_sb(None), payload)
         when Some(out)
           @total_packets += 1_u64
+          record_wddm_counter!(opcode, out)
           return Some(take out)
         when None then return None
       end
@@ -823,7 +830,9 @@ impl VmSession
     return dispatch_cuda!(opcode, owner_group_id, payload, mut svc.vram_ledger, sb) if opcode >= op.OP_CUDA_RANGE_START && opcode <= op.OP_CUDA_RANGE_END
     if opcode >= op.OP_WDDM_RANGE_START && opcode <= op.OP_WDDM_RANGE_END
       match wddm.dispatch_wddm_op!(opcode, @vm_id, mut @vk_dev, mut @present_ipc, mut @shared_res, @shared_syncs, mut @wddm_scanout, mut @wddm_irq, mut svc.vram_ledger, resolve_sb(sb), payload)
-        when Some(out) then return out
+        when Some(out)
+          record_wddm_counter!(opcode, out)
+          return out
         when None      then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::UnknownOpcode, "unhandled WDDM opcode")
       end
     end
@@ -893,7 +902,9 @@ impl VmSession
     return dispatch_cuda!(opcode, owner_group_id, payload, mut vram, sb) if opcode >= op.OP_CUDA_RANGE_START && opcode <= op.OP_CUDA_RANGE_END
     if opcode >= op.OP_WDDM_RANGE_START && opcode <= op.OP_WDDM_RANGE_END
       match wddm.dispatch_wddm_op!(opcode, @vm_id, mut @vk_dev, mut @present_ipc, mut @shared_res, @shared_syncs, mut @wddm_scanout, mut @wddm_irq, mut vram, resolve_sb(sb), payload)
-        when Some(out) then return out
+        when Some(out)
+          record_wddm_counter!(opcode, out)
+          return out
         when None      then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::UnknownOpcode, "unhandled WDDM opcode")
       end
     end

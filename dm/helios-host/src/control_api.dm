@@ -809,6 +809,7 @@ def render_vm_json(vm: RegisteredVm, reg: VmRegistry) -> String
   vb.kv_i64!("copies_executed", vm.gpu_counters.copies_executed.to_i64)
   vb.kv_i64!("gpu_readbacks_executed", vm.gpu_counters.gpu_readbacks_executed.to_i64)
   vb.kv_i64!("queue_submits", vm.gpu_counters.queue_submits.to_i64)
+  vb.kv_i64!("wddm_presents_executed", vm.gpu_counters.wddm_presents_executed.to_i64)
   vb.finish_object!
 end
 

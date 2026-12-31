@@ -7,6 +7,7 @@
 module HeliosHostSharedRes
 
 import helios_proto.opcodes as op
+import helios_proto.handle as handle
 import helios_proto.codec as codec
 import helios_shm.layout as shm_layout
 import gpu_backend as gpu
@@ -362,7 +363,13 @@ pub def dispatch_shared_vk_op!(
     h_px = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
     fmt = match r.read_i32! when Ok(v) then v when Err(_) then 37_i32 end
     usg = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
-    vk_img = contexts[ctx_idx].dxvk.images.get(ih)
+    mut vk_img = contexts[ctx_idx].dxvk.images.get(ih)
+    if vk_img == 0_u64
+      match contexts[ctx_idx].images.get_clone(handle.HeliosHandle.from_raw(ih))
+        when Ok(im) then vk_img = im.vk_handle
+        when Err(_) then ()
+      end
+    end
     gid = shared_res.register_image!(vk_img, 0_u64, 0_u64, w_px, h_px, fmt, usg, false, 0_u32, 1_u32)
     Some(vk_res_u64(gpu.VK_SUCCESS, gid))
   elsif opcode == op.OP_VK_IMPORT_SHARED_SURFACE

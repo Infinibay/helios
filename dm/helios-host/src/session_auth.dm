@@ -242,6 +242,7 @@ pub struct GpuExecCounters
   copies_executed: UInt64
   gpu_readbacks_executed: UInt64
   queue_submits: UInt64
+  wddm_presents_executed: UInt64
 end
 
 impl GpuExecCounters
@@ -253,7 +254,8 @@ impl GpuExecCounters
       dispatches_executed: 0_u64,
       copies_executed: 0_u64,
       gpu_readbacks_executed: 0_u64,
-      queue_submits: 0_u64
+      queue_submits: 0_u64,
+      wddm_presents_executed: 0_u64
     )
   end
 end
@@ -267,7 +269,8 @@ impl Clone for GpuExecCounters
       dispatches_executed: @dispatches_executed,
       copies_executed: @copies_executed,
       gpu_readbacks_executed: @gpu_readbacks_executed,
-      queue_submits: @queue_submits
+      queue_submits: @queue_submits,
+      wddm_presents_executed: @wddm_presents_executed
     )
   end
 end

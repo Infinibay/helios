@@ -93,7 +93,8 @@ def test_control_api_wddm_mode_and_irq_sock_path
   # Verify Zero-PII real-GPU execution counters exposed on GET /v1/vms
   reg.set_vm_gpu_counters!("vm-wddm-1", sa.GpuExecCounters.new(
     shaders_created: 3_u64, pipelines_created: 2_u64, draws_executed: 5_u64,
-    dispatches_executed: 1_u64, copies_executed: 4_u64, gpu_readbacks_executed: 2_u64, queue_submits: 6_u64
+    dispatches_executed: 1_u64, copies_executed: 4_u64, gpu_readbacks_executed: 2_u64,
+    queue_submits: 6_u64, wddm_presents_executed: 9_u64
   ))
   list_req = api.HttpRequest.new(method: "GET", path: "/v1/vms", secret_header: None, body: "")
   list_resp = api.handle_http_request!(mut reg, take list_req)
@@ -105,6 +106,7 @@ def test_control_api_wddm_mode_and_irq_sock_path
   assert(list_resp.body_json.contains?("\"copies_executed\":4"))
   assert(list_resp.body_json.contains?("\"gpu_readbacks_executed\":2"))
   assert(list_resp.body_json.contains?("\"queue_submits\":6"))
+  assert(list_resp.body_json.contains?("\"wddm_presents_executed\":9"))
   assert(reg.unregister_vm!("vm-wddm-1"))
   _ = fs.remove_file(tmp_shm)
 end
@@ -180,6 +182,28 @@ def test_wddm_shared_resources_cas_ycbcr_cursor_live
   t.eq!(sb_view.load_kmd_active_primary_surface_id, gid.to_u32)
   t.eq!(sb_view.load_kmd_active_present_id, 10_u64)
   t.eq!(sb_view.load_kmd_vsync_seq, 1_u64)
+  t.eq!(vm.gpu_counters.wddm_presents_executed, 1_u64)
+
+  # 3b. UMD OP_VK_CREATE_IMAGE -> OP_VK_EXPORT_SHARED_SURFACE (0x0160) -> KMD OP_WDDM_PRESENT_PRIMARY (0x0B04)
+  umd_img_h: UInt64 = 0x09020001_00000088_u64
+  mut w_ci = codec.BinWriter.create
+  w_ci.write_u64!(umd_img_h); w_ci.write_u32!(0_u32); w_ci.write_i32!(1_i32); w_ci.write_i32!(44_i32)
+  w_ci.write_u32!(64_u32); w_ci.write_u32!(64_u32); w_ci.write_u32!(1_u32)
+  w_ci.write_u32!(1_u32); w_ci.write_u32!(1_u32); w_ci.write_u32!(1_u32)
+  w_ci.write_i32!(0_i32); w_ci.write_u32!(0x10_u32); w_ci.write_i32!(0_i32); w_ci.write_i32!(0_i32)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_CREATE_IMAGE, dev_ctx, w_ci.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), 0_i32)
+  mut w_exp = codec.BinWriter.create
+  w_exp.write_u64!(umd_img_h); w_exp.write_u32!(64_u32); w_exp.write_u32!(64_u32); w_exp.write_i32!(44_i32); w_exp.write_u32!(0x10_u32)
+  r_exp = call_pkt!(mut vm, op.OP_VK_EXPORT_SHARED_SURFACE, dev_ctx, w_exp.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
+  t.eq!(endian.read_le_i32(r_exp.reply_payload.as_bytes, 0_u64), 0_i32)
+  umd_gid = endian.read_le_u64(r_exp.reply_payload.as_bytes, 4_u64)
+  assert(umd_gid > gid)
+  mut w_pp2 = codec.BinWriter.create; w_pp2.write_u64!(umd_gid); w_pp2.write_u64!(11_u64); w_pp2.write_u16!(0_u16)
+  r_pp2 = call_pkt!(mut vm, op.OP_WDDM_PRESENT_PRIMARY, 0_u64, w_pp2.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
+  t.eq!(endian.read_le_i32(r_pp2.reply_payload.as_bytes, 0_u64), 0_i32)
+  t.eq!(sb_view.load_kmd_active_primary_surface_id, umd_gid.to_u32)
+  t.eq!(sb_view.load_kmd_active_present_id, 11_u64)
+  t.eq!(vm.gpu_counters.wddm_presents_executed, 2_u64)
 
   # 4. OP_WDDM_SUBMIT_DMA_BATCH (0x0B05) + OP_WDDM_SIGNAL_FENCE (0x0B06) + PREEMPT/RESET (0x0B07/0x0B08)
   sb_view.arm_kmd_irq!
