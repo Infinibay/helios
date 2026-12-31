@@ -357,6 +357,7 @@ impl VmSession
       gh = @contexts[ctx_idx].dxvk.imported_shared_img_handles[ii]
       _ = @contexts[ctx_idx].dxvk.images.remove_val!(gh)
       _ = @contexts[ctx_idx].replay_table.images.remove_val!(gh)
+      _ = @contexts[ctx_idx].images.remove!(handle.HeliosHandle.from_raw(gh))
     end
     @contexts[ctx_idx].dxvk.imported_shared_img_handles = Array[UInt64].new
     for smi in 0_u64...@contexts[ctx_idx].dxvk.imported_shared_sem_handles.size.to_u64
@@ -730,7 +731,8 @@ impl VmSession
     end
     if opcode == op.OP_CTRL_DESTROY_CONTEXT || opcode == op.OP_VK_DESTROY_INSTANCE ||
        opcode == op.OP_VK_DESTROY_DEVICE || opcode == op.OP_VK_ALLOCATE_MEMORY ||
-       opcode == op.OP_VK_FREE_MEMORY || opcode == op.OP_VK_CREATE_SHADER_MODULE ||
+       opcode == op.OP_VK_FREE_MEMORY || opcode == op.OP_VK_DESTROY_IMAGE ||
+       opcode == op.OP_VK_CREATE_SHADER_MODULE ||
        opcode == op.OP_VK_CREATE_SHADER_MODULE_BY_HASH ||
        opcode == op.OP_VK_QUEUE_SUBMIT2 || opcode == op.OP_WSI_CREATE_SWAPCHAIN ||
        opcode == op.OP_WSI_DESTROY_SWAPCHAIN ||
@@ -809,6 +811,34 @@ impl VmSession
     end
   end
 
+  def handle_vk_destroy_image!(
+    ctx_idx: UInt64,
+    payload: Bytes,
+    mut vram: ledger.HeliosVramLedger,
+    sb: Option[shm_layout.StatusBlockView]
+  ) -> sa.DispatchOutcome
+    mut r = codec.BinReader.from_bytes(payload)
+    if @contexts[ctx_idx].dxvk_proto_mode
+      h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+      old = @contexts[ctx_idx].dxvk.images.remove_val!(h)
+      _ = @contexts[ctx_idx].dxvk.image_bound_mems.remove_val!(h)
+      _ = @contexts[ctx_idx].dxvk.image_bound_mem_sizes.remove_val!(h)
+      _ = @contexts[ctx_idx].replay_table.images.remove_val!(h)
+      shres.destroy_image_with_shared_check!(@vm_id, mut @contexts, ctx_idx, mut @vk_dev, mut @shared_res, mut vram, resolve_sb(sb), h, old)
+      return vk_result_ok_reply(gpu.VK_SUCCESS)
+    end
+    raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyImage missing handle") end
+    match @contexts[ctx_idx].images.remove!(handle.HeliosHandle.from_raw(raw_h))
+      when Ok(entry)
+        _ = @contexts[ctx_idx].dxvk.image_bound_mems.remove_val!(raw_h)
+        _ = @contexts[ctx_idx].dxvk.image_bound_mem_sizes.remove_val!(raw_h)
+        _ = @contexts[ctx_idx].replay_table.images.remove_val!(raw_h)
+        shres.destroy_image_with_shared_check!(@vm_id, mut @contexts, ctx_idx, mut @vk_dev, mut @shared_res, mut vram, resolve_sb(sb), raw_h, entry.vk_handle)
+        sa.DispatchOutcome.ok_reply(Array[UInt8].new)
+      when Err(e) then sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid image handle")
+    end
+  end
+
   def lookup_owned_context(context_id: UInt64, owner_group_id: UInt64) -> Result[UInt64, sa.DispatchOutcome]
     ctx_idx = match find_context_idx(context_id)
       when Some(idx) then idx
@@ -859,6 +889,9 @@ impl VmSession
     match vk_mem.dispatch_vk_mem_service_op!(opcode, @vm_id, mut @contexts, ctx_idx, mut @vk_dev, payload, mut svc.vram_ledger, sb)
       when Some(out) then return out
       when None      then ()
+    end
+    if opcode == op.OP_VK_DESTROY_IMAGE
+      return handle_vk_destroy_image!(ctx_idx, payload, mut svc.vram_ledger, sb)
     end
     if @contexts[ctx_idx].dxvk_proto_mode
       match dxsync.dispatch_dxvk_wsi_service_op!(opcode, @vm_id, mut @contexts, ctx_idx, mut @vk_dev, mut @present_ipc, mut @wsi_pool, mut svc.vram_ledger, sb, @has_shm_heap, payload)
@@ -932,6 +965,9 @@ impl VmSession
     match vk_mem.dispatch_vk_mem_service_op!(opcode, @vm_id, mut @contexts, ctx_idx, mut @vk_dev, payload, mut vram, sb)
       when Some(out) then return out
       when None      then ()
+    end
+    if opcode == op.OP_VK_DESTROY_IMAGE
+      return handle_vk_destroy_image!(ctx_idx, payload, mut vram, sb)
     end
     if @contexts[ctx_idx].dxvk_proto_mode
       match dxsync.dispatch_dxvk_wsi_service_op!(opcode, @vm_id, mut @contexts, ctx_idx, mut @vk_dev, mut @present_ipc, mut @wsi_pool, mut vram, sb, @has_shm_heap, payload)

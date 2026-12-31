@@ -52,6 +52,8 @@ pub struct DxvkHandleTables
   super_slab_size: UInt64
   super_slab_count: UInt32
   images: replay.VkHandleMap
+  image_bound_mems: replay.VkHandleMap
+  image_bound_mem_sizes: replay.VkHandleMap
   image_views: replay.VkHandleMap
   buffer_views: replay.VkHandleMap
   samplers: replay.VkHandleMap
@@ -85,6 +87,8 @@ impl DxvkHandleTables
       super_slab_size: 0_u64,
       super_slab_count: 0_u32,
       images: replay.VkHandleMap.create,
+      image_bound_mems: replay.VkHandleMap.create,
+      image_bound_mem_sizes: replay.VkHandleMap.create,
       image_views: replay.VkHandleMap.create,
       buffer_views: replay.VkHandleMap.create,
       samplers: replay.VkHandleMap.create,

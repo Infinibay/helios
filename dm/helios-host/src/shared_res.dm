@@ -128,6 +128,26 @@ impl SharedResourceTable
     end
   end
 
+  pub def find_owned_gid_by_vk_image(vk_img: UInt64) -> Option[UInt64]
+    return None if vk_img == 0_u64
+    for i in 0_u64...@entries.size.to_u64
+      if @entries[i].alive && @entries[i].owns_vk_image && @entries[i].vk_image == vk_img
+        return Some(@entries[i].global_surf_id)
+      end
+    end
+    None
+  end
+
+  pub def is_owned_vk_memory?(vk_mem: UInt64) -> Bool
+    return false if vk_mem == 0_u64
+    for i in 0_u64...@entries.size.to_u64
+      if @entries[i].alive && @entries[i].owns_vk_image && @entries[i].vk_memory == vk_mem
+        return true
+      end
+    end
+    false
+  end
+
   pub def register_image!(
     vk_image: UInt64,
     vk_memory: UInt64,
@@ -346,6 +366,50 @@ def vk_res_u64(rc: Int32, val: UInt64) -> sa.DispatchOutcome
   sa.DispatchOutcome.ok_reply(w.to_array)
 end
 
+def remove_one_u64!(mut arr: Array[UInt64], target: UInt64) -> Bool
+  for i in 0_u64...arr.size.to_u64
+    if arr[i] == target
+      last = arr.size.to_u64 - 1_u64
+      if i != last then arr[i] = arr[last] end
+      _ = arr.pop!
+      return true
+    end
+  end
+  false
+end
+
+pub def destroy_image_with_shared_check!(
+  vm_id: StrView,
+  mut contexts: Array[res.VmContextEntry],
+  ctx_idx: UInt64,
+  mut vk_dev: vk_exec.VkExecDevice,
+  mut shared_res: SharedResourceTable,
+  mut vram: ledger.HeliosVramLedger,
+  sb: Option[shm_layout.StatusBlockView],
+  guest_h: UInt64,
+  vk_img: UInt64
+)
+  match shared_res.find_owned_gid_by_vk_image(vk_img)
+    when Some(gid)
+      _ = remove_one_u64!(mut contexts[ctx_idx].dxvk.imported_shared_surfs, gid)
+      _ = remove_one_u64!(mut contexts[ctx_idx].dxvk.imported_shared_img_handles, guest_h)
+      match shared_res.release_ctx_ref!(gid)
+        when Some(act)
+          if act.owns_vk_image && vk_dev.alive?
+            if act.vk_image != 0_u64 then vk_dev.destroy_image!(act.vk_image) end
+            if act.vk_memory != 0_u64 then vk_dev.free_memory!(act.vk_memory) end
+          end
+          if act.mem_size_bytes > 0_u64
+            _ = vram.release!(vm_id, act.mem_size_bytes)
+            match sb when Some(sv) then _ = vram.mirror_to_status_block(vm_id, sv) when None then () end
+          end
+        when None then ()
+      end
+    when None
+      if vk_dev.alive? && vk_img != 0_u64 then vk_dev.destroy_image!(vk_img) end
+  end
+end
+
 pub def dispatch_shared_vk_op!(
   opcode: UInt16,
   mut contexts: Array[res.VmContextEntry],
@@ -370,7 +434,30 @@ pub def dispatch_shared_vk_op!(
         when Err(_) then ()
       end
     end
-    gid = shared_res.register_image!(vk_img, 0_u64, 0_u64, w_px, h_px, fmt, usg, false, 0_u32, 1_u32)
+    match shared_res.find_owned_gid_by_vk_image(vk_img)
+      when Some(existing_gid)
+        return Some(vk_res_u64(gpu.VK_SUCCESS, existing_gid))
+      when None then ()
+    end
+    mut bound_mem = contexts[ctx_idx].dxvk.image_bound_mems.get(ih)
+    mut bound_sz = contexts[ctx_idx].dxvk.image_bound_mem_sizes.get(ih)
+    if bound_mem != 0_u64 && shared_res.is_owned_vk_memory?(bound_mem)
+      bound_mem = 0_u64; bound_sz = 0_u64
+    end
+    if bound_mem != 0_u64
+      for mi in 0_u64...contexts[ctx_idx].icd_memories.size.to_u64
+        if contexts[ctx_idx].icd_memories[mi].alive && !contexts[ctx_idx].icd_memories[mi].is_shm_suballoc && contexts[ctx_idx].icd_memories[mi].vk_handle == bound_mem
+          contexts[ctx_idx].icd_memories[mi].owned_by_shared = true
+          break
+        end
+      end
+    end
+    owns = vk_img != 0_u64
+    gid = shared_res.register_image!(vk_img, bound_mem, bound_sz, w_px, h_px, fmt, usg, owns, 0_u32, 1_u32)
+    if owns
+      contexts[ctx_idx].dxvk.imported_shared_surfs.push!(gid)
+      contexts[ctx_idx].dxvk.imported_shared_img_handles.push!(ih)
+    end
     Some(vk_res_u64(gpu.VK_SUCCESS, gid))
   elsif opcode == op.OP_VK_IMPORT_SHARED_SURFACE
     mut r = codec.BinReader.from_bytes(payload)

@@ -187,26 +187,52 @@ def test_wddm_shared_resources_cas_ycbcr_cursor_live
   t.eq!(sb_view.load_kmd_vsync_seq, 1_u64)
   t.eq!(vm.gpu_counters.wddm_presents_executed, 1_u64)
 
-  # 3b. UMD OP_VK_CREATE_IMAGE -> OP_VK_EXPORT_SHARED_SURFACE (0x0160) -> KMD OP_WDDM_PRESENT_PRIMARY (0x0B04)
+  # 3b. UMD OP_VK_CREATE_IMAGE + ALLOC + BIND -> OP_VK_EXPORT_SHARED_SURFACE (0x0160) -> DWM import + KMD pin ->
+  #     Exporter DESTROY_IMAGE + FREE_MEMORY -> surface & VRAM MUST STAY ALIVE for KMD 0x0B04 & DWM (#830 Xid 31 fix)!
+  vram_before_umd = vram.total_allocated
   umd_img_h: UInt64 = 0x09020001_00000088_u64
+  umd_mem_h: UInt64 = 0x05020001_00000088_u64
   mut w_ci = codec.BinWriter.create
   w_ci.write_u64!(umd_img_h); w_ci.write_u32!(0_u32); w_ci.write_i32!(1_i32); w_ci.write_i32!(44_i32)
   w_ci.write_u32!(64_u32); w_ci.write_u32!(64_u32); w_ci.write_u32!(1_u32)
   w_ci.write_u32!(1_u32); w_ci.write_u32!(1_u32); w_ci.write_u32!(1_u32)
   w_ci.write_i32!(0_i32); w_ci.write_u32!(0x10_u32); w_ci.write_i32!(0_i32); w_ci.write_i32!(0_i32)
   t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_CREATE_IMAGE, dev_ctx, w_ci.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), 0_i32)
+  mut w_imr = codec.BinWriter.create; w_imr.write_u64!(umd_img_h)
+  r_imr = call_pkt!(mut vm, op.OP_VK_GET_IMAGE_MEM_REQS, dev_ctx, w_imr.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
+  t.eq!(endian.read_le_i32(r_imr.reply_payload.as_bytes, 0_u64), 0_i32)
+  im_sz = endian.read_le_u64(r_imr.reply_payload.as_bytes, 4_u64)
+  mut w_am = codec.BinWriter.create
+  w_am.write_u64!(umd_mem_h); w_am.write_u64!(im_sz); w_am.write_u32!(0_u32); w_am.write_u32!(0_u32); w_am.write_u64!(umd_img_h); w_am.write_u64!(0_u64)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_ALLOCATE_MEMORY, dev_ctx, w_am.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), 0_i32)
+  vram_after_alloc = vram.total_allocated
+  assert(vram_after_alloc >= vram_before_umd)
+  mut w_bim = codec.BinWriter.create; w_bim.write_u32!(1_u32); w_bim.write_u64!(umd_img_h); w_bim.write_u64!(umd_mem_h); w_bim.write_u64!(0_u64)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_BIND_IMAGE_MEMORY2, dev_ctx, w_bim.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), 0_i32)
   mut w_exp = codec.BinWriter.create
   w_exp.write_u64!(umd_img_h); w_exp.write_u32!(64_u32); w_exp.write_u32!(64_u32); w_exp.write_i32!(44_i32); w_exp.write_u32!(0x10_u32)
   r_exp = call_pkt!(mut vm, op.OP_VK_EXPORT_SHARED_SURFACE, dev_ctx, w_exp.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
   t.eq!(endian.read_le_i32(r_exp.reply_payload.as_bytes, 0_u64), 0_i32)
   umd_gid = endian.read_le_u64(r_exp.reply_payload.as_bytes, 4_u64)
   assert(umd_gid > gid)
+  # KMD pins umd_gid, then exporter calls DESTROY_IMAGE + FREE_MEMORY -> surface & VRAM stay alive!
+  mut w_upin = codec.BinWriter.create; w_upin.write_u64!(umd_gid)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_WDDM_PIN_SHARED_SURFACE, 0_u64, w_upin.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), 0_i32)
+  mut w_di = codec.BinWriter.create; w_di.write_u64!(umd_img_h)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_DESTROY_IMAGE, dev_ctx, w_di.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), 0_i32)
+  mut w_fm = codec.BinWriter.create; w_fm.write_u64!(umd_mem_h)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_VK_FREE_MEMORY, dev_ctx, w_fm.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), 0_i32)
+  t.eq!(vram.total_allocated, vram_after_alloc)
+  # KMD OP_WDDM_PRESENT_PRIMARY still works cleanly on umd_gid after exporter destroyed its handles!
   mut w_pp2 = codec.BinWriter.create; w_pp2.write_u64!(umd_gid); w_pp2.write_u64!(11_u64); w_pp2.write_u16!(0_u16)
   r_pp2 = call_pkt!(mut vm, op.OP_WDDM_PRESENT_PRIMARY, 0_u64, w_pp2.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
   t.eq!(endian.read_le_i32(r_pp2.reply_payload.as_bytes, 0_u64), 0_i32)
   t.eq!(sb_view.load_kmd_active_primary_surface_id, umd_gid.to_u32)
   t.eq!(sb_view.load_kmd_active_present_id, 11_u64)
   t.eq!(vm.gpu_counters.wddm_presents_executed, 2_u64)
+  # Now KMD releases last ref -> VkImage + VkDeviceMemory freed + VRAM returned to vram_before_umd!
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_WDDM_RELEASE_SHARED_SURFACE, 0_u64, w_upin.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), 0_i32)
+  t.eq!(vram.total_allocated, vram_before_umd)
 
   # 4. OP_WDDM_SUBMIT_DMA_BATCH (0x0B05) + OP_WDDM_SIGNAL_FENCE (0x0B06) + PREEMPT/RESET (0x0B07/0x0B08)
   sb_view.arm_kmd_irq!

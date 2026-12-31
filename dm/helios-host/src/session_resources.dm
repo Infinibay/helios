@@ -41,6 +41,7 @@ pub struct MemoryResource
   is_host_visible: Bool
   zero_initialized: Bool
   vk_handle: UInt64
+  owned_by_shared: Bool
 end
 
 impl Clone for MemoryResource
@@ -50,7 +51,8 @@ impl Clone for MemoryResource
       is_device_local: @is_device_local,
       is_host_visible: @is_host_visible,
       zero_initialized: @zero_initialized,
-      vk_handle: @vk_handle
+      vk_handle: @vk_handle,
+      owned_by_shared: @owned_by_shared
     )
   end
 end
@@ -134,6 +136,7 @@ pub struct IcdMemoryEntry
   is_shm_suballoc: Bool
   shm_slab_offset: UInt64
   vk_handle: UInt64
+  owned_by_shared: Bool
 end
 
 pub struct IcdFenceEntry
@@ -305,8 +308,10 @@ def release_context_memories_and_icd!(
 )
   mems = contexts[idx].memories.drain_live!
   for mi in 0_u64...mems.size.to_u64
-    if vk_dev.alive? && mems[mi].value.vk_handle != 0_u64 then vk_dev.free_memory!(mems[mi].value.vk_handle) end
-    if mems[mi].value.is_device_local then _ = vram.release!(vm_id, mems[mi].value.size) end
+    if !mems[mi].value.owned_by_shared
+      if vk_dev.alive? && mems[mi].value.vk_handle != 0_u64 then vk_dev.free_memory!(mems[mi].value.vk_handle) end
+      if mems[mi].value.is_device_local then _ = vram.release!(vm_id, mems[mi].value.size) end
+    end
   end
   for ibi in 0_u64...contexts[idx].icd_buffers.size.to_u64
     if contexts[idx].icd_buffers[ibi].alive
@@ -327,10 +332,13 @@ def release_context_memories_and_icd!(
       vh = contexts[idx].icd_memories[imi].vk_handle
       is_dl = contexts[idx].icd_memories[imi].is_device_local
       is_shm = contexts[idx].icd_memories[imi].is_shm_suballoc
+      is_sh = contexts[idx].icd_memories[imi].owned_by_shared
       msz = contexts[idx].icd_memories[imi].size
       contexts[idx].icd_memories[imi].alive = false
-      if !is_shm && vk_dev.alive? && vh != 0_u64 then vk_dev.free_memory!(vh) end
-      if is_dl then _ = vram.release!(vm_id, msz) end
+      if !is_sh
+        if !is_shm && vk_dev.alive? && vh != 0_u64 then vk_dev.free_memory!(vh) end
+        if is_dl then _ = vram.release!(vm_id, msz) end
+      end
     end
   end
 end

@@ -180,7 +180,7 @@ pub def dispatch_dxvk_register_shm_memory!(
   contexts[ctx_idx].icd_memories.push!(res.IcdMemoryEntry.new(
     guest_handle: mem_h, alive: true, size: sz, is_device_local: false,
     is_host_visible: true, zero_initialized: false, is_shm_suballoc: true,
-    shm_slab_offset: slab_off, vk_handle: slab_vk
+    shm_slab_offset: slab_off, vk_handle: slab_vk, owned_by_shared: false
   ))
   vk_res_reply(gpu.VK_SUCCESS)
 end
@@ -349,10 +349,17 @@ def dispatch_dxvk_bind_image_memory2!(mut contexts: Array[res.VmContextEntry], c
     vk_img = contexts[ctx_idx].dxvk.images.get(ih)
     mut mem_vk: UInt64 = 0_u64
     mut eff_off: UInt64 = off
+    mut bound_vk: UInt64 = 0_u64
+    mut bound_vram: UInt64 = 0_u64
     for mi in 0_u64...contexts[ctx_idx].icd_memories.size
       if contexts[ctx_idx].icd_memories[mi].alive && contexts[ctx_idx].icd_memories[mi].guest_handle == mh
         mem_vk = contexts[ctx_idx].icd_memories[mi].vk_handle
-        if contexts[ctx_idx].icd_memories[mi].is_shm_suballoc then eff_off = contexts[ctx_idx].icd_memories[mi].shm_slab_offset + off end
+        if contexts[ctx_idx].icd_memories[mi].is_shm_suballoc
+          eff_off = contexts[ctx_idx].icd_memories[mi].shm_slab_offset + off
+        else
+          bound_vk = mem_vk
+          if contexts[ctx_idx].icd_memories[mi].is_device_local then bound_vram = contexts[ctx_idx].icd_memories[mi].size end
+        end
         break
       end
     end
@@ -362,6 +369,10 @@ def dispatch_dxvk_bind_image_memory2!(mut contexts: Array[res.VmContextEntry], c
         log_err(contexts[ctx_idx].context_id, "vkBindImageMemory2(DXVK)", rc, "image bind failed")
         return vk_res_reply(rc)
       end
+    end
+    if bound_vk != 0_u64
+      contexts[ctx_idx].dxvk.image_bound_mems.put!(ih, bound_vk)
+      contexts[ctx_idx].dxvk.image_bound_mem_sizes.put!(ih, bound_vram)
     end
   end
   vk_res_reply(gpu.VK_SUCCESS)
@@ -581,13 +592,6 @@ pub def dispatch_dxvk_res_op!(
     Some(vk_res_reply(gpu.VK_SUCCESS))
   elsif opcode == op.OP_VK_CREATE_IMAGE
     Some(dispatch_dxvk_create_image!(mut contexts, ctx_idx, mut vk_dev, payload))
-  elsif opcode == op.OP_VK_DESTROY_IMAGE
-    mut r = codec.BinReader.from_bytes(payload)
-    h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
-    old = contexts[ctx_idx].dxvk.images.remove_val!(h)
-    _ = contexts[ctx_idx].replay_table.images.remove_val!(h)
-    if vk_dev.alive? && old != 0_u64 then vk_dev.destroy_image!(old) end
-    Some(vk_res_reply(gpu.VK_SUCCESS))
   elsif opcode == op.OP_VK_GET_IMAGE_MEM_REQS
     Some(dispatch_dxvk_get_image_mem_reqs(contexts, ctx_idx, vk_dev, payload))
   elsif opcode == op.OP_VK_GET_IMAGE_SUBRESOURCE_LAYOUT

@@ -386,7 +386,7 @@ def dispatch_vk_allocate_memory_icd!(
   contexts[ctx_idx].icd_memories.push!(res.IcdMemoryEntry.new(
     guest_handle: mem_h, alive: true, size: alloc_sz, is_device_local: charge_vram,
     is_host_visible: is_host_vis, zero_initialized: zero_init, is_shm_suballoc: false,
-    shm_slab_offset: 0_u64, vk_handle: vk_mem
+    shm_slab_offset: 0_u64, vk_handle: vk_mem, owned_by_shared: false
   ))
   match sb
     when Some(status_view) then _ = vram.mirror_to_status_block(vm_id, status_view)
@@ -437,7 +437,7 @@ def dispatch_vk_allocate_memory!(
         return sa.DispatchOutcome.err_reply(rc, op.HeliosErrorCode::InternalError, "vkAllocateMemory failed")
     end
   end
-  mem = res.MemoryResource.new(size: size, is_device_local: charge_vram, is_host_visible: is_host_vis, zero_initialized: zero_init, vk_handle: vk_mem)
+  mem = res.MemoryResource.new(size: size, is_device_local: charge_vram, is_host_visible: is_host_vis, zero_initialized: zero_init, vk_handle: vk_mem, owned_by_shared: false)
   match contexts[ctx_idx].memories.insert!(mem)
     when Ok(h)
       match sb
@@ -475,15 +475,18 @@ def dispatch_vk_free_memory!(
         vh = contexts[ctx_idx].icd_memories[mi].vk_handle
         is_dl = contexts[ctx_idx].icd_memories[mi].is_device_local
         is_shm = contexts[ctx_idx].icd_memories[mi].is_shm_suballoc
+        is_sh = contexts[ctx_idx].icd_memories[mi].owned_by_shared
         msz = contexts[ctx_idx].icd_memories[mi].size
         contexts[ctx_idx].icd_memories[mi].alive = false
         _ = contexts[ctx_idx].memories.remove!(handle.HeliosHandle.from_raw(raw_h))
-        if !is_shm && vk_dev.alive? && vh != 0_u64 then vk_dev.free_memory!(vh) end
-        if is_dl
-          _ = vram.release!(vm_id, msz)
-          match sb
-            when Some(status_view) then _ = vram.mirror_to_status_block(vm_id, status_view)
-            when None              then ()
+        if !is_sh
+          if !is_shm && vk_dev.alive? && vh != 0_u64 then vk_dev.free_memory!(vh) end
+          if is_dl
+            _ = vram.release!(vm_id, msz)
+            match sb
+              when Some(status_view) then _ = vram.mirror_to_status_block(vm_id, status_view)
+              when None              then ()
+            end
           end
         end
         break
@@ -494,12 +497,14 @@ def dispatch_vk_free_memory!(
   raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "FreeMemory missing handle") end
   match contexts[ctx_idx].memories.remove!(handle.HeliosHandle.from_raw(raw_h))
     when Ok(mem)
-      if vk_dev.alive? && mem.vk_handle != 0_u64 then vk_dev.free_memory!(mem.vk_handle) end
-      if mem.is_device_local
-        _ = vram.release!(vm_id, mem.size)
-        match sb
-          when Some(status_view) then _ = vram.mirror_to_status_block(vm_id, status_view)
-          when None              then ()
+      if !mem.owned_by_shared
+        if vk_dev.alive? && mem.vk_handle != 0_u64 then vk_dev.free_memory!(mem.vk_handle) end
+        if mem.is_device_local
+          _ = vram.release!(vm_id, mem.size)
+          match sb
+            when Some(status_view) then _ = vram.mirror_to_status_block(vm_id, status_view)
+            when None              then ()
+          end
         end
       end
       sa.DispatchOutcome.ok_reply(Array[UInt8].new)
@@ -553,14 +558,14 @@ def dispatch_vk_register_shm_memory!(
   zero_init = gpu.memory_requires_zero_init?(true, true)
   is_icd = contexts[ctx_idx].icd_wire_mode
   slab_vk = if is_icd then 0_u64 else vk_mem end
-  mem = res.MemoryResource.new(size: size, is_device_local: false, is_host_visible: true, zero_initialized: zero_init, vk_handle: slab_vk)
+  mem = res.MemoryResource.new(size: size, is_device_local: false, is_host_visible: true, zero_initialized: zero_init, vk_handle: slab_vk, owned_by_shared: false)
   match contexts[ctx_idx].memories.insert!(mem)
     when Ok(h)
       if is_icd
         contexts[ctx_idx].icd_memories.push!(res.IcdMemoryEntry.new(
           guest_handle: h.raw, alive: true, size: size, is_device_local: false,
           is_host_visible: true, zero_initialized: zero_init, is_shm_suballoc: false,
-          shm_slab_offset: 0_u64, vk_handle: vk_mem
+          shm_slab_offset: 0_u64, vk_handle: vk_mem, owned_by_shared: false
         ))
       end
       mut w = codec.BinWriter.create
