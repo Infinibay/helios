@@ -8,6 +8,7 @@
 module HeliosKmdCoreTest
 
 import std.test as test
+import std.io.fs as fs
 import src.wddm_abi as abi
 import src.gpuva as gpuva
 import src.shm_wire as wire
@@ -237,6 +238,14 @@ def test_adversarial_prng_fuzz!
 end
 
 def test_driver_init_data_wddm20_layout!
+  # Ground-truth Win11 dxgkrnl.sys (10.0.26100) DXGKARG_SUBMITCOMMAND x64 layout (0x60 = 96 B)
+  test.eq!(Mem.size_of[abi.DXGKARG_SUBMITCOMMAND](), 0x60_u64)
+  test.eq!(Mem.offset_of[abi.DXGKARG_SUBMITCOMMAND, :DmaBufferPhysicalAddress](), 0x10_u64)
+  test.eq!(Mem.offset_of[abi.DXGKARG_SUBMITCOMMAND, :pDmaBufferPrivateData](), 0x28_u64)
+  test.eq!(Mem.offset_of[abi.DXGKARG_SUBMITCOMMAND, :DmaBufferPrivateDataSize](), 0x30_u64)
+  test.eq!(Mem.offset_of[abi.DXGKARG_SUBMITCOMMAND, :SubmissionFenceId](), 0x3C_u64)
+  test.eq!(Mem.offset_of[abi.DXGKARG_SUBMITCOMMAND, :NodeOrdinal](), 0x58_u64)
+
   # Ground-truth Win11 dxgkrnl.sys (10.0.26100) DRIVER_INITIALIZATION_DATA for WDDM 2.0 (0x5023)
   test.eq!(Mem.size_of[abi.DriverInitializationData](), 0x340_u64)
   test.eq!(Mem.offset_of[abi.DriverInitializationData, :version](), 0x000_u64)
@@ -424,11 +433,79 @@ def test_allocation_segment_sets_wddm20!
   test.eq!(gpuva.standard_allocation_requires_cpu_visible?(abi.D3DKMDT_STANDARDALLOCATION_GDISURFACE), true)
 end
 
+def extract_fn_section(src: String, start_marker: StrView, end_marker: StrView) -> String
+  match src.find(start_marker)
+    when Some(s_idx)
+      tail = src.slice(s_idx, src.len).to_string
+      match tail.find(end_marker)
+        when Some(e_idx) then tail.slice(0, e_idx).to_string
+        when None then tail
+      end
+    when None then "".to_string
+  end
+end
+
+def test_wddm_submit_fence_clamp_and_irql_regressions!
+  # 1. Regression (Bug 1): synthetic 96-byte DXGKARG_SUBMITCOMMAND buffer read/write at exact Win11 x64 offsets
+  mut submit_buf: FixedArray[UInt8, 96] = FixedArray.filled(0_u8)
+  s_addr = trusted(reason: "obtain synthetic DXGKARG_SUBMITCOMMAND stack buffer address") do
+    mut p: RawPtr = Mem.addr_of(submit_buf)
+    Mem.volatile_read_u64(Mem.addr_of(p))
+  end
+  Mem.volatile_write_u64(s_addr + 0x28_u64, 0xFFFF_9000_0000_1234_u64) # pDmaBufferPrivateData
+  Mem.volatile_write_u32(s_addr + 0x30_u64, 48_u32)                    # DmaBufferPrivateDataSize
+  Mem.volatile_write_u32(s_addr + 0x3C_u64, 0x0000_002A_u32)           # SubmissionFenceId
+  Mem.volatile_write_u32(s_addr + 0x58_u64, 1_u32)                     # NodeOrdinal
+  test.eq!(Mem.volatile_read_u64(s_addr + Mem.offset_of[abi.DXGKARG_SUBMITCOMMAND, :pDmaBufferPrivateData]()), 0xFFFF_9000_0000_1234_u64)
+  test.eq!(Mem.volatile_read_u32(s_addr + Mem.offset_of[abi.DXGKARG_SUBMITCOMMAND, :DmaBufferPrivateDataSize]()), 48_u32)
+  test.eq!(Mem.volatile_read_u32(s_addr + Mem.offset_of[abi.DXGKARG_SUBMITCOMMAND, :SubmissionFenceId]()), 42_u32)
+  test.eq!(Mem.volatile_read_u32(s_addr + Mem.offset_of[abi.DXGKARG_SUBMITCOMMAND, :NodeOrdinal]()), 1_u32)
+
+  # 2. Regression (Bug 4): Stale SHM CL3 fences across VM reboots MUST be clamped <= last_submitted_fence
+  test.eq!(sync.clamp_hw_fence_to_submitted(9999_u64, 0_u64), 0_u64)
+  test.eq!(sync.clamp_hw_fence_to_submitted(9999_u64, 3_u64), 3_u64)
+  test.eq!(sync.clamp_hw_fence_to_submitted(2_u64, 3_u64), 2_u64)
+  test.eq!(sync.compute_reset_aborted_fence(7_u64, 5_u64), 7_u64)
+  test.eq!(sync.compute_reset_aborted_fence(0_u64, 0_u64), 0_u64)
+
+  # 3. Structural regression guards on ddi_submit.dm & ddi_pnp.dm (Bugs 1, 2, 3, 4):
+  submit_src = match fs.read_string("src/ddi_submit.dm") when Ok(s) then s when Err(_) then "".to_string end
+  test.eq!(submit_src.len > 0, true)
+
+  # Bug 2: ddi_signal_monitored_fence MUST write *MonitoredFenceCpuVa directly and NEVER emit OP_WDDM_SIGNAL_FENCE
+  smf_body = extract_fn_section(submit_src, "pub trusted def ddi_signal_monitored_fence", "pub trusted def ddi_preempt_command")
+  test.eq!(smf_body.len > 0, true)
+  test.eq!(smf_body.contains?("Atomic.store_u64_release(target_cpu, fence_val)"), true)
+  test.eq!(smf_body.contains?("adapter_send_wddm_cmd"), false)
+  test.eq!(smf_body.contains?("wire.OP_WDDM_SIGNAL_FENCE"), false)
+
+  # Bug 3: submit_dma_token_to_host (DISPATCH_LEVEL) MUST send OP_WDDM_PRESENT_PRIMARY async (never sync RPC!)
+  sub_body = extract_fn_section(submit_src, "def submit_dma_token_to_host(", "pub trusted def ddi_submit_command_virtual")
+  test.eq!(sub_body.len > 0, true)
+  test.eq!(sub_body.contains?("wire.OP_WDDM_PRESENT_PRIMARY, wire.FLAG_END_OF_FRAME, ctx_id, pay_p, false)"), true)
+  test.eq!(sub_body.contains?("adapter_call_wddm_rpc_u64"), false)
+
+  # Bug 4: ddi_reset_engine MUST compute LastAbortedFenceId from submitted fence (never raw unclamped hw fence)
+  rst_body = extract_fn_section(submit_src, "pub trusted def ddi_reset_engine", "pub trusted def ddi_reset_from_timeout")
+  test.eq!(rst_body.len > 0, true)
+  test.eq!(rst_body.contains?("adapter_read_submitted_fence"), true)
+  test.eq!(rst_body.contains?("sync.compute_reset_aborted_fence"), true)
+  test.eq!(rst_body.contains?("adapter_read_hw_fence"), false)
+
+  # Bug 4: ddi_pnp.dm MUST reset CL3 fences on boot & complete pending preemptions via DXGK_INTERRUPT_DMA_PREEMPTED
+  pnp_src = match fs.read_string("src/ddi_pnp.dm") when Ok(s) then s when Err(_) then "".to_string end
+  test.eq!(pnp_src.len > 0, true)
+  test.eq!(pnp_src.contains?("adapter_reset_hw_fences"), true)
+  test.eq!(pnp_src.contains?("sync.clamp_hw_fence_to_submitted"), true)
+  test.eq!(pnp_src.contains?("abi.DXGK_INTERRUPT_DMA_PREEMPTED"), true)
+end
+
 def main
   test_abi_and_bar2_isolation!
   test_driver_init_data_wddm20_layout!
   test_segment4_stride_win10_and_win11!
   test_allocation_segment_sets_wddm20!
+  test_wddm_submit_fence_clamp_and_irql_regressions!
   test_kmd_compring_sync_reply_u64!
   test_ring_wrap_8_16_24_guard_bytes!
   test_gpuva_and_shadow_page_table!

@@ -180,6 +180,7 @@ def submit_dma_token_to_host(
   end
 
   eff_node = if node_ord < 2_u32 then node_ord else 0_u32 end
+  adp.adapter_record_submitted_fence(adp_addr, eff_node, fence_id)
   if dma_op == abi.HELIOS_DMA_OP_PRESENT_PRIMARY && global_surf_id != 0_u64
     pid_addr = adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :active_present_id]()
     next_pid = Mem.volatile_read_u64(pid_addr) + 1_u64
@@ -189,7 +190,9 @@ def submit_dma_token_to_host(
       extra_flags = extra_flags | 1_u16
     end
     pay_p = wire.encode_present_primary(global_surf_id, next_pid, extra_flags)
-    _ = adp.adapter_send_wddm_cmd(adp_addr, wire.OP_WDDM_PRESENT_PRIMARY, wire.FLAG_END_OF_FRAME, ctx_id, pay_p, true)
+    # Must remain async (wait_reply=false) inside DISPATCH_LEVEL SubmitCommand*: Q0 FIFO ordering
+    # guarantees helios-host executes PRESENT_PRIMARY strictly before SUBMIT_DMA_BATCH below!
+    _ = adp.adapter_send_wddm_cmd(adp_addr, wire.OP_WDDM_PRESENT_PRIMARY, wire.FLAG_END_OF_FRAME, ctx_id, pay_p, false)
   end
 
   pay = wire.encode_submit_dma_batch(eff_node, sync_slot, fence_id, host_sem_id, target_val)
@@ -217,11 +220,12 @@ pub trusted def ddi_submit_command(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> Int
   arg = nt.ptr_to_u64(arg_ptr)
   return abi.STATUS_INVALID_PARAMETER if adp_addr == 0_u64 || arg == 0_u64
 
-  # Legacy DXGKARG_SUBMITCOMMAND: SubmissionFenceId(+32), NodeOrdinal(+48), pDmaBufferPrivateData(+16)
-  p_priv = Mem.volatile_read_u64(arg + 16_u64)
-  priv_sz = Mem.volatile_read_u32(arg + 24_u64)
-  fence_id = Mem.volatile_read_u32(arg + 32_u64).to_u64
-  node_ord = Mem.volatile_read_u32(arg + 48_u64)
+  # Exact WDK x64 DXGKARG_SUBMITCOMMAND offsets via #[repr(C)] struct:
+  # pDmaBufferPrivateData(+0x28), DmaBufferPrivateDataSize(+0x30), SubmissionFenceId(+0x3C), NodeOrdinal(+0x58)
+  p_priv = Mem.volatile_read_u64(arg + Mem.offset_of[abi.DXGKARG_SUBMITCOMMAND, :pDmaBufferPrivateData]())
+  priv_sz = Mem.volatile_read_u32(arg + Mem.offset_of[abi.DXGKARG_SUBMITCOMMAND, :DmaBufferPrivateDataSize]())
+  fence_id = Mem.volatile_read_u32(arg + Mem.offset_of[abi.DXGKARG_SUBMITCOMMAND, :SubmissionFenceId]()).to_u64
+  node_ord = Mem.volatile_read_u32(arg + Mem.offset_of[abi.DXGKARG_SUBMITCOMMAND, :NodeOrdinal]())
 
   submit_dma_token_to_host(adp_addr, node_ord, fence_id, p_priv, priv_sz)
   abi.STATUS_SUCCESS
@@ -250,8 +254,9 @@ pub trusted def ddi_signal_monitored_fence(h_context: RawPtr, arg_ptr: RawPtr) -
     Atomic.store_u64_release(target_cpu, fence_val)
   end
 
-  pay = wire.encode_signal_fence(0_u32, wire.SYNC_SLOT_NONE, fence_val)
-  _ = adp.adapter_send_wddm_cmd(adp_addr, wire.OP_WDDM_SIGNAL_FENCE, 0_u16, 0_u64, pay, false)
+  # IMPORTANT: Do NOT send OP_WDDM_SIGNAL_FENCE here! MonitoredFenceValue is a per-context
+  # 64-bit fence in its own namespace; sending it as a node SubmissionFenceId clobbers
+  # HostStatusBlock CL3 kmd_fence_completed and triggers BugCheck 0x119.
   abi.STATUS_SUCCESS
 end
 
@@ -264,7 +269,17 @@ pub trusted def ddi_preempt_command(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> In
   # DXGKARG_PREEMPTCOMMAND: PreemptionFenceId(+0), NodeOrdinal(+4), EngineOrdinal(+8)
   pfence = Mem.volatile_read_u32(arg + 0_u64).to_u64
   node_ord = Mem.volatile_read_u32(arg + 4_u64)
-  pay = wire.encode_engine_control(node_ord, pfence)
+  eff_node = if node_ord < 2_u32 then node_ord else 0_u32 end
+  if eff_node == 1_u32
+    Mem.volatile_write_u32(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :pending_preempt_fence_1](), pfence.to_u32)
+  else
+    Mem.volatile_write_u32(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :pending_preempt_fence_0](), pfence.to_u32)
+  end
+  pmask_addr = adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :preempt_pending_mask]()
+  old_pm = Atomic.load_i32_acquire(pmask_addr).to_u32
+  Atomic.store_i32_release(pmask_addr, (old_pm | (1_u32 << eff_node)).to_i32)
+  adp.adapter_rearm_fence_irq(adp_addr)
+  pay = wire.encode_engine_control(eff_node, pfence)
   _ = adp.adapter_send_wddm_cmd(adp_addr, wire.OP_WDDM_PREEMPT_ENGINE, 0_u16, 0_u64, pay, false)
   abi.STATUS_SUCCESS
 end
@@ -280,7 +295,9 @@ pub trusted def ddi_query_current_fence(miniport_ctx: RawPtr, out_fence_ptr: Raw
   adp_addr = nt.ptr_to_u64(miniport_ctx)
   dst = nt.ptr_to_u64(out_fence_ptr)
   return abi.STATUS_INVALID_PARAMETER if adp_addr == 0_u64 || dst == 0_u64
-  f0 = adp.adapter_read_hw_fence(adp_addr, 0_u32)
+  sub0 = adp.adapter_read_submitted_fence(adp_addr, 0_u32)
+  f0_raw = adp.adapter_read_hw_fence(adp_addr, 0_u32)
+  f0 = sync.clamp_hw_fence_to_submitted(f0_raw, sub0)
   Mem.volatile_write_u32(dst, f0.to_u32)
   abi.STATUS_SUCCESS
 end
@@ -317,13 +334,19 @@ pub trusted def ddi_reset_engine(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> Int32
   return abi.STATUS_INVALID_PARAMETER if adp_addr == 0_u64 || arg == 0_u64
 
   # DXGKARG_RESETENGINE: NodeOrdinal(+0), EngineOrdinal(+4), LastAbortedFenceId(+8 out)
+  # WDK contract: LastAbortedFenceId MUST be <= last submitted fence on this node (never a stale SHM fence
+  # from a previous boot, which triggers BugCheck 0x119 VIDEO_SCHEDULER_INTERNAL_ERROR Param1=0xA!).
   node_ord = Mem.volatile_read_u32(arg + 0_u64)
   eff_node = if node_ord < 2_u32 then node_ord else 0_u32 end
-  last_f = adp.adapter_read_hw_fence(adp_addr, eff_node)
-  pay = wire.encode_engine_control(eff_node, last_f)
+  sub_f = adp.adapter_read_submitted_fence(adp_addr, eff_node)
+  comp_f = sync.clamp_hw_fence_to_submitted(adp.adapter_read_completed_fence(adp_addr, eff_node), sub_f)
+  aborted_f = sync.compute_reset_aborted_fence(sub_f, comp_f)
+  adp.adapter_write_completed_fence(adp_addr, eff_node, aborted_f)
+  pay = wire.encode_engine_control(eff_node, aborted_f)
   _ = adp.adapter_send_wddm_cmd(adp_addr, wire.OP_WDDM_RESET_ENGINE, 0_u16, 0_u64, pay, false)
   adp.bar2_write32(adp_addr, abi.REG_RESET_ENGINE, 1_u32 << eff_node)
-  Mem.volatile_write_u32(arg + 8_u64, last_f.to_u32)
+  adp.adapter_rearm_fence_irq(adp_addr)
+  Mem.volatile_write_u32(arg + 8_u64, aborted_f.to_u32)
   abi.STATUS_SUCCESS
 end
 

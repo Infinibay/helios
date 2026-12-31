@@ -136,6 +136,12 @@ pub struct HeliosKmdAdapter
   engine1_tdr: sync.EngineTdrMachine
   last_completed_fence_0: UInt64
   last_completed_fence_1: UInt64
+  last_submitted_fence_0: UInt64
+  last_submitted_fence_1: UInt64
+  pending_preempt_fence_0: UInt32
+  pending_preempt_fence_1: UInt32
+  preempt_pending_mask: UInt32
+  _pad_preempt: UInt32
   pending_irq_bits: UInt32
   hotplug_pending: UInt32
   hotplug_work_item: RawPtr
@@ -315,6 +321,62 @@ pub def adapter_read_hw_fence(adp_addr: UInt64, node_ordinal: UInt32) -> UInt64
   return 0_u64 if sb == 0_u64
   off = if node_ordinal == 1_u32 then wire.HSB_OFF_KMD_FENCE_NODE1_COMPLETED else wire.HSB_OFF_KMD_FENCE_COMPLETED end
   Atomic.load_u64_acquire(sb + off)
+end
+
+# Resets host CL3 completed fences & local KMD fence trackers on StartDevice / boot epoch change.
+pub def adapter_reset_hw_fences(adp_addr: UInt64)
+  return if adp_addr == 0_u64
+  Mem.volatile_write_u64(adp_addr + Mem.offset_of[HeliosKmdAdapter, :last_completed_fence_0](), 0_u64)
+  Mem.volatile_write_u64(adp_addr + Mem.offset_of[HeliosKmdAdapter, :last_completed_fence_1](), 0_u64)
+  Mem.volatile_write_u64(adp_addr + Mem.offset_of[HeliosKmdAdapter, :last_submitted_fence_0](), 0_u64)
+  Mem.volatile_write_u64(adp_addr + Mem.offset_of[HeliosKmdAdapter, :last_submitted_fence_1](), 0_u64)
+  Mem.volatile_write_u32(adp_addr + Mem.offset_of[HeliosKmdAdapter, :pending_preempt_fence_0](), 0_u32)
+  Mem.volatile_write_u32(adp_addr + Mem.offset_of[HeliosKmdAdapter, :pending_preempt_fence_1](), 0_u32)
+  Atomic.store_i32_release(adp_addr + Mem.offset_of[HeliosKmdAdapter, :preempt_pending_mask](), 0_i32)
+  sb = Mem.volatile_read_u64(adp_addr + Mem.offset_of[HeliosKmdAdapter, :status_block_va]())
+  return if sb == 0_u64
+  Atomic.store_u64_release(sb + wire.HSB_OFF_KMD_FENCE_COMPLETED, 0_u64)
+  Atomic.store_u64_release(sb + wire.HSB_OFF_KMD_FENCE_NODE1_COMPLETED, 0_u64)
+end
+
+pub def adapter_record_submitted_fence(adp_addr: UInt64, node_ordinal: UInt32, fence_id: UInt64)
+  return if adp_addr == 0_u64 || fence_id == 0_u64
+  off = if node_ordinal == 1_u32
+    Mem.offset_of[HeliosKmdAdapter, :last_submitted_fence_1]()
+  else
+    Mem.offset_of[HeliosKmdAdapter, :last_submitted_fence_0]()
+  end
+  Atomic.store_u64_release(adp_addr + off, fence_id)
+end
+
+pub def adapter_read_submitted_fence(adp_addr: UInt64, node_ordinal: UInt32) -> UInt64
+  return 0_u64 if adp_addr == 0_u64
+  off = if node_ordinal == 1_u32
+    Mem.offset_of[HeliosKmdAdapter, :last_submitted_fence_1]()
+  else
+    Mem.offset_of[HeliosKmdAdapter, :last_submitted_fence_0]()
+  end
+  Atomic.load_u64_acquire(adp_addr + off)
+end
+
+pub def adapter_read_completed_fence(adp_addr: UInt64, node_ordinal: UInt32) -> UInt64
+  return 0_u64 if adp_addr == 0_u64
+  off = if node_ordinal == 1_u32
+    Mem.offset_of[HeliosKmdAdapter, :last_completed_fence_1]()
+  else
+    Mem.offset_of[HeliosKmdAdapter, :last_completed_fence_0]()
+  end
+  Atomic.load_u64_acquire(adp_addr + off)
+end
+
+pub def adapter_write_completed_fence(adp_addr: UInt64, node_ordinal: UInt32, fence_id: UInt64)
+  return if adp_addr == 0_u64
+  off = if node_ordinal == 1_u32
+    Mem.offset_of[HeliosKmdAdapter, :last_completed_fence_1]()
+  else
+    Mem.offset_of[HeliosKmdAdapter, :last_completed_fence_0]()
+  end
+  Atomic.store_u64_release(adp_addr + off, fence_id)
 end
 
 # Re-arms CL3 `kmd_irq_armed = 1` with release ordering (no-lost-wakeup protocol).

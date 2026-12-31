@@ -252,7 +252,8 @@ def test_wddm_shared_resources_cas_ycbcr_cursor_live
   t.eq!(endian.read_le_i32(r_dma.reply_payload.as_bytes, 0_u64), 0_i32)
   t.eq!(sb_view.load_kmd_fence_completed, 55_u64)
   t.eq!(sb_view.read_sync_slot(320_u16).unwrap_or(0_u64), 55_u64)
-  assert(!sb_view.consume_kmd_irq_armed!) # Coalesced IRQ latch consumed!
+  # With disconnected fence eventfd (-1), kmd_irq_armed MUST remain armed so reconnect never loses the pulse!
+  assert(sb_view.consume_kmd_irq_armed!)
 
   mut w_sf = codec.BinWriter.create; w_sf.write_u32!(1_u32); w_sf.write_u16!(322_u16); w_sf.write_u16!(0_u16); w_sf.write_u64!(77_u64)
   r_sf = call_pkt!(mut vm, op.OP_WDDM_SIGNAL_FENCE, 0_u64, w_sf.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
@@ -260,10 +261,25 @@ def test_wddm_shared_resources_cas_ycbcr_cursor_live
   t.eq!(sb_view.load_kmd_fence_node1_completed, 77_u64)
   t.eq!(sb_view.read_sync_slot(322_u16).unwrap_or(0_u64), 77_u64)
 
+  # PreemptionFenceId (999) MUST NOT clobber CL3 kmd_fence_completed (stays 55)!
+  mut w_preempt = codec.BinWriter.create; w_preempt.write_u32!(0_u32); w_preempt.write_u64!(999_u64)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_WDDM_PREEMPT_ENGINE, 0_u64, w_preempt.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), 0_i32)
+  t.eq!(sb_view.load_kmd_fence_completed, 55_u64)
+
   mut w_tdr = codec.BinWriter.create; w_tdr.write_u32!(0_u32); w_tdr.write_u64!(56_u64)
-  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_WDDM_PREEMPT_ENGINE, 0_u64, w_tdr.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), 0_i32)
   t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_WDDM_RESET_ENGINE, 0_u64, w_tdr.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), 0_i32)
   t.eq!(sb_view.load_kmd_fence_completed, 56_u64)
+
+  # Reboot epoch reset: OP_WDDM_RESET_ENGINE with fence==0 MUST zero SHM CL3 completed fence!
+  mut w_rst0 = codec.BinWriter.create; w_rst0.write_u32!(0_u32); w_rst0.write_u64!(0_u64)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_WDDM_RESET_ENGINE, 0_u64, w_rst0.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), 0_i32)
+  t.eq!(sb_view.load_kmd_fence_completed, 0_u64)
+  # Subsequent boot starts fences at 1 cleanly without stale 56 leaking back
+  mut w_dma1 = codec.BinWriter.create
+  w_dma1.write_u32!(0_u32); w_dma1.write_u16!(320_u16); w_dma1.write_u16!(0_u16)
+  w_dma1.write_u64!(1_u64); w_dma1.write_u64!(sync_gid); w_dma1.write_u64!(0_u64)
+  t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_WDDM_SUBMIT_DMA_BATCH, 0_u64, w_dma1.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), 0_i32)
+  t.eq!(sb_view.load_kmd_fence_completed, 1_u64)
 
   # Release both KMD refs (2 -> 1 -> 0): surface stays alive because ctx_refs == 1!
   t.eq!(endian.read_le_i32(call_pkt!(mut vm, op.OP_WDDM_RELEASE_SHARED_SURFACE, 0_u64, w_pin.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas).reply_payload.as_bytes, 0_u64), 0_i32)
@@ -330,9 +346,43 @@ def test_wddm_shared_resources_cas_ycbcr_cursor_live
   t.eq!(vram.total_allocated, 0_u64)
 end
 
+def test_hirq_inode_reconnect_detection
+  pid_v = os.pid
+  p = "/tmp/helios-hirq-inode-test-#{pid_v}.sock"
+  _ = fs.remove_file(p)
+  _ = fs.write_string(p, "epoch-1")
+  ino1 = wddm.stat_path_inode(p)
+  assert(ino1 != 0_u64)
+
+  mut lnk = wddm.WddmIrqLink.from_fds(10_i32, 11_i32, 12_i32)
+  lnk.sock_inode = ino1
+  # Same inode -> no reconnect needed
+  assert(!lnk.needs_reconnect!(p, true))
+
+  # Simulate Hyperion VM reboot: unlink old socket, create new socket at same path (new inode!)
+  _ = fs.remove_file(p)
+  _ = fs.write_string("#{p}.hold", "hold-inode")
+  _ = fs.write_string(p, "epoch-2")
+  ino2 = wddm.stat_path_inode(p)
+  assert(ino2 != 0_u64)
+  if ino2 != ino1
+    assert(lnk.needs_reconnect!(p, true))
+  end
+
+  # Missing socket file also triggers reconnect check
+  _ = fs.remove_file(p)
+  assert(lnk.needs_reconnect!(p, true))
+  _ = fs.remove_file("#{p}.hold")
+  # Clear synthetic fds so Drop doesn't close unrelated descriptors
+  lnk.kmd_doorbell_efd = -1_i32
+  lnk.present_doorbell_efd = -1_i32
+  lnk.helios_fence_efd = -1_i32
+end
+
 def main
   test_verified_shared_refcount_and_hirq_kernels
   test_control_api_wddm_mode_and_irq_sock_path
   test_wddm_shared_resources_cas_ycbcr_cursor_live
+  test_hirq_inode_reconnect_detection
   puts "wddm_host_test: ALL PASS"
 end

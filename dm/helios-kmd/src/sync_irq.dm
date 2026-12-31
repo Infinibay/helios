@@ -134,6 +134,33 @@ pub verified total def monotonic_advance_u64(current: UInt64, candidate: UInt64)
   end
 end
 
+# Clamps a raw SHM CL3 hardware fence to the KMD's last submitted fence for this boot epoch
+# so a stale fence from a previous VM boot can never exceed `submitted_fence` (prevents 0x119).
+pub verified total def clamp_hw_fence_to_submitted(hw_fence: UInt64, submitted_fence: UInt64) -> res: UInt64
+  ensures res <= submitted_fence && res <= hw_fence
+  ensures (hw_fence <= submitted_fence ==> res == hw_fence)
+  ensures (hw_fence > submitted_fence ==> res == submitted_fence)
+
+  if hw_fence <= submitted_fence
+    hw_fence
+  else
+    submitted_fence
+  end
+end
+
+# Computes WDK `DXGKARG_RESETENGINE.LastAbortedFenceId` safely bounded by local KMD state
+# (`max(submitted_fence, completed_fence)`), never reading raw unclamped SHM fences.
+pub verified total def compute_reset_aborted_fence(submitted_fence: UInt64, completed_fence: UInt64) -> res: UInt64
+  requires completed_fence <= submitted_fence
+  ensures  res == submitted_fence && res >= completed_fence
+
+  if submitted_fence > completed_fence
+    submitted_fence
+  else
+    completed_fence
+  end
+end
+
 # ============================================================================
 # 3. Per-Engine TDR State Machine (Engine 0 = 3D, Engine 1 = Copy, KMD-08)
 # ============================================================================

@@ -942,12 +942,20 @@ impl StatusBlockView
     atomic_fetch_max_u64(@base_addr + c.HSB_OFF_KMD_FENCE_COMPLETED, val)
   end
 
+  pub def store_kmd_fence_completed!(val: UInt64)
+    Atomic.store_u64_release(@base_addr + c.HSB_OFF_KMD_FENCE_COMPLETED, val)
+  end
+
   pub def load_kmd_fence_node1_completed -> UInt64
     Atomic.load_u64_acquire(@base_addr + c.HSB_OFF_KMD_FENCE_NODE1_COMPLETED)
   end
 
   pub def advance_kmd_fence_node1_completed!(val: UInt64) -> UInt64
     atomic_fetch_max_u64(@base_addr + c.HSB_OFF_KMD_FENCE_NODE1_COMPLETED, val)
+  end
+
+  pub def store_kmd_fence_node1_completed!(val: UInt64)
+    Atomic.store_u64_release(@base_addr + c.HSB_OFF_KMD_FENCE_NODE1_COMPLETED, val)
   end
 
   pub def load_kmd_vsync_seq -> UInt64

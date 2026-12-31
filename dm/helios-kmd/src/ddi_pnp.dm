@@ -184,11 +184,20 @@ def init_shm_superblock(adp_addr: UInt64)
   raw_vram = Atomic.load_u64_acquire(sb_va + wire.HSB_OFF_VRAM_HARD_LIMIT_BYTES)
   Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :host_vram_budget](), gpuva.effective_vram_budget(raw_vram))
 
+  # Reset stale CL3 completed fences from any prior guest boot before arming IRQ latch
+  adp.adapter_reset_hw_fences(adp_addr)
+
   # Complete guest Windows SHM handshake & arm coalesced fence IRQ latch
   Atomic.store_i32_release(bar4_va + wire.SB_OFF_GUEST_OS_KIND, wire.GUEST_OS_WINDOWS.to_i32)
   Atomic.store_i32_release(bar4_va + wire.SB_OFF_GUEST_STATE, wire.GUEST_STATE_ACTIVE.to_i32)
   Atomic.store_i32_release(sb_va + wire.HSB_OFF_KMD_IRQ_ARMED, 1_i32)
   Mem.volatile_write_u8(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :shm_ready](), 1_u8)
+
+  # Tell helios-host to reset its monotonic WDDM fence epoch for this new StartDevice session
+  pay_rst0 = wire.encode_engine_control(0_u32, 0_u64)
+  _ = adp.adapter_send_wddm_cmd(adp_addr, wire.OP_WDDM_RESET_ENGINE, 0_u16, 0_u64, pay_rst0, false)
+  pay_rst1 = wire.encode_engine_control(1_u32, 0_u64)
+  _ = adp.adapter_send_wddm_cmd(adp_addr, wire.OP_WDDM_RESET_ENGINE, 0_u16, 0_u64, pay_rst1, false)
 end
 
 # Passive-level work item for Vec 2 hotplug/resize (RFC-0003 KMD-03)
@@ -459,29 +468,76 @@ pub trusted def ddi_interrupt_routine(miniport_ctx: RawPtr, message_number: UInt
     need_dpc = true
   end
 
-  # Vec 1: Host Fence Completion -> DXGK_INTERRUPT_DMA_COMPLETED for Node 0 & Node 1 at DIRQL
-  if (bits & abi.HELIOS_IRQ_FENCE) != 0_u32
-    hw0 = adp.adapter_read_hw_fence(adp_addr, 0_u32)
-    prev0 = Mem.volatile_read_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :last_completed_fence_0]())
-    if hw0 > prev0
-      Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :last_completed_fence_0](), hw0)
-      nt.zero_mem(notify_buf, 160_u64)
-      Mem.volatile_write_u32(notify_buf + 0_u64, abi.DXGK_INTERRUPT_DMA_COMPLETED)
-      Mem.volatile_write_u32(notify_buf + 8_u64, hw0.to_u32) # SubmissionFenceId
-      Mem.volatile_write_u32(notify_buf + 12_u64, 0_u32)     # NodeOrdinal = 0
-      adp.dxgk_cb_notify_interrupt(adp_addr, notify_buf)
-      need_dpc = true
-    end
-    hw1 = adp.adapter_read_hw_fence(adp_addr, 1_u32)
-    prev1 = Mem.volatile_read_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :last_completed_fence_1]())
-    if hw1 > prev1
-      Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :last_completed_fence_1](), hw1)
-      nt.zero_mem(notify_buf, 160_u64)
-      Mem.volatile_write_u32(notify_buf + 0_u64, abi.DXGK_INTERRUPT_DMA_COMPLETED)
-      Mem.volatile_write_u32(notify_buf + 8_u64, hw1.to_u32)
-      Mem.volatile_write_u32(notify_buf + 12_u64, 1_u32)     # NodeOrdinal = 1
-      adp.dxgk_cb_notify_interrupt(adp_addr, notify_buf)
-      need_dpc = true
+  # Helper logic for notifying completed DMA fences & pending preemptions on Node 0 and Node 1
+  # Runs on BOTH HELIOS_IRQ_FENCE and HELIOS_IRQ_VSYNC (handles shared Vector 0 delivery cleanly!)
+  if (bits & (abi.HELIOS_IRQ_FENCE | abi.HELIOS_IRQ_VSYNC)) != 0_u32
+    mut pass: UInt32 = 0_u32
+    while pass < 2_u32
+      # Node 0 (3D)
+      sub0 = adp.adapter_read_submitted_fence(adp_addr, 0_u32)
+      hw0_raw = adp.adapter_read_hw_fence(adp_addr, 0_u32)
+      hw0 = sync.clamp_hw_fence_to_submitted(hw0_raw, sub0)
+      prev0 = adp.adapter_read_completed_fence(adp_addr, 0_u32)
+      if hw0 > prev0
+        adp.adapter_write_completed_fence(adp_addr, 0_u32, hw0)
+        nt.zero_mem(notify_buf, 160_u64)
+        Mem.volatile_write_u32(notify_buf + 0_u64, abi.DXGK_INTERRUPT_DMA_COMPLETED)
+        Mem.volatile_write_u32(notify_buf + 8_u64, hw0.to_u32) # SubmissionFenceId
+        Mem.volatile_write_u32(notify_buf + 12_u64, 0_u32)     # NodeOrdinal = 0
+        adp.dxgk_cb_notify_interrupt(adp_addr, notify_buf)
+        need_dpc = true
+      end
+      # Node 1 (Copy)
+      sub1 = adp.adapter_read_submitted_fence(adp_addr, 1_u32)
+      hw1_raw = adp.adapter_read_hw_fence(adp_addr, 1_u32)
+      hw1 = sync.clamp_hw_fence_to_submitted(hw1_raw, sub1)
+      prev1 = adp.adapter_read_completed_fence(adp_addr, 1_u32)
+      if hw1 > prev1
+        adp.adapter_write_completed_fence(adp_addr, 1_u32, hw1)
+        nt.zero_mem(notify_buf, 160_u64)
+        Mem.volatile_write_u32(notify_buf + 0_u64, abi.DXGK_INTERRUPT_DMA_COMPLETED)
+        Mem.volatile_write_u32(notify_buf + 8_u64, hw1.to_u32) # SubmissionFenceId
+        Mem.volatile_write_u32(notify_buf + 12_u64, 1_u32)     # NodeOrdinal = 1
+        adp.dxgk_cb_notify_interrupt(adp_addr, notify_buf)
+        need_dpc = true
+      end
+
+      # Complete any pending PreemptCommand requests via DXGK_INTERRUPT_DMA_PREEMPTED
+      pmask_addr = adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :preempt_pending_mask]()
+      pmask = Atomic.load_i32_acquire(pmask_addr).to_u32
+      if pmask != 0_u32
+        Atomic.store_i32_release(pmask_addr, 0_i32)
+        if (pmask & 1_u32) != 0_u32
+          pf0 = Mem.volatile_read_u32(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :pending_preempt_fence_0]())
+          comp0 = adp.adapter_read_completed_fence(adp_addr, 0_u32).to_u32
+          nt.zero_mem(notify_buf, 160_u64)
+          Mem.volatile_write_u32(notify_buf + 0_u64, abi.DXGK_INTERRUPT_DMA_PREEMPTED)
+          Mem.volatile_write_u32(notify_buf + 8_u64, pf0)   # PreemptionFenceId
+          Mem.volatile_write_u32(notify_buf + 12_u64, comp0) # LastCompletedFenceId
+          Mem.volatile_write_u32(notify_buf + 16_u64, 0_u32) # NodeOrdinal = 0
+          Mem.volatile_write_u32(notify_buf + 20_u64, 0_u32) # EngineOrdinal = 0
+          adp.dxgk_cb_notify_interrupt(adp_addr, notify_buf)
+          need_dpc = true
+        end
+        if (pmask & 2_u32) != 0_u32
+          pf1 = Mem.volatile_read_u32(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :pending_preempt_fence_1]())
+          comp1 = adp.adapter_read_completed_fence(adp_addr, 1_u32).to_u32
+          nt.zero_mem(notify_buf, 160_u64)
+          Mem.volatile_write_u32(notify_buf + 0_u64, abi.DXGK_INTERRUPT_DMA_PREEMPTED)
+          Mem.volatile_write_u32(notify_buf + 8_u64, pf1)   # PreemptionFenceId
+          Mem.volatile_write_u32(notify_buf + 12_u64, comp1) # LastCompletedFenceId
+          Mem.volatile_write_u32(notify_buf + 16_u64, 1_u32) # NodeOrdinal = 1
+          Mem.volatile_write_u32(notify_buf + 20_u64, 0_u32) # EngineOrdinal = 0
+          adp.dxgk_cb_notify_interrupt(adp_addr, notify_buf)
+          need_dpc = true
+        end
+      end
+
+      # Re-arm coalesced fence IRQ latch on pass 0, then rescan on pass 1 for zero lost wakeups
+      if pass == 0_u32
+        adp.adapter_rearm_fence_irq(adp_addr)
+      end
+      pass += 1_u32
     end
   end
 

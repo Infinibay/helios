@@ -44,6 +44,7 @@ extern_spec("libc")
   def wddm_c_write(fd: Int32, buf: RawPtr, count: Size) -> Int64 as "write"
   def wddm_c_poll(fds: RawPtr, nfds: UInt64, timeout_ms: Int32) -> Int32 as "poll"
   def wddm_c_close(fd: Int32) -> Int32 as "close"
+  def wddm_c_stat(path: RawPtr, statbuf: RawPtr) -> Int32 as "stat"
 end
 
 extern_spec("vkwddmf", link: "vulkan")
@@ -78,6 +79,24 @@ pub struct WddmIrqLink
   present_doorbell_efd: Int32
   helios_fence_efd: Int32
   irq_pulses_sent: UInt64
+  sock_inode: UInt64
+  last_stat_ns: Int64
+end
+
+def stat_path_inode(path: StrView) -> UInt64
+  plen = path.size
+  return 0_u64 if plen == 0 || plen >= 255
+  mut pbuf = Array[UInt8].filled((plen + 1).to_u64, 0_u8)
+  for i in 0...plen
+    pbuf[i] = path.byte_at(i)
+  end
+  mut stbuf = Array[UInt8].filled(256_u64, 0_u8)
+  rc = trusted(reason: "stat() on Hyperion HIRQ unix socket to detect VM reboot/restart inode change") do
+    libc.wddm_c_stat(pbuf.as_ptr, stbuf.as_mut_ptr)
+  end
+  return 0_u64 if rc != 0_i32
+  # Linux x86_64 struct stat: st_dev at +0 (8B), st_ino at +8 (8B)
+  endian.read_le_u64(stbuf.as_bytes, 8_u64)
 end
 
 def close_fd_if_open!(fd: Int32)
@@ -88,15 +107,43 @@ end
 
 impl WddmIrqLink
   pub def empty -> WddmIrqLink
-    WddmIrqLink.new(kmd_doorbell_efd: -1_i32, present_doorbell_efd: -1_i32, helios_fence_efd: -1_i32, irq_pulses_sent: 0_u64)
+    WddmIrqLink.new(
+      kmd_doorbell_efd: -1_i32,
+      present_doorbell_efd: -1_i32,
+      helios_fence_efd: -1_i32,
+      irq_pulses_sent: 0_u64,
+      sock_inode: 0_u64,
+      last_stat_ns: 0
+    )
   end
 
   pub def from_fds(kmd_db: Int32, present_db: Int32, fence_efd: Int32) -> WddmIrqLink
-    WddmIrqLink.new(kmd_doorbell_efd: kmd_db, present_doorbell_efd: present_db, helios_fence_efd: fence_efd, irq_pulses_sent: 0_u64)
+    WddmIrqLink.new(
+      kmd_doorbell_efd: kmd_db,
+      present_doorbell_efd: present_db,
+      helios_fence_efd: fence_efd,
+      irq_pulses_sent: 0_u64,
+      sock_inode: 0_u64,
+      last_stat_ns: Clock.monotonic_ns
+    )
   end
 
   pub def connected? -> Bool = @helios_fence_efd >= 0_i32
   pub def has_doorbells? -> Bool = @kmd_doorbell_efd >= 0_i32 || @present_doorbell_efd >= 0_i32
+
+  # Returns true when the underlying Hyperion HIRQ unix socket inode changed (guest reboot / VM restart)
+  # or disappeared, signaling that held eventfds are orphaned and must be reconnected.
+  pub def needs_reconnect!(sock_path: StrView, force: Bool) -> Bool
+    return true if !connected?
+    return false if @sock_inode == 0_u64
+    now_ns = Clock.monotonic_ns
+    if !force && (now_ns - @last_stat_ns) < 250_000_000
+      return false
+    end
+    @last_stat_ns = now_ns
+    cur_ino = stat_path_inode(sock_path)
+    cur_ino == 0_u64 || cur_ino != @sock_inode
+  end
 
   # Connects AF_UNIX SOCK_STREAM to `/run/hyperion/<vm_id>.helios-irq.sock` and receives
   # 16B `HIRQ` v1 header + 3 SCM_RIGHTS eventfds `[kmd_doorbell_efd, present_doorbell_efd, helios_fence_efd]`.
@@ -150,11 +197,15 @@ impl WddmIrqLink
     kmd_db = endian.read_le_i32(cb, 16_u64)
     pres_db = endian.read_le_i32(cb, 20_u64)
     fence_fd = endian.read_le_i32(cb, 24_u64)
-    Ok(WddmIrqLink.from_fds(kmd_db, pres_db, fence_fd))
+    mut lnk = WddmIrqLink.from_fds(kmd_db, pres_db, fence_fd)
+    lnk.sock_inode = stat_path_inode(sock_path)
+    Ok(take lnk)
   end
 
-  # Coalesced fence IRQ pulse: atomically exchanges `kmd_irq_armed` -> 0 and writes `1_u64` to `helios_fence_efd`.
+  # Coalesced fence IRQ pulse: atomically exchanges `kmd_irq_armed` -> 0 ONLY when `helios_fence_efd` is connected,
+  # and writes `1_u64` to `helios_fence_efd`.
   pub def signal_fence_irq_coalesced!(sb: Option[shm_layout.StatusBlockView]) -> Bool
+    return false if @helios_fence_efd < 0_i32
     armed = match sb
       when Some(sv) then mut s = sv; s.consume_kmd_irq_armed!
       when None     then true
@@ -213,6 +264,8 @@ impl WddmIrqLink
     @kmd_doorbell_efd = -1_i32
     @present_doorbell_efd = -1_i32
     @helios_fence_efd = -1_i32
+    @sock_inode = 0_u64
+    @last_stat_ns = 0
   end
 end
 
@@ -527,6 +580,20 @@ pub def dispatch_wddm_op!(
     fence_val = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
     host_sem_id = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
     target_val = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+    # If guest KMD restarted (StartDevice zeroed CL3 completed fence), sync local monotonic tracker cleanly
+    match sb
+      when Some(sv)
+        if node_ord == 1_u32
+          if sv.load_kmd_fence_node1_completed == 0_u64 && scanout.engine1_fence > 0_u64
+            scanout.engine1_fence = 0_u64
+          end
+        else
+          if sv.load_kmd_fence_completed == 0_u64 && scanout.engine0_fence > 0_u64
+            scanout.engine0_fence = 0_u64
+          end
+        end
+      when None then ()
+    end
     if vk_dev.alive? && host_sem_id != 0_u64 && target_val > 0_u64
       vk_s = shared_syncs.get_vk_semaphore(host_sem_id)
       if vk_s != 0_u64
@@ -552,7 +619,21 @@ pub def dispatch_wddm_op!(
     if vk_dev.alive?
       _ = if opcode == op.OP_WDDM_RESET_ENGINE then vk_dev.device_wait_idle! else vk_dev.queue_wait_idle! end
     end
-    if fence_val > 0_u64
+    if opcode == op.OP_WDDM_PREEMPT_ENGINE
+      # PreemptionFenceId is in its own namespace (NOT a DMA SubmissionFenceId) —
+      # NEVER overwrite CL3 kmd_fence_completed with it; only pulse the KMD IRQ so
+      # ddi_interrupt_routine emits DXGK_INTERRUPT_DMA_PREEMPTED cleanly!
+      _ = irq_link.signal_fence_irq_coalesced!(sb)
+    elsif fence_val == 0_u64
+      # Explicit KMD StartDevice / boot-epoch fence reset -> zero CL3 & host tracker cleanly
+      if node_ord == 1_u32
+        scanout.engine1_fence = 0_u64
+        match sb when Some(sv) then mut s = sv; s.store_kmd_fence_node1_completed!(0_u64) when None then () end
+      else
+        scanout.engine0_fence = 0_u64
+        match sb when Some(sv) then mut s = sv; s.store_kmd_fence_completed!(0_u64) when None then () end
+      end
+    else
       advance_kmd_fence_and_irq!(node_ord, 0xFFFF_u16, fence_val, mut scanout, mut irq_link, sb)
     end
     Some(wddm_rc_reply(gpu.VK_SUCCESS))

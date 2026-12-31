@@ -489,6 +489,28 @@ pub struct DxgkPageTableLevelDesc
   page_table_alignment_in_bytes: UInt32
 end
 
+# DXGKARG_SUBMITCOMMAND (96 B = 0x60, exact WDK x64 d3dkmddi.h layout)
+#[repr(C)]
+pub struct DXGKARG_SUBMITCOMMAND
+  hDevice: RawPtr                                    # 0x00 (union hDevice / hContext)
+  DmaBufferSegmentId: UInt32                         # 0x08 (+4B pad)
+  DmaBufferPhysicalAddress: UInt64                   # 0x10
+  DmaBufferSize: UInt32                              # 0x18
+  DmaBufferSubmissionStartOffset: UInt32             # 0x1C
+  DmaBufferSubmissionEndOffset: UInt32               # 0x20 (+4B pad)
+  pDmaBufferPrivateData: RawPtr                      # 0x28
+  DmaBufferPrivateDataSize: UInt32                   # 0x30
+  DmaBufferPrivateDataSubmissionStartOffset: UInt32  # 0x34
+  DmaBufferPrivateDataSubmissionEndOffset: UInt32    # 0x38
+  SubmissionFenceId: UInt32                          # 0x3C
+  VidPnSourceId: UInt32                              # 0x40
+  FlipInterval: UInt32                               # 0x44
+  Flags: UInt32                                      # 0x48
+  EngineOrdinal: UInt32                              # 0x4C
+  DmaBufferVirtualAddress: UInt64                    # 0x50
+  NodeOrdinal: UInt32                                # 0x58 (+4B tail pad -> 0x60)
+end
+
 # DXGKARG_SUBMITCOMMANDVIRTUAL (64 B, exact match with wddm_ddi_ref.h)
 #[repr(C)]
 pub struct DXGKARG_SUBMITCOMMANDVIRTUAL
