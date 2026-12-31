@@ -232,24 +232,24 @@ pub trusted def ddi_build_paging_buffer(miniport_ctx: RawPtr, arg_ptr: RawPtr) -
 
   # DXGKARG_BUILDPAGINGBUFFER (x64):
   #   pDmaBuffer(+0), DmaSize(+8), pDmaBufferPrivateData(+16), DmaBufferPrivateDataSize(+24),
-  #   Operation(+32, u32), MultipassOffset(+36, u32), OperationUnion(+40...)
-  op = Mem.volatile_read_u32(arg + 32_u64)
+  #   Operation(+28 = 0x1C, u32), MultipassOffset(+32 = 0x20, u32), pad(+36, 4B), OperationUnion(+40 = 0x28...)
+  op = Mem.volatile_read_u32(arg + 28_u64)
   u_base = arg + 40_u64
 
   if op == abi.DXGK_OPERATION_UPDATE_PAGE_TABLE
-    # DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE (CPU_VIRTUAL mode):
-    #   PageTableLevel(+0), hAllocation(+8), PageTableAddress.CpuVirtual(+16),
-    #   pPageTableEntries(+24), StartIndex(+32), NumPageTableEntries(+36),
-    #   Reserved0(+40), Flags(+44), DriverProtection(+48), AllocationOffsetInBytes(+56),
-    #   hProcess(+64), UpdateMode(+72), FirstPteVirtualAddress(+80)
+    # DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE (CPU_VIRTUAL mode, exact Win11 x64 offsets):
+    #   PageTableLevel(+0), hAllocation(+8), PageTableAddress(+16, 16B union: CpuVirtual at +16),
+    #   pPageTableEntries(+32), StartIndex(+40), NumPageTableEntries(+44),
+    #   Reserved0(+48), Flags(+52), DriverProtection(+56), AllocationOffsetInBytes(+64),
+    #   hProcess(+72), UpdateMode(+80), pPageTableEntries64KB(+88), FirstPteVirtualAddress(+96)
     pt_level = Mem.volatile_read_u32(u_base + 0_u64)
     pt_cpu_va = Mem.volatile_read_u64(u_base + 16_u64)
-    p_entries = Mem.volatile_read_u64(u_base + 24_u64)
-    start_idx = Mem.volatile_read_u32(u_base + 32_u64).to_u64
-    num_ptes = Mem.volatile_read_u32(u_base + 36_u64).to_u64
-    u_flags = Mem.volatile_read_u32(u_base + 44_u64)
-    h_proc = Mem.volatile_read_u64(u_base + 64_u64)
-    first_va = Mem.volatile_read_u64(u_base + 80_u64)
+    p_entries = Mem.volatile_read_u64(u_base + 32_u64)
+    start_idx = Mem.volatile_read_u32(u_base + 40_u64).to_u64
+    num_ptes = Mem.volatile_read_u32(u_base + 44_u64).to_u64
+    u_flags = Mem.volatile_read_u32(u_base + 52_u64)
+    h_proc = Mem.volatile_read_u64(u_base + 72_u64)
+    first_va = Mem.volatile_read_u64(u_base + 96_u64)
     ptag = if h_proc != 0_u64 then Mem.volatile_read_u32(h_proc + Mem.offset_of[adp.HeliosKmdProcess, :proc_tag]()) else 0_u32 end
 
     max_entries = if pt_level == 2_u32 then 1024_u64 else 512_u64 end
@@ -464,46 +464,57 @@ pub trusted def ddi_create_allocation(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> 
     Mem.volatile_write_u32(info + 44_u64, 0x3_u32)           # SupportedWriteSegmentSet (Seg 1 | Seg 2)
     Mem.volatile_write_u32(info + 48_u64, 0x2_u32)           # EvictionSegmentSet (Seg 2 Aperture)
     Mem.volatile_write_u64(info + 56_u64, a_addr)            # hAllocation
-    # Flags: CpuVisible if staging/aperture; Primary if primary
-    mut out_flags: UInt32 = if is_staging then 1_u32 else 0_u32 end
-    if (alloc_flags & abi.HELIOS_ALLOC_FLAG_PRIMARY) != 0_u32
-      out_flags = out_flags | (1_u32 << 14_u32)
-    end
+    # Flags: CpuVisible (bit 0) only on Aperture/staging segment (never set bit 14 HistoryBuffer on primaries!)
+    out_flags: UInt32 = if is_staging then 1_u32 else 0_u32 end
     Mem.volatile_write_u32(info + 64_u64, out_flags)
     i += 1_u64
   end
   abi.STATUS_SUCCESS
 end
 
+# WDK signature: DxgkDdiOpenAllocation(IN_CONST_HANDLE hDevice, IN_CONST_PDXGKARG_OPENALLOCATION pOpenAllocation)
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_open_allocation(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> Int32
-  _ = miniport_ctx
+pub trusted def ddi_open_allocation(h_device: RawPtr, arg_ptr: RawPtr) -> Int32
+  dev_addr = nt.ptr_to_u64(h_device)
   arg = nt.ptr_to_u64(arg_ptr)
-  return abi.STATUS_INVALID_PARAMETER if arg == 0_u64
+  return abi.STATUS_INVALID_PARAMETER if dev_addr == 0_u64 || arg == 0_u64
+
+  adp_addr = Mem.volatile_read_u64(dev_addr + Mem.offset_of[adp.HeliosKmdDevice, :adapter_addr]())
+  return abi.STATUS_INVALID_PARAMETER if adp_addr == 0_u64
+
+  dxgk_off = adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :dxgk]()
+  pfn_get_hd = Mem.volatile_read_u64(dxgk_off + Mem.offset_of[abi.DxgkrnlInterface, :dxgk_cb_get_handle_data]())
+  return abi.STATUS_INVALID_PARAMETER if pfn_get_hd == 0_u64
 
   # DXGKARG_OPENALLOCATION: NumAllocations(+0), pOpenAllocation(+8), pPrivateDriverData(+16), PrivateDriverDataSize(+24), Flags(+28)
   num = Mem.volatile_read_u32(arg + 0_u64)
   arr = Mem.volatile_read_u64(arg + 8_u64)
   return abi.STATUS_INVALID_PARAMETER if num == 0_u32 || arr == 0_u64
 
-  # DXGK_OPENALLOCATIONINFO (x64, 32 B): hAllocation(+0), pPrivateDriverData(+8), PrivateDriverDataSize(+16), hDeviceSpecificAllocation(+24)
-  priv_sz = Mem.size_of[abi.HeliosUmdPrivateDriverData]()
+  # DXGK_OPENALLOCATIONINFO (x64, 32 B):
+  #   hAllocation(+0, 32-bit D3DKMT_HANDLE), pPrivateDriverData(+8, CONST VOID* [IN] — read-only!),
+  #   PrivateDriverDataSize(+16), hDeviceSpecificAllocation(+24, [OUT])
   mut i: UInt64 = 0_u64
   while i < num.to_u64
     item = arr + i * 32_u64
-    a_addr = Mem.volatile_read_u64(item + 0_u64)
-    dst_priv = Mem.volatile_read_u64(item + 8_u64)
-    dst_sz = Mem.volatile_read_u32(item + 16_u64).to_u64
-    if a_addr != 0_u64
-      # Increment ctx_refs and deliver identical fixed-width 64B HeliosUmdPrivateDriverData (x86 == x64!)
-      ctx_ref_addr = a_addr + Mem.offset_of[adp.HeliosKmdAllocation, :ref_state]() + Mem.offset_of[astate.AllocRefState, :ctx_refs]()
-      cr = Mem.volatile_read_u32(ctx_ref_addr)
-      Mem.volatile_write_u32(ctx_ref_addr, cr + 1_u32)
-      if dst_priv != 0_u64 && dst_sz >= priv_sz
-        nt.copy_mem(dst_priv, a_addr + Mem.offset_of[adp.HeliosKmdAllocation, :umd_data](), priv_sz)
-      end
-      Mem.volatile_write_u64(item + 24_u64, a_addr) # hDeviceSpecificAllocation
+    kmt_h = Mem.volatile_read_u32(item + 0_u64)
+    return abi.STATUS_INVALID_PARAMETER if kmt_h == 0_u32
+
+    # Resolve 32-bit D3DKMT_HANDLE -> HeliosKmdAllocation* via DxgkCbGetHandleData(Type = 1 = Allocation)
+    mut hd_arg: FixedArray[UInt32, 4] = FixedArray.filled(0_u32)
+    hd_arg[0] = kmt_h
+    hd_arg[1] = 1_u32 # DXGK_HANDLE_ALLOCATION
+    hd_arg[2] = 0_u32 # Flags = 0 (adapter-global handle)
+    p_obj = trusted(reason: "resolves 32-bit D3DKMT_HANDLE to HeliosKmdAllocation via DxgkCbGetHandleData") do
+      Ffi.call_system[RawPtr](nt.u64_to_ptr(pfn_get_hd), Mem.addr_of(hd_arg))
     end
+    a_addr = nt.ptr_to_u64(p_obj)
+    return abi.STATUS_INVALID_PARAMETER if a_addr == 0_u64
+
+    ctx_ref_addr = a_addr + Mem.offset_of[adp.HeliosKmdAllocation, :ref_state]() + Mem.offset_of[astate.AllocRefState, :ctx_refs]()
+    cr = Mem.volatile_read_u32(ctx_ref_addr)
+    Mem.volatile_write_u32(ctx_ref_addr, cr + 1_u32)
+    Mem.volatile_write_u64(item + 24_u64, a_addr) # hDeviceSpecificAllocation [OUT]
     i += 1_u64
   end
   abi.STATUS_SUCCESS

@@ -68,7 +68,7 @@ pub trusted def ddi_create_context(h_device: RawPtr, arg_ptr: RawPtr) -> Int32
   #   hContext(+0 out), NodeOrdinal(+8), EngineAffinity(+12), Flags(+16),
   #   pPrivateDriverData(+24), PrivateDriverDataSize(+32), ContextInfo(+36):
   #     DmaBufferSize(+36), DmaBufferSegmentSet(+40), DmaBufferPrivateDataSize(+44),
-  #     AllocationListSize(+48), PatchLocationListSize(+52), Caps(+56: bit0=NoPatchingRequired)
+  #     AllocationListSize(+48), PatchLocationListSize(+52), Reserved(+56), Caps(+60 = 0x3C: bit0=NoPatchingRequired)
   node_ord = Mem.volatile_read_u32(arg + 8_u64)
   eng_aff = Mem.volatile_read_u32(arg + 12_u64)
   flags = Mem.volatile_read_u32(arg + 16_u64)
@@ -94,7 +94,8 @@ pub trusted def ddi_create_context(h_device: RawPtr, arg_ptr: RawPtr) -> Int32
   Mem.volatile_write_u32(arg + 44_u64, 1024_u32)   # DmaBufferPrivateDataSize >= 1024 (holds 48 B HeliosDmaPrivateData!)
   Mem.volatile_write_u32(arg + 48_u64, 64_u32)     # AllocationListSize
   Mem.volatile_write_u32(arg + 52_u64, 0_u32)      # PatchLocationListSize = 0 (NoPatchingRequired)
-  Mem.volatile_write_u32(arg + 56_u64, 1_u32)      # Caps.NoPatchingRequired = 1
+  Mem.volatile_write_u32(arg + 56_u64, 0_u32)      # Reserved = 0
+  Mem.volatile_write_u32(arg + 60_u64, 1_u32)      # Caps (+0x3C): NoPatchingRequired = 1
   abi.STATUS_SUCCESS
 end
 
@@ -226,11 +227,15 @@ pub trusted def ddi_submit_command(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> Int
   abi.STATUS_SUCCESS
 end
 
+# WDK signature: DxgkDdiSignalMonitoredFence(IN_CONST_HANDLE hContext, INOUT_PDXGKARG_SIGNALMONITOREDFENCE pSignalMonitoredFence)
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_signal_monitored_fence(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> Int32
-  adp_addr = nt.ptr_to_u64(miniport_ctx)
+pub trusted def ddi_signal_monitored_fence(h_context: RawPtr, arg_ptr: RawPtr) -> Int32
+  c_addr = nt.ptr_to_u64(h_context)
   arg = nt.ptr_to_u64(arg_ptr)
-  return abi.STATUS_INVALID_PARAMETER if adp_addr == 0_u64 || arg == 0_u64
+  return abi.STATUS_INVALID_PARAMETER if c_addr == 0_u64 || arg == 0_u64
+
+  adp_addr = Mem.volatile_read_u64(c_addr + Mem.offset_of[adp.HeliosKmdContext, :adapter_addr]())
+  return abi.STATUS_INVALID_PARAMETER if adp_addr == 0_u64
 
   fence_gpu_va = Mem.volatile_read_u64(arg + Mem.offset_of[abi.DXGKARG_SIGNALMONITOREDFENCE, :MonitoredFenceGpuVa]())
   fence_val = Mem.volatile_read_u64(arg + Mem.offset_of[abi.DXGKARG_SIGNALMONITOREDFENCE, :MonitoredFenceValue]())
