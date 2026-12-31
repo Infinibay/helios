@@ -342,7 +342,17 @@ trusted def umd12_get_caps(_hadapter: RawPtr, p_caps_arg: RawPtr) -> Int32
     # 0 device-dependent layouts & 0 swizzle patterns, Supports64KStandardSwizzle=0
     return uabi.E_INVALIDARG if !Ffi.null?(p_info)
     uabi.S_OK
-  when caps.D3D12DDICAPS_TYPE_SWIZZLE_PATTERN, caps.D3D12DDICAPS_TYPE_TEXTURE_LAYOUT_SETS
+  when caps.D3D12DDICAPS_TYPE_SWIZZLE_PATTERN
+    uabi.S_OK
+  when caps.D3D12DDICAPS_TYPE_TEXTURE_LAYOUT_SETS
+    # D3D12DDI_ROW_MAJOR_LAYOUT_CAPS (20B, verified vs live Win11 d3d10warp.dll+0x18a886 / D3D12Core+0x7f96d)
+    if data_sz >= 20_u32
+      Mem.volatile_write_u32(p_data, 0x0010_FFFF_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_data, 4), 0x0010_0010_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_data, 8), 0x0000_FFFF_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_data, 12), 0_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_data, 16), 1_u32)
+    end
     uabi.S_OK
   when caps.D3D12DDICAPS_TYPE_MEMORY_ARCHITECTURE
     # Discrete virtual PCIe GPU (4GB VRAM): UMA(+0)=0, IOCoherent(+4)=1 (required on x86/amd64 at D3D12Core+0x7f5ce), CacheCoherent(+8)=0
