@@ -297,8 +297,8 @@ def test_kmd_compring_sync_reply_u64!
 
   # Packet 0: OP_NOP_PAD (32 B)
   wire.shm_write_pkt_header(ring + 0_u64, 32_u32, wire.OP_NOP_PAD, 0_u16, 0_u64, 0_u64, 0_u32)
-  # Packet 1: Stale seq 41 reply (48 B)
-  wire.shm_write_pkt_header(ring + 32_u64, 48_u32, wire.OP_WDDM_CREATE_STANDARD_SURFACE, 0_u16, 41_u64, 0_u64, 12_u32)
+  # Packet 1: Async event carrying seq 42 (MUST be ignored!) (48 B)
+  wire.shm_write_pkt_header(ring + 32_u64, 48_u32, wire.OP_WDDM_CREATE_STANDARD_SURFACE, wire.FLAG_ASYNC_EVENT, 42_u64, 0_u64, 12_u32)
   Mem.volatile_write_u32(ring + 32_u64 + 32_u64, 0_u32)
   Mem.volatile_write_u32(ring + 32_u64 + 36_u64, 999_u32)
   Mem.volatile_write_u32(ring + 32_u64 + 40_u64, 0_u32)
@@ -307,17 +307,29 @@ def test_kmd_compring_sync_reply_u64!
   Mem.volatile_write_u32(ring + 80_u64 + 32_u64, 0_u32)          # rc = VK_SUCCESS (0)
   Mem.volatile_write_u32(ring + 80_u64 + 36_u64, 0x00000042_u32) # gid lo
   Mem.volatile_write_u32(ring + 80_u64 + 40_u64, 0x00000001_u32) # gid hi
+  # Packet 3: Matching seq 43 reply with FLAG_ERROR -> rc=-1, val=0 (48 B)
+  wire.shm_write_pkt_header(ring + 128_u64, 48_u32, wire.OP_WDDM_CREATE_STANDARD_SURFACE, wire.FLAG_ERROR, 43_u64, 0_u64, 12_u32)
+  Mem.volatile_write_u32(ring + 128_u64 + 32_u64, 0_u32)
+  Mem.volatile_write_u32(ring + 128_u64 + 36_u64, 777_u32)
+  Mem.volatile_write_u32(ring + 128_u64 + 40_u64, 0_u32)
   Atomic.store_u64_release(q_ctrl + wire.QPC_OFF_COMP_TAIL, 0_u64)
-  Atomic.store_u64_release(q_ctrl + wire.QPC_OFF_COMP_HEAD, 128_u64)
+  Atomic.store_u64_release(q_ctrl + wire.QPC_OFF_COMP_HEAD, 176_u64)
 
   rep = wire.shm_try_pop_kmd_reply_u64(base, shm_sz, q_ctrl, comp_off, comp_cap, 42_u64)
   test.eq!(rep.found, true)
   test.eq!(rep.rc, 0_i32)
   test.eq!(rep.val, 0x0000_0001_0000_0042_u64)
   test.eq!(Atomic.load_u64_acquire(q_ctrl + wire.QPC_OFF_COMP_TAIL), 128_u64)
+  test.eq!(Atomic.load_u64_acquire(q_ctrl + wire.QPC_OFF_CONSUMED_COMP_SEQ), 42_u64)
+
+  rep_err = wire.shm_try_pop_kmd_reply_u64(base, shm_sz, q_ctrl, comp_off, comp_cap, 43_u64)
+  test.eq!(rep_err.found, true)
+  test.eq!(rep_err.rc, -1_i32)
+  test.eq!(rep_err.val, 0_u64)
+  test.eq!(Atomic.load_u64_acquire(q_ctrl + wire.QPC_OFF_COMP_TAIL), 176_u64)
 
   # Empty ring -> not found
-  rep2 = wire.shm_try_pop_kmd_reply_u64(base, shm_sz, q_ctrl, comp_off, comp_cap, 43_u64)
+  rep2 = wire.shm_try_pop_kmd_reply_u64(base, shm_sz, q_ctrl, comp_off, comp_cap, 44_u64)
   test.eq!(rep2.found, false)
 end
 

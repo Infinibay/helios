@@ -62,6 +62,7 @@ pub const QPC_OFF_CMD_CONS_STATE: UInt64   = 0x090_u64
 pub const QPC_OFF_CMD_DOORBELL_KICKS: UInt64 = 0x0C0_u64
 pub const QPC_OFF_COMP_HEAD: UInt64        = 0x100_u64
 pub const QPC_OFF_COMP_TAIL: UInt64        = 0x140_u64
+pub const QPC_OFF_CONSUMED_COMP_SEQ: UInt64 = 0x148_u64
 
 # Disjoint sync_slots[0..479] partitions (RFC-0003 HOST-01)
 pub const SYNC_SLOT_UMD_START: UInt16 = 0_u16
@@ -92,6 +93,8 @@ pub const OP_WDDM_PREEMPT_ENGINE: UInt16          = 0x0B07_u16
 pub const OP_WDDM_RESET_ENGINE: UInt16            = 0x0B08_u16
 
 pub const FLAG_SYNC_REPLY: UInt16                 = 1_u16
+pub const FLAG_ERROR: UInt16                      = 8_u16
+pub const FLAG_ASYNC_EVENT: UInt16                = 16_u16
 pub const FLAG_END_OF_FRAME: UInt16               = 64_u16
 
 # Queue 0 is reserved exclusively for KMD (Q_KMD); UMDs lease queues 1..(queue_count - 1).
@@ -444,25 +447,35 @@ pub def shm_try_pop_kmd_reply_u64(
     pkt = ring_base + off
     total_len = Mem.volatile_read_u32(pkt + 0_u64).to_u64
     op = Mem.volatile_read_u16(pkt + 4_u64)
+    flags = Mem.volatile_read_u16(pkt + 6_u64)
     seq = Mem.volatile_read_u64(pkt + 8_u64)
     pay_len = Mem.volatile_read_u32(pkt + 24_u64)
     if total_len < 32_u64 || total_len > rem || total_len > head - tail
       break
     end
-    tail += total_len
-    Atomic.store_u64_release(q_ctrl_addr + QPC_OFF_COMP_TAIL, tail)
-    if op == OP_NOP_PAD
-      next
+
+    # Read ALL payload bytes BEFORE releasing COMP_TAIL back to host producer!
+    is_nop = op == OP_NOP_PAD
+    is_async = (flags & FLAG_ASYNC_EVENT) != 0_u16
+    is_err = (flags & FLAG_ERROR) != 0_u16
+    is_match = !is_nop && !is_async && seq == expected_seq
+    mut out_rc: Int32 = -1_i32
+    mut out_val: UInt64 = 0_u64
+    if is_match && !is_err && pay_len >= 12_u32 && total_len >= 44_u64
+      out_rc = Mem.volatile_read_u32(pkt + 32_u64).to_i32
+      lo = Mem.volatile_read_u32(pkt + 36_u64).to_u64
+      hi = Mem.volatile_read_u32(pkt + 40_u64).to_u64
+      out_val = lo | (hi << 32_u64)
     end
-    if seq == expected_seq
-      if pay_len >= 12_u32 && total_len >= 44_u64
-        rc = Mem.volatile_read_u32(pkt + 32_u64).to_i32
-        lo = Mem.volatile_read_u32(pkt + 36_u64).to_u64
-        hi = Mem.volatile_read_u32(pkt + 40_u64).to_u64
-        return ShmReplyU64Result.new(found: true, rc: rc, val: lo | (hi << 32_u64))
-      else
-        return ShmReplyU64Result.new(found: true, rc: -1_i32, val: 0_u64)
-      end
+
+    tail += total_len
+    if !is_nop && seq != 0_u64
+      Atomic.store_u64_release(q_ctrl_addr + QPC_OFF_CONSUMED_COMP_SEQ, seq)
+    end
+    Atomic.store_u64_release(q_ctrl_addr + QPC_OFF_COMP_TAIL, tail)
+
+    if is_match
+      return ShmReplyU64Result.new(found: true, rc: out_rc, val: out_val)
     end
   end
   not_found
