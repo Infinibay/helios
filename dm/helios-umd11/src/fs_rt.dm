@@ -91,10 +91,10 @@ end
 # ============================================================================
 
 #[export("helios_dm_rt_array_new")]
-pub trusted def helios_dm_rt_array_new(out: RawPtr, elem_size: USize)
+pub trusted def helios_dm_rt_array_new(out: RawPtr, elem_size: RawPtr)
   return if Ffi.null?(out)
   w = Mem.size_of[RawPtr]()
-  es = elem_size.to_u64
+  es = cc_heap.fs_ptr_to_u64(elem_size)
   eff_es = if es != 0_u64 then es else 1_u64 end
   u_hcmd.write_ptr_at!(out, 0_u64, Ffi.null)
   write_usize_at!(out, w, 0_u64)
@@ -103,12 +103,12 @@ pub trusted def helios_dm_rt_array_new(out: RawPtr, elem_size: USize)
 end
 
 #[export("helios_dm_rt_array_with_capacity")]
-pub trusted def helios_dm_rt_array_with_capacity(out: RawPtr, elem_size: USize, cap: USize)
+pub trusted def helios_dm_rt_array_with_capacity(out: RawPtr, elem_size: RawPtr, cap: RawPtr)
   return if Ffi.null?(out)
   w = Mem.size_of[RawPtr]()
-  es = elem_size.to_u64
+  es = cc_heap.fs_ptr_to_u64(elem_size)
   eff_es = if es != 0_u64 then es else 1_u64 end
-  c = cap.to_u64
+  c = cc_heap.fs_ptr_to_u64(cap)
   mut data = Ffi.null
   mut real_cap = 0_u64
   if c > 0_u64 && c <= 67108864_u64
@@ -180,12 +180,12 @@ pub trusted def helios_dm_array_push(a: RawPtr, elem: RawPtr)
 end
 
 #[export("helios_dm_array_get_ptr")]
-pub trusted def helios_dm_array_get_ptr(a: RawPtr, idx: USize) -> RawPtr
+pub trusted def helios_dm_array_get_ptr(a: RawPtr, idx: RawPtr) -> RawPtr
   return Ffi.null if Ffi.null?(a)
   w = Mem.size_of[RawPtr]()
   data = u_hcmd.read_ptr_at(a, 0_u64)
   es = read_usize_at(a, w * 3_u64)
-  Ffi.ptr_add(data, (idx.to_u64 * es).to_i64)
+  Ffi.ptr_add(data, (cc_heap.fs_ptr_to_u64(idx) * es).to_i64)
 end
 
 #[export("helios_dm_array_free")]
@@ -459,13 +459,13 @@ pub trusted def helios_dm_rt_str_eq(a: RawPtr, b: RawPtr) -> Bool
 end
 
 #[export("helios_dm_rt_str_slice")]
-pub trusted def helios_dm_rt_str_slice(out_sv: RawPtr, src_sv: RawPtr, start_idx: USize, end_idx: USize)
+pub trusted def helios_dm_rt_str_slice(out_sv: RawPtr, src_sv: RawPtr, start_idx: RawPtr, end_idx: RawPtr)
   return if Ffi.null?(out_sv) || Ffi.null?(src_sv)
   w = Mem.size_of[RawPtr]()
   base = u_hcmd.read_ptr_at(src_sv, 0_u64)
   len_u64 = read_usize_at(src_sv, w)
-  s0 = start_idx.to_u64
-  e0 = end_idx.to_u64
+  s0 = cc_heap.fs_ptr_to_u64(start_idx)
+  e0 = cc_heap.fs_ptr_to_u64(end_idx)
   s = if s0 <= len_u64 then s0 else len_u64 end
   e1 = if e0 <= len_u64 then e0 else len_u64 end
   e = if e1 >= s then e1 else s end
