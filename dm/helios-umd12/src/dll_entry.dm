@@ -345,7 +345,9 @@ trusted def umd12_get_caps(_hadapter: RawPtr, p_caps_arg: RawPtr) -> Int32
   when caps.D3D12DDICAPS_TYPE_SWIZZLE_PATTERN, caps.D3D12DDICAPS_TYPE_TEXTURE_LAYOUT_SETS
     uabi.S_OK
   when caps.D3D12DDICAPS_TYPE_MEMORY_ARCHITECTURE
-    # Discrete virtual GPU (4GB dedicated VRAM): UMA=0, IOCoherent=0, CacheCoherent=0
+    # Discrete virtual PCIe GPU (4GB VRAM): UMA(+0)=0, IOCoherent(+4)=1 (required on x86/amd64 at D3D12Core+0x7f5ce), CacheCoherent(+8)=0
+    return uabi.E_INVALIDARG if data_sz < 12_u32
+    Mem.volatile_write_u32(Ffi.ptr_add(p_data, 4), 1_u32)
     uabi.S_OK
   when caps.D3D12DDICAPS_TYPE_SHADER
     # D3D12DDI_SHADER_CAPS_0003 (20B): MinPrecision=0, Doubles=1, StencilRef=1, TypedUAV=1, ROVs=0
