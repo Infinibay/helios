@@ -333,11 +333,81 @@ def test_kmd_compring_sync_reply_u64!
   test.eq!(rep2.found, false)
 end
 
+def test_ring_wrap_8_16_24_guard_bytes!
+  # Synthetic SHM: Q0 ctrl at 0x2000, Ring at 0x3000 (64 KiB = 0x10000), 64 guard bytes at 0x13000..0x13040
+  shm_sz: UInt64 = 0x13040_u64
+  mut buf: FixedArray[UInt8, 77888] = FixedArray.filled(0_u8)
+  base = trusted(reason: "obtain test synthetic SHM address for 8/16/24 wrap test") do
+    mut p: RawPtr = Mem.addr_of(buf)
+    Mem.volatile_read_u64(Mem.addr_of(p))
+  end
+  q_ctrl = base + 0x2000_u64
+  ring_off: UInt64 = 0x3000_u64
+  ring_cap: UInt64 = 65536_u64
+  ring = base + ring_off
+  guard = ring + ring_cap
+  pay = wire.encode_surface_id(0x12345678_u64) # 8 B payload -> 40 B packet
+
+  # Test CmdRing wrap at rem = 8, 16, 24: must write ONLY 8-byte OP_NOP_PAD and NEVER overwrite guard bytes!
+  mut rems: FixedArray[UInt64, 3] = FixedArray.filled(0_u64)
+  rems[0] = 8_u64
+  rems[1] = 16_u64
+  rems[2] = 24_u64
+  mut idx: Size = 0
+  while idx < 3
+    rem = rems[idx]
+    # Fill 32 guard bytes immediately after ring end with 0xA5
+    mut g: UInt64 = 0_u64
+    while g < 32_u64
+      Mem.volatile_write_u8(guard + g, 0xA5_u8)
+      g += 1_u64
+    end
+    start_pos = ring_cap - rem
+    Atomic.store_u64_release(q_ctrl + wire.QPC_OFF_CMD_HEAD, start_pos)
+    Atomic.store_u64_release(q_ctrl + wire.QPC_OFF_CMD_TAIL, start_pos)
+
+    ok = wire.shm_enqueue_kmd_packet(base, shm_sz, q_ctrl, ring_off, ring_cap, wire.OP_WDDM_PIN_SHARED_SURFACE, 0_u16, 100_u64 + idx.to_u64, 0_u64, pay)
+    test.eq!(ok, true)
+    # Verify 8-byte OP_NOP_PAD sentinel at ring_cap - rem
+    test.eq!(Mem.volatile_read_u32(ring + start_pos), rem.to_u32)
+    test.eq!(Mem.volatile_read_u16(ring + start_pos + 4_u64), wire.OP_NOP_PAD)
+    test.eq!(Mem.volatile_read_u16(ring + start_pos + 6_u64), 0_u16)
+    # Verify wrapped real packet sits at offset 0
+    test.eq!(Mem.volatile_read_u16(ring + 4_u64), wire.OP_WDDM_PIN_SHARED_SURFACE)
+    test.eq!(Mem.volatile_read_u64(ring + 8_u64), 100_u64 + idx.to_u64)
+    test.eq!(Atomic.load_u64_acquire(q_ctrl + wire.QPC_OFF_CMD_HEAD), ring_cap + 40_u64)
+    # Verify ZERO OOB writes into guard bytes immediately after ring end!
+    g = 0_u64
+    while g < 32_u64
+      test.eq!(Mem.volatile_read_u8(guard + g), 0xA5_u8)
+      g += 1_u64
+    end
+
+    # Now test CompRing wrap at exact same rem = 8, 16, 24 with 8-byte OP_NOP_PAD + real reply at offset 0!
+    wire.shm_write_nop_pad(ring + start_pos, rem.to_u32)
+    seq_r = 200_u64 + idx.to_u64
+    wire.shm_write_pkt_header(ring + 0_u64, 48_u32, wire.OP_WDDM_CREATE_STANDARD_SURFACE, 0_u16, seq_r, 0_u64, 12_u32)
+    Mem.volatile_write_u32(ring + 32_u64, 0_u32)
+    Mem.volatile_write_u32(ring + 36_u64, (0x5000_u64 + rem).to_u32)
+    Mem.volatile_write_u32(ring + 40_u64, 0x2_u32)
+    Atomic.store_u64_release(q_ctrl + wire.QPC_OFF_COMP_TAIL, start_pos)
+    Atomic.store_u64_release(q_ctrl + wire.QPC_OFF_COMP_HEAD, ring_cap + 48_u64)
+
+    rep = wire.shm_try_pop_kmd_reply_u64(base, shm_sz, q_ctrl, ring_off, ring_cap, seq_r)
+    test.eq!(rep.found, true)
+    test.eq!(rep.rc, 0_i32)
+    test.eq!(rep.val, (0x0000_0002_0000_5000_u64 + rem))
+    test.eq!(Atomic.load_u64_acquire(q_ctrl + wire.QPC_OFF_COMP_TAIL), ring_cap + 48_u64)
+    idx += 1
+  end
+end
+
 def main
   test_abi_and_bar2_isolation!
   test_driver_init_data_wddm20_layout!
   test_segment4_stride_win10_and_win11!
   test_kmd_compring_sync_reply_u64!
+  test_ring_wrap_8_16_24_guard_bytes!
   test_gpuva_and_shadow_page_table!
   test_shm_ring_slots_and_wire_encoders!
   test_sync_irq_coalescing_and_tdr!

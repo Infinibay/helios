@@ -360,6 +360,14 @@ pub def shm_write_pkt_header(
   Mem.volatile_write_u32(dst_addr + 28_u64, 0_u32) # crc32c = 0
 end
 
+# Writes strictly the 8-byte OP_NOP_PAD sentinel ([u32 pad_len, u16 0, u16 0]) matching helios-shm/src/ring.dm.
+# Safe for any 8B-aligned tail_space >= 8 (including 8, 16, 24 bytes) with ZERO OOB write past ring end!
+pub def shm_write_nop_pad(dst_addr: UInt64, pad_len: UInt32)
+  Mem.volatile_write_u32(dst_addr + 0_u64, pad_len)
+  Mem.volatile_write_u16(dst_addr + 4_u64, OP_NOP_PAD)
+  Mem.volatile_write_u16(dst_addr + 6_u64, 0_u16)
+end
+
 # Lock-free SPSC packet push to Q_KMD (queue 0) in BAR4 SHM.
 # Caller serializes Q_KMD producers via adapter spinlock if called from concurrent paths.
 pub def shm_enqueue_kmd_packet(
@@ -393,7 +401,7 @@ pub def shm_enqueue_kmd_packet(
   ring_base = shm_base + ring_off
   if plan.need_pad
     pad_addr = ring_base + plan.pad_offset
-    shm_write_pkt_header(pad_addr, plan.pad_len.to_u32, OP_NOP_PAD, 0_u16, 0_u64, 0_u64, 0_u32)
+    shm_write_nop_pad(pad_addr, plan.pad_len.to_u32)
   end
 
   pkt_addr = ring_base + plan.pkt_offset
@@ -439,26 +447,34 @@ pub def shm_try_pop_kmd_reply_u64(
     steps += 1_u32
     off = tail % comp_cap
     rem = comp_cap - off
-    if rem < 32_u64
+    if rem < 8_u64
       tail += rem
       Atomic.store_u64_release(q_ctrl_addr + QPC_OFF_COMP_TAIL, tail)
       next
     end
     pkt = ring_base + off
+    # Read strictly the 8-byte prefix first so 8/16/24-byte OP_NOP_PAD wrap sentinels never read OOB!
     total_len = Mem.volatile_read_u32(pkt + 0_u64).to_u64
     op = Mem.volatile_read_u16(pkt + 4_u64)
     flags = Mem.volatile_read_u16(pkt + 6_u64)
-    seq = Mem.volatile_read_u64(pkt + 8_u64)
-    pay_len = Mem.volatile_read_u32(pkt + 24_u64)
-    if total_len < 32_u64 || total_len > rem || total_len > head - tail
+    if op == OP_NOP_PAD
+      if total_len < 8_u64 || total_len > rem || total_len > head - tail || (total_len % 8_u64) != 0_u64
+        break
+      end
+      tail += total_len
+      Atomic.store_u64_release(q_ctrl_addr + QPC_OFF_COMP_TAIL, tail)
+      next
+    end
+    if rem < 32_u64 || total_len < 32_u64 || total_len > rem || total_len > head - tail
       break
     end
+    seq = Mem.volatile_read_u64(pkt + 8_u64)
+    pay_len = Mem.volatile_read_u32(pkt + 24_u64)
 
     # Read ALL payload bytes BEFORE releasing COMP_TAIL back to host producer!
-    is_nop = op == OP_NOP_PAD
     is_async = (flags & FLAG_ASYNC_EVENT) != 0_u16
     is_err = (flags & FLAG_ERROR) != 0_u16
-    is_match = !is_nop && !is_async && seq == expected_seq
+    is_match = !is_async && seq == expected_seq
     mut out_rc: Int32 = -1_i32
     mut out_val: UInt64 = 0_u64
     if is_match && !is_err && pay_len >= 12_u32 && total_len >= 44_u64
@@ -469,7 +485,7 @@ pub def shm_try_pop_kmd_reply_u64(
     end
 
     tail += total_len
-    if !is_nop && seq != 0_u64
+    if seq != 0_u64
       Atomic.store_u64_release(q_ctrl_addr + QPC_OFF_CONSUMED_COMP_SEQ, seq)
     end
     Atomic.store_u64_release(q_ctrl_addr + QPC_OFF_COMP_TAIL, tail)
