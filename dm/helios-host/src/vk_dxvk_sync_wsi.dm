@@ -223,7 +223,7 @@ pub def dispatch_dxvk_sync_op!(
   elsif opcode == op.OP_VK_DESTROY_EVENT
     mut r = codec.BinReader.from_bytes(payload)
     h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
-    old = contexts[ctx_idx].dxvk.events.remove_val!(h)
+    old = contexts[ctx_idx].dxvk.events.remove_val!(h); _ = contexts[ctx_idx].replay_table.events.remove_val!(h)
     if vk_dev.alive? && old != 0_u64 then vk_dev.destroy_event!(old) end
     Some(vk_res_reply(gpu.VK_SUCCESS))
   elsif opcode == op.OP_VK_SET_EVENT || opcode == op.OP_VK_RESET_EVENT || opcode == op.OP_VK_GET_EVENT_STATUS
@@ -243,7 +243,7 @@ pub def dispatch_dxvk_sync_op!(
   elsif opcode == op.OP_VK_DESTROY_QUERY_POOL
     mut r = codec.BinReader.from_bytes(payload)
     h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
-    old = contexts[ctx_idx].dxvk.query_pools.remove_val!(h)
+    old = contexts[ctx_idx].dxvk.query_pools.remove_val!(h); _ = contexts[ctx_idx].replay_table.query_pools.remove_val!(h); _ = contexts[ctx_idx].replay_table.query_counts.remove_val!(h)
     if vk_dev.alive? && old != 0_u64 then vk_dev.destroy_query_pool!(old) end
     Some(vk_res_reply(gpu.VK_SUCCESS))
   elsif opcode == op.OP_VK_RESET_QUERY_POOL
@@ -336,7 +336,7 @@ def rollback_dxvk_sc_allocs!(
   mem_szs: Array[UInt64]
 )
   for i in 0_u64...img_hs.size
-    _ = contexts[ctx_idx].dxvk.images.remove_val!(img_hs[i])
+    _ = contexts[ctx_idx].dxvk.images.remove_val!(img_hs[i]); _ = contexts[ctx_idx].replay_table.images.remove_val!(img_hs[i])
   end
   for i in 0_u64...vk_imgs.size
     if vk_dev.alive? && vk_imgs[i] != 0_u64 then vk_dev.destroy_image!(vk_imgs[i]) end
@@ -612,7 +612,8 @@ pub def dispatch_dxvk_wsi_service_op!(
       when Some(si)
         surf_id = contexts[ctx_idx].dxvk.swapchains[si].surface_id
         for ih in 0_u64...contexts[ctx_idx].dxvk.swapchains[si].image_handles.size
-          _ = contexts[ctx_idx].dxvk.images.remove_val!(contexts[ctx_idx].dxvk.swapchains[si].image_handles[ih])
+          gh = contexts[ctx_idx].dxvk.swapchains[si].image_handles[ih]
+          _ = contexts[ctx_idx].dxvk.images.remove_val!(gh); _ = contexts[ctx_idx].replay_table.images.remove_val!(gh)
         end
         if present_ipc.connected? && contexts[ctx_idx].dxvk.swapchains[si].direct_exported
           _ = present_ipc.send_unregister_surface!(present.unregister_surface_new(0_u16, contexts[ctx_idx].context_id, surf_id))

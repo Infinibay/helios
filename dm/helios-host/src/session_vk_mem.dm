@@ -166,6 +166,7 @@ def dispatch_vk_destroy_buffer!(mut contexts: Array[res.VmContextEntry], ctx_idx
       if contexts[ctx_idx].icd_buffers[bi].alive && contexts[ctx_idx].icd_buffers[bi].guest_handle == raw_h
         vh = contexts[ctx_idx].icd_buffers[bi].vk_handle
         contexts[ctx_idx].icd_buffers[bi].alive = false
+        _ = contexts[ctx_idx].replay_table.buffers.remove_val!(raw_h)
         if vk_dev.alive? && vh != 0_u64 then vk_dev.destroy_buffer!(vh) end
         break
       end
@@ -175,6 +176,7 @@ def dispatch_vk_destroy_buffer!(mut contexts: Array[res.VmContextEntry], ctx_idx
   raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyBuffer missing handle") end
   match contexts[ctx_idx].buffers.remove!(handle.HeliosHandle.from_raw(raw_h))
     when Ok(entry)
+      _ = contexts[ctx_idx].replay_table.buffers.remove_val!(raw_h)
       if vk_dev.alive? && entry.vk_handle != 0_u64 then vk_dev.destroy_buffer!(entry.vk_handle) end
       sa.DispatchOutcome.ok_reply(Array[UInt8].new)
     when Err(e) then sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid buffer handle")

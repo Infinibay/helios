@@ -519,7 +519,7 @@ pub def dispatch_dxvk_desc_op!(
     h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
     fl = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
     dp = contexts[ctx_idx].dxvk.desc_pools.get(h)
-    rc = if vk_dev.alive? && dp != 0_u64 then dffi.reset_desc_pool_raw!(vk_dev.device_ptr, dp, fl) else gpu.VK_SUCCESS end
+    rc = if vk_dev.alive? && dp != 0_u64 then vk_dev.wait_in_flight_submits_if_busy!; dffi.reset_desc_pool_raw!(vk_dev.device_ptr, dp, fl) else gpu.VK_SUCCESS end
     Some(vk_res_reply(rc))
   elsif opcode == op.OP_VK_ALLOCATE_DESC_SETS
     Some(dispatch_dxvk_alloc_desc_sets!(mut contexts, ctx_idx, mut vk_dev, payload))
@@ -532,11 +532,13 @@ pub def dispatch_dxvk_desc_op!(
       for _i in 0_u32...cnt
         sh = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
         old = contexts[ctx_idx].dxvk.desc_sets.remove_val!(sh)
+        _ = contexts[ctx_idx].replay_table.desc_sets.remove_val!(sh)
+        _ = contexts[ctx_idx].replay_table.desc_set_dyn_counts.remove_val!(sh)
         if old != 0_u64 then sets.push!(old) end
       end
     end
     dp = contexts[ctx_idx].dxvk.desc_pools.get(ph)
-    rc = if vk_dev.alive? && dp != 0_u64 && sets.size > 0_u64 then dffi.free_desc_sets_raw!(vk_dev.device_ptr, dp, sets) else gpu.VK_SUCCESS end
+    rc = if vk_dev.alive? && dp != 0_u64 && sets.size > 0_u64 then vk_dev.wait_in_flight_submits_if_busy!; dffi.free_desc_sets_raw!(vk_dev.device_ptr, dp, sets) else gpu.VK_SUCCESS end
     Some(vk_res_reply(rc))
   elsif opcode == op.OP_VK_UPDATE_DESC_SETS
     Some(dispatch_dxvk_update_desc_sets!(mut contexts, ctx_idx, mut vk_dev, payload))
@@ -546,6 +548,7 @@ pub def dispatch_dxvk_desc_op!(
     mut r = codec.BinReader.from_bytes(payload)
     h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
     old = contexts[ctx_idx].dxvk.pipeline_layouts.remove_val!(h)
+    _ = contexts[ctx_idx].replay_table.pipeline_layouts.remove_val!(h)
     if vk_dev.alive? && old != 0_u64 then vk_dev.destroy_pipeline_layout!(old) end
     Some(vk_res_reply(gpu.VK_SUCCESS))
   else

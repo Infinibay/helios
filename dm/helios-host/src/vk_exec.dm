@@ -493,7 +493,12 @@ impl VkExecDevice
     vmem.create_buffer_ext_shm_raw!(dev_ptr, size, gpu.sanitize_buffer_usage(raw_usage, @conditional_rendering_enabled, @bda_allowed), flags)
   end
 
-  pub def destroy_buffer!(buf: UInt64) = if @alive then vmem.destroy_buffer_raw!(dev_ptr, buf) end
+  pub def destroy_buffer!(buf: UInt64)
+    if @alive && buf != 0_u64
+      wait_in_flight_submits_if_busy!
+      vmem.destroy_buffer_raw!(dev_ptr, buf)
+    end
+  end
   pub def get_buffer_mem_reqs(buf: UInt64) -> abi.VkMemRequirements = if @alive then vmem.get_buffer_mem_reqs_raw(dev_ptr, buf) else abi.VkMemRequirements.new(size: 0_u64, alignment: 1_u64, memory_type_bits: 0_u32) end
 
   pub def get_buffer_device_address(buf: UInt64) -> UInt64
@@ -557,6 +562,7 @@ impl VkExecDevice
 
   pub def free_memory!(mem: UInt64)
     return if !@alive || mem == 0_u64
+    wait_in_flight_submits_if_busy!
     unmap_cached_memory!(mem)
     n = @coherent_mem_handles.size.to_u64
     for i in 0_u64...n
@@ -614,7 +620,7 @@ impl VkExecDevice
   pub def create_image_2d!(width: UInt32, height: UInt32, vk_format: UInt32, usage: UInt32, tiling: UInt32) -> Result[UInt64, Int32]
     create_image_ext!(vs.VkImageDesc.new(width: width, height: height, depth: 1_u32, image_type: abi.VK_IMAGE_TYPE_2D, vk_format: vk_format, mip_levels: 1_u32, array_layers: 1_u32, samples: 1_u32, tiling: tiling, usage: usage, flags: 0_u32))
   end
-  pub def destroy_image!(img: UInt64) = if @alive then vobjs.destroy_image!(dev_ptr, img) end
+  pub def destroy_image!(img: UInt64) = if @alive && img != 0_u64 then wait_in_flight_submits_if_busy!; vobjs.destroy_image!(dev_ptr, img) end
   pub def get_image_mem_reqs(img: UInt64) -> abi.VkMemRequirements = if @alive then vobjs.get_image_mem_reqs(dev_ptr, img) else abi.VkMemRequirements.new(size: 0_u64, alignment: 1_u64, memory_type_bits: 0_u32) end
   pub def bind_image_memory!(img: UInt64, mem: UInt64, offset: UInt64) -> Int32 = if @alive then vobjs.bind_image_memory!(dev_ptr, img, mem, offset) else abi.VK_ERROR_DEVICE_LOST end
   pub def bind_image_memory2!(img: UInt64, mem: UInt64, offset: UInt64) -> Int32 = if @alive then vobjs.bind_image_memory2!(dev_ptr, img, mem, offset) else abi.VK_ERROR_DEVICE_LOST end
@@ -622,40 +628,40 @@ impl VkExecDevice
   pub def create_image_view_2d!(img: UInt64, vk_format: UInt32, aspect_mask: UInt32) -> Result[UInt64, Int32]
     create_image_view_ext!(vs.VkImageViewDesc.new(image: img, view_type: abi.VK_IMAGE_VIEW_TYPE_2D, vk_format: vk_format, aspect_mask: aspect_mask, base_mip: 0_u32, level_count: 1_u32, base_layer: 0_u32, layer_count: 1_u32, swizzle_r: 0_u32, swizzle_g: 0_u32, swizzle_b: 0_u32, swizzle_a: 0_u32))
   end
-  pub def destroy_image_view!(view: UInt64) = if @alive then vobjs.destroy_image_view!(dev_ptr, view) end
+  pub def destroy_image_view!(view: UInt64) = if @alive && view != 0_u64 then wait_in_flight_submits_if_busy!; vobjs.destroy_image_view!(dev_ptr, view) end
   pub def create_sampler_ext!(desc: vs.VkSamplerDesc) -> Result[UInt64, Int32] = if @alive then vobjs.create_sampler_ext!(dev_ptr, desc) else Err(abi.VK_ERROR_DEVICE_LOST) end
   pub def create_sampler_basic!(mag_filter: UInt32, min_filter: UInt32, addr_mode: UInt32) -> Result[UInt64, Int32]
     create_sampler_ext!(vs.VkSamplerDesc.new(mag_filter: mag_filter, min_filter: min_filter, addr_mode: addr_mode, mipmap_mode: 0_u32, min_lod_bits: 0_u32, max_lod_bits: abi.F32_MAX_LOD_1000_BITS))
   end
-  pub def destroy_sampler!(samp: UInt64) = if @alive then vobjs.destroy_sampler!(dev_ptr, samp) end
+  pub def destroy_sampler!(samp: UInt64) = if @alive && samp != 0_u64 then wait_in_flight_submits_if_busy!; vobjs.destroy_sampler!(dev_ptr, samp) end
   pub def create_shader_module!(spirv_bytes: Bytes) -> Result[UInt64, Int32] = if @alive then vobjs.create_shader_module!(dev_ptr, spirv_bytes) else Err(abi.VK_ERROR_DEVICE_LOST) end
   pub def destroy_shader_module!(shmod: UInt64) = if @alive then vobjs.destroy_shader_module!(dev_ptr, shmod) end
   pub def create_descriptor_set_layout!(bindings: Array[abi.VkDescLayoutBinding]) -> Result[UInt64, Int32] = if @alive then vobjs.create_descriptor_set_layout!(dev_ptr, bindings) else Err(abi.VK_ERROR_DEVICE_LOST) end
   pub def destroy_descriptor_set_layout!(dsl: UInt64) = if @alive then vobjs.destroy_descriptor_set_layout!(dev_ptr, dsl) end
   pub def create_descriptor_pool!(max_sets: UInt32, desc_type: UInt32, desc_count: UInt32) -> Result[UInt64, Int32] = if @alive then vobjs.create_descriptor_pool!(dev_ptr, max_sets, desc_type, desc_count) else Err(abi.VK_ERROR_DEVICE_LOST) end
-  pub def destroy_descriptor_pool!(pool: UInt64) = if @alive then vobjs.destroy_descriptor_pool!(dev_ptr, pool) end
-  pub def reset_descriptor_pool!(pool: UInt64) -> Int32 = if @alive then vobjs.reset_descriptor_pool!(dev_ptr, pool) else abi.VK_ERROR_DEVICE_LOST end
+  pub def destroy_descriptor_pool!(pool: UInt64) = if @alive && pool != 0_u64 then wait_in_flight_submits_if_busy!; vobjs.destroy_descriptor_pool!(dev_ptr, pool) end
+  pub def reset_descriptor_pool!(pool: UInt64) -> Int32 = if @alive then wait_in_flight_submits_if_busy!; vobjs.reset_descriptor_pool!(dev_ptr, pool) else abi.VK_ERROR_DEVICE_LOST end
   pub def allocate_descriptor_set!(pool: UInt64, set_layout: UInt64) -> Result[UInt64, Int32] = if @alive then vobjs.allocate_descriptor_set!(dev_ptr, pool, set_layout) else Err(abi.VK_ERROR_DEVICE_LOST) end
   pub def update_descriptor_set_buffer!(dst_set: UInt64, dst_binding: UInt32, desc_type: UInt32, buf: UInt64, offset: UInt64, range: UInt64) = if @alive then vobjs.update_descriptor_set_buffer!(dev_ptr, dst_set, dst_binding, desc_type, buf, offset, range) end
   pub def update_descriptor_set_image!(dst_set: UInt64, dst_binding: UInt32, desc_type: UInt32, sampler: UInt64, image_view: UInt64, image_layout: UInt32) = if @alive then vobjs.update_descriptor_set_image!(dev_ptr, dst_set, dst_binding, desc_type, sampler, image_view, image_layout) end
   pub def create_pipeline_layout!(set_layouts: Array[UInt64], push_stage_flags: UInt32, push_size: UInt32) -> Result[UInt64, Int32] = if @alive then vobjs.create_pipeline_layout!(dev_ptr, set_layouts, push_stage_flags, push_size) else Err(abi.VK_ERROR_DEVICE_LOST) end
-  pub def destroy_pipeline_layout!(pl: UInt64) = if @alive then vobjs.destroy_pipeline_layout!(dev_ptr, pl) end
+  pub def destroy_pipeline_layout!(pl: UInt64) = if @alive && pl != 0_u64 then wait_in_flight_submits_if_busy!; vobjs.destroy_pipeline_layout!(dev_ptr, pl) end
   pub def create_compute_pipeline_ext!(shader_mod: UInt64, entry_name: StrView, layout: UInt64, spec_entries: Array[vs.VkSpecMapEntry], spec_data: Array[UInt8]) -> Result[UInt64, Int32] = if @alive then vobjs.create_compute_pipeline_ext!(dev_ptr, shader_mod, entry_name, layout, spec_entries, spec_data) else Err(abi.VK_ERROR_DEVICE_LOST) end
   pub def create_compute_pipeline!(shader_mod: UInt64, entry_name: StrView, layout: UInt64) -> Result[UInt64, Int32] = create_compute_pipeline_ext!(shader_mod, entry_name, layout, Array[vs.VkSpecMapEntry].new, Array[UInt8].new)
   pub def create_graphics_pipeline_ext!(desc: vs.VkGraphicsPipelineDesc) -> Result[UInt64, Int32] = if @alive then vobjs.create_graphics_pipeline_ext!(dev_ptr, desc) else Err(abi.VK_ERROR_DEVICE_LOST) end
   pub def create_graphics_pipeline!(vert_mod: UInt64, frag_mod: UInt64, entry_name: StrView, layout: UInt64, render_pass: UInt64) -> Result[UInt64, Int32] = create_graphics_pipeline_ext!(vs.default_graphics_pipeline_desc(vert_mod, frag_mod, entry_name, layout, render_pass))
-  pub def destroy_pipeline!(pipe: UInt64) = if @alive then vobjs.destroy_pipeline!(dev_ptr, pipe) end
+  pub def destroy_pipeline!(pipe: UInt64) = if @alive && pipe != 0_u64 then wait_in_flight_submits_if_busy!; vobjs.destroy_pipeline!(dev_ptr, pipe) end
   pub def create_render_pass_ext!(desc: vs.VkRenderPassDesc) -> Result[UInt64, Int32] = if @alive then vobjs.create_render_pass_ext!(dev_ptr, desc) else Err(abi.VK_ERROR_DEVICE_LOST) end
   pub def create_color_render_pass!(vk_format: UInt32, final_layout: UInt32) -> Result[UInt64, Int32]
     create_render_pass_ext!(vs.VkRenderPassDesc.new(color_format: vk_format, color_final_layout: final_layout, color_load_op: 1_u32, color_store_op: 0_u32, color_initial_layout: abi.VK_IMAGE_LAYOUT_UNDEFINED, depth_format: 0_u32, depth_load_op: 1_u32, depth_store_op: 0_u32, stencil_load_op: 2_u32, stencil_store_op: 1_u32, samples: 1_u32, depth_final_layout: abi.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL))
   end
-  pub def destroy_render_pass!(rp: UInt64) = if @alive then vobjs.destroy_render_pass!(dev_ptr, rp) end
+  pub def destroy_render_pass!(rp: UInt64) = if @alive && rp != 0_u64 then wait_in_flight_submits_if_busy!; vobjs.destroy_render_pass!(dev_ptr, rp) end
   pub def create_framebuffer_ext!(render_pass: UInt64, attachment_views: Array[UInt64], width: UInt32, height: UInt32, layers: UInt32) -> Result[UInt64, Int32] = if @alive then vobjs.create_framebuffer_ext!(dev_ptr, render_pass, attachment_views, width, height, layers) else Err(abi.VK_ERROR_DEVICE_LOST) end
   pub def create_framebuffer!(render_pass: UInt64, attachment_view: UInt64, width: UInt32, height: UInt32) -> Result[UInt64, Int32]
     mut av = Array[UInt64].with_capacity(1_u64); av.push!(attachment_view)
     create_framebuffer_ext!(render_pass, av, width, height, 1_u32)
   end
-  pub def destroy_framebuffer!(fb: UInt64) = if @alive then vobjs.destroy_framebuffer!(dev_ptr, fb) end
+  pub def destroy_framebuffer!(fb: UInt64) = if @alive && fb != 0_u64 then wait_in_flight_submits_if_busy!; vobjs.destroy_framebuffer!(dev_ptr, fb) end
 
   # ---- Fences, Semaphores (Always-Defer Unmet Timeline DAG), Events & QueryPools ----
 
@@ -787,7 +793,7 @@ impl VkExecDevice
 
   pub def get_semaphore_counter_value(sem: UInt64) -> Result[UInt64, Int32] = if @alive then vsync.get_semaphore_counter_value(dev_ptr, sem) else Err(abi.VK_ERROR_DEVICE_LOST) end
   pub def create_event! -> Result[UInt64, Int32] = if @alive then vsync.create_event!(dev_ptr) else Err(abi.VK_ERROR_DEVICE_LOST) end
-  pub def destroy_event!(ev: UInt64) = if @alive then vsync.destroy_event!(dev_ptr, ev) end
+  pub def destroy_event!(ev: UInt64) = if @alive && ev != 0_u64 then wait_in_flight_submits_if_busy!; vsync.destroy_event!(dev_ptr, ev) end
   pub def set_event!(ev: UInt64) -> Int32 = if @alive then vsync.set_event!(dev_ptr, ev) else abi.VK_ERROR_DEVICE_LOST end
   pub def reset_event!(ev: UInt64) -> Int32 = if @alive then vsync.reset_event!(dev_ptr, ev) else abi.VK_ERROR_DEVICE_LOST end
   pub def get_event_status(ev: UInt64) -> Int32 = if @alive then vsync.get_event_status(dev_ptr, ev) else abi.VK_ERROR_DEVICE_LOST end
@@ -799,7 +805,7 @@ impl VkExecDevice
   end
 
   pub def create_timestamp_query_pool!(query_count: UInt32) -> Result[UInt64, Int32] = create_query_pool_typed!(abi.VK_QUERY_TYPE_TIMESTAMP, query_count)
-  pub def destroy_query_pool!(qp: UInt64) = if @alive then vsync.destroy_query_pool!(dev_ptr, qp) end
+  pub def destroy_query_pool!(qp: UInt64) = if @alive && qp != 0_u64 then wait_in_flight_submits_if_busy!; vsync.destroy_query_pool!(dev_ptr, qp) end
   pub def reset_query_pool!(qp: UInt64, first: UInt32, cnt: UInt32) = if @alive then vsync.reset_query_pool!(dev_ptr, qp, first, cnt) end
   pub def get_query_pool_results_raw!(qp: UInt64, first: UInt32, cnt: UInt32, data_sz: UInt64, stride: UInt64, flags: UInt32) -> (Int32, Array[UInt8])
     return (abi.VK_ERROR_DEVICE_LOST, Array[UInt8].new) if !@alive
@@ -847,6 +853,23 @@ impl VkExecDevice
       end
     end
     retired
+  end
+
+  # Drains any still-in-flight async CBs before destroying Vulkan handles (prevents NVIDIA ICD UAF).
+  pub def wait_in_flight_submits_if_busy!
+    return if !@alive
+    _ = retire_completed_submits!
+    mut any_busy = @readback_in_flight[0] || @readback_in_flight[1]
+    for i in 0...16
+      if @submit_in_flight[i] then any_busy = true; break end
+    end
+    if any_busy
+      _ = device_wait_idle!
+      for j in 0...16
+        @submit_in_flight[j] = false; @submit_owner_fence[j] = 0_u64
+      end
+      @readback_in_flight[0] = false; @readback_in_flight[1] = false
+    end
   end
 
   def acquire_submit_slot! -> Result[UInt64, Int32]

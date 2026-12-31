@@ -354,7 +354,9 @@ impl VmSession
     # Detach imported shared image/semaphore handles from context tables so destroy_all_dxvk_tables!
     # never double-destroys Vulkan handles owned by VM-wide SharedResourceTable / SharedSyncTable.
     for ii in 0_u64...@contexts[ctx_idx].dxvk.imported_shared_img_handles.size.to_u64
-      _ = @contexts[ctx_idx].dxvk.images.remove_val!(@contexts[ctx_idx].dxvk.imported_shared_img_handles[ii])
+      gh = @contexts[ctx_idx].dxvk.imported_shared_img_handles[ii]
+      _ = @contexts[ctx_idx].dxvk.images.remove_val!(gh)
+      _ = @contexts[ctx_idx].replay_table.images.remove_val!(gh)
     end
     @contexts[ctx_idx].dxvk.imported_shared_img_handles = Array[UInt64].new
     for smi in 0_u64...@contexts[ctx_idx].dxvk.imported_shared_sem_handles.size.to_u64

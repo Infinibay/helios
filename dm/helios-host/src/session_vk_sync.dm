@@ -417,6 +417,7 @@ def dispatch_vk_destroy_event!(mut contexts: Array[res.VmContextEntry], ctx_idx:
   raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyEvent missing handle") end
   match contexts[ctx_idx].events.remove!(handle.HeliosHandle.from_raw(raw_h))
     when Ok(ev)
+      _ = contexts[ctx_idx].replay_table.events.remove_val!(raw_h)
       if vk_dev.alive? && ev.vk_handle != 0_u64 then vk_dev.destroy_event!(ev.vk_handle) end
       sa.DispatchOutcome.ok_reply(Array[UInt8].new)
     when Err(e) then sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid event handle")
@@ -471,6 +472,7 @@ def dispatch_vk_destroy_query_pool!(mut contexts: Array[res.VmContextEntry], ctx
   raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyQueryPool missing handle") end
   match contexts[ctx_idx].query_pools.remove!(handle.HeliosHandle.from_raw(raw_h))
     when Ok(qp)
+      _ = contexts[ctx_idx].replay_table.query_pools.remove_val!(raw_h)
       if vk_dev.alive? && qp.vk_handle != 0_u64 then vk_dev.destroy_query_pool!(qp.vk_handle) end
       sa.DispatchOutcome.ok_reply(Array[UInt8].new)
     when Err(e) then sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid query pool handle")

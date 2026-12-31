@@ -391,6 +391,7 @@ pub def dispatch_dxvk_pipe_op!(
     mut r = codec.BinReader.from_bytes(payload)
     h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
     old = contexts[ctx_idx].dxvk.pipelines.remove_val!(h)
+    _ = contexts[ctx_idx].replay_table.pipelines.remove_val!(h)
     if vk_dev.alive? && old != 0_u64 then vk_dev.destroy_pipeline!(old) end
     Some(vk_res_reply(gpu.VK_SUCCESS))
   elsif opcode == op.OP_VK_CREATE_RENDER_PASS2
@@ -399,6 +400,7 @@ pub def dispatch_dxvk_pipe_op!(
     mut r = codec.BinReader.from_bytes(payload)
     h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
     old = contexts[ctx_idx].dxvk.render_passes.remove_val!(h)
+    _ = contexts[ctx_idx].replay_table.render_passes.remove_val!(h)
     if vk_dev.alive? && old != 0_u64 then vk_dev.destroy_render_pass!(old) end
     Some(vk_res_reply(gpu.VK_SUCCESS))
   elsif opcode == op.OP_VK_CREATE_FRAMEBUFFER
@@ -407,6 +409,7 @@ pub def dispatch_dxvk_pipe_op!(
     mut r = codec.BinReader.from_bytes(payload)
     h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
     old = contexts[ctx_idx].dxvk.framebuffers.remove_val!(h)
+    _ = contexts[ctx_idx].replay_table.framebuffers.remove_val!(h)
     if vk_dev.alive? && old != 0_u64 then vk_dev.destroy_framebuffer!(old) end
     Some(vk_res_reply(gpu.VK_SUCCESS))
   else

@@ -576,7 +576,8 @@ pub def dispatch_dxvk_res_op!(
     mut r = codec.BinReader.from_bytes(payload)
     h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
     old = contexts[ctx_idx].dxvk.buffer_views.remove_val!(h)
-    if vk_dev.alive? && old != 0_u64 then dffi.destroy_buffer_view_raw!(vk_dev.device_ptr, old) end
+    _ = contexts[ctx_idx].replay_table.buffer_views.remove_val!(h)
+    if vk_dev.alive? && old != 0_u64 then vk_dev.wait_in_flight_submits_if_busy!; dffi.destroy_buffer_view_raw!(vk_dev.device_ptr, old) end
     Some(vk_res_reply(gpu.VK_SUCCESS))
   elsif opcode == op.OP_VK_CREATE_IMAGE
     Some(dispatch_dxvk_create_image!(mut contexts, ctx_idx, mut vk_dev, payload))
@@ -584,6 +585,7 @@ pub def dispatch_dxvk_res_op!(
     mut r = codec.BinReader.from_bytes(payload)
     h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
     old = contexts[ctx_idx].dxvk.images.remove_val!(h)
+    _ = contexts[ctx_idx].replay_table.images.remove_val!(h)
     if vk_dev.alive? && old != 0_u64 then vk_dev.destroy_image!(old) end
     Some(vk_res_reply(gpu.VK_SUCCESS))
   elsif opcode == op.OP_VK_GET_IMAGE_MEM_REQS
@@ -598,6 +600,7 @@ pub def dispatch_dxvk_res_op!(
     mut r = codec.BinReader.from_bytes(payload)
     h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
     old = contexts[ctx_idx].dxvk.image_views.remove_val!(h)
+    _ = contexts[ctx_idx].replay_table.image_views.remove_val!(h)
     if vk_dev.alive? && old != 0_u64 then vk_dev.destroy_image_view!(old) end
     Some(vk_res_reply(gpu.VK_SUCCESS))
   elsif opcode == op.OP_VK_CREATE_SAMPLER
@@ -606,6 +609,7 @@ pub def dispatch_dxvk_res_op!(
     mut r = codec.BinReader.from_bytes(payload)
     h = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
     old = contexts[ctx_idx].dxvk.samplers.remove_val!(h)
+    _ = contexts[ctx_idx].replay_table.samplers.remove_val!(h)
     if vk_dev.alive? && old != 0_u64 then vk_dev.destroy_sampler!(old) end
     Some(vk_res_reply(gpu.VK_SUCCESS))
   elsif opcode == op.OP_VK_CREATE_SAMPLER_YCBCR

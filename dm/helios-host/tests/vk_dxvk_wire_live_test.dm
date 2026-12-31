@@ -897,6 +897,30 @@ def test_live_dxvk_wire_compute_graphics_wsi_end_to_end
   mut w_rdp = codec.BinWriter.create; w_rdp.write_u64!(dp_h); w_rdp.write_u32!(0_u32)
   assert_vk_ok("s52", call_pkt!(mut vm, op.OP_VK_RESET_DESC_POOL, dev_ctx, w_rdp.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
 
+  # Regression (#822): destroy pipeline + image_view then replay HCMD referencing destroyed handles (0 UAF, 0 NVIDIA fault!)
+  mut w_dgp = codec.BinWriter.create; w_dgp.write_u64!(gp_h)
+  assert_vk_ok("s53a", call_pkt!(mut vm, op.OP_VK_DESTROY_PIPELINE, dev_ctx, w_dgp.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
+  mut w_div = codec.BinWriter.create; w_div.write_u64!(sc_iv0)
+  assert_vk_ok("s53b", call_pkt!(mut vm, op.OP_VK_DESTROY_IMAGE_VIEW, dev_ctx, w_div.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
+  mut uaf_hcmd = hcmd_new
+  mut br_stale = codec.BinWriter.create
+  br_stale.write_u32!(0_u32); br_stale.write_u32!(1_u32); br_stale.write_u32!(0_u32); br_stale.write_u8!(0_u8); br_stale.write_u8!(0_u8); br_stale.write_u16!(0_u16)
+  br_stale.write_i32!(0_i32); br_stale.write_i32!(0_i32); br_stale.write_u32!(64_u32); br_stale.write_u32!(64_u32)
+  br_stale.write_u32!(1_u32)
+  br_stale.write_u64!(sc_iv0); br_stale.write_u64!(0_u64); br_stale.write_u32!(2_u32); br_stale.write_u32!(0_u32); br_stale.write_u32!(0_u32); br_stale.write_u32!(1_u32); br_stale.write_u32!(0_u32); br_stale.write_u32!(0_u32)
+  br_stale.write_u32!(0_u32); br_stale.write_u32!(0_u32); br_stale.write_u32!(0_u32); br_stale.write_u32!(0_u32)
+  push_hcmd_rec!(mut uaf_hcmd, cmd_stream.CMD_OP_BEGIN_RENDERING, 0_u16, br_stale.to_array.as_bytes)
+  mut bp_stale = codec.BinWriter.create; bp_stale.write_u64!(gp_h); bp_stale.write_u32!(0_u32); bp_stale.write_u32!(0_u32)
+  push_hcmd_rec!(mut uaf_hcmd, cmd_stream.CMD_OP_BIND_PIPELINE, 0_u16, bp_stale.to_array.as_bytes)
+  mut dr_stale = codec.BinWriter.create; dr_stale.write_u32!(3_u32); dr_stale.write_u32!(1_u32); dr_stale.write_u32!(0_u32); dr_stale.write_u32!(0_u32)
+  push_hcmd_rec!(mut uaf_hcmd, cmd_stream.CMD_OP_DRAW, 0_u16, dr_stale.to_array.as_bytes)
+  push_hcmd_rec!(mut uaf_hcmd, cmd_stream.CMD_OP_END_RENDERING, 0_u16, Array[UInt8].new.as_bytes)
+  uaf_bytes = hcmd_finish(uaf_hcmd)
+  mut w_uaf_sub = codec.BinWriter.create
+  w_uaf_sub.write_u32!(0_u32); w_uaf_sub.write_u32!(0_u32); w_uaf_sub.write_u64!(0_u64); w_uaf_sub.write_u64!(0_u64)
+  w_uaf_sub.write_u32!(0_u32); w_uaf_sub.write_u32!(0_u32); w_uaf_sub.write_u32!(1_u32); w_uaf_sub.write_bytes!(uaf_bytes.as_bytes)
+  assert_vk_ok("s53c", call_pkt!(mut vm, op.OP_VK_QUEUE_SUBMIT2, dev_ctx, w_uaf_sub.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
+
   _ = call_pkt!(mut vm, op.OP_VK_DESTROY_DEVICE, dev_ctx, Array[UInt8].new.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
   _ = call_pkt!(mut vm, op.OP_CTRL_DESTROY_CONTEXT, inst_ctx, Array[UInt8].new.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
   t.eq!(vram.total_allocated, 0_u64)

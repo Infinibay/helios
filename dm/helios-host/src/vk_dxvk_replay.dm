@@ -121,9 +121,17 @@ def replay_push_descriptors!(dev_ptr: RawPtr, cb_ptr: RawPtr, p: Bytes, off: UIn
   _ = keep.size
 end
 
-def replay_dxvk_draws!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: replay.VkReplayTable, mut c: drext.DxvkCounters)
+struct DxvkReplayScope
+  in_dyn_rendering: Bool
+  in_render_pass: Bool
+  gfx_pipe_bound: Bool
+  compute_pipe_bound: Bool
+end
+
+def replay_dxvk_draws!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: replay.VkReplayTable, mut c: drext.DxvkCounters, scope: DxvkReplayScope)
   mut cur = CmdRecCursor.from_bytes(p)
   if opc == cmd_stream.CMD_OP_DRAW
+    return if !scope.gfx_pipe_bound || (!scope.in_dyn_rendering && !scope.in_render_pass)
     match cur.take_pod!(16_u64)
       when Some(o)
         trusted(reason: "vkCmdDraw") do replay.vkcmd.cmd_draw(cb_ptr, endian.read_le_u32(p, o), endian.read_le_u32(p, o + 4_u64), endian.read_le_u32(p, o + 8_u64), endian.read_le_u32(p, o + 12_u64)) end
@@ -131,6 +139,7 @@ def replay_dxvk_draws!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: replay.VkRe
       when None then ()
     end
   elsif opc == cmd_stream.CMD_OP_DRAW_INDEXED
+    return if !scope.gfx_pipe_bound || (!scope.in_dyn_rendering && !scope.in_render_pass)
     match cur.take_pod!(24_u64)
       when Some(o)
         trusted(reason: "vkCmdDrawIndexed") do replay.vkcmd.cmd_draw_indexed(cb_ptr, endian.read_le_u32(p, o), endian.read_le_u32(p, o + 4_u64), endian.read_le_u32(p, o + 8_u64), endian.read_le_i32(p, o + 12_u64), endian.read_le_u32(p, o + 16_u64)) end
@@ -138,6 +147,7 @@ def replay_dxvk_draws!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: replay.VkRe
       when None then ()
     end
   elsif opc == cmd_stream.CMD_OP_DRAW_INDIRECT || opc == cmd_stream.CMD_OP_DRAW_INDEXED_INDIRECT
+    return if !scope.gfx_pipe_bound || (!scope.in_dyn_rendering && !scope.in_render_pass)
     match cur.take_pod!(24_u64)
       when Some(o)
         vb = table.buffers.get(endian.read_le_u64(p, o))
@@ -152,6 +162,7 @@ def replay_dxvk_draws!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: replay.VkRe
       when None then ()
     end
   elsif opc == 0x0005_u16 || opc == 0x0006_u16
+    return if !scope.gfx_pipe_bound || (!scope.in_dyn_rendering && !scope.in_render_pass)
     match cur.take_pod!(40_u64)
       when Some(o)
         vb = table.buffers.get(endian.read_le_u64(p, o)); cb = table.buffers.get(endian.read_le_u64(p, o + 16_u64))
@@ -166,6 +177,7 @@ def replay_dxvk_draws!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: replay.VkRe
       when None then ()
     end
   elsif opc == cmd_stream.CMD_OP_DISPATCH
+    return if !scope.compute_pipe_bound
     match cur.take_pod!(12_u64)
       when Some(o)
         trusted(reason: "vkCmdDispatch") do replay.vkcmd.cmd_dispatch(cb_ptr, endian.read_le_u32(p, o), endian.read_le_u32(p, o + 4_u64), endian.read_le_u32(p, o + 8_u64)) end
@@ -173,6 +185,7 @@ def replay_dxvk_draws!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: replay.VkRe
       when None then ()
     end
   elsif opc == cmd_stream.CMD_OP_DISPATCH_INDIRECT
+    return if !scope.compute_pipe_bound
     match cur.take_pod!(16_u64)
       when Some(o)
         vb = table.buffers.get(endian.read_le_u64(p, o))
@@ -183,6 +196,7 @@ def replay_dxvk_draws!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: replay.VkRe
       when None then ()
     end
   elsif opc == 0x0009_u16
+    return if !scope.compute_pipe_bound
     match cur.take_slice!(4_u64, 6_u64)
       when Some((o, cnt))
         if cnt == 6_u64
@@ -194,13 +208,15 @@ def replay_dxvk_draws!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: replay.VkRe
   end
 end
 
-def replay_dxvk_bind_desc!(dev_ptr: RawPtr, cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: replay.VkReplayTable)
+def replay_dxvk_bind_desc!(dev_ptr: RawPtr, cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: replay.VkReplayTable, mut scope: DxvkReplayScope)
   mut cur = CmdRecCursor.from_bytes(p)
   if opc == cmd_stream.CMD_OP_BIND_PIPELINE
     match cur.take_pod!(16_u64)
       when Some(o)
+        bp = endian.read_le_u32(p, o + 8_u64)
         pipe = table.pipelines.get(endian.read_le_u64(p, o))
-        if pipe != 0_u64 then trusted(reason: "vkCmdBindPipeline") do replay.vkcmd.cmd_bind_pipeline(cb_ptr, endian.read_le_u32(p, o + 8_u64), pipe) end end
+        if bp == 0_u32 then scope.gfx_pipe_bound = (pipe != 0_u64) elsif bp == 1_u32 then scope.compute_pipe_bound = (pipe != 0_u64) end
+        if pipe != 0_u64 then trusted(reason: "vkCmdBindPipeline") do replay.vkcmd.cmd_bind_pipeline(cb_ptr, bp, pipe) end end
       when None then ()
     end
   elsif opc == cmd_stream.CMD_OP_BIND_DESCRIPTOR_SETS
@@ -397,10 +413,11 @@ def build_dep_info_barriers!(
   (mc, bc, ic)
 end
 
-def pack_rendering_att!(p: Bytes, so: UInt64, table: replay.VkReplayTable, mut dst: Array[UInt8], doff: Int64)
+def pack_rendering_att!(p: Bytes, so: UInt64, table: replay.VkReplayTable, mut dst: Array[UInt8], doff: Int64) -> UInt64
   iv_g = endian.read_le_u64(p, so); riv_g = endian.read_le_u64(p, so + 8_u64)
+  vk_iv = if iv_g == 0_u64 then 0_u64 else table.image_views.get(iv_g) end
   abi.put_u32!(mut dst, doff, dffi.STYPE_RENDERING_ATTACHMENT_INFO)
-  abi.put_u64!(mut dst, doff + 16, if iv_g == 0_u64 then 0_u64 else table.image_views.get(iv_g) end)
+  abi.put_u64!(mut dst, doff + 16, vk_iv)
   abi.put_u32!(mut dst, doff + 24, dffi.sanitize_headless_layout(endian.read_le_u32(p, so + 16_u64)))
   abi.put_u32!(mut dst, doff + 28, endian.read_le_u32(p, so + 20_u64))
   abi.put_u64!(mut dst, doff + 32, if riv_g == 0_u64 then 0_u64 else table.image_views.get(riv_g) end)
@@ -410,6 +427,7 @@ def pack_rendering_att!(p: Bytes, so: UInt64, table: replay.VkReplayTable, mut d
   for k in 0...4
     abi.put_u32!(mut dst, doff + 52 + k * 4, endian.read_le_u32(p, so + 40_u64 + k.to_u64 * 4_u64))
   end
+  vk_iv
 end
 
 def replay_dxvk_wait_events2!(cb_ptr: RawPtr, mut cur: CmdRecCursor, p: Bytes, table: replay.VkReplayTable)
@@ -441,7 +459,7 @@ def replay_dxvk_wait_events2!(cb_ptr: RawPtr, mut cur: CmdRecCursor, p: Bytes, t
   end
 end
 
-def replay_dxvk_begin_rendering!(cb_ptr: RawPtr, mut cur: CmdRecCursor, p: Bytes, table: replay.VkReplayTable)
+def replay_dxvk_begin_rendering!(cb_ptr: RawPtr, mut cur: CmdRecCursor, p: Bytes, table: replay.VkReplayTable, mut scope: DxvkReplayScope)
   match cur.take_pod!(32_u64)
     when Some(ho)
       flags = endian.read_le_u32(p, ho) & (0xFFFF_FFFF_u32 ^ 1_u32)
@@ -450,12 +468,15 @@ def replay_dxvk_begin_rendering!(cb_ptr: RawPtr, mut cur: CmdRecCursor, p: Bytes
       match cur.take_slice!(56_u64, 32_u64)
         when Some((co, ccnt))
           mut cols = Array[UInt8].filled(if ccnt == 0_u64 then 72_u64 else ccnt * 72_u64 end, 0_u8)
+          mut all_cols_ok = true
           for i in 0_u64...ccnt
-            pack_rendering_att!(p, co + i * 56_u64, table, mut cols, i.to_int * 72)
+            if pack_rendering_att!(p, co + i * 56_u64, table, mut cols, i.to_int * 72) == 0_u64 then all_cols_ok = false end
           end
           mut d_att = Array[UInt8].filled(72_u64, 0_u8); mut s_att = Array[UInt8].filled(72_u64, 0_u8)
-          if has_d then match cur.take_pod!(56_u64) when Some(doff) then pack_rendering_att!(p, doff, table, mut d_att, 0) when None then () end end
-          if has_s then match cur.take_pod!(56_u64) when Some(soff) then pack_rendering_att!(p, soff, table, mut s_att, 0) when None then () end end
+          mut eff_d = false; mut eff_s = false
+          if has_d then match cur.take_pod!(56_u64) when Some(doff) then eff_d = pack_rendering_att!(p, doff, table, mut d_att, 0) != 0_u64 when None then () end end
+          if has_s then match cur.take_pod!(56_u64) when Some(soff) then eff_s = pack_rendering_att!(p, soff, table, mut s_att, 0) != 0_u64 when None then () end end
+          return if ccnt > 0_u64 && !all_cols_ok
           mut ri = Array[UInt8].filled(72_u64, 0_u8)
           abi.put_u32!(mut ri, 0, dffi.STYPE_RENDERING_INFO); abi.put_u32!(mut ri, 16, flags)
           for k in 0...4
@@ -463,16 +484,17 @@ def replay_dxvk_begin_rendering!(cb_ptr: RawPtr, mut cur: CmdRecCursor, p: Bytes
           end
           abi.put_u32!(mut ri, 36, if lcnt == 0_u32 then 1_u32 else lcnt end); abi.put_u32!(mut ri, 40, vmask); abi.put_u32!(mut ri, 44, ccnt.to_u32)
           if ccnt > 0_u64 then abi.put_u64!(mut ri, 48, ffi.ptr_to_u64(cols.as_ptr)) end
-          if has_d then abi.put_u64!(mut ri, 56, ffi.ptr_to_u64(d_att.as_ptr)) end
-          if has_s then abi.put_u64!(mut ri, 64, ffi.ptr_to_u64(s_att.as_ptr)) end
+          if eff_d then abi.put_u64!(mut ri, 56, ffi.ptr_to_u64(d_att.as_ptr)) end
+          if eff_s then abi.put_u64!(mut ri, 64, ffi.ptr_to_u64(s_att.as_ptr)) end
           trusted(reason: "vkCmdBeginRendering(DXVK)") do dffi.vkdxvk.cmd_begin_rendering(cb_ptr, ri.as_ptr) end
+          scope.in_dyn_rendering = true
         when None then ()
       end
     when None then ()
   end
 end
 
-def replay_dxvk_sync_render!(cb_ptr: RawPtr, opc: UInt16, rflags: UInt16, p: Bytes, table: replay.VkReplayTable)
+def replay_dxvk_sync_render!(cb_ptr: RawPtr, opc: UInt16, rflags: UInt16, p: Bytes, table: replay.VkReplayTable, mut scope: DxvkReplayScope)
   mut cur = CmdRecCursor.from_bytes(p)
   if opc == cmd_stream.CMD_OP_PIPELINE_BARRIER2
     mut mb = Array[UInt8].new; mut bb = Array[UInt8].new; mut ib = Array[UInt8].new
@@ -508,9 +530,12 @@ def replay_dxvk_sync_render!(cb_ptr: RawPtr, opc: UInt16, rflags: UInt16, p: Byt
   elsif opc == cmd_stream.CMD_OP_WAIT_EVENTS2
     replay_dxvk_wait_events2!(cb_ptr, mut cur, p, table)
   elsif opc == cmd_stream.CMD_OP_BEGIN_RENDERING
-    replay_dxvk_begin_rendering!(cb_ptr, mut cur, p, table)
+    replay_dxvk_begin_rendering!(cb_ptr, mut cur, p, table, mut scope)
   elsif opc == cmd_stream.CMD_OP_END_RENDERING
-    trusted(reason: "vkCmdEndRendering(DXVK)") do dffi.vkdxvk.cmd_end_rendering(cb_ptr) end
+    if scope.in_dyn_rendering
+      trusted(reason: "vkCmdEndRendering(DXVK)") do dffi.vkdxvk.cmd_end_rendering(cb_ptr) end
+      scope.in_dyn_rendering = false
+    end
   elsif opc == cmd_stream.CMD_OP_BEGIN_RENDER_PASS2
     match cur.take_pod!(40_u64)
       when Some(ho)
@@ -531,16 +556,21 @@ def replay_dxvk_sync_render!(cb_ptr: RawPtr, opc: UInt16, rflags: UInt16, p: Byt
               end
               abi.put_u32!(mut bi, 48, ccnt.to_u32); if ccnt > 0_u64 then abi.put_u64!(mut bi, 56, ffi.ptr_to_u64(cv.as_ptr)) end
               trusted(reason: "vkCmdBeginRenderPass(DXVK)") do replay.vkcmd.cmd_begin_render_pass(cb_ptr, bi.as_ptr, 0_u32) end
+              scope.in_render_pass = true
             end
           when None then ()
         end
       when None then ()
     end
   elsif opc == 0x0027_u16
-    trusted(reason: "vkCmdNextSubpass(DXVK)") do dffi.vkdxvk.cmd_next_subpass(cb_ptr, 0_u32) end
+    if scope.in_render_pass then trusted(reason: "vkCmdNextSubpass(DXVK)") do dffi.vkdxvk.cmd_next_subpass(cb_ptr, 0_u32) end end
   elsif opc == cmd_stream.CMD_OP_END_RENDER_PASS2
-    trusted(reason: "vkCmdEndRenderPass(DXVK)") do replay.vkcmd.cmd_end_render_pass(cb_ptr) end
+    if scope.in_render_pass
+      trusted(reason: "vkCmdEndRenderPass(DXVK)") do replay.vkcmd.cmd_end_render_pass(cb_ptr) end
+      scope.in_render_pass = false
+    end
   elsif opc == 0x0029_u16
+    return if !scope.in_render_pass && !scope.in_dyn_rendering
     _ = cur.take_pod!(8_u64)
     a_opt = cur.take_slice!(24_u64, 32_u64); r_opt = cur.take_slice!(24_u64, 64_u64)
     match (a_opt, r_opt)
@@ -579,6 +609,7 @@ pub def record_dxvk_hcmd_into_cb!(
       return abi.HcmdReplayStats.new(vk_result: abi.VK_ERROR_UNKNOWN, records_replayed: 0_u64, dispatches_executed: 0_u64, draws_executed: 0_u64, copies_executed: 0_u64, clears_executed: 0_u64)
   end
   mut c = drext.DxvkCounters.new(dispatches: 0_u64, draws: 0_u64, copies: 0_u64, clears: 0_u64)
+  mut scope = DxvkReplayScope.new(in_dyn_rendering: false, in_render_pass: false, gfx_pipe_bound: false, compute_pipe_bound: false)
   mut recs: UInt64 = 0_u64
   while recs < 65536_u64
     match sr.next_record!
@@ -589,13 +620,13 @@ pub def record_dxvk_hcmd_into_cb!(
             recs += 1_u64
             opc = rec.header.opcode
             if opc >= 0x0001_u16 && opc <= 0x0009_u16
-              replay_dxvk_draws!(cb_ptr, opc, rec.payload, table, mut c)
+              replay_dxvk_draws!(cb_ptr, opc, rec.payload, table, mut c, scope)
             elsif opc >= 0x0010_u16 && opc <= 0x0013_u16
-              replay_dxvk_bind_desc!(dev_ptr, cb_ptr, opc, rec.payload, table)
+              replay_dxvk_bind_desc!(dev_ptr, cb_ptr, opc, rec.payload, table, mut scope)
             elsif opc >= 0x0014_u16 && opc <= 0x0017_u16
               replay_dxvk_bind_vb_ib!(cb_ptr, opc, rec.payload, table)
             elsif opc >= 0x0020_u16 && opc <= 0x0029_u16
-              replay_dxvk_sync_render!(cb_ptr, opc, rec.header.flags, rec.payload, table)
+              replay_dxvk_sync_render!(cb_ptr, opc, rec.header.flags, rec.payload, table, mut scope)
             elsif opc >= 0x0030_u16 && opc <= 0x0039_u16
               drext.replay_dxvk_transfer!(cb_ptr, opc, rec.payload, table, mut c)
             else

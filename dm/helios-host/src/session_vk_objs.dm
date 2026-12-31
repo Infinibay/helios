@@ -80,6 +80,7 @@ def dispatch_vk_destroy_image!(mut contexts: Array[res.VmContextEntry], ctx_idx:
   raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyImage missing handle") end
   match contexts[ctx_idx].images.remove!(handle.HeliosHandle.from_raw(raw_h))
     when Ok(entry)
+      _ = contexts[ctx_idx].replay_table.images.remove_val!(raw_h)
       if vk_dev.alive? && entry.vk_handle != 0_u64 then vk_dev.destroy_image!(entry.vk_handle) end
       sa.DispatchOutcome.ok_reply(Array[UInt8].new)
     when Err(e) then sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid image handle")
@@ -196,6 +197,7 @@ def dispatch_vk_destroy_image_view!(mut contexts: Array[res.VmContextEntry], ctx
   raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyImageView missing handle") end
   match contexts[ctx_idx].image_views.remove!(handle.HeliosHandle.from_raw(raw_h))
     when Ok(v)
+      _ = contexts[ctx_idx].replay_table.image_views.remove_val!(raw_h)
       if vk_dev.alive? && v.vk_handle != 0_u64 then vk_dev.destroy_image_view!(v.vk_handle) end
       sa.DispatchOutcome.ok_reply(Array[UInt8].new)
     when Err(e) then sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid image view handle")
@@ -236,6 +238,7 @@ def dispatch_vk_destroy_sampler!(mut contexts: Array[res.VmContextEntry], ctx_id
   raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroySampler missing handle") end
   match contexts[ctx_idx].samplers.remove!(handle.HeliosHandle.from_raw(raw_h))
     when Ok(s)
+      _ = contexts[ctx_idx].replay_table.samplers.remove_val!(raw_h)
       if vk_dev.alive? && s.vk_handle != 0_u64 then vk_dev.destroy_sampler!(s.vk_handle) end
       sa.DispatchOutcome.ok_reply(Array[UInt8].new)
     when Err(e) then sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid sampler handle")
@@ -473,6 +476,7 @@ def dispatch_vk_destroy_pipeline_layout!(mut contexts: Array[res.VmContextEntry]
   raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyPipelineLayout missing handle") end
   match contexts[ctx_idx].pipeline_layouts.remove!(handle.HeliosHandle.from_raw(raw_h))
     when Ok(pl)
+      _ = contexts[ctx_idx].replay_table.pipeline_layouts.remove_val!(raw_h)
       if vk_dev.alive? && pl.vk_handle != 0_u64 then vk_dev.destroy_pipeline_layout!(pl.vk_handle) end
       sa.DispatchOutcome.ok_reply(Array[UInt8].new)
     when Err(e) then sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid pipeline layout handle")
@@ -662,6 +666,7 @@ def dispatch_vk_destroy_pipeline!(mut contexts: Array[res.VmContextEntry], ctx_i
   raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyPipeline missing handle") end
   match contexts[ctx_idx].pipelines.remove!(handle.HeliosHandle.from_raw(raw_h))
     when Ok(p)
+      _ = contexts[ctx_idx].replay_table.pipelines.remove_val!(raw_h)
       if vk_dev.alive? && p.vk_handle != 0_u64 then vk_dev.destroy_pipeline!(p.vk_handle) end
       sa.DispatchOutcome.ok_reply(Array[UInt8].new)
     when Err(e) then sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid pipeline handle")
@@ -713,6 +718,7 @@ def dispatch_vk_destroy_render_pass!(mut contexts: Array[res.VmContextEntry], ct
   raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyRenderPass missing handle") end
   match contexts[ctx_idx].render_passes.remove!(handle.HeliosHandle.from_raw(raw_h))
     when Ok(rp)
+      _ = contexts[ctx_idx].replay_table.render_passes.remove_val!(raw_h)
       if vk_dev.alive? && rp.vk_handle != 0_u64 then vk_dev.destroy_render_pass!(rp.vk_handle) end
       sa.DispatchOutcome.ok_reply(Array[UInt8].new)
     when Err(e) then sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid render pass handle")
@@ -771,6 +777,7 @@ def dispatch_vk_destroy_framebuffer!(mut contexts: Array[res.VmContextEntry], ct
   raw_h = match r.read_u64! when Ok(v) then v when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::MalformedPayload, "DestroyFramebuffer missing handle") end
   match contexts[ctx_idx].framebuffers.remove!(handle.HeliosHandle.from_raw(raw_h))
     when Ok(fb)
+      _ = contexts[ctx_idx].replay_table.framebuffers.remove_val!(raw_h)
       if vk_dev.alive? && fb.vk_handle != 0_u64 then vk_dev.destroy_framebuffer!(fb.vk_handle) end
       sa.DispatchOutcome.ok_reply(Array[UInt8].new)
     when Err(e) then sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::InvalidHandle, "invalid framebuffer handle")
