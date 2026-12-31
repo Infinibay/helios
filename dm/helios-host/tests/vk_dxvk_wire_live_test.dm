@@ -547,6 +547,21 @@ def test_live_dxvk_wire_compute_graphics_wsi_end_to_end
   w_gp.write_bool!(false); w_gp.write_u32!(0_u32); w_gp.write_bool!(false); w_gp.write_u32!(0_u32); w_gp.write_bool!(false); w_gp.write_bool!(false)
   assert_vk_ok("s27", call_pkt!(mut vm, op.OP_VK_CREATE_GRAPHICS_PIPELINES, dev_ctx, w_gp.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas))
 
+  # Regression (#813): unregistered PS handle (0x57) or 0 stages must return VK_ERROR_UNKNOWN without trapping NVIDIA driver!
+  mut w_bad_gp = codec.BinWriter.create
+  w_bad_gp.write_u64!(0_u64); w_bad_gp.write_u32!(1_u32)
+  w_bad_gp.write_u64!(0x0E020001_00000099_u64); w_bad_gp.write_u32!(0_u32)
+  w_bad_gp.write_u32!(2_u32)
+  w_bad_gp.write_u32!(0_u32); w_bad_gp.write_u32!(0x0000_0001_u32); w_bad_gp.write_u64!(vs_h); w_bad_gp.write_str!("main"); w_bad_gp.write_u32!(0_u32); _ = w_bad_gp.write_bytes!(Array[UInt8].new.as_bytes); w_bad_gp.write_u32!(0_u32)
+  w_bad_gp.write_u32!(0_u32); w_bad_gp.write_u32!(0x0000_0010_u32); w_bad_gp.write_u64!(0x57_u64); w_bad_gp.write_str!("main"); w_bad_gp.write_u32!(0_u32); _ = w_bad_gp.write_bytes!(Array[UInt8].new.as_bytes); w_bad_gp.write_u32!(0_u32)
+  r_bad_gp = call_pkt!(mut vm, op.OP_VK_CREATE_GRAPHICS_PIPELINES, dev_ctx, w_bad_gp.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
+  t.eq!(endian.read_le_i32(r_bad_gp.reply_payload.as_bytes, 0_u64) != 0_i32, true)
+  mut w_zero_gp = codec.BinWriter.create
+  w_zero_gp.write_u64!(0_u64); w_zero_gp.write_u32!(1_u32)
+  w_zero_gp.write_u64!(0x0E020001_0000009A_u64); w_zero_gp.write_u32!(0_u32); w_zero_gp.write_u32!(0_u32)
+  r_zero_gp = call_pkt!(mut vm, op.OP_VK_CREATE_GRAPHICS_PIPELINES, dev_ctx, w_zero_gp.to_array.as_bytes, mut auth_mgr, mut vram, mut drr, mut cas)
+  t.eq!(endian.read_le_i32(r_zero_gp.reply_payload.as_bytes, 0_u64) != 0_i32, true)
+
   # 6. Sync: Timeline Semaphore (sync_slot=11), Binary Acquire Semaphore, Guest Fence (sync_slot=10), Event, QueryPool, Calibrated Timestamps
   sem_h: UInt64 = 0x16020001_00000001_u64
   mut w_sem = codec.BinWriter.create; w_sem.write_u64!(sem_h); w_sem.write_bool!(true); w_sem.write_u64!(5_u64); w_sem.write_u16!(11_u16)

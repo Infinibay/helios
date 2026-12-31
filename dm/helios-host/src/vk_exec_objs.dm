@@ -272,6 +272,7 @@ pub def create_compute_pipeline_ext!(
   spec_entries: Array[vs.VkSpecMapEntry],
   spec_data: Array[UInt8]
 ) -> Result[UInt64, Int32]
+  return Err(abi.VK_ERROR_UNKNOWN) if shader_mod == 0_u64 || layout == 0_u64
   ep = entry_name.to_string
   spec_map_buf = pack_spec_map_entries(spec_entries)
   has_spec = spec_entries.size > 0 && spec_data.size > 0
@@ -346,6 +347,7 @@ def pack_vertex_buffers_and_attrs(d: vs.VkGraphicsPipelineDesc) -> (Array[UInt8]
 end
 
 pub def create_graphics_pipeline_ext!(dev_ptr: RawPtr, d: vs.VkGraphicsPipelineDesc) -> Result[UInt64, Int32]
+  return Err(abi.VK_ERROR_UNKNOWN) if d.vert_mod == 0_u64 || d.layout == 0_u64 || d.render_pass == 0_u64
   ep_u64 = ffi.ptr_to_u64(d.entry_name.as_bytes.as_ptr)
   spec_map = pack_spec_map_entries(d.spec_entries)
   has_spec = d.spec_entries.size > 0 && d.spec_data.size > 0

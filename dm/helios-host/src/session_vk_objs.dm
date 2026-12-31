@@ -634,7 +634,10 @@ def dispatch_vk_create_graphics_pipeline!(mut contexts: Array[res.VmContextEntry
   mut desc = vs.default_graphics_pipeline_desc(vsh.vk_handle, fs_vk, entry, pl.vk_handle, rp.vk_handle)
   parse_graphics_pipeline_ext!(mut r, mut desc)
   mut vk_h: UInt64 = 0_u64
-  if vk_dev.alive? && vsh.vk_handle != 0_u64 && pl.vk_handle != 0_u64 && rp.vk_handle != 0_u64
+  if vk_dev.alive?
+    if vsh.vk_handle == 0_u64 || pl.vk_handle == 0_u64 || rp.vk_handle == 0_u64 || (fs_raw != 0_u64 && fs_vk == 0_u64)
+      return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::InvalidHandle, "null VkShaderModule, VkPipelineLayout, or VkRenderPass handle")
+    end
     vk_h = match vk_dev.create_graphics_pipeline_ext!(desc)
       when Ok(p) then p
       when Err(rc)

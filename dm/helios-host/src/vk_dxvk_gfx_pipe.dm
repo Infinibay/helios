@@ -46,10 +46,10 @@ struct ParsedGfxStages
   ok: Bool
 end
 
-def decode_gfx_stages!(mut r: codec.BinReader, contexts: Array[res.VmContextEntry], ctx_idx: UInt64) -> ParsedGfxStages
+def decode_gfx_stages!(mut r: codec.BinReader, contexts: Array[res.VmContextEntry], ctx_idx: UInt64, vk_dev_alive: Bool) -> ParsedGfxStages
   scnt = match r.read_u32! when Ok(v) then v when Err(_) then return ParsedGfxStages.new(count: 0_u32, buf: Array[UInt8].new, keep: Array[Array[UInt8]].new, ok: false) end
-  if scnt > 16_u32 then return ParsedGfxStages.new(count: 0_u32, buf: Array[UInt8].new, keep: Array[Array[UInt8]].new, ok: false) end
-  mut buf = Array[UInt8].filled(if scnt == 0_u32 then 48_u64 else scnt.to_u64 * 48_u64 end, 0_u8)
+  if scnt == 0_u32 || scnt > 16_u32 then return ParsedGfxStages.new(count: 0_u32, buf: Array[UInt8].new, keep: Array[Array[UInt8]].new, ok: false) end
+  mut buf = Array[UInt8].filled(scnt.to_u64 * 48_u64, 0_u8)
   mut keep = Array[Array[UInt8]].new
   for i in 0_u32...scnt
     sflags = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
@@ -90,12 +90,17 @@ def decode_gfx_stages!(mut r: codec.BinReader, contexts: Array[res.VmContextEntr
       pnext = ffi.ptr_to_u64(sg_ci.as_ptr)
       keep.push!(take sg_ci)
     end
+    vk_mod = contexts[ctx_idx].dxvk.shaders.get(mod_h)
+    if vk_dev_alive && vk_mod == 0_u64
+      dt.log_error_line(dt.format_vk_error("helios-host/dxvk-gfx", contexts[ctx_idx].context_id, "vkCreateGraphicsPipelines(DXVK)", slab.VK_ERROR_UNKNOWN, "null shader module handle rejected"))
+      return ParsedGfxStages.new(count: 0_u32, buf: take buf, keep: take keep, ok: false)
+    end
     so = i.to_int * 48
     abi.put_u32!(mut buf, so, abi.VK_STYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
     abi.put_u64!(mut buf, so + 8, pnext)
     abi.put_u32!(mut buf, so + 16, sflags)
     abi.put_u32!(mut buf, so + 20, stage)
-    abi.put_u64!(mut buf, so + 24, contexts[ctx_idx].dxvk.shaders.get(mod_h))
+    abi.put_u64!(mut buf, so + 24, vk_mod)
     abi.put_u64!(mut buf, so + 32, ffi.ptr_to_u64(name_z.as_ptr))
     if has_spec then abi.put_u64!(mut buf, so + 40, ffi.ptr_to_u64(spec_info.as_ptr)) end
     keep.push!(take name_z); keep.push!(take smap); keep.push!(take sdata); keep.push!(take spec_info)
@@ -420,6 +425,7 @@ def create_gfx_pipe_vk!(
   mut st: ParsedGfxStates,
   tail: ParsedGfxTail
 ) -> Result[UInt64, Int32]
+  return Err(slab.VK_ERROR_UNKNOWN) if stages.count == 0_u32 || vk_pl == 0_u64
   mut keep = Array[Array[UInt8]].new
   mut vi = Array[UInt8].filled(48_u64, 0_u8)
   abi.put_u32!(mut vi, 0, abi.VK_STYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO)
@@ -507,8 +513,8 @@ def decode_and_create_one_gfx_pipe!(
 ) -> Int32
   ph = match r.read_u64! when Ok(v) then v when Err(_) then return slab.VK_ERROR_UNKNOWN end
   pflags = match r.read_u32! when Ok(v) then v when Err(_) then return slab.VK_ERROR_UNKNOWN end
-  stages = decode_gfx_stages!(mut r, contexts, ctx_idx)
-  return slab.VK_ERROR_UNKNOWN if !stages.ok
+  stages = decode_gfx_stages!(mut r, contexts, ctx_idx, vk_dev.alive?)
+  return slab.VK_ERROR_UNKNOWN if !stages.ok || stages.count == 0_u32
   mut st = match decode_gfx_fixed_states!(mut r) when Ok(s) then s when Err(_) then return slab.VK_ERROR_UNKNOWN end
   tail = match decode_gfx_tail!(mut r) when Ok(t) then t when Err(_) then return slab.VK_ERROR_UNKNOWN end
   vk_pl = contexts[ctx_idx].dxvk.pipeline_layouts.get(tail.layout_h)

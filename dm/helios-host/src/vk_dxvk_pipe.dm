@@ -122,6 +122,10 @@ def dispatch_dxvk_create_compute_pipelines!(mut contexts: Array[res.VmContextEnt
     _flags2 = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
     vk_mod = contexts[ctx_idx].dxvk.shaders.get(mod_h)
     vk_pl = contexts[ctx_idx].dxvk.pipeline_layouts.get(pl_h)
+    if vk_dev.alive? && (vk_mod == 0_u64 || vk_pl == 0_u64)
+      log_err(contexts[ctx_idx].context_id, "vkCreateComputePipelines(DXVK)", slab.VK_ERROR_UNKNOWN, "null shader module or pipeline layout rejected")
+      return vk_res_reply(slab.VK_ERROR_UNKNOWN)
+    end
     mut vk_p: UInt64 = 0_u64
     if vk_dev.alive? && vk_mod != 0_u64 && vk_pl != 0_u64
       name_z = make_cstr_bytes(ename)
