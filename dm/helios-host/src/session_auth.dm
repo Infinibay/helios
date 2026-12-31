@@ -232,3 +232,42 @@ impl DispatchOutcome
     )
   end
 end
+
+# Zero-PII per-VM real-GPU execution counters exposed on `/v1/vms`.
+pub struct GpuExecCounters
+  shaders_created: UInt64
+  pipelines_created: UInt64
+  draws_executed: UInt64
+  dispatches_executed: UInt64
+  copies_executed: UInt64
+  gpu_readbacks_executed: UInt64
+  queue_submits: UInt64
+end
+
+impl GpuExecCounters
+  pub def zero -> GpuExecCounters
+    GpuExecCounters.new(
+      shaders_created: 0_u64,
+      pipelines_created: 0_u64,
+      draws_executed: 0_u64,
+      dispatches_executed: 0_u64,
+      copies_executed: 0_u64,
+      gpu_readbacks_executed: 0_u64,
+      queue_submits: 0_u64
+    )
+  end
+end
+
+impl Clone for GpuExecCounters
+  pub def clone -> GpuExecCounters
+    GpuExecCounters.new(
+      shaders_created: @shaders_created,
+      pipelines_created: @pipelines_created,
+      draws_executed: @draws_executed,
+      dispatches_executed: @dispatches_executed,
+      copies_executed: @copies_executed,
+      gpu_readbacks_executed: @gpu_readbacks_executed,
+      queue_submits: @queue_submits
+    )
+  end
+end

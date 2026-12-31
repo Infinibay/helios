@@ -77,6 +77,7 @@ pub struct RegisteredVm
   drr_weight: UInt32
   irq_sock_path: Option[String]
   wddm_mode: Bool
+  gpu_counters: sess.GpuExecCounters
 end
 
 impl Clone for RegisteredVm
@@ -98,7 +99,8 @@ impl Clone for RegisteredVm
       vram_soft_mib: @vram_soft_mib,
       drr_weight: @drr_weight,
       irq_sock_path: take irq_copy,
-      wddm_mode: @wddm_mode
+      wddm_mode: @wddm_mode,
+      gpu_counters: @gpu_counters.clone
     )
   end
 end
@@ -434,6 +436,13 @@ impl VmRegistry
     end
   end
 
+  pub def set_vm_gpu_counters!(vm_id: StrView, c: sess.GpuExecCounters)
+    match find_vm_idx(vm_id)
+      when Some(idx) then @vms[idx].gpu_counters = c.clone
+      when None      then ()
+    end
+  end
+
   pub def set_shm_diag!(diag: ShmDiagRecord)
     for i in 0_u64...@diags.size.to_u64
       if @diags[i].vm_id == diag.vm_id
@@ -650,7 +659,8 @@ impl VmRegistry
           vram_soft_mib: soft_mib,
           drr_weight: weight,
           irq_sock_path: params.irq_sock_path,
-          wddm_mode: params.wddm_mode
+          wddm_mode: params.wddm_mode,
+          gpu_counters: sess.GpuExecCounters.zero
         )
         @vms.push!(entry.clone)
         Ok(entry)
@@ -792,6 +802,13 @@ def render_vm_json(vm: RegisteredVm, reg: VmRegistry) -> String
       vb.kv_i64!("vram_hard_limit_bytes", (vm.vram_hard_mib * 1048576_u64).to_i64)
       vb.kv_i64!("pressure_level", 0)
   end
+  vb.kv_i64!("shaders_created", vm.gpu_counters.shaders_created.to_i64)
+  vb.kv_i64!("pipelines_created", vm.gpu_counters.pipelines_created.to_i64)
+  vb.kv_i64!("draws_executed", vm.gpu_counters.draws_executed.to_i64)
+  vb.kv_i64!("dispatches_executed", vm.gpu_counters.dispatches_executed.to_i64)
+  vb.kv_i64!("copies_executed", vm.gpu_counters.copies_executed.to_i64)
+  vb.kv_i64!("gpu_readbacks_executed", vm.gpu_counters.gpu_readbacks_executed.to_i64)
+  vb.kv_i64!("queue_submits", vm.gpu_counters.queue_submits.to_i64)
   vb.finish_object!
 end
 

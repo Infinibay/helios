@@ -14,6 +14,7 @@ import helios_proto.events as events
 import helios_proto.debug_trace as dt
 import helios_shm.geometry as shm_geom
 import helios_shm.layout as shm_layout
+import std.core.endian as endian
 import std.os.ffi as ffi
 import slab as slab
 import vram_ledger as ledger
@@ -51,6 +52,7 @@ pub const HOST_ADVERTISED_FEATURES: UInt64 = sa.HOST_ADVERTISED_FEATURES
 pub type AuthManager = sa.AuthManager
 pub type AuthVerdict = sa.AuthVerdict
 pub type HostServices = sa.HostServices
+pub type GpuExecCounters = sa.GpuExecCounters
 pub type AsyncEventPacket = sa.AsyncEventPacket
 pub type DispatchOutcome = sa.DispatchOutcome
 
@@ -111,6 +113,7 @@ pub struct VmSession
   wddm_irq: wddm.WddmIrqLink
   last_pressure_ack_seq: UInt64
   total_packets: UInt64
+  gpu_counters: sa.GpuExecCounters
 end
 
 impl VmSession
@@ -141,7 +144,8 @@ impl VmSession
       wddm_scanout: wddm.WddmScanoutState.empty,
       wddm_irq: wddm.WddmIrqLink.empty,
       last_pressure_ack_seq: 0_u64,
-      total_packets: 0_u64
+      total_packets: 0_u64,
+      gpu_counters: sa.GpuExecCounters.zero
     )
   end
 
@@ -239,6 +243,7 @@ impl VmSession
   pub def is_authenticated? -> Bool = @authenticated
   pub def shutdown_requested? -> Bool = @shutdown_requested
   pub def cuda_alloc_count -> UInt64 = @cuda_engine.live_alloc_count
+  pub def gpu_counters -> sa.GpuExecCounters = @gpu_counters.clone
 
   pub def context_count -> UInt64
     mut cnt: UInt64 = 0_u64
@@ -299,6 +304,7 @@ impl VmSession
       match vk_mem.try_fast_h2g_vk_read_memory!(mut @contexts, ctx_idx, mut @vk_dev, payload, comp_max_inline, max_bulk_slice)
         when Some((hdr, raw_p, sz))
           @total_packets += 1_u64
+          @gpu_counters.gpu_readbacks_executed += 1_u64
           return Some(FastH2gBulkReply.new(header_bytes: take hdr, payload_ptr: raw_p, payload_len: sz))
         when None then return None
       end
@@ -619,6 +625,23 @@ impl VmSession
     end
   end
 
+  def outcome_vk_ok?(ctx_idx: UInt64, out: sa.DispatchOutcome) -> Bool
+    return false if (out.reply_flags & op.FLAG_ERROR) != 0_u16
+    if @contexts[ctx_idx].icd_wire_mode
+      return out.reply_payload.size >= 4_u64 && endian.read_le_i32(out.reply_payload.as_bytes, 0_u64) == 0_i32
+    end
+    true
+  end
+
+  def record_vk_local_counter!(ctx_idx: UInt64, opcode: UInt16, out: sa.DispatchOutcome)
+    return if !outcome_vk_ok?(ctx_idx, out)
+    if opcode == op.OP_VK_CREATE_GRAPHICS_PIPELINES || opcode == op.OP_VK_CREATE_COMPUTE_PIPELINES
+      @gpu_counters.pipelines_created += 1_u64
+    elsif opcode == op.OP_VK_READ_MEMORY_RANGE
+      @gpu_counters.gpu_readbacks_executed += 1_u64
+    end
+  end
+
   def dispatch_context_vk_local_op!(ctx_idx: UInt64, opcode: UInt16, sb: Option[shm_layout.StatusBlockView], payload: Bytes) -> sa.DispatchOutcome
     eff_sb = resolve_sb(sb)
     if @contexts[ctx_idx].dxvk_proto_mode
@@ -631,7 +654,9 @@ impl VmSession
         when None      then ()
       end
       match dxpipe.dispatch_dxvk_pipe_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, payload)
-        when Some(out) then return out
+        when Some(out)
+          record_vk_local_counter!(ctx_idx, opcode, out)
+          return out
         when None      then ()
       end
       match dxsync.dispatch_dxvk_sync_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, eff_sb, payload)
@@ -644,7 +669,9 @@ impl VmSession
       end
     end
     match vk_mem.dispatch_vk_mem_local_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, @conditional_rendering_enabled, @bda_allowed, @shm_base_addr, @shm_coherent_heap_off, @shm_region_len, payload)
-      when Some(out) then return out
+      when Some(out)
+        record_vk_local_counter!(ctx_idx, opcode, out)
+        return out
       when None      then ()
     end
     match shres.dispatch_shared_vk_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, mut @shared_res, mut @shared_syncs, eff_sb, payload)
@@ -652,7 +679,9 @@ impl VmSession
       when None      then ()
     end
     match vk_objs.dispatch_vk_obj_local_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, payload)
-      when Some(out) then return out
+      when Some(out)
+        record_vk_local_counter!(ctx_idx, opcode, out)
+        return out
       when None      then ()
     end
     match vk_sync.dispatch_vk_sync_local_op!(opcode, mut @contexts, ctx_idx, mut @vk_dev, eff_sb, payload)
@@ -740,7 +769,7 @@ impl VmSession
     end
     return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::AuthRejected, "cross-queue context access denied") if @contexts[ctx_idx].owner_group_id != owner_group_id
     extra_w = @shared_res.collect_pending_waits(@contexts[ctx_idx].dxvk.imported_shared_surfs)
-    vk_sync.dispatch_vk_queue_submit_with_waits!(mut @contexts, ctx_idx, mut @vk_dev, resolve_sb(None), extra_w, payload, throttle_ns)
+    vk_sync.dispatch_vk_queue_submit_with_waits!(mut @contexts, ctx_idx, mut @vk_dev, resolve_sb(None), extra_w, mut @gpu_counters, payload, throttle_ns)
   end
 
   def dispatch_cuda!(
@@ -813,21 +842,25 @@ impl VmSession
       end
     end
     if opcode == op.OP_VK_CREATE_SHADER_MODULE
-      if @contexts[ctx_idx].dxvk_proto_mode
+      out = if @contexts[ctx_idx].dxvk_proto_mode
         dxdesc.dispatch_dxvk_create_shader!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut svc.spirv_cas)
       else
         vk_objs.dispatch_vk_create_shader!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut svc.spirv_cas)
       end
+      if outcome_vk_ok?(ctx_idx, out) then @gpu_counters.shaders_created += 1_u64 end
+      out
     elsif opcode == op.OP_VK_CREATE_SHADER_MODULE_BY_HASH
-      if @contexts[ctx_idx].dxvk_proto_mode
+      out = if @contexts[ctx_idx].dxvk_proto_mode
         dxdesc.dispatch_dxvk_create_shader_by_hash!(mut @contexts, ctx_idx, mut @vk_dev, payload, svc.spirv_cas)
       else
         vk_objs.dispatch_vk_create_shader_by_hash!(mut @contexts, ctx_idx, mut @vk_dev, payload, svc.spirv_cas)
       end
+      if outcome_vk_ok?(ctx_idx, out) then @gpu_counters.shaders_created += 1_u64 end
+      out
     elsif opcode == op.OP_VK_QUEUE_SUBMIT2
       decision = svc.drr.admit_submission!(@vm_id, now_mono_ns)
       extra_w = @shared_res.collect_pending_waits(@contexts[ctx_idx].dxvk.imported_shared_surfs)
-      vk_sync.dispatch_vk_queue_submit_with_waits!(mut @contexts, ctx_idx, mut @vk_dev, resolve_sb(sb), extra_w, payload, decision.throttle_ns)
+      vk_sync.dispatch_vk_queue_submit_with_waits!(mut @contexts, ctx_idx, mut @vk_dev, resolve_sb(sb), extra_w, mut @gpu_counters, payload, decision.throttle_ns)
     else
       dispatch_context_vk_local_op!(ctx_idx, opcode, sb, payload)
     end
@@ -879,21 +912,25 @@ impl VmSession
       end
     end
     if opcode == op.OP_VK_CREATE_SHADER_MODULE
-      if @contexts[ctx_idx].dxvk_proto_mode
+      out = if @contexts[ctx_idx].dxvk_proto_mode
         dxdesc.dispatch_dxvk_create_shader!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut spirv_cas)
       else
         vk_objs.dispatch_vk_create_shader!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut spirv_cas)
       end
+      if outcome_vk_ok?(ctx_idx, out) then @gpu_counters.shaders_created += 1_u64 end
+      out
     elsif opcode == op.OP_VK_CREATE_SHADER_MODULE_BY_HASH
-      if @contexts[ctx_idx].dxvk_proto_mode
+      out = if @contexts[ctx_idx].dxvk_proto_mode
         dxdesc.dispatch_dxvk_create_shader_by_hash!(mut @contexts, ctx_idx, mut @vk_dev, payload, spirv_cas)
       else
         vk_objs.dispatch_vk_create_shader_by_hash!(mut @contexts, ctx_idx, mut @vk_dev, payload, spirv_cas)
       end
+      if outcome_vk_ok?(ctx_idx, out) then @gpu_counters.shaders_created += 1_u64 end
+      out
     elsif opcode == op.OP_VK_QUEUE_SUBMIT2
       decision = drr.admit_submission!(@vm_id, now_mono_ns)
       extra_w = @shared_res.collect_pending_waits(@contexts[ctx_idx].dxvk.imported_shared_surfs)
-      vk_sync.dispatch_vk_queue_submit_with_waits!(mut @contexts, ctx_idx, mut @vk_dev, resolve_sb(sb), extra_w, payload, decision.throttle_ns)
+      vk_sync.dispatch_vk_queue_submit_with_waits!(mut @contexts, ctx_idx, mut @vk_dev, resolve_sb(sb), extra_w, mut @gpu_counters, payload, decision.throttle_ns)
     else
       dispatch_context_vk_local_op!(ctx_idx, opcode, sb, payload)
     end

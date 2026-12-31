@@ -547,6 +547,7 @@ def update_shm_diag_and_check_stop!(
   now_ns: Int64,
   host_sess: shm_region.ShmHostSession,
   sb_view: shm_layout.StatusBlockView,
+  gpu_counters: sess.GpuExecCounters,
   mut locked_reg: sync_mu.Locked[api.VmRegistry]
 ) -> Bool
   sb_view.store_heartbeat_ns!(now_ns.to_u64)
@@ -556,6 +557,7 @@ def update_shm_diag_and_check_stop!(
       true
     else
       reg.set_shm_diag!(diag)
+      reg.set_vm_gpu_counters!(vm_id, gpu_counters)
       false
     end
   end
@@ -638,7 +640,7 @@ pub def serve_vm_shm_session_locked!(
 
     if state_changed || (now_ns - last_diag_ns) >= DIAG_THROTTLE_NS
       last_diag_ns = now_ns
-      break if update_shm_diag_and_check_stop!(vm_id, epoch, now_ns, host_sess, sb_view, mut locked_reg)
+      break if update_shm_diag_and_check_stop!(vm_id, epoch, now_ns, host_sess, sb_view, vm_sess.gpu_counters, mut locked_reg)
     end
 
     if round_pkts > 0_u64
@@ -660,6 +662,7 @@ pub def serve_vm_shm_session_locked!(
 
   host_sess.mark_shutdown!
   locked_reg.lock! do |mut reg|
+    reg.set_vm_gpu_counters!(vm_id, vm_sess.gpu_counters)
     vm_sess.teardown!(mut reg.services.vram_ledger, Some(sb_view))
     reg.services.drr.detach_session!(vm_id)
     reg.mark_shm_worker_exited!(vm_id, epoch)

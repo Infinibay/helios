@@ -584,6 +584,7 @@ def dispatch_vk_queue_submit_icd!(
   mut vk_dev: vk_exec.VkExecDevice,
   sb: Option[shm_layout.StatusBlockView],
   extra_waits: Array[vk_exec.VkSemSubmitEntry],
+  mut counters: sa.GpuExecCounters,
   payload: Bytes
 ) -> sa.DispatchOutcome
   mut r = codec.BinReader.from_bytes(payload)
@@ -638,6 +639,9 @@ def dispatch_vk_queue_submit_icd!(
       return vk_result_ok_reply(stats.vk_result)
     end
     total_recs = stats.records_replayed
+    counters.draws_executed += stats.draws_executed
+    counters.dispatches_executed += stats.dispatches_executed
+    counters.copies_executed += stats.copies_executed
     if fence_slot < 480_u16 || tl_slots.size > 0_u64
       if fence_vk != 0_u64 && fence_slot < 480_u16
         _ = vk_dev.wait_for_fence!(fence_vk, 50_000_u64)
@@ -667,6 +671,7 @@ def dispatch_vk_queue_submit_icd!(
   end
   contexts[ctx_idx].submitted_batches += 1_u64
   contexts[ctx_idx].submitted_records += total_recs
+  counters.queue_submits += 1_u64
   vk_result_ok_reply(gpu.VK_SUCCESS)
 end
 
@@ -676,14 +681,19 @@ pub def dispatch_vk_queue_submit_with_waits!(
   mut vk_dev: vk_exec.VkExecDevice,
   sb: Option[shm_layout.StatusBlockView],
   extra_waits: Array[vk_exec.VkSemSubmitEntry],
+  mut counters: sa.GpuExecCounters,
   payload: Bytes,
   throttle_ns: Int64
 ) -> sa.DispatchOutcome
   if vk_dev.alive? then _ = vk_dev.flush_ready_deferred_submits! end
   if contexts[ctx_idx].icd_wire_mode
-    return dispatch_vk_queue_submit_icd!(mut contexts, ctx_idx, mut vk_dev, sb, extra_waits, payload)
+    return dispatch_vk_queue_submit_icd!(mut contexts, ctx_idx, mut vk_dev, sb, extra_waits, mut counters, payload)
   end
-  dispatch_vk_queue_submit_inner!(mut contexts, ctx_idx, mut vk_dev, sb, payload, throttle_ns)
+  out = dispatch_vk_queue_submit_inner!(mut contexts, ctx_idx, mut vk_dev, sb, payload, throttle_ns)
+  if (out.reply_flags & op.FLAG_ERROR) == 0_u16
+    counters.queue_submits += 1_u64
+  end
+  out
 end
 
 pub def dispatch_vk_queue_submit_inner!(
@@ -696,7 +706,8 @@ pub def dispatch_vk_queue_submit_inner!(
 ) -> sa.DispatchOutcome
   if vk_dev.alive? then _ = vk_dev.flush_ready_deferred_submits! end
   if contexts[ctx_idx].icd_wire_mode
-    return dispatch_vk_queue_submit_icd!(mut contexts, ctx_idx, mut vk_dev, sb, Array[vk_exec.VkSemSubmitEntry].new, payload)
+    mut dummy_c = sa.GpuExecCounters.zero
+    return dispatch_vk_queue_submit_icd!(mut contexts, ctx_idx, mut vk_dev, sb, Array[vk_exec.VkSemSubmitEntry].new, mut dummy_c, payload)
   end
   mut rec_count: UInt64 = 0_u64
   if vk_dev.alive?

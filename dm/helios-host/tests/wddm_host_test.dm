@@ -90,6 +90,21 @@ def test_control_api_wddm_mode_and_irq_sock_path
       t.eq!(v.irq_sock_path.unwrap_or(""), "/run/hyperion/vm-wddm-1.helios-irq.sock")
     when None then assert(false)
   end
+  # Verify Zero-PII real-GPU execution counters exposed on GET /v1/vms
+  reg.set_vm_gpu_counters!("vm-wddm-1", sa.GpuExecCounters.new(
+    shaders_created: 3_u64, pipelines_created: 2_u64, draws_executed: 5_u64,
+    dispatches_executed: 1_u64, copies_executed: 4_u64, gpu_readbacks_executed: 2_u64, queue_submits: 6_u64
+  ))
+  list_req = api.HttpRequest.new(method: "GET", path: "/v1/vms", secret_header: None, body: "")
+  list_resp = api.handle_http_request!(mut reg, take list_req)
+  t.eq!(list_resp.status, 200_u16)
+  assert(list_resp.body_json.contains?("\"shaders_created\":3"))
+  assert(list_resp.body_json.contains?("\"pipelines_created\":2"))
+  assert(list_resp.body_json.contains?("\"draws_executed\":5"))
+  assert(list_resp.body_json.contains?("\"dispatches_executed\":1"))
+  assert(list_resp.body_json.contains?("\"copies_executed\":4"))
+  assert(list_resp.body_json.contains?("\"gpu_readbacks_executed\":2"))
+  assert(list_resp.body_json.contains?("\"queue_submits\":6"))
   assert(reg.unregister_vm!("vm-wddm-1"))
   _ = fs.remove_file(tmp_shm)
 end
@@ -246,7 +261,9 @@ def test_wddm_shared_resources_cas_ycbcr_cursor_live
   t.eq!(endian.read_le_i32(out_ifp.reply_payload.as_bytes, 0_u64), 0_i32)
   t.eq!(endian.read_le_u32(out_ifp.reply_payload.as_bytes, 4_u64) >= 4096_u32, true)
 
-  # 7. Full teardown -> releases ctx_refs -> destroys shared surface -> VRAM == 0!
+  # 7. Verify live GPU counters recorded shader creation & full teardown -> VRAM == 0!
+  gc = vm.gpu_counters
+  t.eq!(gc.shaders_created >= 2_u64, true)
   vm.teardown!(mut vram, Some(sb_view))
   t.eq!(vram.total_allocated, 0_u64)
 end
