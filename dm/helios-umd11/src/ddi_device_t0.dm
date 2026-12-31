@@ -242,7 +242,7 @@ trusted def upload_bytes_to_gpu_image!(
     ok = cli.bind_buffer_memory2!(stg_buf, stg_mem, 0_u64) == cc_gw.VK_SUCCESS
   end
   if ok
-    ok = cli.write_memory_range!(stg_mem, 0_u64, upload_ptr, total_sz) == cc_gw.VK_SUCCESS
+    ok = u_sm.gpu_write_memory_chunked!(mut cli, stg_mem, 0_u64, upload_ptr, total_sz) == cc_gw.VK_SUCCESS
   end
   u_sm.device_store_gpu_cli!(h_device, cli)
 
@@ -380,7 +380,7 @@ pub trusted def ddi_create_resource(h_device: RawPtr, p_create_res: RawPtr, h_re
             if !Ffi.null?(p_init)
               src_mem = u_hcmd.read_ptr_at(p_init, 0_u64)
               if !Ffi.null?(src_mem) && alloc_sz > 0_u64
-                _ = cli.write_memory_range!(vk_mem_h, 0_u64, src_mem, alloc_sz)
+                _ = u_sm.gpu_write_memory_chunked!(mut cli, vk_mem_h, 0_u64, src_mem, alloc_sz)
               end
             end
           end
@@ -712,7 +712,7 @@ pub trusted def ddi_resource_map(h_device: RawPtr, h_resource: RawPtr, subres: U
     if u_sm.device_gpu_ready?(h_device) && mem_h != 0_u64
       _ = u_sm.device_submit_hcmd_and_wait!(h_device, true)
       mut cli = u_sm.device_load_gpu_cli(h_device)
-      _ = cli.read_memory_range!(mem_h, 0_u64, map_buf, sz)
+      _ = u_sm.gpu_read_memory_chunked!(mut cli, mem_h, 0_u64, map_buf, sz)
       u_sm.device_store_gpu_cli!(h_device, cli)
     end
   end
@@ -737,7 +737,7 @@ pub trusted def ddi_resource_unmap(h_device: RawPtr, h_resource: RawPtr, subres:
     mem_h = u_hcmd.read_u64_at(h_resource, Mem.offset_of[u_sm.Umd11Resource, :vk_mem_h]())
     if mem_h != 0_u64 && map_sz > 0_u64
       mut cli = u_sm.device_load_gpu_cli(h_device)
-      _ = cli.write_memory_range!(mem_h, 0_u64, map_buf, map_sz)
+      _ = u_sm.gpu_write_memory_chunked!(mut cli, mem_h, 0_u64, map_buf, map_sz)
       u_sm.device_store_gpu_cli!(h_device, cli)
     end
   end
@@ -777,7 +777,7 @@ pub trusted def ddi_resource_update_subresource_up(
       end
       if mem_h != 0_u64 && copy_len > 0_u64
         mut cli = u_sm.device_load_gpu_cli(h_device)
-        _ = cli.write_memory_range!(mem_h, dst_off, p_sys_mem_up, copy_len)
+        _ = u_sm.gpu_write_memory_chunked!(mut cli, mem_h, dst_off, p_sys_mem_up, copy_len)
         u_sm.device_store_gpu_cli!(h_device, cli)
       end
     else

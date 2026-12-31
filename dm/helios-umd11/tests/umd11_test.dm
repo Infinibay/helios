@@ -940,6 +940,21 @@ trusted def test_wddm_kmd_alloc_open_context_and_dxgi_present_cb!
   mut oob_box = u_ddi.D3d10DdiBox.new(left: 0_i32, top: 0_i32, front: 0_i32, right: 65_i32, bottom: 32_i32, back: 1_i32)
   r_oob = u_t0.calc_subres_upload_region(256_u32, 128_u32, 4_u32, 1_u32, u_fmts.DXGI_FORMAT_R8G8B8A8_UNORM, 2_u32, Mem.addr_of(oob_box))
   assert(r_oob.valid == 0_u32)
+
+  # WoW64 inline-only 3 KiB chunking (`#839`/`#840`): 16 KiB staging Map readback splits into 5*3072 + 1024
+  assert(u_sm.WOW64_INLINE_IO_CHUNK == 3072_u64)
+  mut rem: UInt64 = 16384_u64
+  mut chunks: UInt32 = 0_u32
+  mut total: UInt64 = 0_u64
+  while rem > 0_u64
+    c = u_sm.gpu_io_chunk_len(rem, u_sm.WOW64_INLINE_IO_CHUNK)
+    assert(c > 0_u64 && c <= 3072_u64 && c <= rem)
+    total += c
+    rem -= c
+    chunks += 1_u32
+  end
+  assert(total == 16384_u64)
+  assert(chunks == 6_u32)
 end
 
 def main -> Int32

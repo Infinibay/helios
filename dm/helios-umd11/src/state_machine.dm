@@ -796,6 +796,65 @@ pub trusted def device_store_gpu_cli!(dev_ptr: RawPtr, cli: cc_gpu.VkGpuClient)
   )
 end
 
+# Inline-safe chunk size (3 KiB) when WoW64 SHM views lack mapped G2H/H2G BulkArena (`cap == 0`).
+pub const WOW64_INLINE_IO_CHUNK: UInt64 = 3072_u64
+
+pub verified total def gpu_io_chunk_len(remaining: UInt64, max_chunk: UInt64) -> res: UInt64
+  requires remaining > 0_u64
+  requires max_chunk > 0_u64
+  ensures  res > 0_u64
+  ensures  res <= remaining
+  ensures  res <= max_chunk
+
+  if remaining > max_chunk then max_chunk else remaining end
+end
+
+pub trusted def gpu_write_memory_chunked!(
+  mut cli: cc_gpu.VkGpuClient,
+  mem_h: UInt64,
+  offset: UInt64,
+  data_ptr: RawPtr,
+  byte_len: UInt64
+) -> Int32
+  return cc_gw.VK_SUCCESS if byte_len == 0_u64
+  return cc_gw.VK_ERROR_UNKNOWN if mem_h == 0_u64 || Ffi.null?(data_ptr)
+  if cli.tr.g2h_cap > 0_u64 || byte_len <= WOW64_INLINE_IO_CHUNK
+    return cli.write_memory_range!(mem_h, offset, data_ptr, byte_len)
+  end
+  mut pos: UInt64 = 0_u64
+  mut rc = cc_gw.VK_SUCCESS
+  while pos < byte_len
+    chunk = gpu_io_chunk_len(byte_len - pos, WOW64_INLINE_IO_CHUNK)
+    rc = cli.write_memory_range!(mem_h, offset + pos, Ffi.ptr_add(data_ptr, pos.to_i64), chunk)
+    break if rc != cc_gw.VK_SUCCESS
+    pos += chunk
+  end
+  rc
+end
+
+pub trusted def gpu_read_memory_chunked!(
+  mut cli: cc_gpu.VkGpuClient,
+  mem_h: UInt64,
+  offset: UInt64,
+  out_ptr: RawPtr,
+  byte_len: UInt64
+) -> Int32
+  return cc_gw.VK_SUCCESS if byte_len == 0_u64
+  return cc_gw.VK_ERROR_UNKNOWN if mem_h == 0_u64 || Ffi.null?(out_ptr)
+  if cli.tr.h2g_cap > 0_u64 || byte_len <= WOW64_INLINE_IO_CHUNK
+    return cli.read_memory_range!(mem_h, offset, out_ptr, byte_len)
+  end
+  mut pos: UInt64 = 0_u64
+  mut rc = cc_gw.VK_SUCCESS
+  while pos < byte_len
+    chunk = gpu_io_chunk_len(byte_len - pos, WOW64_INLINE_IO_CHUNK)
+    rc = cli.read_memory_range!(mem_h, offset + pos, Ffi.ptr_add(out_ptr, pos.to_i64), chunk)
+    break if rc != cc_gw.VK_SUCCESS
+    pos += chunk
+  end
+  rc
+end
+
 pub trusted def device_load_hcmd_rec(dev_ptr: RawPtr) -> cc_vk.HcmdRecorder
   mut rec = cc_vk.HcmdRecorder.create(Ffi.null, 0_u64, false)
   u_hcmd.mem_copy!(
