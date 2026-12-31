@@ -667,11 +667,17 @@ trusted def test_live_kmd_escape_and_shm_cmdring!
   # seq 2: OP_VK_CREATE_DEVICE (0x0105) -> 18B CreateDeviceResp (VK_SUCCESS=0)
   mut r_dev: FixedArray[UInt8, 24] = FixedArray.filled(0_u8)
   push_mock_comp_pkt!(shm_ptr, q0_off, 0x20000_u64, mut comp_pos, cc_gw.OP_VK_CREATE_DEVICE, 2_u64, Mem.addr_of(r_dev), 18_u64)
-  # seq 3..12: VK_SUCCESS (4B = 0) with non-zero opcode (0 is SHM_OP_NOP_PAD!)
-  mut r_ok: FixedArray[UInt32, 1] = FixedArray.filled(0_u32)
+  # seq 3..48: 24B zero-rc reply (`rc=0, size=256, align=16, mt_bits=3`) satisfies BOTH
+  # 4B VK_SUCCESS RPCs AND 24B GetBufferMemReqs/GetImageMemReqs replies!
+  mut r_ok: FixedArray[UInt8, 24] = FixedArray.filled(0_u8)
+  r_ok_p = Mem.addr_of(r_ok)
+  u_hcmd.write_u32_at!(r_ok_p, 0_u64, 0_u32)
+  u_hcmd.write_u64_at!(r_ok_p, 4_u64, 256_u64)
+  u_hcmd.write_u64_at!(r_ok_p, 12_u64, 16_u64)
+  u_hcmd.write_u32_at!(r_ok_p, 20_u64, 3_u32)
   mut sq: UInt64 = 3_u64
-  while sq <= 12_u64
-    push_mock_comp_pkt!(shm_ptr, q0_off, 0x20000_u64, mut comp_pos, cc_gw.OP_VK_CREATE_PIPELINE_LAYOUT, sq, Mem.addr_of(r_ok), 4_u64)
+  while sq <= 48_u64
+    push_mock_comp_pkt!(shm_ptr, q0_off, 0x20000_u64, mut comp_pos, cc_gw.OP_VK_CREATE_PIPELINE_LAYOUT, sq, r_ok_p, 24_u64)
     sq += 1_u64
   end
 
@@ -715,9 +721,10 @@ trusted def test_live_kmd_escape_and_shm_cmdring!
   assert(trusted(reason: "verify ESC_LEASE_SHM_QUEUE invoked") do TEST_ESC_LEASE_CALLS end == 1_u32)
   assert(trusted(reason: "verify ESC_MAP_SHM_USER invoked") do TEST_ESC_MAP_CALLS end == 1_u32)
 
-  # Verify CmdRing received real OP_CTRL_CREATE_CONTEXT (0x0004) + OP_VK_CREATE_DEVICE (0x0105) + 0x0190 + 0x01E0!
+  # Verify CmdRing received real OP_CTRL_CREATE_CONTEXT (0x0004) + OP_VK_CREATE_DEVICE (0x0105) +
+  # OP_VK_CREATE_DESC_SET_LAYOUT (46 bindings) + OP_VK_CREATE_PIPELINE_LAYOUT (2 sets) + OP_VK_CREATE_FENCE!
   cmd_head = u_hcmd.read_u64_at(shm_ptr, q0_off + cc_tr.QPC_OFF_CMD_HEAD)
-  assert(cmd_head >= 200_u64)
+  assert(cmd_head >= 6000_u64)
   pkt0_op = (u_hcmd.read_u32_at(shm_ptr, 0x10000_u64 + 4_u64) & 0xFFFF_u32).to_u16
   assert(pkt0_op == cc_gw.OP_CTRL_CREATE_CONTEXT)
   pkt0_sz = u_hcmd.read_u32_at(shm_ptr, 0x10000_u64).to_u64
@@ -725,14 +732,37 @@ trusted def test_live_kmd_escape_and_shm_cmdring!
   assert(pkt1_op == cc_gw.OP_VK_CREATE_DEVICE)
   pkt1_sz = u_hcmd.read_u32_at(shm_ptr, 0x10000_u64 + pkt0_sz).to_u64
   pkt2_op = (u_hcmd.read_u32_at(shm_ptr, 0x10000_u64 + pkt0_sz + pkt1_sz + 4_u64) & 0xFFFF_u32).to_u16
-  assert(pkt2_op == cc_gw.OP_VK_CREATE_PIPELINE_LAYOUT)
+  assert(pkt2_op == cc_gw.OP_VK_CREATE_DESC_SET_LAYOUT)
   pkt2_sz = u_hcmd.read_u32_at(shm_ptr, 0x10000_u64 + pkt0_sz + pkt1_sz).to_u64
   pkt3_op = (u_hcmd.read_u32_at(shm_ptr, 0x10000_u64 + pkt0_sz + pkt1_sz + pkt2_sz + 4_u64) & 0xFFFF_u32).to_u16
-  assert(pkt3_op == cc_gw.OP_VK_CREATE_FENCE)
+  assert(pkt3_op == cc_gw.OP_VK_CREATE_PIPELINE_LAYOUT)
+  pkt3_sz = u_hcmd.read_u32_at(shm_ptr, 0x10000_u64 + pkt0_sz + pkt1_sz + pkt2_sz).to_u64
+  pkt4_op = (u_hcmd.read_u32_at(shm_ptr, 0x10000_u64 + pkt0_sz + pkt1_sz + pkt2_sz + pkt3_sz + 4_u64) & 0xFFFF_u32).to_u16
+  assert(pkt4_op == cc_gw.OP_VK_CREATE_FENCE)
+
+  # Verify Set 0 (PS) + Set 1 (VS) descriptor sets & dummy fallback resources are initialized!
+  assert(u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_dsl_stage]()) != 0_u64)
+  assert(u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_pipe_layout]()) != 0_u64)
+  assert(u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_desc_pool]()) != 0_u64)
+  assert(u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_ds_ps]()) != 0_u64)
+  assert(u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_ds_vs]()) != 0_u64)
+  assert(u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_dummy_ubo_buf]()) != 0_u64)
+  assert(u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_dummy_iv]()) != 0_u64)
+  assert(u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_dummy_sampler]()) != 0_u64)
+  assert(u_sm.stage_desc_binding_type(0_u32) == u_sm.VK_DESC_TYPE_UNIFORM_BUFFER)
+  assert(u_sm.stage_desc_binding_type(13_u32) == u_sm.VK_DESC_TYPE_UNIFORM_BUFFER)
+  assert(u_sm.stage_desc_binding_type(14_u32) == u_sm.VK_DESC_TYPE_SAMPLER)
+  assert(u_sm.stage_desc_binding_type(29_u32) == u_sm.VK_DESC_TYPE_SAMPLER)
+  assert(u_sm.stage_desc_binding_type(30_u32) == u_sm.VK_DESC_TYPE_SAMPLED_IMAGE)
+  assert(u_sm.stage_desc_binding_type(45_u32) == u_sm.VK_DESC_TYPE_SAMPLED_IMAGE)
+  assert(u_sm.clamp_ubo_bind_range(1024_u64, 256_u64, 256_u64) == 256_u64)
+  assert(u_sm.clamp_ubo_bind_range(131072_u64, 0_u64, 0_u64) == 65536_u64)
 
   # DestroyDevice must cleanly destroy Vulkan session, free HCMD buffer, and invoke ESC_UNMAP + ESC_RELEASE!
   u_t0.ddi_destroy_device(h_dev)
   assert(u_hcmd.read_u32_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :gpu_ready]()) == 0_u32)
+  assert(u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_ds_ps]()) == 0_u64)
+  assert(u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_ds_vs]()) == 0_u64)
   assert(u_hcmd.read_u32_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :shm_attached]()) == 0_u32)
   assert(trusted(reason: "verify ESC_UNMAP_SHM_USER invoked") do TEST_ESC_UNMAP_CALLS end == 1_u32)
   assert(trusted(reason: "verify ESC_RELEASE_SHM_QUEUE invoked") do TEST_ESC_RELEASE_CALLS end == 1_u32)
