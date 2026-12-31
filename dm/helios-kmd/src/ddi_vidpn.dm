@@ -696,14 +696,16 @@ pub trusted def ddi_control_interrupt(miniport_ctx: RawPtr, interrupt_type: UInt
   end
 end
 
+# WDK signature: DxgkDdiControlInterrupt2(IN_CONST_HANDLE hAdapter, IN_CONST_DXGKARG_CONTROLINTERRUPT2 InterruptControl)
+# NOTE: DXGKARG_CONTROLINTERRUPT2 is an 8-byte struct passed BY VALUE in RDX:
+#   low  32 bits: DXGK_INTERRUPT_TYPE InterruptType (3 = CRTC_VSYNC, 5 = DISPLAYONLY_VSYNC)
+#   high 32 bits: DXGK_INTERRUPT_STATE / DXGK_CRTC_VSYNC_STATE (0 = ENABLE, 1/2 = DISABLE!)
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_control_interrupt2(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> Int32
-  arg = nt.ptr_to_u64(arg_ptr)
-  return abi.STATUS_INVALID_PARAMETER if arg == 0_u64
-  # DXGKARG_CONTROLINTERRUPT2: InterruptType(+0), InterruptState(+4: 0=Disable, 1=Enable)
-  itype = Mem.volatile_read_u32(arg + 0_u64)
-  istate = Mem.volatile_read_u32(arg + 4_u64)
-  ddi_control_interrupt(miniport_ctx, itype, if istate != 0_u32 then 1_u8 else 0_u8 end)
+pub trusted def ddi_control_interrupt2(miniport_ctx: RawPtr, interrupt_control: UInt64) -> Int32
+  itype = (interrupt_control & 0xFFFFFFFF_u64).to_u32
+  istate = ((interrupt_control >> 32_u64) & 0xFFFFFFFF_u64).to_u32
+  enable = if istate == 0_u32 then 1_u8 else 0_u8 end
+  ddi_control_interrupt(miniport_ctx, itype, enable)
 end
 
 #[extern_c(no_unwind, system)]
