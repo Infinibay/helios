@@ -74,7 +74,9 @@ def test_verified_shared_refcount_and_hirq_kernels
 end
 
 def test_control_api_wddm_mode_and_irq_sock_path
+  t.eq!(cfg.DEFAULT_QUEUE_COUNT, 16_u32)
   mut host_cfg = cfg.HostConfig.defaults
+  t.eq!(host_cfg.queue_count, 16_u32)
   pid_v = os.pid
   tmp_shm = "/tmp/helios-wddm-ctrl-test-#{pid_v}.shm"
   mut reg = api.VmRegistry.create(take host_cfg, Array[gpu.HostGpuInfo].new)
@@ -120,6 +122,7 @@ def test_wddm_shared_resources_cas_ycbcr_cursor_live
   vm.set_status_block_addr!(sb_view.addr)
   assert(!vm.wddm_irq_connected?)
   assert(!vm.attach_wddm_irq_sock!(Some("/tmp/nonexistent-hirq.sock")))
+  assert(!vm.ensure_wddm_irq_connected!)
   vm.attach_wddm_irq_fds!(-1_i32, -1_i32, -1_i32)
   assert(!vm.poll_wddm_doorbells!(0_i32))
 

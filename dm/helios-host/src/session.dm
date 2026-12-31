@@ -111,6 +111,7 @@ pub struct VmSession
   shared_syncs: shres.SharedSyncTable
   wddm_scanout: wddm.WddmScanoutState
   wddm_irq: wddm.WddmIrqLink
+  wddm_irq_sock_path: Option[String]
   last_pressure_ack_seq: UInt64
   total_packets: UInt64
   gpu_counters: sa.GpuExecCounters
@@ -143,6 +144,7 @@ impl VmSession
       shared_syncs: shres.SharedSyncTable.create,
       wddm_scanout: wddm.WddmScanoutState.empty,
       wddm_irq: wddm.WddmIrqLink.empty,
+      wddm_irq_sock_path: None,
       last_pressure_ack_seq: 0_u64,
       total_packets: 0_u64,
       gpu_counters: sa.GpuExecCounters.zero
@@ -214,7 +216,16 @@ impl VmSession
 
   pub def attach_wddm_irq_sock!(irq_sock_path: Option[String]) -> Bool
     @wddm_irq.close!
-    match irq_sock_path
+    @wddm_irq_sock_path = match irq_sock_path
+      when Some(p) then Some(p.clone)
+      when None    then None
+    end
+    ensure_wddm_irq_connected!
+  end
+
+  pub def ensure_wddm_irq_connected! -> Bool
+    return true if @wddm_irq.connected?
+    match @wddm_irq_sock_path
       when None then false
       when Some(p)
         match wddm.WddmIrqLink.connect_hirq(p)
@@ -380,6 +391,7 @@ impl VmSession
     @shared_res.destroy_all!(@vm_id, mut @vk_dev, mut vram)
     @shared_syncs.destroy_all!(mut @vk_dev)
     @wddm_irq.close!
+    @wddm_irq_sock_path = None
     @cuda_engine.teardown!(@vm_id, mut vram, sb)
     @vk_dev.destroy!
     @present_ipc.close!
@@ -724,6 +736,7 @@ impl VmSession
       return None
     end
     if opcode >= op.OP_WDDM_RANGE_START && opcode <= op.OP_WDDM_RANGE_END
+      _ = ensure_wddm_irq_connected!
       mut dummy_vram = ledger.HeliosVramLedger.create(0_u64, 0_u64)
       match wddm.dispatch_wddm_op!(opcode, @vm_id, mut @vk_dev, mut @present_ipc, mut @shared_res, @shared_syncs, mut @wddm_scanout, mut @wddm_irq, mut dummy_vram, resolve_sb(None), payload)
         when Some(out)
@@ -829,6 +842,7 @@ impl VmSession
     end
     return dispatch_cuda!(opcode, owner_group_id, payload, mut svc.vram_ledger, sb) if opcode >= op.OP_CUDA_RANGE_START && opcode <= op.OP_CUDA_RANGE_END
     if opcode >= op.OP_WDDM_RANGE_START && opcode <= op.OP_WDDM_RANGE_END
+      _ = ensure_wddm_irq_connected!
       match wddm.dispatch_wddm_op!(opcode, @vm_id, mut @vk_dev, mut @present_ipc, mut @shared_res, @shared_syncs, mut @wddm_scanout, mut @wddm_irq, mut svc.vram_ledger, resolve_sb(sb), payload)
         when Some(out)
           record_wddm_counter!(opcode, out)
@@ -901,6 +915,7 @@ impl VmSession
     end
     return dispatch_cuda!(opcode, owner_group_id, payload, mut vram, sb) if opcode >= op.OP_CUDA_RANGE_START && opcode <= op.OP_CUDA_RANGE_END
     if opcode >= op.OP_WDDM_RANGE_START && opcode <= op.OP_WDDM_RANGE_END
+      _ = ensure_wddm_irq_connected!
       match wddm.dispatch_wddm_op!(opcode, @vm_id, mut @vk_dev, mut @present_ipc, mut @shared_res, @shared_syncs, mut @wddm_scanout, mut @wddm_irq, mut vram, resolve_sb(sb), payload)
         when Some(out)
           record_wddm_counter!(opcode, out)

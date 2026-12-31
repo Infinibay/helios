@@ -640,6 +640,7 @@ pub def serve_vm_shm_session_locked!(
 
     if state_changed || (now_ns - last_diag_ns) >= DIAG_THROTTLE_NS
       last_diag_ns = now_ns
+      _ = vm_sess.ensure_wddm_irq_connected!
       break if update_shm_diag_and_check_stop!(vm_id, epoch, now_ns, host_sess, sb_view, vm_sess.gpu_counters, mut locked_reg)
     end
 

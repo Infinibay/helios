@@ -27,7 +27,7 @@ pub const DEFAULT_SHM_SIZE_MIB: UInt64 = 256_u64
 
 pub const MIN_QUEUE_COUNT: UInt32 = 1_u32
 pub const MAX_QUEUE_COUNT: UInt32 = 32_u32
-pub const DEFAULT_QUEUE_COUNT: UInt32 = 4_u32
+pub const DEFAULT_QUEUE_COUNT: UInt32 = 16_u32
 
 pub const DEFAULT_VRAM_HARD_MIB: UInt64 = 4096_u64
 pub const DEFAULT_VRAM_SOFT_MIB: UInt64 = 3072_u64
