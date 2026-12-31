@@ -1,6 +1,6 @@
-# Helios D3D12 UMD — Freestanding Win64/Win32 DLL Entry & DDI Function Tables
-# Owns:    Loader-lock-safe DllMain, OpenAdapter12, D3D12DDI_ADAPTERFUNCS, CORE_DEVICE,
-#          COMMAND_LIST_{3D,COMPUTE,COPY}, COMMAND_QUEUE_CORE, DXGI1_6_1_DDI_BASE_FUNCTIONS.
+# Helios D3D12 UMD — Freestanding Win64/Win32 DLL Entry & Exact WDDM 2.0 DDI Tables
+# Owns:    Loader-lock-safe DllMain, OpenAdapter12, D3D12DDI_ADAPTERFUNCS (8 slots),
+#          GetSupportedVersions (0002), GetCaps (1000..1012), FillDdiTable (89/51/7/21 exact slots).
 # Imports: STRICTLY kernel32.dll + ntdll.dll ONLY (0 CRT, 0 DME runtime, 0 RWX).
 
 module HeliosUmd12DllEntry
@@ -10,34 +10,29 @@ import abi_types as uabi
 import caps_formats as caps
 import adapter as adp
 import device_funcs as devf
-import cmd_list as cl
-import sync_dxgi as sdx
 import shm_bridge as shmb
-
-# ============================================================================
-# 1. Strict Win32 Imports (kernel32.dll & ntdll.dll ONLY, cc: :system)
-# ============================================================================
+import ddi_stubs as stubs
+import ddi_runtime as rt
+import ddi_cmd_exec as cexec
 
 extern_spec("kernel32", link: "kernel32", allocator: :none, cc: :system)
   def disable_thread_library_calls(borrows hinst: RawPtr) -> Int32 as "DisableThreadLibraryCalls"
-  def get_process_heap -> RawPtr as "GetProcessHeap"
-  def heap_alloc(borrows heap: RawPtr, flags: UInt32, bytes: RawPtr) -> returns_owned RawPtr as "HeapAlloc"
-  def heap_free(borrows heap: RawPtr, flags: UInt32, consumes mem: RawPtr) -> Int32 as "HeapFree"
-  def query_perf_counter(borrows_mut out_cnt: RawPtr) -> Int32 as "QueryPerformanceCounter"
-  def set_event(borrows h_event: RawPtr) -> Int32 as "SetEvent"
 end
 
 extern_spec("ntdll", link: "ntdll", allocator: :none, cc: :system)
   def nt_yield_execution -> Int32 as "NtYieldExecution"
 end
 
-# Static negotiated state for freestanding zero-CRT operation (0 DME heap allocations)
-static mut G_ADAPTER_VER: UInt64 = 0x000C_0000_0000_0054_u64
+#[repr(C)]
+struct Umd12Adapter
+  magic: UInt32
+  iface_ver: UInt32
+  build_ver: UInt32
+  pad0: UInt32
+  h_rt_adapter: RawPtr
+end
+
 static mut G_ACTIVE_DEVICES: UInt32 = 0_u32
-static mut G_NEXT_HANDLE_ID: UInt32 = 1_u32
-static mut G_TIMELINE_VAL: UInt64 = 0_u64
-static mut G_PRESENT_COUNT: UInt64 = 0_u64
-static mut G_RT_ADAPTER: RawPtr = Ffi.null
 static mut G_SHM_SESSION_PTR: RawPtr = Ffi.null
 
 #[panic_handler]
@@ -49,65 +44,17 @@ def umd12_panic(_msg: StrView, _file: StrView, _line: Int32) -> Never
   end
 end
 
-# ============================================================================
-# 2. Width-Safe Pointer & Slot Helpers (x64 = 8B / x86 = 4B)
-# ============================================================================
-
-def write_ptr_at(dst: RawPtr, val: RawPtr)
-  return if Ffi.null?(dst)
-  v = val
-  if Mem.size_of[RawPtr]() == 4_u64
-    bits32 = Mem.volatile_read_u32(Mem.addr_of(v))
-    Mem.volatile_write_u32(dst, bits32)
-  else
-    bits64 = Mem.volatile_read_u64(Mem.addr_of(v))
-    Mem.volatile_write_u64(dst, bits64)
-  end
-end
-
-def read_ptr_at(src: RawPtr) -> RawPtr
-  return Ffi.null if Ffi.null?(src)
-  if Mem.size_of[RawPtr]() == 4_u64
-    bits32 = Mem.volatile_read_u32(src)
-    Ffi.ptr_add(Ffi.null, bits32.to_i64)
-  else
-    bits64 = Mem.volatile_read_u64(src)
-    Ffi.ptr_add(Ffi.null, bits64.to_i64)
-  end
-end
-
-def write_table_slot(table: RawPtr, slot_idx: Int64, fn_ptr: RawPtr)
+trusted def write_table_slot(table: RawPtr, slot_idx: Int64, fn_ptr: RawPtr)
   ps = Mem.size_of[RawPtr]().to_i64
-  write_ptr_at(Ffi.ptr_add(table, slot_idx * ps), fn_ptr)
-end
-
-def alloc_win_zeroed(bytes: Int64) -> RawPtr
-  trusted(reason: "Win32 ProcessHeap HEAP_ZERO_MEMORY allocation with pointer-sized SIZE_T") do
-    heap = kernel32.get_process_heap()
-    return Ffi.null if Ffi.null?(heap)
-    kernel32.heap_alloc(heap, 8_u32, Ffi.ptr_add(Ffi.null, bytes))
-  end
-end
-
-def free_win_mem(mem: RawPtr)
-  return if Ffi.null?(mem)
-  _ = trusted(reason: "Win32 ProcessHeap HeapFree on previously allocated private block") do
-    heap = kernel32.get_process_heap()
-    if !Ffi.null?(heap)
-      kernel32.heap_free(heap, 0_u32, mem)
-    else
-      0_i32
-    end
-  end
+  rt.write_ptr_at(Ffi.ptr_add(table, slot_idx * ps), fn_ptr)
 end
 
 # ============================================================================
-# 3. Core D3D12 Device Callbacks (incl. 16B & 20B sret ABI Value Returns!)
+# 1. Preserved sret ABI Verification Functions (16B & 20B sret on x64 & x86)
 # ============================================================================
 
-# Returns 16B D3D12DDI_RESOURCE_ALLOCATION_INFO -> automatic ptr sret(...) on x64 & x86!
 #[extern_c(no_unwind, system)]
-def umd12_get_resource_allocation_info(
+pub trusted def umd12_get_resource_allocation_info(
   _hdev: RawPtr,
   num_descs: UInt32,
   _p_descs: RawPtr
@@ -118,9 +65,8 @@ def umd12_get_resource_allocation_info(
   caps.compute_resource_allocation_info(256_u64, 256_u64, 1_u64, 28_u32, 1_u32)
 end
 
-# Returns 20B D3D12DDI_HEAP_PROPERTIES -> automatic ptr sret(...) on x64 & x86!
 #[extern_c(no_unwind, system)]
-def umd12_get_custom_heap_properties(
+pub trusted def umd12_get_custom_heap_properties(
   _hdev: RawPtr,
   node_mask: UInt32,
   heap_type: UInt32
@@ -128,297 +74,190 @@ def umd12_get_custom_heap_properties(
   devf.compute_custom_heap_properties(node_mask, heap_type)
 end
 
-#[extern_c(no_unwind, system)]
-def umd12_dev_calc_private_size(_hdev: RawPtr, _p_arg: RawPtr) -> RawPtr
-  Ffi.ptr_add(Ffi.null, 256)
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_dev_create_ok(_hdev: RawPtr, _p_arg: RawPtr, h_obj: RawPtr, _h_rt: RawPtr) -> Int32
-  if !Ffi.null?(h_obj)
-    id = trusted(reason: "allocate monotonic freestanding UMD object handle ID") do
-      cur = G_NEXT_HANDLE_ID
-      G_NEXT_HANDLE_ID = cur + 1_u32
-      cur
-    end
-    Mem.volatile_write_u32(h_obj, id)
-  end
-  uabi.S_OK
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_dev_destroy_noop(_hdev: RawPtr, _h_obj: RawPtr)
-  ()
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_dev_check_format_support(_hdev: RawPtr, dxgi_fmt: UInt32, p_sup1: RawPtr, p_sup2: RawPtr)
-  if !Ffi.null?(p_sup1)
-    Mem.volatile_write_u32(p_sup1, caps.dxgi_format_support_flags(dxgi_fmt))
-  end
-  if !Ffi.null?(p_sup2)
-    Mem.volatile_write_u32(p_sup2, 0_u32)
-  end
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_dev_get_copyable_footprints(
-  _hdev: RawPtr,
-  width: UInt32,
-  height: UInt32,
-  dxgi_fmt: UInt32,
-  p_out_pitch: RawPtr,
-  p_out_total: RawPtr
-)
-  w = if width == 0_u32 then 1_u64 elsif width > 16384_u32 then 16384_u64 else width.to_u64 end
-  h = if height == 0_u32 then 1_u64 elsif height > 16384_u32 then 16384_u64 else height.to_u64 end
-  fp = caps.compute_copyable_footprint(0_u64, w, h, 1_u64, dxgi_fmt)
-  if !Ffi.null?(p_out_pitch)
-    Mem.volatile_write_u32(p_out_pitch, fp.row_pitch.to_u32)
-  end
-  if !Ffi.null?(p_out_total)
-    Mem.volatile_write_u64(p_out_total, fp.total_bytes)
-  end
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_dev_copy_descriptors_simple(
-  _hdev: RawPtr,
-  num_descs: UInt32,
-  _dst_start: RawPtr,
-  _src_start: RawPtr,
-  heap_type: UInt32
-)
-  _ = num_descs
-  _ = heap_type
-  ()
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_dev_get_desc_handle_inc_size(_hdev: RawPtr, _heap_type: UInt32) -> UInt32
-  32_u32
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_dev_fence_get_completed_value(_hdev: RawPtr, _h_fence: RawPtr) -> UInt64
-  trusted(reason: "O(1) read of monitored fence timeline counter via BAR4 HostStatusBlock SHM") do
-    shmb.umd12_read_completed_fence(G_SHM_SESSION_PTR, G_TIMELINE_VAL)
-  end
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_dev_fence_set_event(_hdev: RawPtr, _h_fence: RawPtr, target_val: UInt64, h_event: RawPtr) -> Int32
-  cur = trusted(reason: "read monitored fence timeline counter via BAR4 SHM") do
-    shmb.umd12_read_completed_fence(G_SHM_SESSION_PTR, G_TIMELINE_VAL)
-  end
-  if cur >= target_val && !Ffi.null?(h_event)
-    _ = trusted(reason: "signal Win32 event when monitored fence value already reached") do
-      kernel32.set_event(h_event)
-    end
-  end
-  uabi.S_OK
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_dev_open_shared_resource(_hdev: RawPtr, p_priv: RawPtr, p_out_id: RawPtr) -> Int32
-  return uabi.E_INVALIDARG if Ffi.null?(p_priv)
-  magic = Mem.volatile_read_u32(p_priv)
-  ver = Mem.volatile_read_u32(Ffi.ptr_add(p_priv, 4))
-  gsid = Mem.volatile_read_u64(Ffi.ptr_add(p_priv, 8))
-  return uabi.E_INVALIDARG if magic != uabi.HELIOS_UMD_PRIVATE_DATA_MAGIC || ver != uabi.HELIOS_UMD_PRIVATE_DATA_VERSION || gsid == 0_u64
-  trusted(reason: "send OP_VK_IMPORT_SHARED_SURFACE (0x0161) over live SHM transport") do
-    if !Ffi.null?(G_SHM_SESSION_PTR)
-      _ = shmb.umd12_import_shared_surface!(G_SHM_SESSION_PTR, gsid, gsid)
-    end
-  end
-  if !Ffi.null?(p_out_id)
-    Mem.volatile_write_u64(p_out_id, gsid)
-  end
-  uabi.S_OK
-end
-
 # ============================================================================
-# 4. Command List (3D/Compute/Copy), Queue & Separate DXGI 1.6.1 Callbacks
+# 2. Exact DDI Table Fillers (Every Slot Matches Exact x86 __stdcall Arity!)
 # ============================================================================
 
-#[extern_c(no_unwind, system)]
-def umd12_cmd_void_1(_hcl: RawPtr)
-  ()
+# Table 0: D3D12DDI_DEVICE_FUNCS_CORE_0003 (89 slots: 0x2C8 x64 / 0x164 x86)
+trusted def fill_device_core_0002_table(p_table: RawPtr)
+  write_table_slot(p_table, 0, Ffi.fn_addr(rt.dev_check_format_support))
+  write_table_slot(p_table, 1, Ffi.fn_addr(rt.dev_check_msaa_levels))
+  write_table_slot(p_table, 2, Ffi.fn_addr(stubs.stub_get_mip_packing))
+  write_table_slot(p_table, 3, Ffi.fn_addr(stubs.stub_sz_8b))
+  write_table_slot(p_table, 4, Ffi.fn_addr(stubs.stub_void_12b))
+  write_table_slot(p_table, 5, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 6, Ffi.fn_addr(stubs.stub_sz_8b))
+  write_table_slot(p_table, 7, Ffi.fn_addr(stubs.stub_void_12b))
+  write_table_slot(p_table, 8, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 9, Ffi.fn_addr(stubs.stub_sz_8b))
+  write_table_slot(p_table, 10, Ffi.fn_addr(stubs.stub_void_12b))
+  write_table_slot(p_table, 11, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 12, Ffi.fn_addr(stubs.stub_sz_8b))
+  write_table_slot(p_table, 13, Ffi.fn_addr(stubs.stub_void_12b))
+  write_table_slot(p_table, 14, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 15, Ffi.fn_addr(stubs.stub_sz_16b))
+  write_table_slot(p_table, 16, Ffi.fn_addr(stubs.stub_void_24b))
+  write_table_slot(p_table, 17, Ffi.fn_addr(stubs.stub_void_24b))
+  write_table_slot(p_table, 18, Ffi.fn_addr(stubs.stub_void_24b))
+  write_table_slot(p_table, 19, Ffi.fn_addr(stubs.stub_void_20b))
+  write_table_slot(p_table, 20, Ffi.fn_addr(stubs.stub_sz_12b))
+  write_table_slot(p_table, 21, Ffi.fn_addr(stubs.stub_void_20b))
+  write_table_slot(p_table, 22, Ffi.fn_addr(stubs.stub_sz_16b))
+  write_table_slot(p_table, 23, Ffi.fn_addr(stubs.stub_void_24b))
+  write_table_slot(p_table, 24, Ffi.fn_addr(stubs.stub_void_24b))
+  write_table_slot(p_table, 25, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 26, Ffi.fn_addr(rt.dev_calc_private_queue_size))
+  write_table_slot(p_table, 27, Ffi.fn_addr(rt.dev_create_command_queue))
+  write_table_slot(p_table, 28, Ffi.fn_addr(rt.dev_destroy_command_queue))
+  write_table_slot(p_table, 29, Ffi.fn_addr(stubs.stub_sz_8b))
+  write_table_slot(p_table, 30, Ffi.fn_addr(stubs.stub_hr_8b))
+  write_table_slot(p_table, 31, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 32, Ffi.fn_addr(stubs.stub_void_4b))
+  write_table_slot(p_table, 33, Ffi.fn_addr(stubs.stub_sz_8b))
+  write_table_slot(p_table, 34, Ffi.fn_addr(stubs.stub_hr_8b))
+  write_table_slot(p_table, 35, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 36, Ffi.fn_addr(rt.dev_calc_private_cmd_list_size))
+  write_table_slot(p_table, 37, Ffi.fn_addr(rt.dev_create_command_list))
+  write_table_slot(p_table, 38, Ffi.fn_addr(rt.dev_destroy_command_list))
+  write_table_slot(p_table, 39, Ffi.fn_addr(stubs.stub_sz_8b))
+  write_table_slot(p_table, 40, Ffi.fn_addr(stubs.stub_hr_12b))
+  write_table_slot(p_table, 41, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 42, Ffi.fn_addr(rt.dev_calc_private_desc_heap_size))
+  write_table_slot(p_table, 43, Ffi.fn_addr(rt.dev_create_desc_heap))
+  write_table_slot(p_table, 44, Ffi.fn_addr(rt.dev_destroy_desc_heap))
+  write_table_slot(p_table, 45, Ffi.fn_addr(rt.dev_get_desc_size))
+  write_table_slot(p_table, 46, Ffi.fn_addr(rt.dev_get_cpu_desc_start))
+  write_table_slot(p_table, 47, Ffi.fn_addr(rt.dev_get_gpu_desc_start))
+  write_table_slot(p_table, 48, Ffi.fn_addr(stubs.stub_void_12b))
+  write_table_slot(p_table, 49, Ffi.fn_addr(stubs.stub_void_12b))
+  write_table_slot(p_table, 50, Ffi.fn_addr(stubs.stub_void_12b))
+  write_table_slot(p_table, 51, Ffi.fn_addr(stubs.stub_void_12b))
+  write_table_slot(p_table, 52, Ffi.fn_addr(rt.dev_create_rtv))
+  write_table_slot(p_table, 53, Ffi.fn_addr(stubs.stub_void_12b))
+  write_table_slot(p_table, 54, Ffi.fn_addr(stubs.stub_sz_8b))
+  write_table_slot(p_table, 55, Ffi.fn_addr(stubs.stub_hr_12b))
+  write_table_slot(p_table, 56, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 57, Ffi.fn_addr(stubs.stub_hr_20b))
+  write_table_slot(p_table, 58, Ffi.fn_addr(stubs.stub_void_12b))
+  write_table_slot(p_table, 59, Ffi.fn_addr(stubs.stub_sz_16b))
+  write_table_slot(p_table, 60, Ffi.fn_addr(stubs.stub_hr_24b))
+  write_table_slot(p_table, 61, Ffi.fn_addr(rt.dev_map_heap))
+  write_table_slot(p_table, 62, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 63, Ffi.fn_addr(rt.dev_calc_heap_res_sizes))
+  write_table_slot(p_table, 64, Ffi.fn_addr(rt.dev_create_heap_and_resource))
+  write_table_slot(p_table, 65, Ffi.fn_addr(rt.dev_destroy_heap_and_resource))
+  write_table_slot(p_table, 66, Ffi.fn_addr(rt.dev_make_resident))
+  write_table_slot(p_table, 67, Ffi.fn_addr(stubs.stub_hr_8b))
+  write_table_slot(p_table, 68, Ffi.fn_addr(stubs.stub_calc_opened_heap_res_sizes))
+  write_table_slot(p_table, 69, Ffi.fn_addr(stubs.stub_hr_20b))
+  write_table_slot(p_table, 70, Ffi.fn_addr(stubs.stub_void_32b))
+  write_table_slot(p_table, 71, Ffi.fn_addr(stubs.stub_void_20b))
+  write_table_slot(p_table, 72, Ffi.fn_addr(stubs.stub_sz_8b))
+  write_table_slot(p_table, 73, Ffi.fn_addr(stubs.stub_hr_12b))
+  write_table_slot(p_table, 74, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 75, Ffi.fn_addr(stubs.stub_sz_8b))
+  write_table_slot(p_table, 76, Ffi.fn_addr(stubs.stub_hr_12b))
+  write_table_slot(p_table, 77, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 78, Ffi.fn_addr(rt.dev_check_res_va))
+  write_table_slot(p_table, 79, Ffi.fn_addr(rt.dev_check_res_alloc_info))
+  write_table_slot(p_table, 80, Ffi.fn_addr(rt.dev_check_subres_info))
+  write_table_slot(p_table, 81, Ffi.fn_addr(rt.dev_check_existing_res_alloc_info))
+  write_table_slot(p_table, 82, Ffi.fn_addr(stubs.stub_hr_8b))
+  write_table_slot(p_table, 83, Ffi.fn_addr(stubs.stub_hr_8b))
+  write_table_slot(p_table, 84, Ffi.fn_addr(rt.dev_get_implicit_adapter_mask))
+  write_table_slot(p_table, 85, Ffi.fn_addr(stubs.stub_u32_zero_8b))
+  write_table_slot(p_table, 86, Ffi.fn_addr(rt.dev_query_node_map))
+  write_table_slot(p_table, 87, Ffi.fn_addr(stubs.stub_hr_16b))
+  write_table_slot(p_table, 88, Ffi.fn_addr(stubs.stub_u32_zero_8b))
 end
 
-#[extern_c(no_unwind, system)]
-def umd12_cmd_void_2(_hcl: RawPtr, _a0: RawPtr)
-  ()
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_cmd_void_4(_hcl: RawPtr, _a0: UInt32, _a1: UInt32, _a2: UInt32)
-  ()
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_cmd_close(_hcl: RawPtr) -> Int32
-  uabi.S_OK
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_cmd_reset(_hcl: RawPtr, _h_alloc: RawPtr, _h_pso: RawPtr) -> Int32
-  uabi.S_OK
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_cmd_resource_barrier(_hcl: RawPtr, _num_barriers: UInt32, _p_barriers: RawPtr)
-  ()
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_queue_execute_command_lists(_hq: RawPtr, num_lists: UInt32, _p_lists: RawPtr)
-  if num_lists > 0_u32
-    trusted(reason: "submit HCMD batch via helios-client-core SHM CmdRing and advance timeline") do
-      G_TIMELINE_VAL = G_TIMELINE_VAL + 1_u64
-      if !Ffi.null?(G_SHM_SESSION_PTR)
-        _ = shmb.umd12_submit_batch!(G_SHM_SESSION_PTR, 0_u32, 4_u32, 0_u64)
-      end
-    end
+# Table 1: D3D12DDI_COMMAND_LIST_FUNCS_3D_0003 (51 slots: 0x198 x64 / 0xCC x86)
+trusted def fill_cmd_list_3d_0002_table(p_table: RawPtr)
+  write_table_slot(p_table, 0, Ffi.fn_addr(cexec.cmd_close))
+  write_table_slot(p_table, 1, Ffi.fn_addr(cexec.cmd_reset))
+  write_table_slot(p_table, 2, Ffi.fn_addr(stubs.stub_void_20b))
+  write_table_slot(p_table, 3, Ffi.fn_addr(stubs.stub_void_24b))
+  write_table_slot(p_table, 4, Ffi.fn_addr(stubs.stub_void_16b))
+  write_table_slot(p_table, 5, Ffi.fn_addr(stubs.stub_cmd_clear_uav))
+  write_table_slot(p_table, 6, Ffi.fn_addr(stubs.stub_cmd_clear_uav))
+  write_table_slot(p_table, 7, Ffi.fn_addr(cexec.cmd_clear_rtv))
+  write_table_slot(p_table, 8, Ffi.fn_addr(stubs.stub_void_28b))
+  write_table_slot(p_table, 9, Ffi.fn_addr(stubs.stub_void_12b))
+  write_table_slot(p_table, 10, Ffi.fn_addr(cexec.cmd_copy_texture_region))
+  write_table_slot(p_table, 11, Ffi.fn_addr(cexec.cmd_resource_copy))
+  write_table_slot(p_table, 12, Ffi.fn_addr(stubs.stub_cmd_copy_tiles))
+  if Mem.size_of[RawPtr]() == 4_u64
+    write_table_slot(p_table, 13, Ffi.fn_addr(cexec.cmd_copy_buffer_region_x86))
+  else
+    write_table_slot(p_table, 13, Ffi.fn_addr(cexec.cmd_copy_buffer_region))
   end
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_queue_signal(_hq: RawPtr, _h_fence: RawPtr, val: UInt64) -> Int32
-  trusted(reason: "monotonic queue fence signal update") do
-    if val > G_TIMELINE_VAL
-      G_TIMELINE_VAL = val
-    end
+  write_table_slot(p_table, 14, Ffi.fn_addr(stubs.stub_void_24b))
+  write_table_slot(p_table, 15, Ffi.fn_addr(stubs.stub_void_8b))
+  if Mem.size_of[RawPtr]() == 4_u64
+    write_table_slot(p_table, 16, Ffi.fn_addr(stubs.stub_void_44b))
+  else
+    write_table_slot(p_table, 16, Ffi.fn_addr(stubs.stub_cmd_exec_indirect))
   end
-  uabi.S_OK
+  write_table_slot(p_table, 17, Ffi.fn_addr(stubs.stub_void_12b))
+  write_table_slot(p_table, 18, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 19, Ffi.fn_addr(stubs.stub_void_16b))
+  write_table_slot(p_table, 20, Ffi.fn_addr(stubs.stub_void_16b))
+  write_table_slot(p_table, 21, Ffi.fn_addr(stubs.stub_void_16b))
+  write_table_slot(p_table, 22, Ffi.fn_addr(stubs.stub_cmd_resolve_query))
+  write_table_slot(p_table, 23, Ffi.fn_addr(stubs.stub_cmd_set_predication))
+  write_table_slot(p_table, 24, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 25, Ffi.fn_addr(stubs.stub_void_12b))
+  write_table_slot(p_table, 26, Ffi.fn_addr(stubs.stub_void_12b))
+  write_table_slot(p_table, 27, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 28, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 29, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 30, Ffi.fn_addr(stubs.stub_void_12b))
+  write_table_slot(p_table, 31, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 32, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 33, Ffi.fn_addr(stubs.stub_cmd_set_root_u64))
+  write_table_slot(p_table, 34, Ffi.fn_addr(stubs.stub_cmd_set_root_u64))
+  write_table_slot(p_table, 35, Ffi.fn_addr(stubs.stub_void_16b))
+  write_table_slot(p_table, 36, Ffi.fn_addr(stubs.stub_void_16b))
+  write_table_slot(p_table, 37, Ffi.fn_addr(stubs.stub_void_20b))
+  write_table_slot(p_table, 38, Ffi.fn_addr(stubs.stub_void_20b))
+  write_table_slot(p_table, 39, Ffi.fn_addr(stubs.stub_cmd_set_root_u64))
+  write_table_slot(p_table, 40, Ffi.fn_addr(stubs.stub_cmd_set_root_u64))
+  write_table_slot(p_table, 41, Ffi.fn_addr(stubs.stub_cmd_set_root_u64))
+  write_table_slot(p_table, 42, Ffi.fn_addr(stubs.stub_cmd_set_root_u64))
+  write_table_slot(p_table, 43, Ffi.fn_addr(stubs.stub_cmd_set_root_u64))
+  write_table_slot(p_table, 44, Ffi.fn_addr(stubs.stub_cmd_set_root_u64))
+  write_table_slot(p_table, 45, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 46, Ffi.fn_addr(stubs.stub_void_16b))
+  write_table_slot(p_table, 47, Ffi.fn_addr(stubs.stub_void_16b))
+  write_table_slot(p_table, 48, Ffi.fn_addr(stubs.stub_void_20b))
+  write_table_slot(p_table, 49, Ffi.fn_addr(stubs.stub_cmd_set_marker))
+  write_table_slot(p_table, 50, Ffi.fn_addr(stubs.stub_void_4b))
 end
 
-#[extern_c(no_unwind, system)]
-def umd12_queue_get_timestamp_freq(_hq: RawPtr, p_freq: RawPtr) -> Int32
-  return uabi.E_INVALIDARG if Ffi.null?(p_freq)
-  Mem.volatile_write_u64(p_freq, cl.HELIOS_TIMESTAMP_FREQ_HZ)
-  uabi.S_OK
+# Table 2: D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 (7 slots: 0x38 x64 / 0x1C x86)
+trusted def fill_cmd_queue_3d_table(p_table: RawPtr)
+  write_table_slot(p_table, 0, Ffi.fn_addr(cexec.queue_execute_command_lists))
+  write_table_slot(p_table, 1, Ffi.null)
+  write_table_slot(p_table, 2, Ffi.null)
+  write_table_slot(p_table, 3, Ffi.fn_addr(stubs.stub_void_44b))
+  write_table_slot(p_table, 4, Ffi.fn_addr(stubs.stub_void_28b))
+  write_table_slot(p_table, 5, Ffi.fn_addr(cexec.queue_fence_op))
+  write_table_slot(p_table, 6, Ffi.fn_addr(cexec.queue_fence_op))
 end
 
-#[extern_c(no_unwind, system)]
-def umd12_queue_get_clock_calibration(_hq: RawPtr, p_gpu_ts: RawPtr, p_cpu_ts: RawPtr) -> Int32
-  return uabi.E_INVALIDARG if Ffi.null?(p_gpu_ts) || Ffi.null?(p_cpu_ts)
-  cpu_qpc: UInt64 = 0_u64
-  _ = trusted(reason: "read Win32 QueryPerformanceCounter into stack UInt64") do
-    kernel32.query_perf_counter(Mem.addr_of(cpu_qpc))
-  end
-  Mem.volatile_write_u64(p_cpu_ts, cpu_qpc)
-  Mem.volatile_write_u64(p_gpu_ts, cpu_qpc)
-  uabi.S_OK
-end
-
-# Separate DXGI 1.6.1 DDI callbacks (NEVER emit OP_WSI_PRESENT; KMD owns HPRS!)
-#[extern_c(no_unwind, system)]
-def umd12_dxgi_present1(_p_args: RawPtr) -> Int32
-  trusted(reason: "flush HCMD on live SHM CmdRing and stamp 48B WDDM present token (NEVER OP_WSI_PRESENT)") do
-    G_PRESENT_COUNT = G_PRESENT_COUNT + 1_u64
-    G_TIMELINE_VAL = G_TIMELINE_VAL + 1_u64
-    if !Ffi.null?(G_SHM_SESSION_PTR)
-      _ = shmb.umd12_submit_batch!(G_SHM_SESSION_PTR, 1_u32, 14_u32, 0x3_0001_u64)
-    end
-  end
-  uabi.S_OK
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_dxgi_blt(_p_args: RawPtr) -> Int32
-  uabi.S_OK
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_dxgi_rotate_identities(_p_args: RawPtr) -> Int32
-  uabi.S_OK
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_dxgi_resolve_shared(_p_args: RawPtr) -> Int32
-  uabi.S_OK
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_dxgi_offer_reclaim(_p_args: RawPtr) -> Int32
-  uabi.S_OK
-end
-
-#[extern_c(no_unwind, system)]
-def umd12_dxgi_trim_residency(_p_args: RawPtr) -> Int32
-  uabi.S_OK
-end
-
-# ============================================================================
-# 5. DDI Table Fillers (Strict TableSize Guard BEFORE Any Write!)
-# ============================================================================
-
-def fill_device_core_table(p_table: RawPtr, slots: UInt64)
-  i: Int64 = 0
-  while i < slots.to_i64
-    write_table_slot(p_table, i, Ffi.fn_addr(umd12_dev_create_ok))
+# Table 3: DXGI1_4_DDI_BASE_FUNCTIONS (21 slots: 0xA8 x64 / 0x54 x86; all 1-arg HRESULT!)
+trusted def fill_dxgi_table(p_table: RawPtr)
+  mut i: Int64 = 0
+  while i < 21
+    write_table_slot(p_table, i, Ffi.fn_addr(stubs.stub_hr_4b))
     i += 1
   end
-  write_table_slot(p_table, 0, Ffi.fn_addr(umd12_dev_calc_private_size))
-  write_table_slot(p_table, 1, Ffi.fn_addr(umd12_dev_create_ok))
-  write_table_slot(p_table, 2, Ffi.fn_addr(umd12_dev_destroy_noop))
-  write_table_slot(p_table, 3, Ffi.fn_addr(umd12_dev_check_format_support))
-  write_table_slot(p_table, 4, Ffi.fn_addr(umd12_get_resource_allocation_info))
-  write_table_slot(p_table, 5, Ffi.fn_addr(umd12_get_custom_heap_properties))
-  write_table_slot(p_table, 6, Ffi.fn_addr(umd12_dev_get_copyable_footprints))
-  write_table_slot(p_table, 7, Ffi.fn_addr(umd12_dev_copy_descriptors_simple))
-  write_table_slot(p_table, 8, Ffi.fn_addr(umd12_dev_get_desc_handle_inc_size))
-  write_table_slot(p_table, 9, Ffi.fn_addr(umd12_dev_fence_get_completed_value))
-  write_table_slot(p_table, 10, Ffi.fn_addr(umd12_dev_fence_set_event))
-  write_table_slot(p_table, 11, Ffi.fn_addr(umd12_dev_open_shared_resource))
-end
-
-def fill_cmd_list_table(p_table: RawPtr, slots: UInt64)
-  i: Int64 = 0
-  while i < slots.to_i64
-    write_table_slot(p_table, i, Ffi.fn_addr(umd12_cmd_void_2))
-    i += 1
-  end
-  write_table_slot(p_table, 0, Ffi.fn_addr(umd12_cmd_close))
-  write_table_slot(p_table, 1, Ffi.fn_addr(umd12_cmd_reset))
-  write_table_slot(p_table, 2, Ffi.fn_addr(umd12_cmd_resource_barrier))
-  write_table_slot(p_table, 3, Ffi.fn_addr(umd12_cmd_void_4))
-  write_table_slot(p_table, 4, Ffi.fn_addr(umd12_cmd_void_1))
-end
-
-def fill_cmd_queue_table(p_table: RawPtr, slots: UInt64)
-  i: Int64 = 0
-  while i < slots.to_i64
-    write_table_slot(p_table, i, Ffi.fn_addr(umd12_queue_signal))
-    i += 1
-  end
-  write_table_slot(p_table, 0, Ffi.fn_addr(umd12_queue_execute_command_lists))
-  write_table_slot(p_table, 1, Ffi.fn_addr(umd12_queue_signal))
-  write_table_slot(p_table, 2, Ffi.fn_addr(umd12_queue_get_timestamp_freq))
-  write_table_slot(p_table, 3, Ffi.fn_addr(umd12_queue_get_clock_calibration))
-end
-
-def fill_dxgi_161_table(p_table: RawPtr, slots: UInt64)
-  i: Int64 = 0
-  while i < slots.to_i64
-    write_table_slot(p_table, i, Ffi.fn_addr(umd12_dxgi_present1))
-    i += 1
-  end
-  write_table_slot(p_table, 0, Ffi.fn_addr(umd12_dxgi_present1))
-  write_table_slot(p_table, 1, Ffi.fn_addr(umd12_dxgi_present1))
-  write_table_slot(p_table, 2, Ffi.fn_addr(umd12_dxgi_present1))
-  write_table_slot(p_table, 3, Ffi.fn_addr(umd12_dxgi_blt))
-  write_table_slot(p_table, 4, Ffi.fn_addr(umd12_dxgi_rotate_identities))
-  write_table_slot(p_table, 5, Ffi.fn_addr(umd12_dxgi_resolve_shared))
-  write_table_slot(p_table, 6, Ffi.fn_addr(umd12_dxgi_offer_reclaim))
-  write_table_slot(p_table, 7, Ffi.fn_addr(umd12_dxgi_offer_reclaim))
-  write_table_slot(p_table, 8, Ffi.fn_addr(umd12_dxgi_trim_residency))
-  write_table_slot(p_table, 9, Ffi.fn_addr(umd12_dxgi_present1))
+  write_table_slot(p_table, 0, Ffi.fn_addr(cexec.dxgi_present1))
+  write_table_slot(p_table, 16, Ffi.fn_addr(cexec.dxgi_present1))
 end
 
 # ============================================================================
-# 6. D3D12DDI_ADAPTERFUNCS Callbacks (8 Slots)
+# 3. D3D12DDI_ADAPTERFUNCS Callbacks (8 Exact Slots)
 # ============================================================================
 
 #[extern_c(no_unwind, system)]
@@ -427,110 +266,173 @@ def umd12_calc_private_device_size(_hadapter: RawPtr, _p_args: RawPtr) -> RawPtr
 end
 
 #[extern_c(no_unwind, system)]
-def umd12_create_device(_hadapter: RawPtr, p_create_args: RawPtr) -> Int32
+trusted def umd12_create_device(hadapter: RawPtr, p_create_args: RawPtr) -> Int32
   return uabi.E_INVALIDARG if Ffi.null?(p_create_args)
   ps = Mem.size_of[RawPtr]().to_i64
-  # D3D12DDIARG_CREATEDEVICE: hRTDevice(0), Interface(u32), Version(u32), pKTCallbacks(ptr at 8+ps)
-  h_rt_dev = read_ptr_at(p_create_args)
-  p_kt = read_ptr_at(Ffi.ptr_add(p_create_args, ps + 8))
-  trusted(reason: "attach live helios-client-core SHM session via pKTCallbacks->pfnEscapeCb") do
-    G_ACTIVE_DEVICES = G_ACTIVE_DEVICES + 1_u32
-    if Ffi.null?(G_SHM_SESSION_PTR) && !Ffi.null?(p_kt)
-      pfn_esc = read_ptr_at(Ffi.ptr_add(p_kt, shmb.D3DDDI_KT_SLOT_ESCAPE_CB * ps))
-      if !Ffi.null?(pfn_esc)
-        G_SHM_SESSION_PTR = shmb.attach_umd12_shm_session!(pfn_esc, G_RT_ADAPTER, h_rt_dev)
-      end
+  # D3D12DDIARG_CREATEDEVICE_0003: hRTDevice(+0), Interface(+ps), Version(+ps+4),
+  # pKTCallbacks(+ps+8), hDrvDevice(+2*ps+8), pUMCallbacks(+3*ps+8), Flags(+4*ps+8)
+  h_rt_dev = rt.read_ptr_at(p_create_args)
+  iface_v = Mem.volatile_read_u32(Ffi.ptr_add(p_create_args, ps))
+  build_v = Mem.volatile_read_u32(Ffi.ptr_add(p_create_args, ps + 4))
+  p_kt = rt.read_ptr_at(Ffi.ptr_add(p_create_args, ps + 8))
+  h_drv_dev = rt.read_ptr_at(Ffi.ptr_add(p_create_args, 2 * ps + 8))
+  p_um = rt.read_ptr_at(Ffi.ptr_add(p_create_args, 3 * ps + 8))
+
+  mut h_rt_adp: RawPtr = Ffi.null
+  if !Ffi.null?(hadapter)
+    Mem.volatile_write_u32(Ffi.ptr_add(hadapter, Mem.offset_of[Umd12Adapter, :iface_ver]().to_i64), iface_v)
+    Mem.volatile_write_u32(Ffi.ptr_add(hadapter, Mem.offset_of[Umd12Adapter, :build_ver]().to_i64), build_v)
+    h_rt_adp = rt.read_ptr_at(Ffi.ptr_add(hadapter, Mem.offset_of[Umd12Adapter, :h_rt_adapter]().to_i64))
+  end
+
+  G_ACTIVE_DEVICES = G_ACTIVE_DEVICES + 1_u32
+  if Ffi.null?(G_SHM_SESSION_PTR) && !Ffi.null?(p_kt)
+    pfn_esc = rt.read_ptr_at(Ffi.ptr_add(p_kt, shmb.D3DDDI_KT_SLOT_ESCAPE_CB * ps))
+    if !Ffi.null?(pfn_esc)
+      G_SHM_SESSION_PTR = shmb.attach_umd12_shm_session!(pfn_esc, h_rt_adp, h_rt_dev)
     end
+  end
+
+  if !Ffi.null?(h_drv_dev)
+    rt.zero_mem(h_drv_dev, Mem.size_of[rt.Umd12Device]())
+    rt.write_ptr_at(Ffi.ptr_add(h_drv_dev, Mem.offset_of[rt.Umd12Device, :h_rt_device]().to_i64), h_rt_dev)
+    rt.write_ptr_at(Ffi.ptr_add(h_drv_dev, Mem.offset_of[rt.Umd12Device, :p_kt_callbacks]().to_i64), p_kt)
+    rt.write_ptr_at(Ffi.ptr_add(h_drv_dev, Mem.offset_of[rt.Umd12Device, :p_um_callbacks]().to_i64), p_um)
+    rt.write_ptr_at(Ffi.ptr_add(h_drv_dev, Mem.offset_of[rt.Umd12Device, :shm_session]().to_i64), G_SHM_SESSION_PTR)
+    Mem.volatile_write_u32(Ffi.ptr_add(h_drv_dev, Mem.offset_of[rt.Umd12Device, :iface_ver]().to_i64), iface_v)
+    Mem.volatile_write_u32(Ffi.ptr_add(h_drv_dev, Mem.offset_of[rt.Umd12Device, :build_ver]().to_i64), build_v)
   end
   uabi.S_OK
 end
 
 #[extern_c(no_unwind, system)]
-def umd12_close_adapter(hadapter: RawPtr) -> Int32
-  free_win_mem(hadapter)
+trusted def umd12_close_adapter(hadapter: RawPtr) -> Int32
+  rt.free_win_mem(hadapter)
   uabi.S_OK
 end
 
 #[extern_c(no_unwind, system)]
-def umd12_get_supported_versions(_hadapter: RawPtr, p_count: RawPtr, p_versions: RawPtr) -> Int32
+trusted def umd12_get_supported_versions(_hadapter: RawPtr, p_count: RawPtr, p_versions: RawPtr) -> Int32
   return uabi.E_INVALIDARG if Ffi.null?(p_count)
   if Ffi.null?(p_versions)
     Mem.volatile_write_u32(p_count, uabi.D3D12DDI_SUPPORTED_VERSION_COUNT)
     return uabi.S_OK
   end
   cap = Mem.volatile_read_u32(p_count)
-  return uabi.E_INVALIDARG if cap < uabi.D3D12DDI_SUPPORTED_VERSION_COUNT
-  i: UInt32 = 0_u32
-  while i < uabi.D3D12DDI_SUPPORTED_VERSION_COUNT
-    ver = adp.adapter_supported_version_at(i)
-    Mem.volatile_write_u64(Ffi.ptr_add(p_versions, i.to_i64 * 8), ver)
-    i += 1_u32
-  end
+  return uabi.E_INSUFFICIENT_BUFFER if cap < uabi.D3D12DDI_SUPPORTED_VERSION_COUNT
+  Mem.volatile_write_u64(p_versions, uabi.D3D12DDI_VERSION_0002)
   Mem.volatile_write_u32(p_count, uabi.D3D12DDI_SUPPORTED_VERSION_COUNT)
   uabi.S_OK
 end
 
 #[extern_c(no_unwind, system)]
-def umd12_get_caps(_hadapter: RawPtr, p_caps_arg: RawPtr) -> Int32
+trusted def umd12_get_caps(_hadapter: RawPtr, p_caps_arg: RawPtr) -> Int32
   return uabi.E_INVALIDARG if Ffi.null?(p_caps_arg)
+  ps = Mem.size_of[RawPtr]().to_i64
+  # Exact D3D12DDIARG_GETCAPS: Type(+0), pInfo(+ps), pData(+2*ps), DataSize(+3*ps)
   cap_type = Mem.volatile_read_u32(p_caps_arg)
-  p_data = read_ptr_at(Ffi.ptr_add(p_caps_arg, Mem.size_of[RawPtr]().to_i64))
-  return uabi.S_OK if Ffi.null?(p_data)
-  snap = caps.default_d3d12_caps
-  Mem.volatile_write_u32(p_data, caps.query_caps_word(snap, cap_type, 0_u32))
-  uabi.S_OK
-end
+  p_info = rt.read_ptr_at(Ffi.ptr_add(p_caps_arg, ps))
+  p_data = rt.read_ptr_at(Ffi.ptr_add(p_caps_arg, 2 * ps))
+  data_sz = Mem.volatile_read_u32(Ffi.ptr_add(p_caps_arg, 3 * ps))
+  return uabi.E_INVALIDARG if Ffi.null?(p_data) || data_sz == 0_u32
 
-#[extern_c(no_unwind, system)]
-def umd12_get_optional_ddi_tables(_hadapter: RawPtr, p_count: RawPtr, _p_tables: RawPtr) -> Int32
-  return uabi.E_INVALIDARG if Ffi.null?(p_count)
-  ver = trusted(reason: "read negotiated adapter DDI version") do
-    G_ADAPTER_VER
+  rt.zero_mem(p_data, data_sz.to_u64)
+  case cap_type
+  when caps.D3D12DDICAPS_TYPE_TEXTURE_LAYOUT, caps.D3D12DDICAPS_TYPE_TEXTURE_LAYOUT1
+    # 0 device-dependent layouts & 0 swizzle patterns, Supports64KStandardSwizzle=0
+    return uabi.E_INVALIDARG if !Ffi.null?(p_info)
+    uabi.S_OK
+  when caps.D3D12DDICAPS_TYPE_SWIZZLE_PATTERN, caps.D3D12DDICAPS_TYPE_TEXTURE_LAYOUT_SETS
+    uabi.S_OK
+  when caps.D3D12DDICAPS_TYPE_MEMORY_ARCHITECTURE
+    # Discrete virtual GPU (4GB dedicated VRAM): UMA=0, IOCoherent=0, CacheCoherent=0
+    uabi.S_OK
+  when caps.D3D12DDICAPS_TYPE_SHADER
+    # D3D12DDI_SHADER_CAPS_0003 (20B): MinPrecision=0, Doubles=1, StencilRef=1, TypedUAV=1, ROVs=0
+    if data_sz >= 20_u32
+      Mem.volatile_write_u32(Ffi.ptr_add(p_data, 4), 1_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_data, 8), 1_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(p_data, 12), 1_u32)
+    end
+    uabi.S_OK
+  when caps.D3D12DDICAPS_TYPE_ARCHITECTURE_INFO
+    # TileBasedDeferredRenderer = 0
+    uabi.S_OK
+  when caps.D3D12DDICAPS_TYPE_D3D12_OPTIONS
+    # D3D12DDI_D3D12_OPTIONS_DATA_0003 (28B):
+    #   +0: ResourceBindingTier = 2 (TIER_2)
+    #   +20: OutputMergerLogicOp = 1
+    #   +24: ResourceHeapTier = 2 (TIER_2)
+    return uabi.E_INVALIDARG if data_sz < 28_u32
+    Mem.volatile_write_u32(p_data, caps.D3D12_RESOURCE_BINDING_TIER_2)
+    Mem.volatile_write_u32(Ffi.ptr_add(p_data, 20), 1_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(p_data, 24), caps.D3D12_RESOURCE_HEAP_TIER_2)
+    uabi.S_OK
+  when caps.D3D12DDICAPS_TYPE_3DPIPELINESUPPORT
+    return uabi.E_INVALIDARG if data_sz < 4_u32
+    Mem.volatile_write_u32(p_data, caps.D3D12DDI_3DPIPELINELEVEL_12_0)
+    uabi.S_OK
+  when caps.D3D12DDICAPS_TYPE_GPUVA_CAPS
+    return uabi.E_INVALIDARG if data_sz < 4_u32
+    Mem.volatile_write_u32(p_data, 32_u32)
+    uabi.S_OK
+  when caps.D3D12DDICAPS_TYPE_0011_SHADER_MODELS
+    if data_sz == 4_u32
+      Mem.volatile_write_u32(p_data, 1_u32)
+    end
+    uabi.S_OK
+  when _
+    uabi.E_INVALIDARG
   end
-  Mem.volatile_write_u32(p_count, adp.adapter_get_optional_ddi_table_count(ver))
+end
+
+#[extern_c(no_unwind, system)]
+trusted def umd12_get_optional_ddi_tables(_hadapter: RawPtr, p_count: RawPtr, _p_tables: RawPtr) -> Int32
+  return uabi.E_INVALIDARG if Ffi.null?(p_count)
+  Mem.volatile_write_u32(p_count, 0_u32)
   uabi.S_OK
 end
 
-# Strict TableSize validation BEFORE writing any slot!
 #[extern_c(no_unwind, system)]
-def umd12_fill_ddi_table(
-  _hadapter: RawPtr,
+trusted def umd12_fill_ddi_table(
+  hadapter: RawPtr,
   table_type: UInt32,
   p_table: RawPtr,
   table_size: RawPtr,
-  ddi_version: UInt32,
+  _ddi_version: UInt32,
   _h_rt_dev: RawPtr
 ) -> Int32
   return uabi.E_INVALIDARG if Ffi.null?(p_table)
   ps = Mem.size_of[RawPtr]()
   return uabi.E_INVALIDARG if ps != 4_u64 && ps != 8_u64
-  # Extract supplied byte size width-safely from SIZE_T (passed as RawPtr)
   ts_local = table_size
   supplied_bytes = if ps == 4_u64
     Mem.volatile_read_u32(Mem.addr_of(ts_local)).to_u64
   else
     Mem.volatile_read_u64(Mem.addr_of(ts_local))
   end
-  ver64 = if ddi_version == 0_u32
-    trusted(reason: "read negotiated adapter DDI version for table fill") do
-      G_ADAPTER_VER
-    end
+  ver64 = if !Ffi.null?(hadapter)
+    iv = Mem.volatile_read_u32(Ffi.ptr_add(hadapter, Mem.offset_of[Umd12Adapter, :iface_ver]().to_i64)).to_u64
+    bv = Mem.volatile_read_u32(Ffi.ptr_add(hadapter, Mem.offset_of[Umd12Adapter, :build_ver]().to_i64)).to_u64
+    cand = (iv << 32_u64) | bv
+    if adp.ddi_version_supported?(cand) then cand else uabi.D3D12DDI_VERSION_0002 end
   else
-    0x000C_0000_0000_0000_u64 | ddi_version.to_u64
+    uabi.D3D12DDI_VERSION_0002
   end
+
   if !adp.validate_ddi_table_fill_request(table_type, ver64, ps, supplied_bytes)
     return uabi.E_INVALIDARG
   end
-  slots = adp.expected_ddi_table_slots(table_type, ver64)
+
   case table_type
-  when uabi.D3D12DDI_TABLE_TYPE_DEVICE_CORE, uabi.D3D12DDI_TABLE_TYPE_DEVICE_EXT_0075
-    fill_device_core_table(p_table, slots)
-  when uabi.D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D, uabi.D3D12DDI_TABLE_TYPE_COMMAND_LIST_COMPUTE, uabi.D3D12DDI_TABLE_TYPE_COMMAND_LIST_COPY
-    fill_cmd_list_table(p_table, slots)
-  when uabi.D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_CORE
-    fill_cmd_queue_table(p_table, slots)
-  when uabi.D3D12DDI_TABLE_TYPE_DXGI_BASE_1_6_1
-    fill_dxgi_161_table(p_table, slots)
+  when uabi.D3D12DDI_TABLE_TYPE_DEVICE_CORE
+    fill_device_core_0002_table(p_table)
+  when uabi.D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D
+    fill_cmd_list_3d_0002_table(p_table)
+  when uabi.D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D
+    fill_cmd_queue_3d_table(p_table)
+  when uabi.D3D12DDI_TABLE_TYPE_DXGI
+    fill_dxgi_table(p_table)
   when _
     return uabi.E_INVALIDARG
   end
@@ -538,54 +440,47 @@ def umd12_fill_ddi_table(
 end
 
 #[extern_c(no_unwind, system)]
-def umd12_destroy_device(_hadapter: RawPtr, _hdev: RawPtr)
-  trusted(reason: "decrement active D3D12 device count and detach SHM session when last device closes") do
-    if G_ACTIVE_DEVICES > 0_u32
-      G_ACTIVE_DEVICES = G_ACTIVE_DEVICES - 1_u32
-    end
-    if G_ACTIVE_DEVICES == 0_u32 && !Ffi.null?(G_SHM_SESSION_PTR)
-      shmb.detach_umd12_shm_session!(G_SHM_SESSION_PTR)
-      G_SHM_SESSION_PTR = Ffi.null
-    end
+trusted def umd12_destroy_device(_hadapter: RawPtr, _hdev: RawPtr)
+  if G_ACTIVE_DEVICES > 0_u32
+    G_ACTIVE_DEVICES = G_ACTIVE_DEVICES - 1_u32
+  end
+  if G_ACTIVE_DEVICES == 0_u32 && !Ffi.null?(G_SHM_SESSION_PTR)
+    shmb.detach_umd12_shm_session!(G_SHM_SESSION_PTR)
+    G_SHM_SESSION_PTR = Ffi.null
   end
 end
 
 # ============================================================================
-# 7. Exported Entrypoints: Loader-Lock-Safe DllMain & OpenAdapter12
+# 4. Exported Entrypoints: Loader-Lock-Safe DllMain & OpenAdapter12
 # ============================================================================
 
-# Strictly loader-lock-safe: calls ONLY DisableThreadLibraryCalls on DLL_PROCESS_ATTACH!
 #[export("DllMain", cc: "system")]
 pub trusted def dll_main(hinst: RawPtr, reason: UInt32, _reserved: RawPtr) -> Int32
   if reason == 1_u32
-    _ = trusted(reason: "loader-lock-safe DisableThreadLibraryCalls on DLL_PROCESS_ATTACH") do
-      kernel32.disable_thread_library_calls(hinst)
-    end
+    _ = kernel32.disable_thread_library_calls(hinst)
   end
   1_i32
 end
 
-# Canonical D3D12 UMD entrypoint (x64 & x86 __stdcall ret $4).
 #[export("OpenAdapter12", cc: "system")]
 pub trusted def open_adapter12(p_open_data: RawPtr) -> Int32
   return uabi.E_INVALIDARG if Ffi.null?(p_open_data)
   ps = Mem.size_of[RawPtr]().to_i64
-  h_rt_adapter = read_ptr_at(p_open_data)
-  p_adapter_funcs = read_ptr_at(Ffi.ptr_add(p_open_data, 3 * ps))
+  h_rt_adapter = rt.read_ptr_at(p_open_data)
+  p_adapter_funcs = rt.read_ptr_at(Ffi.ptr_add(p_open_data, 3 * ps))
   return uabi.E_INVALIDARG if Ffi.null?(p_adapter_funcs)
-  trusted(reason: "save D3D12DDI_HRTADAPTER for pfnEscapeCb calls") do
-    G_RT_ADAPTER = h_rt_adapter
-  end
 
-  priv = alloc_win_zeroed(128)
+  priv = rt.alloc_win_zeroed(Mem.size_of[Umd12Adapter]())
   return uabi.E_OUTOFMEMORY if Ffi.null?(priv)
-  Mem.volatile_write_u32(priv, uabi.HELIOS_UMD_PRIVATE_DATA_MAGIC)
-  Mem.volatile_write_u64(Ffi.ptr_add(priv, 8), uabi.D3D12DDI_BUILD_0084)
+  Mem.volatile_write_u32(Ffi.ptr_add(priv, Mem.offset_of[Umd12Adapter, :magic]().to_i64), uabi.HELIOS_UMD_PRIVATE_DATA_MAGIC)
+  Mem.volatile_write_u32(Ffi.ptr_add(priv, Mem.offset_of[Umd12Adapter, :iface_ver]().to_i64), 0x000C_0002_u32)
+  Mem.volatile_write_u32(Ffi.ptr_add(priv, Mem.offset_of[Umd12Adapter, :build_ver]().to_i64), 0x0008_0000_u32)
+  rt.write_ptr_at(Ffi.ptr_add(priv, Mem.offset_of[Umd12Adapter, :h_rt_adapter]().to_i64), h_rt_adapter)
 
   # Write D3D12DDIARG_OPENADAPTER.hAdapter (offset = 1 * ptr_size)
-  write_ptr_at(Ffi.ptr_add(p_open_data, ps), priv)
+  rt.write_ptr_at(Ffi.ptr_add(p_open_data, ps), priv)
 
-  # Populate all 8 slots of D3D12DDI_ADAPTERFUNCS
+  # Populate all 8 exact slots of D3D12DDI_ADAPTERFUNCS
   write_table_slot(p_adapter_funcs, 0, Ffi.fn_addr(umd12_calc_private_device_size))
   write_table_slot(p_adapter_funcs, 1, Ffi.fn_addr(umd12_create_device))
   write_table_slot(p_adapter_funcs, 2, Ffi.fn_addr(umd12_close_adapter))

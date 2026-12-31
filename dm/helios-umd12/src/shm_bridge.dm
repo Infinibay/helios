@@ -16,8 +16,8 @@ import helios_client_core.vk_wire_client as vkw
 pub const OP_CTRL_CREATE_CONTEXT: UInt16 = 0x0004_u16
 pub const OP_CTRL_DESTROY_CONTEXT: UInt16 = 0x0005_u16
 pub const UMD12_HCMD_SCRATCH_BYTES: UInt64 = 4096_u64
-# WDK D3DDDI_DEVICECALLBACKS slot index for pfnEscapeCb
-pub const D3DDDI_KT_SLOT_ESCAPE_CB: Int64 = 22
+# WDK D3DDDI_DEVICECALLBACKS slot index for pfnEscapeCb (slot 9 in d3dumddi.h)
+pub const D3DDDI_KT_SLOT_ESCAPE_CB: Int64 = 9
 
 pub struct Umd12ShmSession
   attached: Bool

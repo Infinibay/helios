@@ -86,31 +86,51 @@ end
 
 def test_umd12_01_adapter_and_strict_table_size
   st = adp.adapter_state_new
-  t.eq!(adp.adapter_supported_version_at(0_u32), uabi.D3D12DDI_BUILD_0050)
-  t.eq!(adp.adapter_supported_version_at(1_u32), uabi.D3D12DDI_BUILD_0062)
-  t.eq!(adp.adapter_supported_version_at(2_u32), uabi.D3D12DDI_BUILD_0073)
-  t.eq!(adp.adapter_supported_version_at(3_u32), uabi.D3D12DDI_BUILD_0080)
-  t.eq!(adp.adapter_supported_version_at(4_u32), uabi.D3D12DDI_BUILD_0084)
+  t.eq!(adp.adapter_supported_version_at(0_u32), uabi.D3D12DDI_VERSION_0002)
+  t.eq!(adp.adapter_supported_version_at(1_u32), uabi.D3D12DDI_VERSION_0010)
+  t.eq!(adp.adapter_supported_version_at(2_u32), uabi.D3D12DDI_VERSION_0020)
+  t.eq!(adp.adapter_supported_version_at(3_u32), uabi.D3D12DDI_VERSION_0050)
+  t.eq!(adp.adapter_supported_version_at(4_u32), uabi.D3D12DDI_VERSION_0060)
+  t.eq!(adp.adapter_supported_version_at(5_u32), uabi.D3D12DDI_VERSION_0070)
+  t.eq!(adp.adapter_supported_version_at(6_u32), uabi.D3D12DDI_VERSION_0080)
   assert(!adp.ddi_version_supported?(0x1234_u64))
 
-  t.eq!(adp.adapter_create_device!(mut st, uabi.D3D12DDI_BUILD_0084), uabi.S_OK)
+  t.eq!(adp.adapter_create_device!(mut st, uabi.D3D12DDI_VERSION_0002), uabi.S_OK)
   t.eq!(st.active_devices, 1_u32)
   t.eq!(adp.adapter_create_device!(mut st, 0_u64), uabi.E_INVALIDARG)
-  t.eq!(adp.adapter_calc_private_device_size(uabi.D3D12DDI_BUILD_0080), adp.PRIVATE_DEVICE_STATE_BYTES)
+  t.eq!(adp.adapter_calc_private_device_size(uabi.D3D12DDI_VERSION_0002), adp.PRIVATE_DEVICE_STATE_BYTES)
   t.eq!(adp.adapter_calc_private_device_size(999_u64), 0_u64)
 
-  # Strict TableSize validation on BOTH x64 (8B) and x86 (4B) across all 7 DDI table types
+  # Exact live Win11 26100 d3d10warp.dll FillDdiTable byte sizes for 0002 & 0080!
+  t.eq!(adp.expected_ddi_table_bytes(0_u32, uabi.D3D12DDI_VERSION_0002, 8_u64), 0x2C8_u64)
+  t.eq!(adp.expected_ddi_table_bytes(1_u32, uabi.D3D12DDI_VERSION_0002, 8_u64), 0x198_u64)
+  t.eq!(adp.expected_ddi_table_bytes(2_u32, uabi.D3D12DDI_VERSION_0002, 8_u64), 0x038_u64)
+  t.eq!(adp.expected_ddi_table_bytes(3_u32, uabi.D3D12DDI_VERSION_0002, 8_u64), 0x0A8_u64)
+  t.eq!(adp.expected_ddi_table_bytes(0_u32, uabi.D3D12DDI_VERSION_0080, 8_u64), 0x3D0_u64)
+  t.eq!(adp.expected_ddi_table_bytes(1_u32, uabi.D3D12DDI_VERSION_0080, 8_u64), 0x228_u64)
+  t.eq!(shmb.D3DDDI_KT_SLOT_ESCAPE_CB, 9)
+
+  # Strict TableSize validation on BOTH x64 (8B) and x86 (4B) across all 4 core DDI tables
   tt: UInt32 = 0_u32
-  while tt <= uabi.D3D12DDI_TABLE_TYPE_DEVICE_EXT_0075
-    req64 = adp.expected_ddi_table_bytes(tt, uabi.D3D12DDI_BUILD_0084, 8_u64)
-    req32 = adp.expected_ddi_table_bytes(tt, uabi.D3D12DDI_BUILD_0084, 4_u64)
+  while tt <= uabi.D3D12DDI_TABLE_TYPE_DXGI
+    req64 = adp.expected_ddi_table_bytes(tt, uabi.D3D12DDI_VERSION_0002, 8_u64)
+    req32 = adp.expected_ddi_table_bytes(tt, uabi.D3D12DDI_VERSION_0002, 4_u64)
     assert(req64 > 0_u64 && req32 * 2_u64 == req64)
-    t.eq!(adp.adapter_record_table_fill!(mut st, tt, uabi.D3D12DDI_BUILD_0084, 8_u64, req64), uabi.S_OK)
-    t.eq!(adp.adapter_record_table_fill!(mut st, tt, uabi.D3D12DDI_BUILD_0084, 8_u64, req64 - 1_u64), uabi.E_INVALIDARG)
-    t.eq!(adp.adapter_record_table_fill!(mut st, tt, uabi.D3D12DDI_BUILD_0084, 4_u64, req32), uabi.S_OK)
-    t.eq!(adp.adapter_record_table_fill!(mut st, tt, uabi.D3D12DDI_BUILD_0084, 4_u64, req32 - 1_u64), uabi.E_INVALIDARG)
+    t.eq!(adp.adapter_record_table_fill!(mut st, tt, uabi.D3D12DDI_VERSION_0002, 8_u64, req64), uabi.S_OK)
+    t.eq!(adp.adapter_record_table_fill!(mut st, tt, uabi.D3D12DDI_VERSION_0002, 8_u64, req64 - 1_u64), uabi.E_INVALIDARG)
+    t.eq!(adp.adapter_record_table_fill!(mut st, tt, uabi.D3D12DDI_VERSION_0002, 4_u64, req32), uabi.S_OK)
+    t.eq!(adp.adapter_record_table_fill!(mut st, tt, uabi.D3D12DDI_VERSION_0002, 4_u64, req32 - 1_u64), uabi.E_INVALIDARG)
     tt += 1_u32
   end
+
+  # Verify D3D12DDI_FORMAT_SUPPORT_*, D3D12DDICAPS_TYPE_*, and exact test_d3d12 clear color pack
+  assert((caps.d3d12_ddi_format_support_flags(28_u32) & caps.D3D12DDI_FMT_RENDERTARGET) != 0_u32)
+  t.eq!(caps.d3d12_ddi_format_support_flags(9999_u32), 0_u32)
+  t.eq!(caps.D3D12DDICAPS_TYPE_D3D12_OPTIONS, 1006_u32)
+  t.eq!(caps.D3D12DDICAPS_TYPE_3DPIPELINESUPPORT, 1007_u32)
+  t.eq!(caps.D3D12DDICAPS_TYPE_GPUVA_CAPS, 1009_u32)
+  t.eq!(caps.pack_rgba_unorm8_from_f32_bits(0x3E80_8081_u32, 0x3F00_8081_u32, 0x3F40_C0C1_u32, 0x3F80_0000_u32), 0xFFC0_8040_u32)
+  t.eq!(caps.pack_rgba_unorm8_from_f32_bits(0_u32, 0x8000_0000_u32, 0x4000_0000_u32, 0x3F80_0000_u32), 0xFFFF_0000_u32)
 
   # Verify fixed-width & sret ABI sizes
   t.eq!(Mem.size_of[uabi.HeliosUmdPrivateDriverData](), 64_u64)
@@ -462,9 +482,9 @@ def test_prng_fuzzer_adversarial_inputs
     tt = r0 & 15_u32
     ps = if (r1 & 1_u32) == 0_u32 then 8_u64 else 4_u64 end
     sz = (r1 & 0x3FF_u32).to_u64
-    ok = adp.validate_ddi_table_fill_request(tt, uabi.D3D12DDI_BUILD_0084, ps, sz)
+    ok = adp.validate_ddi_table_fill_request(tt, uabi.D3D12DDI_VERSION_0002, ps, sz)
     if ok
-      assert(sz >= adp.expected_ddi_table_bytes(tt, uabi.D3D12DDI_BUILD_0084, ps))
+      assert(sz >= adp.expected_ddi_table_bytes(tt, uabi.D3D12DDI_VERSION_0002, ps))
     end
 
     # 4. Fuzz root signature additions (budget NEVER exceeds 64 DWORDs!)

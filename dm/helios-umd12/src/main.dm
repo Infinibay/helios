@@ -19,21 +19,23 @@ import sync_dxgi as sdx
 # ============================================================================
 
 # Theorem 1: Proves strict TableSize validation rejects any truncated buffer on BOTH x86 and x64,
-# while accepting exact or larger buffers for negotiated DDI builds (0050..0084).
+# while accepting exact or larger buffers for negotiated Win11 DDI builds (0002..0080).
 pub verified total def verify_ddi_table_size_composition(
   table_type: UInt32,
   ptr_size: UInt64
 ) -> ok: Bool
-  requires table_type <= abi.D3D12DDI_TABLE_TYPE_DEVICE_EXT_0075
+  requires table_type <= abi.D3D12DDI_TABLE_TYPE_DXGI
   requires ptr_size == 4_u64 || ptr_size == 8_u64
   ensures  ok
 
-  req = adp.expected_ddi_table_bytes(table_type, abi.D3D12DDI_BUILD_0084, ptr_size)
-  exact_ok = adp.validate_ddi_table_fill_request(table_type, abi.D3D12DDI_BUILD_0084, ptr_size, req)
-  trunc_rejected = !adp.validate_ddi_table_fill_request(table_type, abi.D3D12DDI_BUILD_0084, ptr_size, req - 1_u64)
-  bad_ver_rejected = !adp.validate_ddi_table_fill_request(table_type, 0_u64, ptr_size, req)
+  req02 = adp.expected_ddi_table_bytes(table_type, abi.D3D12DDI_VERSION_0002, ptr_size)
+  exact02_ok = adp.validate_ddi_table_fill_request(table_type, abi.D3D12DDI_VERSION_0002, ptr_size, req02)
+  trunc02_rej = !adp.validate_ddi_table_fill_request(table_type, abi.D3D12DDI_VERSION_0002, ptr_size, req02 - 1_u64)
+  req80 = adp.expected_ddi_table_bytes(table_type, abi.D3D12DDI_VERSION_0080, ptr_size)
+  exact80_ok = adp.validate_ddi_table_fill_request(table_type, abi.D3D12DDI_VERSION_0080, ptr_size, req80)
+  bad_ver_rejected = !adp.validate_ddi_table_fill_request(table_type, 0_u64, ptr_size, req02)
   oa_ok = abi.abi_open_adapter_size(ptr_size) == 4_u64 * ptr_size
-  exact_ok && trunc_rejected && bad_ver_rejected && oa_ok
+  exact02_ok && trunc02_rej && exact80_ok && bad_ver_rejected && oa_ok
 end
 
 # Theorem 2: Proves GetCopyableFootprints 256B row pitch, 512B placement alignment, and

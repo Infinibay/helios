@@ -26,7 +26,32 @@ pub const D3D_ROOT_SIGNATURE_VERSION_1_1: UInt32 = 2_u32
 # Explicit DEFER-* NOT_SUPPORTED tier constants (RFC-0003 Section 5)
 pub const TIER_NOT_SUPPORTED: UInt32 = 0_u32
 
-# D3D12DDI_CAPSTYPE query IDs
+# Exact WDK D3D12DDICAPS_TYPE enum values (d3d12umddi.h & live Win11 26100 d3d10warp.dll)
+pub const D3D12DDICAPS_TYPE_TEXTURE_LAYOUT: UInt32 = 1000_u32
+pub const D3D12DDICAPS_TYPE_SWIZZLE_PATTERN: UInt32 = 1001_u32
+pub const D3D12DDICAPS_TYPE_MEMORY_ARCHITECTURE: UInt32 = 1002_u32
+pub const D3D12DDICAPS_TYPE_TEXTURE_LAYOUT_SETS: UInt32 = 1003_u32
+pub const D3D12DDICAPS_TYPE_SHADER: UInt32 = 1004_u32
+pub const D3D12DDICAPS_TYPE_ARCHITECTURE_INFO: UInt32 = 1005_u32
+pub const D3D12DDICAPS_TYPE_D3D12_OPTIONS: UInt32 = 1006_u32
+pub const D3D12DDICAPS_TYPE_3DPIPELINESUPPORT: UInt32 = 1007_u32
+pub const D3D12DDICAPS_TYPE_GPUVA_CAPS: UInt32 = 1009_u32
+pub const D3D12DDICAPS_TYPE_TEXTURE_LAYOUT1: UInt32 = 1010_u32
+pub const D3D12DDICAPS_TYPE_0011_SHADER_MODELS: UInt32 = 1012_u32
+pub const D3D12DDI_3DPIPELINELEVEL_12_0: UInt32 = 12_u32
+
+# D3D12DDI_FORMAT_SUPPORT_* bitmasks (d3d12umddi.h)
+pub const D3D12DDI_FMT_SHADER_SAMPLE: UInt32 = 0x0000_0001_u32
+pub const D3D12DDI_FMT_RENDERTARGET: UInt32 = 0x0000_0002_u32
+pub const D3D12DDI_FMT_BLENDABLE: UInt32 = 0x0000_0004_u32
+pub const D3D12DDI_FMT_VERTEX_BUFFER: UInt32 = 0x0000_0100_u32
+pub const D3D12DDI_FMT_UAV_WRITES: UInt32 = 0x0000_0200_u32
+pub const D3D12DDI_FMT_BUFFER: UInt32 = 0x0000_0400_u32
+pub const D3D12DDI_FMT_LOGIC_OP: UInt32 = 0x0000_2000_u32
+pub const D3D12DDI_FMT_SHADER_GATHER: UInt32 = 0x0000_4000_u32
+pub const D3D12DDI_FMT_UAV_READS: UInt32 = 0x0002_0000_u32
+
+# D3D12DDI_CAPSTYPE query IDs (internal snapshot helpers)
 pub const CAPS_D3D12_OPTIONS: UInt32 = 1_u32
 pub const CAPS_ARCHITECTURE: UInt32 = 2_u32
 pub const CAPS_FEATURE_LEVELS: UInt32 = 3_u32
@@ -386,6 +411,26 @@ pub def dxgi_format_support_flags(dxgi_fmt: UInt32) -> UInt32
   end
 end
 
+# Exact WDK D3D12DDI_FORMAT_SUPPORT_* flags returned by pfnCheckFormatSupport.
+pub def d3d12_ddi_format_support_flags(dxgi_fmt: UInt32) -> UInt32
+  return 0_u32 if dxgi_format_to_vk(dxgi_fmt) == 0_u32
+  return D3D12DDI_FMT_SHADER_SAMPLE if dxgi_format_is_typeless?(dxgi_fmt)
+  return D3D12DDI_FMT_SHADER_SAMPLE | D3D12DDI_FMT_SHADER_GATHER if dxgi_format_is_bc?(dxgi_fmt)
+  case dxgi_fmt
+  when 20_u32, 40_u32, 45_u32, 55_u32
+    D3D12DDI_FMT_SHADER_SAMPLE
+  when 28_u32, 87_u32, 10_u32, 2_u32, 41_u32, 42_u32, 43_u32, 61_u32
+    D3D12DDI_FMT_SHADER_SAMPLE | D3D12DDI_FMT_RENDERTARGET | D3D12DDI_FMT_BLENDABLE |
+    D3D12DDI_FMT_VERTEX_BUFFER | D3D12DDI_FMT_UAV_WRITES | D3D12DDI_FMT_BUFFER |
+    D3D12DDI_FMT_LOGIC_OP | D3D12DDI_FMT_SHADER_GATHER | D3D12DDI_FMT_UAV_READS
+  when 29_u32, 91_u32
+    D3D12DDI_FMT_SHADER_SAMPLE | D3D12DDI_FMT_RENDERTARGET | D3D12DDI_FMT_BLENDABLE | D3D12DDI_FMT_SHADER_GATHER
+  when _
+    D3D12DDI_FMT_SHADER_SAMPLE | D3D12DDI_FMT_RENDERTARGET | D3D12DDI_FMT_BLENDABLE |
+    D3D12DDI_FMT_VERTEX_BUFFER | D3D12DDI_FMT_BUFFER
+  end
+end
+
 # ============================================================================
 # 4. Formally Verified 256B Row Pitch & 512B Placement GetCopyableFootprints
 # ============================================================================
@@ -560,4 +605,25 @@ pub verified total def resource_needs_zero_init?(is_opened_shared: Bool, has_ini
   ensures res == (!is_opened_shared && !has_initial_data)
 
   !is_opened_shared && !has_initial_data
+end
+
+# Pure bit-level IEEE-754 Float32 -> UNORM8 (0..255, round-to-nearest), zero x87/SSE dependence.
+pub def f32_bits_to_unorm8(bits: UInt32) -> UInt32
+  return 0_u32 if (bits & 0x8000_0000_u32) != 0_u32
+  exp_raw = (bits >> 23_u32) & 0xFF_u32
+  return 255_u32 if exp_raw >= 127_u32
+  return 0_u32 if exp_raw < 118_u32
+  mant: UInt64 = (0x80_0000_u32 | (bits & 0x7F_FFFF_u32)).to_u64
+  shift: UInt64 = (23_u32 + (127_u32 - exp_raw)).to_u64
+  half: UInt64 = 1_u64 << (shift - 1_u64)
+  scaled = (mant * 255_u64 + half) >> shift
+  if scaled > 255_u64 then 255_u32 else scaled.to_u32 end
+end
+
+pub def pack_rgba_unorm8_from_f32_bits(r_bits: UInt32, g_bits: UInt32, b_bits: UInt32, a_bits: UInt32) -> UInt32
+  r = f32_bits_to_unorm8(r_bits)
+  g = f32_bits_to_unorm8(g_bits)
+  b = f32_bits_to_unorm8(b_bits)
+  a = f32_bits_to_unorm8(a_bits)
+  r | (g << 8_u32) | (b << 16_u32) | (a << 24_u32)
 end

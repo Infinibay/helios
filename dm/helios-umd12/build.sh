@@ -36,10 +36,10 @@ echo "=== [3/5] Host Unit & Deterministic PRNG Fuzzer Suite (DM_ALLOC_DEBUG=1) =
 DM_ALLOC_DEBUG=1 "${DM}" test
 
 echo "=== [4/5] Cross-Compile & Link helios_umd12.dll (x64) + helios_umd12_32.dll (x86) ==="
-"${DM}" build --target x86_64-pc-windows-gnu -O2 --lto none \
+"${DM}" build --target x86_64-pc-windows-gnu --features +sse,+sse2 -O2 --lto none \
   --emit-llvm "${BUILD_DIR}/helios_umd12_x64.ll" \
   src/dll_entry.dm -o "${BUILD_DIR}/helios_umd12_x64.o"
-"${DM}" build --freestanding --no-runtime-contracts --target x86_64-pc-windows-gnu -O2 --lto none \
+"${DM}" build --freestanding --no-runtime-contracts --target x86_64-pc-windows-gnu --features +sse,+sse2 -O2 --lto none \
   src/fs_rt_shim.dm -o "${BUILD_DIR}/fs_rt_shim_x64.o"
 
 "${DM}" build --target i686-pc-windows-gnu -O2 --lto none \
@@ -87,7 +87,7 @@ python3 "${VERIFY_PE}" --kind umd-d3d --arch x86 \
   "${BUILD_DIR}/helios_umd12_32.dll"
 
 # Extract actual Demantoid LLVM IR constant-folded Mem.size_of/align_of/offset_of for x64 & x86
-"${DM}" build --target x86_64-pc-windows-gnu -O2 --lto none \
+"${DM}" build --target x86_64-pc-windows-gnu --features +sse,+sse2 -O2 --lto none \
   --emit-llvm "${BUILD_DIR}/abi_probe_x64.ll" \
   src/abi_probe.dm -o "${BUILD_DIR}/abi_probe_x64.o"
 

@@ -14,6 +14,7 @@ pub const S_OK: Int32 = 0_i32
 pub const E_FAIL: Int32 = -2147467259_i32                 # 0x80004005
 pub const E_INVALIDARG: Int32 = -2147024809_i32           # 0x80070057
 pub const E_OUTOFMEMORY: Int32 = -2147024882_i32          # 0x8007000E
+pub const E_INSUFFICIENT_BUFFER: Int32 = -2147024774_i32  # 0x8007007A
 pub const E_NOTIMPL: Int32 = -2147467263_i32              # 0x80004001
 pub const DXGI_DDI_ERR_WASSTILLDRAWING: Int32 = -2005270518_i32 # 0x887A000A
 
@@ -21,35 +22,43 @@ pub const DXGI_DDI_ERR_WASSTILLDRAWING: Int32 = -2005270518_i32 # 0x887A000A
 # 2. D3D12 DDI Interface Versions & Table Types (d3d12umddi.h)
 # ============================================================================
 
-# WDK 64-bit packed DDI version = (interface_version << 32) | build_version
-pub const D3D12DDI_BUILD_0050: UInt64 = 0x000C_0000_0000_0032_u64
-pub const D3D12DDI_BUILD_0062: UInt64 = 0x000C_0000_0000_003E_u64
-pub const D3D12DDI_BUILD_0073: UInt64 = 0x000C_0000_0000_0049_u64
-pub const D3D12DDI_BUILD_0080: UInt64 = 0x000C_0000_0000_0050_u64
-pub const D3D12DDI_BUILD_0084: UInt64 = 0x000C_0000_0000_0054_u64
+# Exact live Win11 26100 d3d10warp.dll / WDK packed 64-bit DDI versions:
+#   ((0x000C0000 | iface_minor) << 32) | (build << 16)
+pub const D3D12DDI_VERSION_0002: UInt64 = 0x000C_0002_0008_0000_u64
+pub const D3D12DDI_VERSION_0010: UInt64 = 0x000C_000A_0005_0000_u64
+pub const D3D12DDI_VERSION_0020: UInt64 = 0x000C_0014_0000_0000_u64
+pub const D3D12DDI_VERSION_0050: UInt64 = 0x000C_0032_0000_0000_u64
+pub const D3D12DDI_VERSION_0060: UInt64 = 0x000C_003C_0000_0000_u64
+pub const D3D12DDI_VERSION_0070: UInt64 = 0x000C_0046_0002_0000_u64
+pub const D3D12DDI_VERSION_0080: UInt64 = 0x000C_0050_0000_0000_u64
 
-pub const D3D12DDI_SUPPORTED_VERSION_COUNT: UInt32 = 5_u32
+# Advertise WDDM 2.0 D3D12 DDI 0002 in GetSupportedVersions so Win11 d3d12core.dll
+# negotiates the exact 89/51/7/21 slot tables matching our WDDM 2.0 KMD.
+pub const D3D12DDI_SUPPORTED_VERSION_COUNT: UInt32 = 1_u32
+pub const D3D12DDI_KNOWN_VERSION_COUNT: UInt32 = 7_u32
 
-# D3D12DDI_TABLE_TYPE identifiers passed to pfnFillDdiTable
+# Exact WDK D3D12DDI_TABLE_TYPE identifiers passed to pfnFillDdiTable
 pub const D3D12DDI_TABLE_TYPE_DEVICE_CORE: UInt32 = 0_u32
 pub const D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D: UInt32 = 1_u32
-pub const D3D12DDI_TABLE_TYPE_COMMAND_LIST_COMPUTE: UInt32 = 2_u32
-pub const D3D12DDI_TABLE_TYPE_COMMAND_LIST_COPY: UInt32 = 3_u32
-pub const D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_CORE: UInt32 = 4_u32
-pub const D3D12DDI_TABLE_TYPE_DXGI_BASE_1_6_1: UInt32 = 5_u32
-pub const D3D12DDI_TABLE_TYPE_DEVICE_EXT_0075: UInt32 = 6_u32
+pub const D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D: UInt32 = 2_u32
+pub const D3D12DDI_TABLE_TYPE_DXGI: UInt32 = 3_u32
 
-# Exact slot counts per DDI function table (each slot is 1 RawPtr: 8B x64 / 4B x86)
+# Exact slot counts per DDI function table (1 RawPtr per slot: 8B x64 / 4B x86)
+# Verified byte-for-byte against live Win11 26100 d3d10warp.dll FillDdiTable!
 pub const SLOTS_ADAPTER_FUNCS: UInt64 = 8_u64
-pub const SLOTS_DEVICE_CORE_0050: UInt64 = 32_u64
-pub const SLOTS_DEVICE_CORE_0073: UInt64 = 36_u64
-pub const SLOTS_DEVICE_CORE_0084: UInt64 = 40_u64
-pub const SLOTS_CMD_LIST_3D: UInt64 = 24_u64
-pub const SLOTS_CMD_LIST_COMPUTE: UInt64 = 12_u64
-pub const SLOTS_CMD_LIST_COPY: UInt64 = 8_u64
-pub const SLOTS_CMD_QUEUE_CORE: UInt64 = 8_u64
-pub const SLOTS_DXGI_1_6_1: UInt64 = 10_u64
-pub const SLOTS_DEVICE_EXT_0075: UInt64 = 4_u64
+pub const SLOTS_DEVICE_CORE_0002: UInt64 = 89_u64   # 0x2C8 x64 / 0x164 x86
+pub const SLOTS_DEVICE_CORE_0010: UInt64 = 92_u64   # 0x2E0 x64 / 0x170 x86
+pub const SLOTS_DEVICE_CORE_0050: UInt64 = 99_u64   # 0x318 x64 / 0x18C x86
+pub const SLOTS_DEVICE_CORE_0060: UInt64 = 115_u64  # 0x398 x64 / 0x1CC x86
+pub const SLOTS_DEVICE_CORE_0070: UInt64 = 117_u64  # 0x3A8 x64 / 0x1D4 x86
+pub const SLOTS_DEVICE_CORE_0080: UInt64 = 122_u64  # 0x3D0 x64 / 0x1E8 x86
+pub const SLOTS_CMD_LIST_3D_0002: UInt64 = 51_u64   # 0x198 x64 / 0x0CC x86
+pub const SLOTS_CMD_LIST_3D_0050: UInt64 = 58_u64   # 0x1D0 x64 / 0x0E8 x86
+pub const SLOTS_CMD_LIST_3D_0060: UInt64 = 67_u64   # 0x218 x64 / 0x10C x86
+pub const SLOTS_CMD_LIST_3D_0070: UInt64 = 68_u64   # 0x220 x64 / 0x110 x86
+pub const SLOTS_CMD_LIST_3D_0080: UInt64 = 69_u64   # 0x228 x64 / 0x114 x86
+pub const SLOTS_CMD_QUEUE_3D: UInt64 = 7_u64        # 0x038 x64 / 0x01C x86
+pub const SLOTS_DXGI: UInt64 = 21_u64               # 0x0A8 x64 / 0x054 x86
 
 # ============================================================================
 # 3. Helios Frozen Cross-ABI Magic, Opcodes & Sync Slot Partitions
@@ -241,6 +250,27 @@ pub struct D3D12DDI_HEAP_PROPERTIES
   memory_pool: UInt32
   creation_node_mask: UInt32
   visible_node_mask: UInt32
+end
+
+# 16 bytes on x64 (ptr sret), 8 bytes on x86 (EDX:EAX) — exact WDK D3D12DDI_HEAP_AND_RESOURCE_SIZES!
+#[repr(C)]
+pub struct D3D12DDI_HEAP_AND_RESOURCE_SIZES
+  heap: RawPtr
+  resource: RawPtr
+end
+
+# 16 bytes on x64 (passed by ref), 8 bytes on x86 (passed by value on stack)
+#[repr(C)]
+pub struct D3D12DDIARG_PLACED_RESOURCE
+  layout: UInt32
+  p_layout: RawPtr
+end
+
+# 16 bytes on BOTH x64 and x86 (natural 8B align for offset)
+#[repr(C)]
+pub struct D3D12DDIARG_BUFFER_PLACEMENT
+  h_resource: RawPtr
+  offset: UInt64
 end
 
 # D3D12DDI_ADAPTERFUNCS (8 function pointers: 64B x64 / 32B x86)
