@@ -209,9 +209,15 @@ pub trusted def dxgi_rotate_resource_identities(p_arg: RawPtr) -> Int32
   p0 = u_hcmd.read_vtable_slot(p_res, 0_u32)
   return u_ddi.E_INVALIDARG if Ffi.null?(p0)
   hh_off = Mem.offset_of[u_sm.Umd11Resource, :host_handle]()
+  img_off = Mem.offset_of[u_sm.Umd11Resource, :vk_img_h]()
+  mem_off = Mem.offset_of[u_sm.Umd11Resource, :vk_mem_h]()
+  lay_off = Mem.offset_of[u_sm.Umd11Resource, :vk_layout]()
   gid_off = Mem.offset_of[u_sm.Umd11Resource, :global_surf_id]()
   kmt_off = Mem.offset_of[u_sm.Umd11Resource, :d3dkmt_alloc_handle]()
   saved_hh = u_hcmd.read_u64_at(p0, hh_off)
+  saved_img = u_hcmd.read_u64_at(p0, img_off)
+  saved_mem = u_hcmd.read_u64_at(p0, mem_off)
+  saved_lay = u_hcmd.read_u32_at(p0, lay_off)
   saved_gid = u_hcmd.read_u64_at(p0, gid_off)
   saved_kmt = u_hcmd.read_u32_at(p0, kmt_off)
   mut i: UInt32 = 0_u32
@@ -222,10 +228,16 @@ pub trusted def dxgi_rotate_resource_identities(p_arg: RawPtr) -> Int32
     return u_ddi.E_INVALIDARG if Ffi.null?(pi) || Ffi.null?(pn)
     if nxt == 0_u32
       u_hcmd.write_u64_at!(pi, hh_off, saved_hh)
+      u_hcmd.write_u64_at!(pi, img_off, saved_img)
+      u_hcmd.write_u64_at!(pi, mem_off, saved_mem)
+      u_hcmd.write_u32_at!(pi, lay_off, saved_lay)
       u_hcmd.write_u64_at!(pi, gid_off, saved_gid)
       u_hcmd.write_u32_at!(pi, kmt_off, saved_kmt)
     else
       u_hcmd.write_u64_at!(pi, hh_off, u_hcmd.read_u64_at(pn, hh_off))
+      u_hcmd.write_u64_at!(pi, img_off, u_hcmd.read_u64_at(pn, img_off))
+      u_hcmd.write_u64_at!(pi, mem_off, u_hcmd.read_u64_at(pn, mem_off))
+      u_hcmd.write_u32_at!(pi, lay_off, u_hcmd.read_u32_at(pn, lay_off))
       u_hcmd.write_u64_at!(pi, gid_off, u_hcmd.read_u64_at(pn, gid_off))
       u_hcmd.write_u32_at!(pi, kmt_off, u_hcmd.read_u32_at(pn, kmt_off))
     end
@@ -263,8 +275,12 @@ pub trusted def dxgi_resolve_shared_resource(p_arg: RawPtr) -> Int32
   gid = if gid_raw != 0_u64 then gid_raw else hh end
   sem_id = u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :host_timeline_sem_id]())
   tv = u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :timeline_value]()) + 1_u64
-  mut sync_pkt = u_hcmd.encode_sync_shared_surface_req(gid, sem_id, tv)
-  _ = u_sm.device_push_wire_packet!(h_dev, u_hcmd.OP_VK_SYNC_SHARED_SURFACE, Mem.addr_of(sync_pkt.payload), 24_u64)
+  if u_sm.device_gpu_ready?(h_dev) && gid != 0_u64
+    _ = u_sm.device_submit_hcmd_and_wait!(h_dev, true)
+    mut cli = u_sm.device_load_gpu_cli(h_dev)
+    _ = cli.sync_shared_surface!(gid, sem_id, tv)
+    u_sm.device_store_gpu_cli!(h_dev, cli)
+  end
   u_sm.device_flush_timeline_and_token!(h_dev, u_ddi.HLDT_OP_SUBMIT_DMA_BATCH, u_ddi.HLDT_FLAG_WAIT_SEM, gid, false)
   u_ddi.S_OK
 end

@@ -22,12 +22,27 @@ echo "=== [1/4] Compile freestanding Windows x64 helios_umd11.dll ==="
 
 "${CC64}" -O2 -shared -nostdlib \
   -Wl,--entry,DllMain \
+  -Wl,--defsym,dm_rt_array_new=helios_dm_rt_array_new \
+  -Wl,--defsym,dm_rt_array_with_capacity=helios_dm_rt_array_with_capacity \
+  -Wl,--defsym,dm_rt_array_grow_one=helios_dm_rt_array_grow_one \
+  -Wl,--defsym,dm_array_push=helios_dm_array_push \
+  -Wl,--defsym,dm_array_get_ptr=helios_dm_array_get_ptr \
+  -Wl,--defsym,dm_array_free=helios_dm_array_free \
+  -Wl,--defsym,dm_rt_string_with_capacity=helios_dm_rt_string_with_capacity \
+  -Wl,--defsym,dm_rt_string_push_byte=helios_dm_rt_string_push_byte \
+  -Wl,--defsym,dm_rt_string_push_str=helios_dm_rt_string_push_str \
+  -Wl,--defsym,dm_rt_string_clone=helios_dm_rt_string_clone \
+  -Wl,--defsym,dm_rt_string_drop=helios_dm_rt_string_drop \
+  -Wl,--defsym,dm_rt_str_to_string=helios_dm_rt_str_to_string \
+  -Wl,--defsym,dm_rt_str_eq=helios_dm_rt_str_eq \
   -Wl,--defsym,dm_rt_str_slice=helios_dm_rt_str_slice \
+  -Wl,--defsym,dm_rt_puts_str=helios_dm_rt_puts_str \
+  -Wl,--defsym,__chkstk=___chkstk_ms \
   -Wl,--dynamicbase,--nxcompat,--high-entropy-va \
   -o "${OUT_DIR}/helios_umd11.dll" \
   "${OUT_DIR}/helios_umd11_x64.o" \
   "${SCRIPT_DIR}/helios_umd11.def" \
-  -lkernel32 -lntdll
+  -lgcc -lkernel32 -lntdll
 
 python3 "${VERIFY_PE}" --kind umd-d3d --arch x64 \
   --require-exports OpenAdapter10_2,OpenAdapter \
@@ -39,16 +54,32 @@ echo "=== [2/4] Compile freestanding Windows x86 WoW64 helios_umd11_32.dll ==="
 
 "${CC32}" -O2 -shared -nostdlib \
   -Wl,--entry,_DllMain@12 \
+  -Wl,--defsym,_dm_rt_array_new=_helios_dm_rt_array_new \
+  -Wl,--defsym,_dm_rt_array_with_capacity=_helios_dm_rt_array_with_capacity \
+  -Wl,--defsym,_dm_rt_array_grow_one=_helios_dm_rt_array_grow_one \
+  -Wl,--defsym,_dm_array_push=_helios_dm_array_push \
+  -Wl,--defsym,_dm_array_get_ptr=_helios_dm_array_get_ptr \
+  -Wl,--defsym,_dm_array_free=_helios_dm_array_free \
+  -Wl,--defsym,_dm_rt_string_with_capacity=_helios_dm_rt_string_with_capacity \
+  -Wl,--defsym,_dm_rt_string_push_byte=_helios_dm_rt_string_push_byte \
+  -Wl,--defsym,_dm_rt_string_push_str=_helios_dm_rt_string_push_str \
+  -Wl,--defsym,_dm_rt_string_clone=_helios_dm_rt_string_clone \
+  -Wl,--defsym,_dm_rt_string_drop=_helios_dm_rt_string_drop \
+  -Wl,--defsym,_dm_rt_str_to_string=_helios_dm_rt_str_to_string \
+  -Wl,--defsym,_dm_rt_str_eq=_helios_dm_rt_str_eq \
   -Wl,--defsym,_dm_rt_str_slice=_helios_dm_rt_str_slice \
+  -Wl,--defsym,_dm_rt_puts_str=_helios_dm_rt_puts_str \
   -Wl,--defsym,___udivdi3=_helios_udivdi3 \
   -Wl,--defsym,___umoddi3=_helios_umoddi3 \
+  -Wl,--defsym,___divdi3=_helios_divdi3 \
+  -Wl,--defsym,___moddi3=_helios_moddi3 \
   -Wl,--enable-stdcall-fixup \
   -Wl,--kill-at \
   -Wl,--dynamicbase,--nxcompat \
   -o "${OUT_DIR}/helios_umd11_32.dll" \
   "${OUT_DIR}/helios_umd11_x86.o" \
   "${SCRIPT_DIR}/helios_umd11.def" \
-  -lkernel32 -lntdll
+  -lgcc -lkernel32 -lntdll
 
 python3 "${VERIFY_PE}" --kind umd-d3d --arch x86 \
   --require-stdcall-exports OpenAdapter10_2,OpenAdapter \

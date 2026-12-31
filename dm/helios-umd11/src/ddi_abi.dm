@@ -357,6 +357,44 @@ pub struct D3d10_2DdiArgGetCaps
   DataSize: UInt32
 end
 
+# WDK D3D10DDIARG_SIGNATURE_ENTRY (12 bytes on x64 and x86)
+#[repr(C)]
+pub struct D3d10DdiArgSignatureEntry
+  SystemValue: UInt32
+  Register: UInt32
+  Mask: UInt8
+  _pad0: UInt8
+  _pad1: UInt8
+  _pad2: UInt8
+end
+
+# WDK D3D10DDIARG_STAGE_IO_SIGNATURES (24 bytes x64 / 16 bytes x86)
+#[repr(C)]
+pub struct D3d10DdiArgStageIoSignatures
+  pInputSignature: RawPtr
+  NumInputSignatureEntries: UInt32
+  pOutputSignature: RawPtr
+  NumOutputSignatureEntries: UInt32
+end
+
+# WDK D3D10DDIARG_INPUT_ELEMENT_DESC (24 bytes on x64 and x86)
+#[repr(C)]
+pub struct D3d10DdiArgInputElementDesc
+  InputSlot: UInt32
+  AlignedByteOffset: UInt32
+  Format: UInt32
+  InputSlotClass: UInt32
+  InstanceDataStepRate: UInt32
+  InputRegister: UInt32
+end
+
+# WDK D3D10DDIARG_CREATEELEMENTLAYOUT
+#[repr(C)]
+pub struct D3d10DdiArgCreateElementLayout
+  pVertexElements: RawPtr
+  NumElements: UInt32
+end
+
 # D3D10_DDI_MIPINFO
 #[repr(C)]
 pub struct D3d10DdiMipInfo

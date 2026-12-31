@@ -13,6 +13,8 @@ import state_machine as u_sm
 import ddi_adapter as u_adp
 import ddi_device_t1_t2 as u_t12
 import ddi_dxgi as u_dxgi
+import shader_bridge as u_sb
+import fs_rt as u_fsrt
 import helios_client_core.win_heap as cc_heap
 
 # ============================================================================
@@ -75,62 +77,9 @@ trusted def win32_free_adapter_hook(ptr: RawPtr)
   cc_heap.win_heap_free(ptr, Mem.size_of[u_sm.Umd11Adapter](), 8_u64)
 end
 
-# Pure-Demantoid freestanding StrView slice helper (aliased to `dm_rt_str_slice` at link time;
-# NOT listed in `helios_umd11.def`, so it never appears in the DLL export table).
-#[export("helios_dm_rt_str_slice")]
-trusted def helios_dm_rt_str_slice(out_sv: RawPtr, src_sv: RawPtr, start_idx: USize, end_idx: USize)
-  return if Ffi.null?(out_sv) || Ffi.null?(src_sv)
-  ptr_sz = Mem.size_of[RawPtr]()
-  base = u_hcmd.read_ptr_at(src_sv, 0_u64)
-  len_u64 = if ptr_sz == 4_u64 then u_hcmd.read_u32_at(src_sv, 4_u64).to_u64 else u_hcmd.read_u64_at(src_sv, 8_u64) end
-  s0 = start_idx.to_u64
-  e0 = end_idx.to_u64
-  s = if s0 <= len_u64 then s0 else len_u64 end
-  e1 = if e0 <= len_u64 then e0 else len_u64 end
-  e = if e1 >= s then e1 else s end
-  out_len = e - s
-  u_hcmd.write_ptr_at!(out_sv, 0_u64, Ffi.ptr_add(base, s))
-  if ptr_sz == 4_u64
-    u_hcmd.write_u32_at!(out_sv, 4_u64, out_len.to_u32)
-  else
-    u_hcmd.write_u64_at!(out_sv, 8_u64, out_len)
-  end
-end
-
-# Pure-Demantoid 64-bit unsigned division/modulo helpers for freestanding i686 (-nostdlib, ZERO libgcc!).
-# Aliased to `___udivdi3` / `___umoddi3` on x86 link only; never exported in `helios_umd11.def`.
-#[export("helios_udivdi3")]
-def helios_udivdi3(n: UInt64, d: UInt64) -> UInt64
-  return 0_u64 if d == 0_u64
-  mut q: UInt64 = 0_u64
-  mut r: UInt64 = 0_u64
-  mut bit: Int32 = 63_i32
-  while bit >= 0_i32
-    sh = bit.to_u64
-    r = (r << 1_u64) | ((n >> sh) & 1_u64)
-    if r >= d
-      r -= d
-      q = q | (1_u64 << sh)
-    end
-    bit -= 1_i32
-  end
-  q
-end
-
-#[export("helios_umoddi3")]
-def helios_umoddi3(n: UInt64, d: UInt64) -> UInt64
-  return 0_u64 if d == 0_u64
-  mut r: UInt64 = 0_u64
-  mut bit: Int32 = 63_i32
-  while bit >= 0_i32
-    sh = bit.to_u64
-    r = (r << 1_u64) | ((n >> sh) & 1_u64)
-    if r >= d
-      r -= d
-    end
-    bit -= 1_i32
-  end
-  r
+# Keep freestanding runtime module linked into win32_dll object (aliases resolved via build.sh --defsym)
+def keep_fs_rt_linked -> UInt64
+  u_fsrt.helios_udivdi3(1_u64, 1_u64)
 end
 
 # ============================================================================
@@ -263,7 +212,8 @@ pub trusted def open_adapter_10_2(p_open_data: RawPtr) -> Int32
   p_adp_f2 = u_hcmd.read_ptr_at(p_open_data, Mem.offset_of[u_ddi.D3d10DdiArgOpenAdapter, :pAdapterFuncs_2]())
   return u_ddi.E_INVALIDARG if Ffi.null?(p_adp_f2)
 
-  # Wire table populator hooks before returning adapter callbacks
+  # Wire table populator & real helios-shader-compiler DXBC -> SPIR-V hooks
+  u_sm.register_shader_compiler_hook!(Ffi.fn_addr(u_sb.umd11_compile_sm4_to_spirv_cb))
   u_adp.register_adapter_hooks!(
     Ffi.fn_addr(u_t12.fill_d3d11_1_device_funcs!),
     Ffi.fn_addr(u_dxgi.fill_dxgi1_5_base_funcs!),

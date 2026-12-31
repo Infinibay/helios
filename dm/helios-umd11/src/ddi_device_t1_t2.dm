@@ -341,8 +341,8 @@ end
 
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_create_compute_shader(h_device: RawPtr, p_code: RawPtr, h_shader: RawPtr, h_rt_shader: RawPtr)
-  _ = p_code; _ = h_rt_shader
-  u_t0.create_shader_stage!(h_device, h_shader, u_sm.STAGE_CS, 0_u32)
+  _ = h_rt_shader
+  u_t0.create_shader_stage!(h_device, p_code, Ffi.null, h_shader, u_sm.STAGE_CS, 0_u32)
 end
 
 #[extern_c(no_unwind, system)]
@@ -575,14 +575,15 @@ end
 
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_create_geometry_shader(h_device: RawPtr, p_code: RawPtr, h_shader: RawPtr, h_rt_shader: RawPtr, p_sigs: RawPtr)
-  _ = p_code; _ = h_rt_shader; _ = p_sigs
-  u_t0.create_shader_stage!(h_device, h_shader, u_sm.STAGE_GS, 0_u32)
+  _ = h_rt_shader
+  u_t0.create_shader_stage!(h_device, p_code, p_sigs, h_shader, u_sm.STAGE_GS, 0_u32)
 end
 
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_create_gs_with_so(h_device: RawPtr, p_create_gs: RawPtr, h_shader: RawPtr, h_rt_shader: RawPtr, p_sigs: RawPtr)
-  _ = p_create_gs; _ = h_rt_shader; _ = p_sigs
-  u_t0.create_shader_stage!(h_device, h_shader, u_sm.STAGE_GS, 1_u32)
+  _ = h_rt_shader
+  p_code = if !Ffi.null?(p_create_gs) then u_hcmd.read_ptr_at(p_create_gs, 0_u64) else Ffi.null end
+  u_t0.create_shader_stage!(h_device, p_code, p_sigs, h_shader, u_sm.STAGE_GS, 1_u32)
 end
 
 #[extern_c(no_unwind, system)]
@@ -625,14 +626,14 @@ end
 
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_create_hull_shader(h_device: RawPtr, p_code: RawPtr, h_shader: RawPtr, h_rt_shader: RawPtr, p_sigs: RawPtr)
-  _ = p_code; _ = h_rt_shader; _ = p_sigs
-  u_t0.create_shader_stage!(h_device, h_shader, u_sm.STAGE_HS, 0_u32)
+  _ = h_rt_shader
+  u_t0.create_shader_stage!(h_device, p_code, p_sigs, h_shader, u_sm.STAGE_HS, 0_u32)
 end
 
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_create_domain_shader(h_device: RawPtr, p_code: RawPtr, h_shader: RawPtr, h_rt_shader: RawPtr, p_sigs: RawPtr)
-  _ = p_code; _ = h_rt_shader; _ = p_sigs
-  u_t0.create_shader_stage!(h_device, h_shader, u_sm.STAGE_DS, 0_u32)
+  _ = h_rt_shader
+  u_t0.create_shader_stage!(h_device, p_code, p_sigs, h_shader, u_sm.STAGE_DS, 0_u32)
 end
 
 #[extern_c(no_unwind, system)]
