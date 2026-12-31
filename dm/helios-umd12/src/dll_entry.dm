@@ -359,12 +359,17 @@ trusted def umd12_get_caps(_hadapter: RawPtr, p_caps_arg: RawPtr) -> Int32
     # TileBasedDeferredRenderer = 0
     uabi.S_OK
   when caps.D3D12DDICAPS_TYPE_D3D12_OPTIONS
-    # D3D12DDI_D3D12_OPTIONS_DATA_0003 (28B):
-    #   +0: ResourceBindingTier = 2 (TIER_2)
-    #   +20: OutputMergerLogicOp = 1
-    #   +24: ResourceHeapTier = 2 (TIER_2)
+    # D3D12DDI_D3D12_OPTIONS_DATA_0003 (28B, verified vs live Win11 d3d10warp.dll+0x18b14b):
+    #   +0x00: ResourceBindingTier = 2 (TIER_2)
+    #   +0x04: TiledResourcesTier = 2 (TIER_2 — required >= 2 for FL 12_0 by D3D12Core.dll+0xBA7E1)
+    #   +0x08: ConservativeRasterizationTier = 0, +0x0C: CrossNodeSharingTier = 0
+    #   +0x10: CrossAdapterRowMajorTextureSupported = 1
+    #   +0x14: OutputMergerLogicOp = 1
+    #   +0x18: ResourceHeapTier = 2 (TIER_2)
     return uabi.E_INVALIDARG if data_sz < 28_u32
     Mem.volatile_write_u32(p_data, caps.D3D12_RESOURCE_BINDING_TIER_2)
+    Mem.volatile_write_u32(Ffi.ptr_add(p_data, 4), 2_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(p_data, 16), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(p_data, 20), 1_u32)
     Mem.volatile_write_u32(Ffi.ptr_add(p_data, 24), caps.D3D12_RESOURCE_HEAP_TIER_2)
     uabi.S_OK
