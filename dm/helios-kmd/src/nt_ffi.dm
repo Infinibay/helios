@@ -70,6 +70,7 @@ extern_spec("ntoskrnl", link: "ntoskrnl", allocator: :none, sandbox: :none)
   def zw_unmap_view_of_section(borrows process_handle: RawPtr, borrows base_address: RawPtr) -> Int32 as "ZwUnmapViewOfSection"
   def zw_close(consumes handle: RawPtr) -> Int32 as "ZwClose"
   safe def ke_get_current_irql -> UInt8 as "KeGetCurrentIrql"
+  safe def ps_get_current_process_id -> UInt64 as "PsGetCurrentProcessId"
   def ke_bug_check_ex(code: UInt32, p1: UInt64, p2: UInt64, p3: UInt64, p4: UInt64) as "KeBugCheckEx"
   def io_allocate_work_item(borrows dev_obj: RawPtr) -> returns_owned RawPtr as "IoAllocateWorkItem"
   def io_queue_work_item(borrows work_item: RawPtr, borrows worker_fn: RawPtr, queue_type: UInt32, borrows ctx: RawPtr) as "IoQueueWorkItem"
@@ -287,6 +288,10 @@ pub def current_irql -> UInt8
   ntoskrnl.ke_get_current_irql
 end
 
+pub def current_process_id -> UInt32
+  (ntoskrnl.ps_get_current_process_id & 0xFFFFFFFF_u64).to_u32
+end
+
 pub def query_qpc(out_freq_addr: UInt64) -> Int64
   trusted(reason: "reads monotonic HAL performance counter") do
     hal.ke_query_performance_counter(u64_to_ptr(out_freq_addr))
@@ -313,6 +318,7 @@ pub def map_physical_section_to_current_process(
   phys_offset: UInt64,
   length_bytes: UInt64,
   read_only: Bool,
+  wow64_sub: Bool,
   out_user_va_addr: UInt64
 ) -> Int32
   # Must execute strictly at PASSIVE_LEVEL!
@@ -331,6 +337,8 @@ pub def map_physical_section_to_current_process(
   mut base_va: UInt64 = 0_u64
   mut sec_off: UInt64 = phys_offset
   mut view_sz: UInt64 = length_bytes
+  # For 32-bit WoW64 callers, ZeroBits = 1 (< 21) guarantees a < 2 GiB VA (<= 0x7FFFFFFF)!
+  zero_bits: UInt64 = if wow64_sub then 1_u64 else 0_u64 end
 
   trusted(reason: "BSOD-proof ESC_MAP_SHM_USER via ZwOpenSection(\\Device\\PhysicalMemory, OBJ_KERNEL_HANDLE) + ZwMapViewOfSection(NtCurrentProcess(), ViewUnmap)") do
     ustr_addr = ptr_to_u64(Mem.addr_of(ustr))
@@ -351,7 +359,7 @@ pub def map_physical_section_to_current_process(
       u64_to_ptr(h_sec),
       u64_to_ptr(NT_CURRENT_PROCESS_U64),
       Mem.addr_of(base_va),
-      0_u64,
+      zero_bits,
       0_u64,
       Mem.addr_of(sec_off),
       Mem.addr_of(view_sz),

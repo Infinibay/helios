@@ -169,10 +169,11 @@ def init_shm_superblock(adp_addr: UInt64)
   Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :kmd_q_ctrl_va](), q0_va)
   Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :kmd_ring_off](), r_off)
   Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :kmd_ring_cap](), r_cap)
-  if r_off <= eff_sz && r_cap <= eff_sz - r_off && (r_off % 4096_u64) == 0_u64 && (r_cap % 4096_u64) == 0_u64
-    Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :kmd_priv_start](), r_off)
-    Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :kmd_priv_len](), r_cap)
-  end
+  # Flat BAR4 SHM aperture [0..eff_sz) contains Superblock(0x0000), HostStatusBlock(0x1000),
+  # QueueTable(0x2000), Queues 0..N-1, BulkArena, and CoherentHeap. Queue 0 exclusivity is enforced
+  # by ESC_LEASE_SHM_QUEUE (which strictly forbids queue 0), so UMDs map [0..map_len) cleanly.
+  Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :kmd_priv_start](), 0_u64)
+  Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :kmd_priv_len](), 0_u64)
 
   # Read host VRAM hard limit from HostStatusBlock CL1 (clamped >= 2 GiB)
   raw_vram = Atomic.load_u64_acquire(sb_va + wire.HSB_OFF_VRAM_HARD_LIMIT_BYTES)

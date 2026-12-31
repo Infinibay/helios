@@ -71,10 +71,14 @@ pub trusted def ddi_create_process(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> Int
   p_addr = nt.ptr_to_u64(proc_ptr)
   return abi.STATUS_INSUFFICIENT_RESOURCES if p_addr == 0_u64
 
-  tag_slot = adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :next_proc_tag]()
-  ptag = Mem.volatile_read_u32(tag_slot)
-  next_tag = if ptag >= 0x7FFFFFFE_u32 then 1_u32 else ptag + 1_u32 end
-  Mem.volatile_write_u32(tag_slot, next_tag)
+  cur_pid = nt.current_process_id
+  mut ptag = cur_pid
+  if ptag == 0_u32
+    tag_slot = adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :next_proc_tag]()
+    ptag = Mem.volatile_read_u32(tag_slot)
+    next_tag = if ptag >= 0x7FFFFFFE_u32 then 1_u32 else ptag + 1_u32 end
+    Mem.volatile_write_u32(tag_slot, next_tag)
+  end
 
   Mem.volatile_write_u64(p_addr + Mem.offset_of[adp.HeliosKmdProcess, :adapter_addr](), adp_addr)
   Mem.volatile_write_u64(p_addr + Mem.offset_of[adp.HeliosKmdProcess, :h_dxgk_process](), h_dxgk_proc)

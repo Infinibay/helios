@@ -520,6 +520,7 @@ def handle_escape_map_shm_user(adp_addr: UInt64, buf: UInt64, buf_sz: UInt32) ->
     bar4_phys + req_off,
     req_len,
     read_only,
+    wow64_sub,
     mapped_va_addr
   )
   Mem.volatile_write_u32(buf + Mem.offset_of[abi.HeliosKmdEscapeHeader, :status](), st.to_u32)
@@ -623,7 +624,8 @@ pub trusted def ddi_escape(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> Int32
   psize = Mem.volatile_read_u32(buf + Mem.offset_of[abi.HeliosKmdEscapeHeader, :payload_size]())
   return abi.STATUS_INVALID_PARAMETER if !astate.escape_header_valid?(magic, ver, psize, buf_sz, 24_u32)
 
-  # Resolve owning HeliosKmdProcess tag from hDevice if available
+  # Resolve owning process tag: prefer HeliosKmdProcess.proc_tag, fall back to PsGetCurrentProcessId()
+  # so both WDDM devices and D3DKMTEscape callers (helios_ogl) get exact PID-scoped reclamation on DestroyProcess!
   mut proc_tag: UInt32 = 0_u32
   h_dev = Mem.volatile_read_u64(arg + Mem.offset_of[abi.DxgkEscapeArg, :h_device]())
   if h_dev != 0_u64
@@ -631,6 +633,9 @@ pub trusted def ddi_escape(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> Int32
     if h_proc != 0_u64
       proc_tag = Mem.volatile_read_u32(h_proc + Mem.offset_of[adp.HeliosKmdProcess, :proc_tag]())
     end
+  end
+  if proc_tag == 0_u32
+    proc_tag = nt.current_process_id
   end
 
   if opcode == abi.ESC_QUERY_SHM_INFO
