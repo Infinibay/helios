@@ -13,6 +13,7 @@ import device_funcs as devf
 import shm_bridge as shmb
 import ddi_stubs as stubs
 import ddi_runtime as rt
+import ddi_shaders as shd
 import ddi_cmd_exec as cexec
 
 extern_spec("kernel32", link: "kernel32", allocator: :none, cc: :system)
@@ -95,9 +96,9 @@ trusted def fill_device_core_0002_table(p_table: RawPtr)
   write_table_slot(p_table, 12, Ffi.fn_addr(stubs.stub_sz_8b))
   write_table_slot(p_table, 13, Ffi.fn_addr(stubs.stub_void_12b))
   write_table_slot(p_table, 14, Ffi.fn_addr(stubs.stub_void_8b))
-  write_table_slot(p_table, 15, Ffi.fn_addr(stubs.stub_sz_16b))
-  write_table_slot(p_table, 16, Ffi.fn_addr(stubs.stub_void_24b))
-  write_table_slot(p_table, 17, Ffi.fn_addr(stubs.stub_void_24b))
+  write_table_slot(p_table, 15, Ffi.fn_addr(shd.dev_calc_private_shader_size))
+  write_table_slot(p_table, 16, Ffi.fn_addr(shd.dev_create_shader))
+  write_table_slot(p_table, 17, Ffi.fn_addr(shd.dev_create_shader))
   write_table_slot(p_table, 18, Ffi.fn_addr(stubs.stub_void_24b))
   write_table_slot(p_table, 19, Ffi.fn_addr(stubs.stub_void_20b))
   write_table_slot(p_table, 20, Ffi.fn_addr(stubs.stub_sz_12b))
@@ -105,7 +106,7 @@ trusted def fill_device_core_0002_table(p_table: RawPtr)
   write_table_slot(p_table, 22, Ffi.fn_addr(stubs.stub_sz_16b))
   write_table_slot(p_table, 23, Ffi.fn_addr(stubs.stub_void_24b))
   write_table_slot(p_table, 24, Ffi.fn_addr(stubs.stub_void_24b))
-  write_table_slot(p_table, 25, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 25, Ffi.fn_addr(shd.dev_destroy_shader))
   write_table_slot(p_table, 26, Ffi.fn_addr(rt.dev_calc_private_queue_size))
   write_table_slot(p_table, 27, Ffi.fn_addr(rt.dev_create_command_queue))
   write_table_slot(p_table, 28, Ffi.fn_addr(rt.dev_destroy_command_queue))
@@ -113,9 +114,9 @@ trusted def fill_device_core_0002_table(p_table: RawPtr)
   write_table_slot(p_table, 30, Ffi.fn_addr(stubs.stub_hr_8b))
   write_table_slot(p_table, 31, Ffi.fn_addr(stubs.stub_void_8b))
   write_table_slot(p_table, 32, Ffi.fn_addr(stubs.stub_void_4b))
-  write_table_slot(p_table, 33, Ffi.fn_addr(stubs.stub_sz_8b))
-  write_table_slot(p_table, 34, Ffi.fn_addr(stubs.stub_hr_8b))
-  write_table_slot(p_table, 35, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 33, Ffi.fn_addr(shd.dev_calc_private_pso_size))
+  write_table_slot(p_table, 34, Ffi.fn_addr(shd.dev_create_pipeline_state))
+  write_table_slot(p_table, 35, Ffi.fn_addr(shd.dev_destroy_pipeline_state))
   write_table_slot(p_table, 36, Ffi.fn_addr(rt.dev_calc_private_cmd_list_size))
   write_table_slot(p_table, 37, Ffi.fn_addr(rt.dev_create_command_list))
   write_table_slot(p_table, 38, Ffi.fn_addr(rt.dev_destroy_command_list))
@@ -142,7 +143,7 @@ trusted def fill_device_core_0002_table(p_table: RawPtr)
   write_table_slot(p_table, 59, Ffi.fn_addr(stubs.stub_sz_16b))
   write_table_slot(p_table, 60, Ffi.fn_addr(stubs.stub_hr_24b))
   write_table_slot(p_table, 61, Ffi.fn_addr(rt.dev_map_heap))
-  write_table_slot(p_table, 62, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 62, Ffi.fn_addr(rt.dev_unmap_heap))
   write_table_slot(p_table, 63, Ffi.fn_addr(rt.dev_calc_heap_res_sizes))
   write_table_slot(p_table, 64, Ffi.fn_addr(rt.dev_create_heap_and_resource))
   write_table_slot(p_table, 65, Ffi.fn_addr(rt.dev_destroy_heap_and_resource))
@@ -175,7 +176,7 @@ end
 trusted def fill_cmd_list_3d_0002_table(p_table: RawPtr)
   write_table_slot(p_table, 0, Ffi.fn_addr(cexec.cmd_close))
   write_table_slot(p_table, 1, Ffi.fn_addr(cexec.cmd_reset))
-  write_table_slot(p_table, 2, Ffi.fn_addr(stubs.stub_void_20b))
+  write_table_slot(p_table, 2, Ffi.fn_addr(cexec.cmd_draw_instanced))
   write_table_slot(p_table, 3, Ffi.fn_addr(stubs.stub_void_24b))
   write_table_slot(p_table, 4, Ffi.fn_addr(stubs.stub_void_16b))
   write_table_slot(p_table, 5, Ffi.fn_addr(stubs.stub_cmd_clear_uav))
@@ -205,12 +206,12 @@ trusted def fill_cmd_list_3d_0002_table(p_table: RawPtr)
   write_table_slot(p_table, 21, Ffi.fn_addr(stubs.stub_void_16b))
   write_table_slot(p_table, 22, Ffi.fn_addr(stubs.stub_cmd_resolve_query))
   write_table_slot(p_table, 23, Ffi.fn_addr(stubs.stub_cmd_set_predication))
-  write_table_slot(p_table, 24, Ffi.fn_addr(stubs.stub_void_8b))
-  write_table_slot(p_table, 25, Ffi.fn_addr(stubs.stub_void_12b))
-  write_table_slot(p_table, 26, Ffi.fn_addr(stubs.stub_void_12b))
+  write_table_slot(p_table, 24, Ffi.fn_addr(cexec.cmd_ia_set_topology))
+  write_table_slot(p_table, 25, Ffi.fn_addr(cexec.cmd_rs_set_viewports))
+  write_table_slot(p_table, 26, Ffi.fn_addr(cexec.cmd_rs_set_scissor_rects))
   write_table_slot(p_table, 27, Ffi.fn_addr(stubs.stub_void_8b))
   write_table_slot(p_table, 28, Ffi.fn_addr(stubs.stub_void_8b))
-  write_table_slot(p_table, 29, Ffi.fn_addr(stubs.stub_void_8b))
+  write_table_slot(p_table, 29, Ffi.fn_addr(cexec.cmd_set_pipeline_state))
   write_table_slot(p_table, 30, Ffi.fn_addr(stubs.stub_void_12b))
   write_table_slot(p_table, 31, Ffi.fn_addr(stubs.stub_void_8b))
   write_table_slot(p_table, 32, Ffi.fn_addr(stubs.stub_void_8b))
@@ -229,7 +230,7 @@ trusted def fill_cmd_list_3d_0002_table(p_table: RawPtr)
   write_table_slot(p_table, 45, Ffi.fn_addr(stubs.stub_void_8b))
   write_table_slot(p_table, 46, Ffi.fn_addr(stubs.stub_void_16b))
   write_table_slot(p_table, 47, Ffi.fn_addr(stubs.stub_void_16b))
-  write_table_slot(p_table, 48, Ffi.fn_addr(stubs.stub_void_20b))
+  write_table_slot(p_table, 48, Ffi.fn_addr(cexec.cmd_om_set_render_targets))
   write_table_slot(p_table, 49, Ffi.fn_addr(stubs.stub_cmd_set_marker))
   write_table_slot(p_table, 50, Ffi.fn_addr(stubs.stub_void_4b))
 end
@@ -418,7 +419,7 @@ trusted def umd12_fill_ddi_table(
   p_table: RawPtr,
   table_size: RawPtr,
   _ddi_version: UInt32,
-  _h_rt_dev: RawPtr
+  h_rt_table: RawPtr
 ) -> Int32
   return uabi.E_INVALIDARG if Ffi.null?(p_table)
   ps = Mem.size_of[RawPtr]()
@@ -446,6 +447,7 @@ trusted def umd12_fill_ddi_table(
   when uabi.D3D12DDI_TABLE_TYPE_DEVICE_CORE
     fill_device_core_0002_table(p_table)
   when uabi.D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D
+    rt.set_cmd_list_3d_hrt_table!(h_rt_table)
     fill_cmd_list_3d_0002_table(p_table)
   when uabi.D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D
     fill_cmd_queue_3d_table(p_table)

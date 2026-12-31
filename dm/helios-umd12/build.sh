@@ -35,14 +35,64 @@ fi
 echo "=== [3/5] Host Unit & Deterministic PRNG Fuzzer Suite (DM_ALLOC_DEBUG=1) ==="
 DM_ALLOC_DEBUG=1 "${DM}" test
 
+FS_DEFSYM_X64=(
+  -Wl,--defsym=dm_rt_str_slice=helios_fs_str_slice
+  -Wl,--defsym=dm_rt_str_eq=helios_fs_str_eq
+  -Wl,--defsym=dm_rt_string_new=helios_fs_string_new
+  -Wl,--defsym=dm_rt_string_with_capacity=helios_fs_string_with_capacity
+  -Wl,--defsym=dm_rt_string_clone=helios_fs_string_clone
+  -Wl,--defsym=dm_rt_string_drop=helios_fs_string_drop
+  -Wl,--defsym=dm_rt_string_push_byte=helios_fs_string_push_byte
+  -Wl,--defsym=dm_rt_string_push_str=helios_fs_string_push_str
+  -Wl,--defsym=dm_rt_str_to_string=helios_fs_str_to_string
+  -Wl,--defsym=dm_rt_array_new=helios_fs_array_new
+  -Wl,--defsym=dm_rt_array_with_capacity=helios_fs_array_with_capacity
+  -Wl,--defsym=dm_rt_array_filled_zero=helios_fs_array_filled_zero
+  -Wl,--defsym=dm_rt_array_grow_one=helios_fs_array_grow_one
+  -Wl,--defsym=dm_rt_array_push=helios_fs_array_push
+  -Wl,--defsym=dm_array_push=helios_fs_array_push
+  -Wl,--defsym=dm_rt_array_get_ptr=helios_fs_array_get_ptr
+  -Wl,--defsym=dm_array_get_ptr=helios_fs_array_get_ptr
+  -Wl,--defsym=dm_rt_array_free=helios_fs_array_free
+  -Wl,--defsym=dm_array_free=helios_fs_array_free
+  -Wl,--defsym=dm_rt_array_oob_abort=helios_fs_array_oob_abort
+  -Wl,--defsym=dm_array_oob_abort=helios_fs_array_oob_abort
+  -Wl,--defsym=dm_rt_contract_fail=helios_fs_contract_fail
+  -Wl,--defsym=__chkstk=___chkstk_ms
+)
+FS_DEFSYM_X86=(
+  -Wl,--defsym=_dm_rt_str_slice=_helios_fs_str_slice
+  -Wl,--defsym=_dm_rt_str_eq=_helios_fs_str_eq
+  -Wl,--defsym=_dm_rt_string_new=_helios_fs_string_new
+  -Wl,--defsym=_dm_rt_string_with_capacity=_helios_fs_string_with_capacity
+  -Wl,--defsym=_dm_rt_string_clone=_helios_fs_string_clone
+  -Wl,--defsym=_dm_rt_string_drop=_helios_fs_string_drop
+  -Wl,--defsym=_dm_rt_string_push_byte=_helios_fs_string_push_byte
+  -Wl,--defsym=_dm_rt_string_push_str=_helios_fs_string_push_str
+  -Wl,--defsym=_dm_rt_str_to_string=_helios_fs_str_to_string
+  -Wl,--defsym=_dm_rt_array_new=_helios_fs_array_new
+  -Wl,--defsym=_dm_rt_array_with_capacity=_helios_fs_array_with_capacity
+  -Wl,--defsym=_dm_rt_array_filled_zero=_helios_fs_array_filled_zero
+  -Wl,--defsym=_dm_rt_array_grow_one=_helios_fs_array_grow_one
+  -Wl,--defsym=_dm_rt_array_push=_helios_fs_array_push
+  -Wl,--defsym=_dm_array_push=_helios_fs_array_push
+  -Wl,--defsym=_dm_rt_array_get_ptr=_helios_fs_array_get_ptr
+  -Wl,--defsym=_dm_array_get_ptr=_helios_fs_array_get_ptr
+  -Wl,--defsym=_dm_rt_array_free=_helios_fs_array_free
+  -Wl,--defsym=_dm_array_free=_helios_fs_array_free
+  -Wl,--defsym=_dm_rt_array_oob_abort=_helios_fs_array_oob_abort
+  -Wl,--defsym=_dm_array_oob_abort=_helios_fs_array_oob_abort
+  -Wl,--defsym=_dm_rt_contract_fail=_helios_fs_contract_fail
+)
+
 echo "=== [4/5] Cross-Compile & Link helios_umd12.dll (x64) + helios_umd12_32.dll (x86) ==="
-"${DM}" build --target x86_64-pc-windows-gnu --features +sse,+sse2 -O2 --lto none \
+"${DM}" build --freestanding --no-runtime-contracts --target x86_64-pc-windows-gnu --features +sse,+sse2 -O2 --lto none \
   --emit-llvm "${BUILD_DIR}/helios_umd12_x64.ll" \
   src/dll_entry.dm -o "${BUILD_DIR}/helios_umd12_x64.o"
 "${DM}" build --freestanding --no-runtime-contracts --target x86_64-pc-windows-gnu --features +sse,+sse2 -O2 --lto none \
   src/fs_rt_shim.dm -o "${BUILD_DIR}/fs_rt_shim_x64.o"
 
-"${DM}" build --target i686-pc-windows-gnu -O2 --lto none \
+"${DM}" build --freestanding --no-runtime-contracts --target i686-pc-windows-gnu -O2 --lto none \
   --emit-llvm "${BUILD_DIR}/helios_umd12_x86.ll" \
   src/dll_entry.dm -o "${BUILD_DIR}/helios_umd12_x86.o"
 "${DM}" build --freestanding --no-runtime-contracts --target i686-pc-windows-gnu -O2 --lto none \
@@ -64,15 +114,15 @@ echo "  [PASS] Verified ptr sret(...) lowering for 16B D3D12DDI_RESOURCE_ALLOCAT
 
 "${CC64}" -shared -nostdlib -Wl,--entry,DllMain \
   -Wl,--dynamicbase,--nxcompat,--high-entropy-va \
-  -Wl,--defsym=dm_rt_str_slice=helios_fs_str_slice \
+  "${FS_DEFSYM_X64[@]}" \
   -o "${BUILD_DIR}/helios_umd12.dll" \
   "${BUILD_DIR}/helios_umd12_x64.o" "${BUILD_DIR}/fs_rt_shim_x64.o" "${SCRIPT_DIR}/helios_umd12.def" \
-  -lkernel32 -lntdll
+  -lgcc -lkernel32 -lntdll
 
 "${CC32}" -shared -nostdlib -Wl,--entry,_DllMain@12 \
   -Wl,--enable-stdcall-fixup -Wl,--kill-at \
   -Wl,--dynamicbase,--nxcompat \
-  -Wl,--defsym=_dm_rt_str_slice=_helios_fs_str_slice \
+  "${FS_DEFSYM_X86[@]}" \
   -o "${BUILD_DIR}/helios_umd12_32.dll" \
   "${BUILD_DIR}/helios_umd12_x86.o" "${BUILD_DIR}/fs_rt_shim_x86.o" "${SCRIPT_DIR}/helios_umd12.def" \
   -lgcc -lkernel32 -lntdll

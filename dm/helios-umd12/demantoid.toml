@@ -8,6 +8,7 @@ license = "AGPL-3.0-or-later"
 
 [dependencies]
 helios_client_core = { path = "../helios-client-core" }
+helios_shader_compiler = { path = "../helios-shader-compiler" }
 
 [build]
 entry = "src/main.dm"

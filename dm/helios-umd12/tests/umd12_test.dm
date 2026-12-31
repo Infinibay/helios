@@ -14,6 +14,7 @@ import device_funcs as devf
 import cmd_list as cl
 import sync_dxgi as sdx
 import shm_bridge as shmb
+import shader_bridge as shb
 import helios_client_core.win_heap as wheap
 import helios_client_core.wddm_abi as wabi
 import helios_client_core.win_shm_transport as tr
@@ -458,6 +459,32 @@ def test_umd12_06_live_shm_bridge_escape_and_fences
 
   trusted(reason: "free synthetic SHM buffer") do
     wheap.win_heap_free(shm_ptr, shm_len, 4096_u64)
+  end
+
+  # Verify real raw SM5 SHEX token stream -> DXBC wrapper -> helios-shader-compiler -> Logical SPIR-V 1.5!
+  mut shex: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
+  # ps_5_0: version=0x00000050, len=10 dwords, dcl_output o0.xyzw, mov o0.xyzw, l(1.0, 0.5, 0.25, 1.0), ret
+  shex[0] = 0x0000_0050_u32
+  shex[1] = 10_u32
+  shex[2] = 0x0300_0065_u32 # D3D_OP_DCL_OUTPUT (len 3)
+  shex[3] = 0x0010_20F2_u32 # o0.xyzw
+  shex[4] = 0_u32
+  shex[5] = 0x0800_0036_u32 # D3D_OP_MOV (len 8? actually 1+2+5=8 -> total 13 dwords)
+  shex[1] = 14_u32
+  shex[6] = 0x0010_20F2_u32 # o0.xyzw
+  shex[7] = 0_u32
+  shex[8] = 0x0000_4002_u32 # l(4 floats)
+  shex[9] = 0x3F80_0000_u32
+  shex[10] = 0x3F00_0000_u32
+  shex[11] = 0x3E80_0000_u32
+  shex[12] = 0x3F80_0000_u32
+  shex[13] = 0x0100_003E_u32 # D3D_OP_RET (len 1)
+  trusted(reason: "compile raw SM5 SHEX pCode into Logical SPIR-V 1.5 via shader_bridge") do
+    spv = shb.compile_d3d12_shader_to_spirv(Mem.addr_of(shex))
+    assert(spv.ok)
+    assert(spv.byte_len >= 80_u64)
+    t.eq!(Mem.volatile_read_u32(spv.ptr), 0x0723_0203_u32)
+    shb.free_compiled_spirv!(spv.ptr, spv.byte_len)
   end
 end
 
