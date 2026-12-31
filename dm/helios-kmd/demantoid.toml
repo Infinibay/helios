@@ -1,6 +1,6 @@
 [package]
 name = "helios-kmd"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2026"
 description = "Pure-Demantoid Windows 11 Full WDDM 2.0/2.1 Render + Display Kernel-Mode Driver (helios_kmd.sys, no_alloc freestanding, ntoskrnl+hal ONLY)"
 authors = ["Infinibay Contributors"]

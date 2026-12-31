@@ -1,6 +1,6 @@
 [package]
 name = "helios-ogl"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2026"
 description = "Pure-Demantoid Windows OpenGL 4.6 Core + Compatibility WGL ICD (helios_ogl.dll / helios_ogl_32.dll) wired to helios-client-core KMD SHM transport"
 authors = ["Infinibay Contributors"]
