@@ -107,11 +107,86 @@ def staging_buf_row_len_texels(row_pitch: UInt32, dxgi_fmt: UInt32) -> UInt32
   end
 end
 
+#[repr(C)]
+pub struct SubresUploadRegion
+  valid: UInt32
+  mip_level: UInt32
+  array_layer: UInt32
+  box_x: Int32
+  box_y: Int32
+  box_w: UInt32
+  box_h: UInt32
+  copy_row_bytes: UInt64
+  copy_rows: UInt64
+  total_bytes: UInt64
+end
+
+pub trusted def calc_subres_upload_region(
+  base_w: UInt32,
+  base_h: UInt32,
+  mip_levels: UInt32,
+  array_layers: UInt32,
+  dxgi_fmt: UInt32,
+  dst_subres: UInt32,
+  p_dst_box: RawPtr
+) -> SubresUploadRegion
+  empty = SubresUploadRegion.new(
+    valid: 0_u32, mip_level: 0_u32, array_layer: 0_u32,
+    box_x: 0_i32, box_y: 0_i32, box_w: 0_u32, box_h: 0_u32,
+    copy_row_bytes: 0_u64, copy_rows: 0_u64, total_bytes: 0_u64
+  )
+  return empty if base_w == 0_u32 || base_h == 0_u32
+  ml = if mip_levels > 0_u32 then mip_levels else 1_u32 end
+  layers = if array_layers > 0_u32 then array_layers else 1_u32 end
+  mip_lvl = dst_subres % ml
+  arr_layer = dst_subres / ml
+  return empty if mip_lvl >= 16_u32 || arr_layer >= layers
+  mw_raw = base_w >> mip_lvl
+  mh_raw = base_h >> mip_lvl
+  mip_w = if mw_raw > 0_u32 then mw_raw else 1_u32 end
+  mip_h = if mh_raw > 0_u32 then mh_raw else 1_u32 end
+
+  mut bx: Int32 = 0_i32
+  mut by: Int32 = 0_i32
+  mut bw: UInt32 = mip_w
+  mut bh: UInt32 = mip_h
+  if !Ffi.null?(p_dst_box)
+    bl = u_hcmd.read_u32_at(p_dst_box, 0_u64).to_i32
+    bt = u_hcmd.read_u32_at(p_dst_box, 4_u64).to_i32
+    br = u_hcmd.read_u32_at(p_dst_box, 12_u64).to_i32
+    bb = u_hcmd.read_u32_at(p_dst_box, 16_u64).to_i32
+    return empty if bl < 0_i32 || bt < 0_i32 || br <= bl || bb <= bt
+    return empty if br.to_u32 > mip_w || bb.to_u32 > mip_h
+    bx = bl
+    by = bt
+    bw = (br - bl).to_u32
+    bh = (bb - bt).to_u32
+  end
+
+  raw_bdim = u_fmts.dxgi_format_block_dim(dxgi_fmt).to_u64
+  eff_bdim = if raw_bdim > 0_u64 then raw_bdim else 1_u64 end
+  raw_bpb = u_fmts.dxgi_format_bytes_per_block(dxgi_fmt).to_u64
+  eff_bpb = if raw_bpb > 0_u64 then raw_bpb else 4_u64 end
+  copy_row_bytes = ((bw.to_u64 + eff_bdim - 1_u64) / eff_bdim) * eff_bpb
+  copy_rows = (bh.to_u64 + eff_bdim - 1_u64) / eff_bdim
+  total_bytes = copy_row_bytes * copy_rows
+  return empty if copy_row_bytes == 0_u64 || copy_rows == 0_u64 || total_bytes == 0_u64 || total_bytes > 67108864_u64
+
+  SubresUploadRegion.new(
+    valid: 1_u32, mip_level: mip_lvl, array_layer: arr_layer,
+    box_x: bx, box_y: by, box_w: bw, box_h: bh,
+    copy_row_bytes: copy_row_bytes, copy_rows: copy_rows, total_bytes: total_bytes
+  )
+end
+
 # Uploads initial or UpdateSubresource texture bytes to a real device-local VkImage via a
 # temporary host-visible VkBuffer + CMD_OP_COPY_BUFFER_TO_IMAGE2 + fence wait.
+# Strictly honors p_dst_box, dst_subres (mip + array layer), and BC block-row counts (zero OOB read!).
 trusted def upload_bytes_to_gpu_image!(
   h_device: RawPtr,
   h_dst_res: RawPtr,
+  dst_subres: UInt32,
+  p_dst_box: RawPtr,
   src_mem: RawPtr,
   src_row_pitch: UInt32
 )
@@ -120,25 +195,32 @@ trusted def upload_bytes_to_gpu_image!(
   return if img_h == 0_u64
   w = u_hcmd.read_u32_at(h_dst_res, Mem.offset_of[u_sm.Umd11Resource, :width]())
   h = u_hcmd.read_u32_at(h_dst_res, Mem.offset_of[u_sm.Umd11Resource, :height]())
-  rp = u_hcmd.read_u32_at(h_dst_res, Mem.offset_of[u_sm.Umd11Resource, :row_pitch]())
+  raw_ml = u_hcmd.read_u32_at(h_dst_res, Mem.offset_of[u_sm.Umd11Resource, :mip_levels]())
+  raw_layers = u_hcmd.read_u32_at(h_dst_res, Mem.offset_of[u_sm.Umd11Resource, :depth_or_layers]())
   fmt = u_hcmd.read_u32_at(h_dst_res, Mem.offset_of[u_sm.Umd11Resource, :dxgi_format]())
   cur_lay = u_hcmd.read_u32_at(h_dst_res, Mem.offset_of[u_sm.Umd11Resource, :vk_layout]())
-  return if w == 0_u32 || h == 0_u32 || rp == 0_u32
-  total_sz = rp.to_u64 * h.to_u64
-  return if total_sz == 0_u64 || total_sz > 67108864_u64
+  ml = if raw_ml > 0_u32 then raw_ml else 1_u32 end
+  layers = if raw_layers > 0_u32 then raw_layers else 1_u32 end
 
-  # Pack rows tightly to `rp` if caller's src_row_pitch differs
-  eff_srp = if src_row_pitch > 0_u32 then src_row_pitch.to_u64 else rp.to_u64 end
+  reg = calc_subres_upload_region(w, h, ml, layers, fmt, dst_subres, p_dst_box)
+  return if reg.valid == 0_u32
+  total_sz = reg.total_bytes
+
+  # Tightly pack strictly reg.copy_rows x reg.copy_row_bytes (never overread past last row!)
+  eff_srp = if src_row_pitch.to_u64 >= reg.copy_row_bytes then src_row_pitch.to_u64 else reg.copy_row_bytes end
   mut upload_ptr = src_mem
   mut temp_cpu = Ffi.null
-  if eff_srp != rp.to_u64
+  if eff_srp != reg.copy_row_bytes && reg.copy_rows > 1_u64
     temp_cpu = cc_heap.win_heap_alloc_zeroed(total_sz, 64_u64)
     return if Ffi.null?(temp_cpu)
-    cw = if eff_srp < rp.to_u64 then eff_srp else rp.to_u64 end
-    mut ry: UInt32 = 0_u32
-    while ry < h
-      cc_heap.fs_copy_bytes!(Ffi.ptr_add(temp_cpu, ry.to_u64 * rp.to_u64), Ffi.ptr_add(src_mem, ry.to_u64 * eff_srp), cw)
-      ry += 1_u32
+    mut ry: UInt64 = 0_u64
+    while ry < reg.copy_rows
+      cc_heap.fs_copy_bytes!(
+        Ffi.ptr_add(temp_cpu, ry * reg.copy_row_bytes),
+        Ffi.ptr_add(src_mem, ry * eff_srp),
+        reg.copy_row_bytes
+      )
+      ry += 1_u64
     end
     upload_ptr = temp_cpu
   end
@@ -170,17 +252,17 @@ trusted def upload_bytes_to_gpu_image!(
 
   if ok
     aspect = image_aspect_for_dxgi(fmt)
-    row_tex = staging_buf_row_len_texels(rp, fmt)
     mut rec = u_sm.device_load_hcmd_rec(h_device)
     _ = rec.cmd_pipeline_barrier2_image64!(
       u_sm.VK_STAGE2_ALL_COMMANDS, u_sm.VK_ACCESS2_MEMORY_WRITE,
       u_sm.VK_STAGE2_TRANSFER, u_sm.VK_ACCESS2_TRANSFER_WRITE,
-      img_h, cur_lay, cc_gw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, aspect, 0_u32, 1_u32, 0_u32, 1_u32
+      img_h, cur_lay, cc_gw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, aspect, 0_u32, ml, 0_u32, layers
     )
+    # bufferRowLength = 0, bufferImageHeight = 0 => tightly packed to (box_w, box_h) for BOTH linear & BC!
     _ = rec.cmd_copy_buffer_to_image2!(
       stg_buf, img_h, cc_gw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-      0_u64, row_tex, 0_u32, aspect, 0_u32, 0_u32, 1_u32,
-      0_i32, 0_i32, 0_i32, w, h, 1_u32
+      0_u64, 0_u32, 0_u32, aspect, reg.mip_level, reg.array_layer, 1_u32,
+      reg.box_x, reg.box_y, 0_i32, reg.box_w, reg.box_h, 1_u32
     )
     u_sm.device_store_hcmd_rec!(h_device, rec)
     u_hcmd.write_u32_at!(h_dst_res, Mem.offset_of[u_sm.Umd11Resource, :vk_layout](), cc_gw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
@@ -431,7 +513,7 @@ pub trusted def ddi_create_resource(h_device: RawPtr, p_create_res: RawPtr, h_re
     src_mem = u_hcmd.read_ptr_at(p_init, 0_u64)
     src_pitch = u_hcmd.read_u32_at(p_init, Mem.size_of[RawPtr]())
     if !Ffi.null?(src_mem)
-      upload_bytes_to_gpu_image!(h_device, h_resource, src_mem, src_pitch)
+      upload_bytes_to_gpu_image!(h_device, h_resource, 0_u32, Ffi.null, src_mem, src_pitch)
     end
   end
 end
@@ -672,20 +754,32 @@ pub trusted def ddi_resource_update_subresource_up(
   h_device: RawPtr, h_dst: RawPtr, dst_subres: UInt32, p_dst_box: RawPtr,
   p_sys_mem_up: RawPtr, row_pitch: UInt32, depth_pitch: UInt32, copy_flags: UInt32
 )
-  _ = p_dst_box; _ = copy_flags
+  _ = copy_flags
   return if Ffi.null?(h_device) || Ffi.null?(h_dst)
   if !Ffi.null?(p_sys_mem_up) && u_sm.device_gpu_ready?(h_device)
     is_buf = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :is_buffer]()) != 0_u32
     if is_buf
       mem_h = u_hcmd.read_u64_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :vk_mem_h]())
       sz = u_hcmd.read_u64_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :allocation_size]())
-      if mem_h != 0_u64 && sz > 0_u64
+      mut dst_off: UInt64 = 0_u64
+      mut copy_len: UInt64 = sz
+      if !Ffi.null?(p_dst_box)
+        bl = u_hcmd.read_u32_at(p_dst_box, 0_u64).to_i32
+        br = u_hcmd.read_u32_at(p_dst_box, 12_u64).to_i32
+        if bl >= 0_i32 && br > bl && br.to_u64 <= sz
+          dst_off = bl.to_u64
+          copy_len = (br - bl).to_u64
+        else
+          copy_len = 0_u64
+        end
+      end
+      if mem_h != 0_u64 && copy_len > 0_u64
         mut cli = u_sm.device_load_gpu_cli(h_device)
-        _ = cli.write_memory_range!(mem_h, 0_u64, p_sys_mem_up, sz)
+        _ = cli.write_memory_range!(mem_h, dst_off, p_sys_mem_up, copy_len)
         u_sm.device_store_gpu_cli!(h_device, cli)
       end
     else
-      upload_bytes_to_gpu_image!(h_device, h_dst, p_sys_mem_up, row_pitch)
+      upload_bytes_to_gpu_image!(h_device, h_dst, dst_subres, p_dst_box, p_sys_mem_up, row_pitch)
     end
   end
   hh = u_hcmd.read_u64_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :host_handle]())

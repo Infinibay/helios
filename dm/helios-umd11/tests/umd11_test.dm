@@ -924,6 +924,22 @@ trusted def test_wddm_kmd_alloc_open_context_and_dxgi_present_cb!
   u_t0.ddi_destroy_device(h_dev)
   assert(trusted(reason: "verify pfnDestroyContextCb invoked") do TEST_DESTROY_CTX_CALLS end == 1_u32)
   assert(u_adp.umd11_close_adapter(Mem.addr_of(adp_obj)) == u_ddi.S_OK)
+
+  # 6. Verify UpdateSubresourceUP sub-box, mip-level, array-layer & BC block-row math (Explorer.EXE #818 fix!)
+  mut glyph_box = u_ddi.D3d10DdiBox.new(left: 64_i32, top: 128_i32, front: 0_i32, right: 96_i32, bottom: 160_i32, back: 1_i32)
+  r_glyph = u_t0.calc_subres_upload_region(2048_u32, 2048_u32, 1_u32, 1_u32, u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM, 0_u32, Mem.addr_of(glyph_box))
+  assert(r_glyph.valid == 1_u32 && r_glyph.box_x == 64_i32 && r_glyph.box_y == 128_i32 && r_glyph.box_w == 32_u32 && r_glyph.box_h == 32_u32)
+  assert(r_glyph.copy_row_bytes == 128_u64 && r_glyph.copy_rows == 32_u64 && r_glyph.total_bytes == 4096_u64)
+
+  # BC7 mip 2 of 256x128 => 64x32 => 16x8 blocks => 256 B/row * 8 block rows = 2048 B
+  r_bc7 = u_t0.calc_subres_upload_region(256_u32, 128_u32, 4_u32, 3_u32, u_fmts.DXGI_FORMAT_BC7_UNORM, 10_u32, Ffi.null)
+  assert(r_bc7.valid == 1_u32 && r_bc7.mip_level == 2_u32 && r_bc7.array_layer == 2_u32)
+  assert(r_bc7.box_w == 64_u32 && r_bc7.box_h == 32_u32 && r_bc7.copy_row_bytes == 256_u64 && r_bc7.copy_rows == 8_u64 && r_bc7.total_bytes == 2048_u64)
+
+  # Out-of-bounds box must be rejected cleanly (valid == 0)
+  mut oob_box = u_ddi.D3d10DdiBox.new(left: 0_i32, top: 0_i32, front: 0_i32, right: 65_i32, bottom: 32_i32, back: 1_i32)
+  r_oob = u_t0.calc_subres_upload_region(256_u32, 128_u32, 4_u32, 1_u32, u_fmts.DXGI_FORMAT_R8G8B8A8_UNORM, 2_u32, Mem.addr_of(oob_box))
+  assert(r_oob.valid == 0_u32)
 end
 
 def main -> Int32
