@@ -98,13 +98,32 @@ end
 
 def staging_buf_row_len_texels(row_pitch: UInt32, dxgi_fmt: UInt32) -> UInt32
   bdim = u_fmts.dxgi_format_block_dim(dxgi_fmt).to_u64
+  eff_bdim = if bdim > 0_u64 then bdim else 1_u64 end
   bpb = u_fmts.dxgi_format_bytes_per_block(dxgi_fmt).to_u64
   eff_bpb = if bpb > 0_u64 then bpb else 4_u64 end
-  if bdim == 1_u64 && eff_bpb > 0_u64 && (row_pitch.to_u64 % eff_bpb) == 0_u64
-    (row_pitch.to_u64 / eff_bpb).to_u32
+  if eff_bpb > 0_u64 && (row_pitch.to_u64 % eff_bpb) == 0_u64
+    ((row_pitch.to_u64 / eff_bpb) * eff_bdim).to_u32
   else
     0_u32
   end
+end
+
+pub verified total def buf_copy_span_valid?(
+  buf_off: UInt64,
+  copy_rows: UInt64,
+  row_pitch: UInt64,
+  copy_row_bytes: UInt64,
+  buf_cap: UInt64
+) -> res: Bool
+  requires copy_rows >= 1_u64 && copy_rows <= 65536_u64
+  requires copy_row_bytes >= 1_u64 && copy_row_bytes <= 262144_u64
+  requires row_pitch >= copy_row_bytes && row_pitch <= 262144_u64
+  requires buf_off <= 1073741824_u64
+  requires buf_cap <= 1073741824_u64
+  ensures  res == (buf_off + (copy_rows - 1_u64) * row_pitch + copy_row_bytes <= buf_cap)
+
+  need = buf_off + (copy_rows - 1_u64) * row_pitch + copy_row_bytes
+  need <= buf_cap
 end
 
 #[repr(C)]
@@ -165,6 +184,7 @@ pub trusted def calc_subres_upload_region(
 
   raw_bdim = u_fmts.dxgi_format_block_dim(dxgi_fmt).to_u64
   eff_bdim = if raw_bdim > 0_u64 then raw_bdim else 1_u64 end
+  return empty if (bx.to_u64 % eff_bdim) != 0_u64 || (by.to_u64 % eff_bdim) != 0_u64
   raw_bpb = u_fmts.dxgi_format_bytes_per_block(dxgi_fmt).to_u64
   eff_bpb = if raw_bpb > 0_u64 then raw_bpb else 4_u64 end
   copy_row_bytes = ((bw.to_u64 + eff_bdim - 1_u64) / eff_bdim) * eff_bpb
@@ -809,7 +829,106 @@ pub trusted def ddi_resource_update_subresource_up(
   u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_COPY_BUFFER_TO_IMAGE, hh.to_u32, dst_subres, row_pitch, depth_pitch)
 end
 
-trusted def emit_real_gpu_copy!(h_device: RawPtr, h_dst: RawPtr, h_src: RawPtr)
+#[repr(C)]
+pub struct TexCopyRegion
+  valid: UInt32
+  src_mip: UInt32
+  src_layer: UInt32
+  dst_mip: UInt32
+  dst_layer: UInt32
+  src_x: Int32
+  src_y: Int32
+  dst_x: Int32
+  dst_y: Int32
+  copy_w: UInt32
+  copy_h: UInt32
+  src_mips_total: UInt32
+  src_layers_total: UInt32
+  dst_mips_total: UInt32
+  dst_layers_total: UInt32
+end
+
+pub trusted def calc_tex_copy_region(
+  src_w: UInt32, src_h: UInt32, src_ml: UInt32, src_layers: UInt32, src_subres: UInt32,
+  dst_w: UInt32, dst_h: UInt32, dst_ml: UInt32, dst_layers: UInt32, dst_subres: UInt32,
+  dst_x: UInt32, dst_y: UInt32, p_src_box: RawPtr, dxgi_fmt: UInt32
+) -> TexCopyRegion
+  empty = TexCopyRegion.new(
+    valid: 0_u32, src_mip: 0_u32, src_layer: 0_u32, dst_mip: 0_u32, dst_layer: 0_u32,
+    src_x: 0_i32, src_y: 0_i32, dst_x: 0_i32, dst_y: 0_i32, copy_w: 0_u32, copy_h: 0_u32,
+    src_mips_total: 1_u32, src_layers_total: 1_u32, dst_mips_total: 1_u32, dst_layers_total: 1_u32
+  )
+  return empty if src_w == 0_u32 || src_h == 0_u32 || dst_w == 0_u32 || dst_h == 0_u32
+  eff_sml = if src_ml > 0_u32 then src_ml else 1_u32 end
+  eff_sl = if src_layers > 0_u32 then src_layers else 1_u32 end
+  eff_dml = if dst_ml > 0_u32 then dst_ml else 1_u32 end
+  eff_dl = if dst_layers > 0_u32 then dst_layers else 1_u32 end
+
+  smip = src_subres % eff_sml
+  slay = src_subres / eff_sml
+  dmip = dst_subres % eff_dml
+  dlay = dst_subres / eff_dml
+  return empty if smip >= 16_u32 || slay >= eff_sl || dmip >= 16_u32 || dlay >= eff_dl
+
+  smw_r = src_w >> smip
+  smh_r = src_h >> smip
+  smw = if smw_r > 0_u32 then smw_r else 1_u32 end
+  smh = if smh_r > 0_u32 then smh_r else 1_u32 end
+
+  dmw_r = dst_w >> dmip
+  dmh_r = dst_h >> dmip
+  dmw = if dmw_r > 0_u32 then dmw_r else 1_u32 end
+  dmh = if dmh_r > 0_u32 then dmh_r else 1_u32 end
+
+  mut sx: Int32 = 0_i32
+  mut sy: Int32 = 0_i32
+  mut cw: UInt32 = smw
+  mut ch: UInt32 = smh
+  if !Ffi.null?(p_src_box)
+    bl = u_hcmd.read_u32_at(p_src_box, 0_u64).to_i32
+    bt = u_hcmd.read_u32_at(p_src_box, 4_u64).to_i32
+    bf = u_hcmd.read_u32_at(p_src_box, 8_u64).to_i32
+    br = u_hcmd.read_u32_at(p_src_box, 12_u64).to_i32
+    bb = u_hcmd.read_u32_at(p_src_box, 16_u64).to_i32
+    bk = u_hcmd.read_u32_at(p_src_box, 20_u64).to_i32
+    return empty if bl < 0_i32 || bt < 0_i32 || br <= bl || bb <= bt
+    return empty if bk != 0_i32 && bk <= bf
+    return empty if br.to_u32 > smw || bb.to_u32 > smh
+    sx = bl
+    sy = bt
+    cw = (br - bl).to_u32
+    ch = (bb - bt).to_u32
+  end
+
+  return empty if dst_x >= dmw || dst_y >= dmh
+  if cw > dmw - dst_x then cw = dmw - dst_x end
+  if ch > dmh - dst_y then ch = dmh - dst_y end
+  return empty if cw == 0_u32 || ch == 0_u32
+
+  raw_bdim = u_fmts.dxgi_format_block_dim(dxgi_fmt).to_u64
+  eff_bdim = if raw_bdim > 0_u64 then raw_bdim else 1_u64 end
+  if eff_bdim > 1_u64
+    return empty if (sx.to_u64 % eff_bdim) != 0_u64 || (sy.to_u64 % eff_bdim) != 0_u64
+    return empty if (dst_x.to_u64 % eff_bdim) != 0_u64 || (dst_y.to_u64 % eff_bdim) != 0_u64
+  end
+
+  TexCopyRegion.new(
+    valid: 1_u32, src_mip: smip, src_layer: slay, dst_mip: dmip, dst_layer: dlay,
+    src_x: sx, src_y: sy, dst_x: dst_x.to_i32, dst_y: dst_y.to_i32, copy_w: cw, copy_h: ch,
+    src_mips_total: eff_sml, src_layers_total: eff_sl, dst_mips_total: eff_dml, dst_layers_total: eff_dl
+  )
+end
+
+trusted def emit_real_gpu_copy_region!(
+  h_device: RawPtr,
+  h_dst: RawPtr,
+  dst_subres: UInt32,
+  dst_x: UInt32,
+  dst_y: UInt32,
+  h_src: RawPtr,
+  src_subres: UInt32,
+  p_src_box: RawPtr
+)
   return if !u_sm.device_gpu_ready?(h_device)
   src_is_buf = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :is_buffer]()) != 0_u32
   dst_is_buf = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :is_buffer]()) != 0_u32
@@ -818,25 +937,55 @@ trusted def emit_real_gpu_copy!(h_device: RawPtr, h_dst: RawPtr, h_src: RawPtr)
   src_img_h = u_hcmd.read_u64_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :vk_img_h]())
   dst_img_h = u_hcmd.read_u64_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :vk_img_h]())
 
+  src_w = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :width]())
+  src_h = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :height]())
+  src_dim = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :dimension]())
+  src_ml = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :mip_levels]())
+  src_dl_raw = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :depth_or_layers]())
+  src_layers = if src_dim == u_ddi.D3D10DDIRESOURCE_TEXTURE3D then 1_u32 else src_dl_raw end
+
+  dst_w = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :width]())
+  dst_h = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :height]())
+  dst_dim = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :dimension]())
+  dst_ml = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :mip_levels]())
+  dst_dl_raw = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :depth_or_layers]())
+  dst_layers = if dst_dim == u_ddi.D3D10DDIRESOURCE_TEXTURE3D then 1_u32 else dst_dl_raw end
+
   mut rec = u_sm.device_load_hcmd_rec(h_device)
   if !src_is_buf && dst_is_buf && src_img_h != 0_u64 && dst_buf_h != 0_u64
-    # Real GPU Image -> Staging VkBuffer readback copy!
-    src_lay = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :vk_layout]())
-    w = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :width]())
-    h = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :height]())
+    # Real GPU Image -> Staging VkBuffer readback copy (strictly bounds/rowLength checked!)
     fmt = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :dxgi_format]())
+    reg = calc_tex_copy_region(src_w, src_h, src_ml, src_layers, src_subres, dst_w, dst_h, dst_ml, dst_layers, dst_subres, dst_x, dst_y, p_src_box, fmt)
+    return if reg.valid == 0_u32
     dst_rp = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :row_pitch]())
-    aspect = image_aspect_for_dxgi(fmt)
     row_tex = staging_buf_row_len_texels(dst_rp, fmt)
+    return if row_tex != 0_u32 && row_tex < reg.copy_w
+    raw_bdim = u_fmts.dxgi_format_block_dim(fmt).to_u64
+    eff_bdim = if raw_bdim > 0_u64 then raw_bdim else 1_u64 end
+    raw_bpb = u_fmts.dxgi_format_bytes_per_block(fmt).to_u64
+    eff_bpb = if raw_bpb > 0_u64 then raw_bpb else 4_u64 end
+    copy_row_bytes = ((reg.copy_w.to_u64 + eff_bdim - 1_u64) / eff_bdim) * eff_bpb
+    copy_rows = (reg.copy_h.to_u64 + eff_bdim - 1_u64) / eff_bdim
+    eff_pitch = if row_tex > 0_u32 && dst_rp.to_u64 >= copy_row_bytes then dst_rp.to_u64 else copy_row_bytes end
+    buf_off = (reg.dst_y.to_u64 / eff_bdim) * eff_pitch + (reg.dst_x.to_u64 / eff_bdim) * eff_bpb
+    dst_alloc_sz = u_hcmd.read_u64_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :allocation_size]())
+    dst_buf_cap = if dst_alloc_sz > 0_u64 then dst_alloc_sz else 256_u64 end
+    return if copy_rows == 0_u64 || copy_rows > 65536_u64 || copy_row_bytes == 0_u64 || copy_row_bytes > 262144_u64
+    return if eff_pitch > 262144_u64 || buf_off > 1073741824_u64 || dst_buf_cap > 1073741824_u64
+    return if !buf_copy_span_valid?(buf_off, copy_rows, eff_pitch, copy_row_bytes, dst_buf_cap)
+
+    src_lay = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :vk_layout]())
+    aspect = image_aspect_for_dxgi(fmt)
     _ = rec.cmd_pipeline_barrier2_image64!(
       u_sm.VK_STAGE2_ALL_COMMANDS, u_sm.VK_ACCESS2_MEMORY_WRITE,
       u_sm.VK_STAGE2_TRANSFER, u_sm.VK_ACCESS2_TRANSFER_READ,
-      src_img_h, src_lay, cc_gw.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspect, 0_u32, 1_u32, 0_u32, 1_u32
+      src_img_h, src_lay, cc_gw.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspect,
+      0_u32, reg.src_mips_total, 0_u32, reg.src_layers_total
     )
     _ = rec.cmd_copy_image_to_buffer2!(
       src_img_h, cc_gw.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_buf_h,
-      0_u64, row_tex, 0_u32, aspect, 0_u32, 0_u32, 1_u32,
-      0_i32, 0_i32, 0_i32, w, h, 1_u32
+      buf_off, row_tex, 0_u32, aspect, reg.src_mip, reg.src_layer, 1_u32,
+      reg.src_x, reg.src_y, 0_i32, reg.copy_w, reg.copy_h, 1_u32
     )
     _ = rec.cmd_pipeline_barrier2_global64!(
       u_sm.VK_STAGE2_TRANSFER, u_sm.VK_ACCESS2_TRANSFER_WRITE,
@@ -848,56 +997,122 @@ trusted def emit_real_gpu_copy!(h_device: RawPtr, h_dst: RawPtr, h_src: RawPtr)
     _ = u_sm.device_submit_hcmd_and_wait!(h_device, true)
     return
   elsif !src_is_buf && !dst_is_buf && src_img_h != 0_u64 && dst_img_h != 0_u64
+    # Image -> Image copy (honors subresources, p_src_box, dst_x/y, sample count & format compatibility!)
+    src_fmt = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :dxgi_format]())
+    dst_fmt = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :dxgi_format]())
+    src_s_raw = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :sample_count]())
+    dst_s_raw = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :sample_count]())
+    src_s = if src_s_raw > 0_u32 then src_s_raw else 1_u32 end
+    dst_s = if dst_s_raw > 0_u32 then dst_s_raw else 1_u32 end
+    return if src_s != dst_s
+    src_asp = image_aspect_for_dxgi(src_fmt)
+    dst_asp = image_aspect_for_dxgi(dst_fmt)
+    return if src_asp != dst_asp
+    return if u_fmts.dxgi_format_block_dim(src_fmt) != u_fmts.dxgi_format_block_dim(dst_fmt)
+    return if u_fmts.dxgi_format_bytes_per_block(src_fmt) != u_fmts.dxgi_format_bytes_per_block(dst_fmt)
+    reg = calc_tex_copy_region(src_w, src_h, src_ml, src_layers, src_subres, dst_w, dst_h, dst_ml, dst_layers, dst_subres, dst_x, dst_y, p_src_box, src_fmt)
+    return if reg.valid == 0_u32
+    return if src_img_h == dst_img_h && reg.src_mip == reg.dst_mip && reg.src_layer == reg.dst_layer
+
     src_lay = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :vk_layout]())
     dst_lay = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :vk_layout]())
-    w = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :width]())
-    h = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :height]())
-    fmt = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :dxgi_format]())
-    aspect = image_aspect_for_dxgi(fmt)
-    _ = rec.cmd_pipeline_barrier2_image64!(
-      u_sm.VK_STAGE2_ALL_COMMANDS, u_sm.VK_ACCESS2_MEMORY_WRITE,
-      u_sm.VK_STAGE2_TRANSFER, u_sm.VK_ACCESS2_TRANSFER_READ,
-      src_img_h, src_lay, cc_gw.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspect, 0_u32, 1_u32, 0_u32, 1_u32
-    )
-    _ = rec.cmd_pipeline_barrier2_image64!(
-      u_sm.VK_STAGE2_ALL_COMMANDS, u_sm.VK_ACCESS2_MEMORY_WRITE,
-      u_sm.VK_STAGE2_TRANSFER, u_sm.VK_ACCESS2_TRANSFER_WRITE,
-      dst_img_h, dst_lay, cc_gw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, aspect, 0_u32, 1_u32, 0_u32, 1_u32
-    )
-    _ = rec.cmd_copy_image2!(
-      src_img_h, cc_gw.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-      dst_img_h, cc_gw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-      aspect, 0_u32, 0_u32, 1_u32, 0_i32, 0_i32, 0_i32,
-      aspect, 0_u32, 0_u32, 1_u32, 0_i32, 0_i32, 0_i32,
-      w, h, 1_u32
-    )
-    u_hcmd.write_u32_at!(h_src, Mem.offset_of[u_sm.Umd11Resource, :vk_layout](), cc_gw.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
-    u_hcmd.write_u32_at!(h_dst, Mem.offset_of[u_sm.Umd11Resource, :vk_layout](), cc_gw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+    if src_img_h == dst_img_h
+      _ = rec.cmd_pipeline_barrier2_image64!(
+        u_sm.VK_STAGE2_ALL_COMMANDS, u_sm.VK_ACCESS2_MEMORY_WRITE,
+        u_sm.VK_STAGE2_TRANSFER, u_sm.VK_ACCESS2_TRANSFER_READ | u_sm.VK_ACCESS2_TRANSFER_WRITE,
+        src_img_h, src_lay, cc_gw.VK_IMAGE_LAYOUT_GENERAL, src_asp,
+        0_u32, reg.src_mips_total, 0_u32, reg.src_layers_total
+      )
+      _ = rec.cmd_copy_image2!(
+        src_img_h, cc_gw.VK_IMAGE_LAYOUT_GENERAL,
+        dst_img_h, cc_gw.VK_IMAGE_LAYOUT_GENERAL,
+        src_asp, reg.src_mip, reg.src_layer, 1_u32, reg.src_x, reg.src_y, 0_i32,
+        dst_asp, reg.dst_mip, reg.dst_layer, 1_u32, reg.dst_x, reg.dst_y, 0_i32,
+        reg.copy_w, reg.copy_h, 1_u32
+      )
+      u_hcmd.write_u32_at!(h_src, Mem.offset_of[u_sm.Umd11Resource, :vk_layout](), cc_gw.VK_IMAGE_LAYOUT_GENERAL)
+    else
+      _ = rec.cmd_pipeline_barrier2_image64!(
+        u_sm.VK_STAGE2_ALL_COMMANDS, u_sm.VK_ACCESS2_MEMORY_WRITE,
+        u_sm.VK_STAGE2_TRANSFER, u_sm.VK_ACCESS2_TRANSFER_READ,
+        src_img_h, src_lay, cc_gw.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src_asp,
+        0_u32, reg.src_mips_total, 0_u32, reg.src_layers_total
+      )
+      _ = rec.cmd_pipeline_barrier2_image64!(
+        u_sm.VK_STAGE2_ALL_COMMANDS, u_sm.VK_ACCESS2_MEMORY_WRITE,
+        u_sm.VK_STAGE2_TRANSFER, u_sm.VK_ACCESS2_TRANSFER_WRITE,
+        dst_img_h, dst_lay, cc_gw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dst_asp,
+        0_u32, reg.dst_mips_total, 0_u32, reg.dst_layers_total
+      )
+      _ = rec.cmd_copy_image2!(
+        src_img_h, cc_gw.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        dst_img_h, cc_gw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        src_asp, reg.src_mip, reg.src_layer, 1_u32, reg.src_x, reg.src_y, 0_i32,
+        dst_asp, reg.dst_mip, reg.dst_layer, 1_u32, reg.dst_x, reg.dst_y, 0_i32,
+        reg.copy_w, reg.copy_h, 1_u32
+      )
+      u_hcmd.write_u32_at!(h_src, Mem.offset_of[u_sm.Umd11Resource, :vk_layout](), cc_gw.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+      u_hcmd.write_u32_at!(h_dst, Mem.offset_of[u_sm.Umd11Resource, :vk_layout](), cc_gw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+    end
   elsif src_is_buf && !dst_is_buf && src_buf_h != 0_u64 && dst_img_h != 0_u64
-    dst_lay = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :vk_layout]())
-    w = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :width]())
-    h = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :height]())
+    # Staging VkBuffer -> Real GPU Image upload (fixes NVRM Xid 39 Copy Engine OOB / rowLength VUID-00195!)
     fmt = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :dxgi_format]())
+    reg = calc_tex_copy_region(src_w, src_h, src_ml, src_layers, src_subres, dst_w, dst_h, dst_ml, dst_layers, dst_subres, dst_x, dst_y, p_src_box, fmt)
+    return if reg.valid == 0_u32
     src_rp = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :row_pitch]())
-    aspect = image_aspect_for_dxgi(fmt)
     row_tex = staging_buf_row_len_texels(src_rp, fmt)
+    return if row_tex != 0_u32 && row_tex < reg.copy_w
+    raw_bdim = u_fmts.dxgi_format_block_dim(fmt).to_u64
+    eff_bdim = if raw_bdim > 0_u64 then raw_bdim else 1_u64 end
+    raw_bpb = u_fmts.dxgi_format_bytes_per_block(fmt).to_u64
+    eff_bpb = if raw_bpb > 0_u64 then raw_bpb else 4_u64 end
+    copy_row_bytes = ((reg.copy_w.to_u64 + eff_bdim - 1_u64) / eff_bdim) * eff_bpb
+    copy_rows = (reg.copy_h.to_u64 + eff_bdim - 1_u64) / eff_bdim
+    eff_pitch = if row_tex > 0_u32 && src_rp.to_u64 >= copy_row_bytes then src_rp.to_u64 else copy_row_bytes end
+    buf_off = (reg.src_y.to_u64 / eff_bdim) * eff_pitch + (reg.src_x.to_u64 / eff_bdim) * eff_bpb
+    src_alloc_sz = u_hcmd.read_u64_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :allocation_size]())
+    src_buf_cap = if src_alloc_sz > 0_u64 then src_alloc_sz else 256_u64 end
+    return if copy_rows == 0_u64 || copy_rows > 65536_u64 || copy_row_bytes == 0_u64 || copy_row_bytes > 262144_u64
+    return if eff_pitch > 262144_u64 || buf_off > 1073741824_u64 || src_buf_cap > 1073741824_u64
+    return if !buf_copy_span_valid?(buf_off, copy_rows, eff_pitch, copy_row_bytes, src_buf_cap)
+
+    dst_lay = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :vk_layout]())
+    aspect = image_aspect_for_dxgi(fmt)
     _ = rec.cmd_pipeline_barrier2_image64!(
       u_sm.VK_STAGE2_ALL_COMMANDS, u_sm.VK_ACCESS2_MEMORY_WRITE,
       u_sm.VK_STAGE2_TRANSFER, u_sm.VK_ACCESS2_TRANSFER_WRITE,
-      dst_img_h, dst_lay, cc_gw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, aspect, 0_u32, 1_u32, 0_u32, 1_u32
+      dst_img_h, dst_lay, cc_gw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, aspect,
+      0_u32, reg.dst_mips_total, 0_u32, reg.dst_layers_total
     )
     _ = rec.cmd_copy_buffer_to_image2!(
       src_buf_h, dst_img_h, cc_gw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-      0_u64, row_tex, 0_u32, aspect, 0_u32, 0_u32, 1_u32,
-      0_i32, 0_i32, 0_i32, w, h, 1_u32
+      buf_off, row_tex, 0_u32, aspect, reg.dst_mip, reg.dst_layer, 1_u32,
+      reg.dst_x, reg.dst_y, 0_i32, reg.copy_w, reg.copy_h, 1_u32
     )
     u_hcmd.write_u32_at!(h_dst, Mem.offset_of[u_sm.Umd11Resource, :vk_layout](), cc_gw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
   elsif src_is_buf && dst_is_buf && src_buf_h != 0_u64 && dst_buf_h != 0_u64
+    # Buffer -> Buffer copy (strictly honors p_src_box left..right and dst_x!)
     s_sz = u_hcmd.read_u64_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :allocation_size]())
     d_sz = u_hcmd.read_u64_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :allocation_size]())
-    n = if s_sz < d_sz then s_sz else d_sz end
-    if n > 0_u64
-      _ = rec.cmd_copy_buffer2!(src_buf_h, dst_buf_h, 0_u64, 0_u64, n)
+    mut src_off: UInt64 = 0_u64
+    dst_off: UInt64 = dst_x.to_u64
+    mut n: UInt64 = 0_u64
+    if !Ffi.null?(p_src_box)
+      bl = u_hcmd.read_u32_at(p_src_box, 0_u64).to_i32
+      br = u_hcmd.read_u32_at(p_src_box, 12_u64).to_i32
+      if bl >= 0_i32 && br > bl && br.to_u64 <= s_sz && dst_off < d_sz
+        cand_n = (br - bl).to_u64
+        if cand_n <= d_sz - dst_off
+          src_off = bl.to_u64
+          n = cand_n
+        end
+      end
+    elsif dst_off < d_sz
+      rem_d = d_sz - dst_off
+      n = if s_sz < rem_d then s_sz else rem_d end
+    end
+    if n > 0_u64 && (src_buf_h != dst_buf_h || src_off + n <= dst_off || dst_off + n <= src_off)
+      _ = rec.cmd_copy_buffer2!(src_buf_h, dst_buf_h, src_off, dst_off, n)
     end
   end
   u_sm.device_store_hcmd_rec!(h_device, rec)
@@ -906,7 +1121,7 @@ end
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_resource_copy(h_device: RawPtr, h_dst: RawPtr, h_src: RawPtr)
   return if Ffi.null?(h_device) || Ffi.null?(h_dst) || Ffi.null?(h_src)
-  emit_real_gpu_copy!(h_device, h_dst, h_src)
+  emit_real_gpu_copy_region!(h_device, h_dst, 0_u32, 0_u32, 0_u32, h_src, 0_u32, Ffi.null)
   dim = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :dimension]())
   dst_h = u_hcmd.read_u64_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :host_handle]())
   src_h = u_hcmd.read_u64_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :host_handle]())
@@ -919,9 +1134,9 @@ pub trusted def ddi_resource_copy_region(
   h_device: RawPtr, h_dst: RawPtr, dst_subres: UInt32, dst_x: UInt32, dst_y: UInt32, dst_z: UInt32,
   h_src: RawPtr, src_subres: UInt32, p_src_box: RawPtr, copy_flags: UInt32
 )
-  _ = dst_z; _ = p_src_box; _ = copy_flags
+  _ = dst_z; _ = copy_flags
   return if Ffi.null?(h_device) || Ffi.null?(h_dst) || Ffi.null?(h_src)
-  emit_real_gpu_copy!(h_device, h_dst, h_src)
+  emit_real_gpu_copy_region!(h_device, h_dst, dst_subres, dst_x, dst_y, h_src, src_subres, p_src_box)
   u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_COPY_IMAGE, dst_subres, src_subres, dst_x, dst_y)
 end
 
@@ -930,7 +1145,14 @@ pub trusted def ddi_resource_resolve_subresource(
   h_device: RawPtr, h_dst: RawPtr, dst_subres: UInt32, h_src: RawPtr, src_subres: UInt32, fmt: UInt32
 )
   return if Ffi.null?(h_device) || Ffi.null?(h_dst) || Ffi.null?(h_src)
-  emit_real_gpu_copy!(h_device, h_dst, h_src)
+  src_s_raw = u_hcmd.read_u32_at(h_src, Mem.offset_of[u_sm.Umd11Resource, :sample_count]())
+  dst_s_raw = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :sample_count]())
+  src_s = if src_s_raw > 0_u32 then src_s_raw else 1_u32 end
+  dst_s = if dst_s_raw > 0_u32 then dst_s_raw else 1_u32 end
+  # Only issue vkCmdCopyImage when sample counts match (never violate VUID-vkCmdCopyImage-srcImage-00136!)
+  if src_s == dst_s
+    emit_real_gpu_copy_region!(h_device, h_dst, dst_subres, 0_u32, 0_u32, h_src, src_subres, Ffi.null)
+  end
   u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_RESOLVE_IMAGE, dst_subres, src_subres, fmt, 0_u32)
 end
 

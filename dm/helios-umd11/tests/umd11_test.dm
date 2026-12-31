@@ -985,6 +985,34 @@ trusted def test_wddm_kmd_alloc_open_context_and_dxgi_present_cb!
   end
   assert(total == 16384_u64)
   assert(chunks == 6_u32)
+
+  # CopySubresourceRegion / NVRM Xid 39 regression (`#850`):
+  # 32x32 staging buffer -> 960x576 glyph atlas MUST copy 32x32 at (dst_x, dst_y), NEVER 960x576!
+  cr_atlas = u_t0.calc_tex_copy_region(
+    32_u32, 32_u32, 1_u32, 1_u32, 0_u32,
+    960_u32, 576_u32, 1_u32, 1_u32, 0_u32,
+    64_u32, 32_u32, Ffi.null, u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM
+  )
+  assert(cr_atlas.valid == 1_u32)
+  assert(cr_atlas.copy_w == 32_u32 && cr_atlas.copy_h == 32_u32)
+  assert(cr_atlas.dst_x == 64_i32 && cr_atlas.dst_y == 32_i32)
+  assert(u_t0.buf_copy_span_valid?(0_u64, 32_u64, 128_u64, 128_u64, 4096_u64))
+  assert(!u_t0.buf_copy_span_valid?(0_u64, 576_u64, 3840_u64, 3840_u64, 4096_u64))
+  # Sub-box copy + mip selection + OOB dst rejection
+  mut sb = u_ddi.D3d10DdiBox.new(left: 4_i32, top: 8_i32, front: 0_i32, right: 20_i32, bottom: 24_i32, back: 1_i32)
+  cr_box = u_t0.calc_tex_copy_region(
+    64_u32, 64_u32, 2_u32, 1_u32, 1_u32,
+    640_u32, 384_u32, 1_u32, 1_u32, 0_u32,
+    100_u32, 50_u32, Mem.addr_of(sb), u_fmts.DXGI_FORMAT_R8_UNORM
+  )
+  assert(cr_box.valid == 1_u32 && cr_box.src_mip == 1_u32 && cr_box.src_x == 4_i32 && cr_box.src_y == 8_i32)
+  assert(cr_box.copy_w == 16_u32 && cr_box.copy_h == 16_u32 && cr_box.dst_x == 100_i32 && cr_box.dst_y == 50_i32)
+  cr_oob = u_t0.calc_tex_copy_region(
+    32_u32, 32_u32, 1_u32, 1_u32, 0_u32,
+    64_u32, 64_u32, 1_u32, 1_u32, 0_u32,
+    64_u32, 0_u32, Ffi.null, u_fmts.DXGI_FORMAT_R8G8B8A8_UNORM
+  )
+  assert(cr_oob.valid == 0_u32)
 end
 
 def main -> Int32
