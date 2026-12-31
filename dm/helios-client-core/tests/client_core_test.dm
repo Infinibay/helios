@@ -112,6 +112,14 @@ def test_wddm_abi_layouts_and_constructors!
   test.eq!(abi.escape_map_range_valid?(1_u64, 4096_u64, 268435456_u64), false)
   test.eq!(abi.escape_map_range_valid?(0_u64, 0_u64, 268435456_u64), false)
   test.eq!(cmain.verify_wow64_escape_map_always_valid?(268435456_u64, 67108864_u64), true)
+  test.eq!(tr.WOW64_MAX_VIEW_BYTES, 134217728_u64)
+  test.eq!(tr.wow64_clamped_view_len(2147483648_u64, tr.WOW64_MAX_VIEW_BYTES), 134217728_u64)
+  test.eq!(cmain.verify_wow64_escape_map_always_valid?(2147483648_u64, tr.WOW64_MAX_VIEW_BYTES), true)
+  # Overflow/underflow-free span check (#830 WoW64 shm_len=64MiB < ba_sz=128MiB)
+  test.eq!(tr.shm_span_in_bounds?(67108864_u64, 134217728_u64, 67108864_u64), false)
+  test.eq!(tr.shm_span_in_bounds?(0x24000_u64, 134217728_u64, 67108864_u64), false)
+  test.eq!(tr.shm_span_in_bounds?(UInt64::MAX - 8_u64, 16_u64, UInt64::MAX), false)
+  test.eq!(tr.shm_span_in_bounds?(4096_u64, 4096_u64, 8192_u64), true)
   test.eq!(cmain.verify_win_heap_overaligned_in_bounds?(0x10000_u64, 512_u64, 4096_u64), true)
 end
 
@@ -585,6 +593,55 @@ def test_win_shm_transport_escape_ring_bulk_and_cl3!
   test.eq!(h2g_rc, tr.SHM_TR_OK)
   test.eq!(dst8[0], 0x08_u8)
   test.eq!(dst8[7], 0x01_u8)
+
+  # Regression test (#830): WoW64 truncated SHM view where shm_len < ba_sz AND ba_off >= shm_len
+  # Previously `ba_off <= shm_len - ba_sz` underflowed UInt64 and AV'd reading unmapped bq_off!
+  trusted(reason: "stage 2 GiB superblock BulkArena metadata exceeding 256 KiB mapped view") do
+    Mem.volatile_write_u64(Ffi.ptr_add(shm_ptr, tr.SB_OFF_BULK_ARENA_OFFSET.to_i64), 0x4000000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(shm_ptr, tr.SB_OFF_BULK_ARENA_SIZE.to_i64), 134217728_u64)
+  end
+  mut tr_wow_oob = match tr.WinShmTransport.from_mapped_shm(shm_va, shm_len, 1_u32)
+    when Some(v) then v
+    when None
+      test.eq!(true, false)
+      return
+  end
+  test.eq!(tr_wow_oob.ba_sz, 0_u64)
+  test.eq!(tr_wow_oob.g2h_cap, 0_u64)
+  test.eq!(tr_wow_oob.h2g_cap, 0_u64)
+  # BulkArena G2H write must fail cleanly (None), while inline CmdRing push still works!
+  match trusted(reason: "verify bulk_g2h_write! returns None when BulkArena unmapped") do
+    tr_wow_oob.bulk_g2h_write!(Mem.addr_of(hdr4), 4_u64)
+  end
+    when Some(_) then test.eq!(true, false)
+    when None    then test.eq!(true, true)
+  end
+  Atomic.store_u64_release(tr_wow_oob.ctrl_addr + tr.QPC_OFF_CMD_HEAD, 0_u64)
+  Atomic.store_u64_release(tr_wow_oob.ctrl_addr + tr.QPC_OFF_CMD_TAIL, 0_u64)
+  rc_wow_inline = trusted(reason: "verify inline CmdRing still works on WoW64 sub-range") do
+    tr_wow_oob.cmd_ring_try_push!(vkw.OP_VK_SYNC_SHARED_SURFACE, 0_u16, 777_u64, 9_u64, Mem.addr_of(req_bytes), 16_u64)
+  end
+  test.eq!(rc_wow_inline, tr.SHM_TR_OK)
+
+  # Regression test (#830b): BulkArena header fits in view, but sub-arenas extend past shm_len
+  trusted(reason: "stage BulkArena header in-bounds with OOB g2h/h2g sub-arenas") do
+    Mem.volatile_write_u64(Ffi.ptr_add(shm_ptr, tr.SB_OFF_BULK_ARENA_OFFSET.to_i64), 0x24000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(shm_ptr, tr.SB_OFF_BULK_ARENA_SIZE.to_i64), 134217728_u64)
+    bq1_p = 0x24000_u64 + tr.BAH_OFF_QUEUES + tr.BQC_STRIDE
+    Mem.volatile_write_u64(Ffi.ptr_add(shm_ptr, (bq1_p + tr.BQC_OFF_G2H + tr.BSAC_OFF_OFFSET).to_i64), 0x5000000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(shm_ptr, (bq1_p + tr.BQC_OFF_G2H + tr.BSAC_OFF_CAPACITY).to_i64), 4194304_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(shm_ptr, (bq1_p + tr.BQC_OFF_H2G + tr.BSAC_OFF_OFFSET).to_i64), 0x5400000_u64)
+    Mem.volatile_write_u64(Ffi.ptr_add(shm_ptr, (bq1_p + tr.BQC_OFF_H2G + tr.BSAC_OFF_CAPACITY).to_i64), 4194304_u64)
+  end
+  tr_wow_sub = match tr.WinShmTransport.from_mapped_shm(shm_va, shm_len, 1_u32)
+    when Some(v) then v
+    when None
+      test.eq!(true, false)
+      return
+  end
+  test.eq!(tr_wow_sub.ba_sz, 0_u64)
+  test.eq!(tr_wow_sub.g2h_cap, 0_u64)
+  test.eq!(tr_wow_sub.h2g_cap, 0_u64)
 
   trusted(reason: "detach escape & free synthetic SHM") do
     trs.detach_via_escape!(pfn_esc, Ffi.null, Ffi.null, Ffi.null)

@@ -35,7 +35,7 @@ pub verified total def verify_wow64_escape_map_always_valid?(
   requested_cap: UInt64
 ) -> res: Bool
   requires total_shm_size >= 4096_u64 && (total_shm_size % 4096_u64) == 0_u64
-  requires requested_cap >= 4096_u64 && requested_cap <= 67108864_u64
+  requires requested_cap >= 4096_u64 && requested_cap <= 134217728_u64
   ensures  res
 
   view_len = tr.wow64_clamped_view_len(total_shm_size, requested_cap)

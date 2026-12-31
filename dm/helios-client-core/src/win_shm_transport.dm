@@ -98,9 +98,9 @@ pub const SHM_TR_ERR_BAD_MAGIC: Int32 = -6_i32
 pub const SHM_TR_ERR_DEVICE_LOST: Int32 = -7_i32
 pub const SHM_TR_ERR_HOST_ERROR: Int32 = -8_i32
 
-# Bounded WoW64 32-bit VA view limits (RFC-0003 UMD11-01: 16..64 MiB sub-range)
-pub const WOW64_MIN_VIEW_BYTES: UInt64 = 16777216_u64  # 16 MiB
-pub const WOW64_MAX_VIEW_BYTES: UInt64 = 67108864_u64  # 64 MiB
+# Bounded WoW64 32-bit VA view limits (16..128 MiB sub-range so all 16 queues Q0..Q15 fit in view)
+pub const WOW64_MIN_VIEW_BYTES: UInt64 = 16777216_u64   # 16 MiB
+pub const WOW64_MAX_VIEW_BYTES: UInt64 = 134217728_u64  # 128 MiB
 
 # Matches WDK `D3DDDICB_ESCAPE` (exact x64 & x86 pointer-sized layout via RawPtr).
 #[repr(C)]
@@ -138,7 +138,7 @@ pub verified total def wow64_clamped_view_len(
   requested_cap: UInt64
 ) -> res: UInt64
   requires total_shm_size >= 4096_u64 && (total_shm_size % 4096_u64) == 0_u64
-  requires requested_cap >= 4096_u64 && requested_cap <= 67108864_u64
+  requires requested_cap >= 4096_u64 && requested_cap <= 134217728_u64
   ensures  res >= 4096_u64
   ensures  res <= total_shm_size
   ensures  res <= requested_cap
@@ -146,6 +146,18 @@ pub verified total def wow64_clamped_view_len(
 
   raw = if total_shm_size < requested_cap then total_shm_size else requested_cap end
   raw - (raw % 4096_u64)
+end
+
+# Proves overflow- and underflow-free containment of `[offset .. offset + len)` inside `[0 .. total)`.
+pub verified total def shm_span_in_bounds?(
+  offset: UInt64,
+  len: UInt64,
+  total: UInt64
+) -> res: Bool
+  ensures res ==> (len <= total && offset <= total - len)
+  ensures len > total ==> !res
+
+  len <= total && offset <= total - len
 end
 
 # Proves exact ring packet padded length (`align_up_8(32 + payload_len)`).
@@ -483,7 +495,7 @@ impl WinShmTransport
     return None if shm_base == 0_u64 || shm_len < SHM_PAGE_SIZE * 4_u64
     return None if read_shm_u32(shm_base + SB_OFF_MAGIC) != HELIOS_SHM_MAGIC_U32
     q_count = read_shm_u32(shm_base + SB_OFF_QUEUE_COUNT)
-    return None if q_count == 0_u32 || queue_id >= q_count
+    return None if q_count == 0_u32 || queue_id >= q_count || queue_id > 1024_u32
     status_off = read_shm_u64(shm_base + SB_OFF_STATUS_BLOCK_OFFSET)
     qt_off = read_shm_u64(shm_base + SB_OFF_QUEUE_TABLE_OFFSET)
     max_inline = read_shm_u32(shm_base + SB_OFF_MAX_INLINE_PACKET_BYTES)
@@ -492,31 +504,51 @@ impl WinShmTransport
     coh_off = read_shm_u64(shm_base + SB_OFF_COHERENT_HEAP_OFFSET)
     coh_sz = read_shm_u64(shm_base + SB_OFF_COHERENT_HEAP_SIZE)
     feats = atomic_load_shm_u64(shm_base + SB_OFF_ACTIVE_FEATURES)
-    ctrl_off = qt_off + queue_id.to_u64 * SHM_QUEUE_PAIR_STRIDE
-    return None if ctrl_off + SHM_QUEUE_PAIR_STRIDE > shm_len
+    return None if !shm_span_in_bounds?(status_off, SHM_PAGE_SIZE, shm_len)
+    q_byte_off = queue_id.to_u64 * SHM_QUEUE_PAIR_STRIDE
+    return None if !shm_span_in_bounds?(qt_off, q_byte_off + SHM_QUEUE_PAIR_STRIDE, shm_len)
+    ctrl_off = qt_off + q_byte_off
     cmd_off = read_shm_u64(shm_base + ctrl_off + QPC_OFF_CMD_RING_OFFSET)
     cmd_cap = read_shm_u64(shm_base + ctrl_off + QPC_OFF_CMD_RING_CAPACITY)
     comp_off = read_shm_u64(shm_base + ctrl_off + QPC_OFF_COMP_RING_OFFSET)
     comp_cap = read_shm_u64(shm_base + ctrl_off + QPC_OFF_COMP_RING_CAPACITY)
     return None if !shm_valid_ring_capacity?(cmd_cap) || !shm_valid_ring_capacity?(comp_cap)
-    return None if cmd_off + cmd_cap > shm_len || comp_off + comp_cap > shm_len
+    return None if !shm_span_in_bounds?(cmd_off, cmd_cap, shm_len) || !shm_span_in_bounds?(comp_off, comp_cap, shm_len)
+    # Overflow/underflow-safe BulkArena bounds check (critical for WoW64 sub-range maps where shm_len < ba_sz)
+    mut eff_ba_sz: UInt64 = 0_u64
     mut g2h_off: UInt64 = 0_u64
     mut g2h_cap: UInt64 = 0_u64
     mut h2g_off: UInt64 = 0_u64
     mut h2g_cap: UInt64 = 0_u64
-    if ba_sz >= SHM_BULK_ARENA_HEADER_SIZE && ba_off <= shm_len - ba_sz
-      bq_off = ba_off + BAH_OFF_QUEUES + queue_id.to_u64 * BQC_STRIDE
-      g2h_off = read_shm_u64(shm_base + bq_off + BQC_OFF_G2H + BSAC_OFF_OFFSET)
-      g2h_cap = read_shm_u64(shm_base + bq_off + BQC_OFF_G2H + BSAC_OFF_CAPACITY)
-      h2g_off = read_shm_u64(shm_base + bq_off + BQC_OFF_H2G + BSAC_OFF_OFFSET)
-      h2g_cap = read_shm_u64(shm_base + bq_off + BQC_OFF_H2G + BSAC_OFF_CAPACITY)
+    bq_rel = BAH_OFF_QUEUES + queue_id.to_u64 * BQC_STRIDE
+    if ba_sz >= SHM_BULK_ARENA_HEADER_SIZE &&
+       shm_span_in_bounds?(ba_off, SHM_BULK_ARENA_HEADER_SIZE, shm_len) &&
+       shm_span_in_bounds?(bq_rel, BQC_STRIDE, SHM_BULK_ARENA_HEADER_SIZE)
+      bq_off = ba_off + bq_rel
+      if shm_span_in_bounds?(bq_off, BQC_STRIDE, shm_len)
+        raw_g2h_off = read_shm_u64(shm_base + bq_off + BQC_OFF_G2H + BSAC_OFF_OFFSET)
+        raw_g2h_cap = read_shm_u64(shm_base + bq_off + BQC_OFF_G2H + BSAC_OFF_CAPACITY)
+        raw_h2g_off = read_shm_u64(shm_base + bq_off + BQC_OFF_H2G + BSAC_OFF_OFFSET)
+        raw_h2g_cap = read_shm_u64(shm_base + bq_off + BQC_OFF_H2G + BSAC_OFF_CAPACITY)
+        if raw_g2h_cap >= SHM_BULK_MIN_SUB_ARENA_SIZE && shm_span_in_bounds?(raw_g2h_off, raw_g2h_cap, shm_len)
+          g2h_off = raw_g2h_off
+          g2h_cap = raw_g2h_cap
+        end
+        if raw_h2g_cap >= SHM_BULK_MIN_SUB_ARENA_SIZE && shm_span_in_bounds?(raw_h2g_off, raw_h2g_cap, shm_len)
+          h2g_off = raw_h2g_off
+          h2g_cap = raw_h2g_cap
+        end
+        if g2h_cap > 0_u64 || h2g_cap > 0_u64
+          eff_ba_sz = ba_sz
+        end
+      end
     end
     slab_sz = shm_super_slab_size(coh_sz)
     slab_cnt = (coh_sz / slab_sz).to_u32
     Some(WinShmTransport.new(
       shm_base: shm_base, shm_len: shm_len, queue_id: queue_id, max_inline: max_inline,
       status_off: status_off, qt_off: qt_off, cmd_off: cmd_off, cmd_cap: cmd_cap,
-      comp_off: comp_off, comp_cap: comp_cap, ba_off: ba_off, ba_sz: ba_sz,
+      comp_off: comp_off, comp_cap: comp_cap, ba_off: ba_off, ba_sz: eff_ba_sz,
       g2h_off: g2h_off, g2h_cap: g2h_cap, h2g_off: h2g_off, h2g_cap: h2g_cap,
       coh_heap_off: coh_off, coh_heap_sz: coh_sz, slab_size: slab_sz, slab_count: slab_cnt,
       active_features: feats, context_id: 0_u32, next_seq_id: 1_u64,
@@ -538,10 +570,11 @@ impl WinShmTransport
     return None if info.total_shm_size < SHM_PAGE_SIZE * 4_u64
     mut lease = wabi.HeliosKmdEscapeLeaseQueue.create_lease(SHM_QUEUE_ROLE_GENERAL)
     return None if escape_lease_shm_queue!(pfn_escape_cb, h_adapter, h_device, h_context, SHM_QUEUE_ROLE_GENERAL, mut lease) < 0_i32
+    aligned_total = info.total_shm_size - (info.total_shm_size % SHM_PAGE_SIZE)
     map_len = if wow64_subrange_cap >= SHM_PAGE_SIZE && wow64_subrange_cap <= WOW64_MAX_VIEW_BYTES
-      wow64_clamped_view_len(info.total_shm_size, wow64_subrange_cap)
+      wow64_clamped_view_len(aligned_total, wow64_subrange_cap)
     else
-      info.total_shm_size - (info.total_shm_size % SHM_PAGE_SIZE)
+      aligned_total
     end
     map_flags = if map_len < info.total_shm_size then wabi.MAP_SHM_FLAG_WOW64_SUBRANGE else 0_u32 end
     mut map_resp = wabi.HeliosKmdEscapeMapShm.create_map(0_u64, map_len, map_flags)
