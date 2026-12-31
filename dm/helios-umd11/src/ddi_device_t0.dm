@@ -928,21 +928,23 @@ pub trusted def ddi_create_blend_state(h_device: RawPtr, p_desc: RawPtr, h_state
   return if Ffi.null?(h_state)
   mut a2c: UInt32 = 0_u32
   mut ind: UInt32 = 0_u32
+  mut lo_en: UInt32 = 0_u32
   mut rt0_bl: UInt32 = 0_u32
   mut rt0_wm: UInt32 = 0xF_u32
   if !Ffi.null?(p_desc)
     a2c = u_hcmd.read_u32_at(p_desc, 0_u64)
     ind = u_hcmd.read_u32_at(p_desc, 4_u64)
     rt0_bl = u_hcmd.read_u32_at(p_desc, 8_u64)
-    # D3D10_DDI_RENDER_TARGET_BLEND_DESC1 (32B): BlendEnable(0)..BlendOpAlpha(24), RenderTargetWriteMask(28)
-    wm = trusted(reason: "read RenderTarget[0].RenderTargetWriteMask from blend desc") do
-      Mem.volatile_read_u8(Ffi.ptr_add(p_desc, 36_u64)).to_u32
+    lo_en = u_hcmd.read_u32_at(p_desc, 12_u64)
+    # D3D11_1_DDI_BLEND_DESC: RenderTarget[0] at +8; RenderTargetWriteMask at +8 + 36 = +44!
+    wm = trusted(reason: "read D3D11_1_DDI_RENDER_TARGET_BLEND_DESC.RenderTargetWriteMask at offset 44") do
+      Mem.volatile_read_u8(Ffi.ptr_add(p_desc, 44_u64)).to_u32
     end
-    rt0_wm = if wm != 0_u32 then wm & 0xF_u32 else 0xF_u32 end
+    rt0_wm = wm & 0xF_u32
   end
   mut s = u_sm.Umd11BlendState.new(
     magic: u_sm.UMD11_DEVICE_MAGIC, alpha_to_coverage: a2c, independent_blend: ind,
-    logic_op_enable: 0_u32, rt0_blend_enable: rt0_bl, rt0_write_mask: rt0_wm
+    logic_op_enable: lo_en, rt0_blend_enable: rt0_bl, rt0_write_mask: rt0_wm
   )
   u_hcmd.mem_copy!(h_state, Mem.addr_of(s), Mem.size_of[u_sm.Umd11BlendState]())
 end
