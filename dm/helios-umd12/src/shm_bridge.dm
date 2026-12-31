@@ -251,7 +251,18 @@ pub trusted def umd12_gpu_read_mem!(sess_ptr: RawPtr, mem_h: UInt64, offset: UIn
   return false if Ffi.null?(sess_ptr) || mem_h == 0_u64 || Ffi.null?(dst_ptr) || byte_len == 0_u64
   mut s = load_session(sess_ptr)
   return false if !s.vk.alive?
-  rc = s.vk.read_memory_range!(mem_h, offset, dst_ptr, byte_len)
+  mut rc = vgw.VK_SUCCESS
+  if s.vk.tr.h2g_cap > 0_u64 || byte_len <= 3072_u64
+    rc = s.vk.read_memory_range!(mem_h, offset, dst_ptr, byte_len)
+  else
+    mut pos: UInt64 = 0_u64
+    while pos < byte_len
+      chunk = if byte_len - pos > 3072_u64 then 3072_u64 else byte_len - pos end
+      rc = s.vk.read_memory_range!(mem_h, offset + pos, Ffi.ptr_add(dst_ptr, pos.to_i64), chunk)
+      break if rc != vgw.VK_SUCCESS
+      pos += chunk
+    end
+  end
   store_session!(sess_ptr, s)
   rc == vgw.VK_SUCCESS
 end
@@ -260,7 +271,18 @@ pub trusted def umd12_gpu_write_mem!(sess_ptr: RawPtr, mem_h: UInt64, offset: UI
   return false if Ffi.null?(sess_ptr) || mem_h == 0_u64 || Ffi.null?(src_ptr) || byte_len == 0_u64
   mut s = load_session(sess_ptr)
   return false if !s.vk.alive?
-  rc = s.vk.write_memory_range!(mem_h, offset, src_ptr, byte_len)
+  mut rc = vgw.VK_SUCCESS
+  if s.vk.tr.g2h_cap > 0_u64 || byte_len <= 3072_u64
+    rc = s.vk.write_memory_range!(mem_h, offset, src_ptr, byte_len)
+  else
+    mut pos: UInt64 = 0_u64
+    while pos < byte_len
+      chunk = if byte_len - pos > 3072_u64 then 3072_u64 else byte_len - pos end
+      rc = s.vk.write_memory_range!(mem_h, offset + pos, Ffi.ptr_add(src_ptr, pos.to_i64), chunk)
+      break if rc != vgw.VK_SUCCESS
+      pos += chunk
+    end
+  end
   store_session!(sess_ptr, s)
   rc == vgw.VK_SUCCESS
 end

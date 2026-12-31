@@ -270,6 +270,30 @@ trusted def submit_and_wait_session!(mut s: OglShmSession) -> Bool
   rc_w == vgw.VK_SUCCESS
 end
 
+trusted def vk_read_mem_safe!(mut s: OglShmSession, mem_h: UInt64, off: UInt64, dst: RawPtr, len: UInt64) -> Int32
+  return s.vk.read_memory_range!(mem_h, off, dst, len) if s.vk.tr.h2g_cap > 0_u64 || len <= 3072_u64
+  mut pos: UInt64 = 0_u64
+  while pos < len
+    chunk = if len - pos > 3072_u64 then 3072_u64 else len - pos end
+    rc = s.vk.read_memory_range!(mem_h, off + pos, Ffi.ptr_add(dst, pos.to_i64), chunk)
+    return rc if rc != vgw.VK_SUCCESS
+    pos += chunk
+  end
+  vgw.VK_SUCCESS
+end
+
+trusted def vk_write_mem_safe!(mut s: OglShmSession, mem_h: UInt64, off: UInt64, src: RawPtr, len: UInt64) -> Int32
+  return s.vk.write_memory_range!(mem_h, off, src, len) if s.vk.tr.g2h_cap > 0_u64 || len <= 3072_u64
+  mut pos: UInt64 = 0_u64
+  while pos < len
+    chunk = if len - pos > 3072_u64 then 3072_u64 else len - pos end
+    rc = s.vk.write_memory_range!(mem_h, off + pos, Ffi.ptr_add(src, pos.to_i64), chunk)
+    return rc if rc != vgw.VK_SUCCESS
+    pos += chunk
+  end
+  vgw.VK_SUCCESS
+end
+
 trusted def load_session(sess_ptr: RawPtr) -> OglShmSession
   mut empty_tr = tr.WinShmTransport.new(
     shm_base: 0_u64, shm_len: 0_u64, queue_id: 0_u32, max_inline: 0_u32,
@@ -376,22 +400,24 @@ pub trusted def ogl_gpu_ensure_fbo!(sess_ptr: RawPtr, w: UInt32, h: UInt32) -> B
   ok
 end
 
+trusted def barrier_fbo_to!(mut s: OglShmSession, dst_st: UInt64, dst_ac: UInt64, new_lay: UInt32)
+  src_st = if s.fbo_layout == vgw.VK_IMAGE_LAYOUT_UNDEFINED then STAGE_TOP_OF_PIPE else STAGE_COLOR_ATT_OUT | STAGE_TRANSFER end
+  src_ac = if s.fbo_layout == vgw.VK_IMAGE_LAYOUT_UNDEFINED then 0_u64 else ACCESS_COLOR_ATT_RW | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE end
+  _ = s.hcmd_rec.cmd_pipeline_barrier2_image64!(
+    src_st, src_ac, dst_st, dst_ac, s.fbo_img_h, s.fbo_layout, new_lay, vgw.VK_IMAGE_ASPECT_COLOR, 0_u32, 1_u32, 0_u32, 1_u32
+  )
+  s.fbo_layout = new_lay
+end
+
 pub trusted def ogl_gpu_clear_color!(sess_ptr: RawPtr, w: UInt32, h: UInt32, r_bits: UInt32, g_bits: UInt32, b_bits: UInt32, a_bits: UInt32) -> Bool
   return false if Ffi.null?(sess_ptr)
   mut s = load_session(sess_ptr)
   return false if !ensure_fbo_on_session!(mut s, w, h)
-  src_st = if s.fbo_layout == vgw.VK_IMAGE_LAYOUT_UNDEFINED then STAGE_TOP_OF_PIPE else STAGE_COLOR_ATT_OUT | STAGE_TRANSFER end
-  src_ac = if s.fbo_layout == vgw.VK_IMAGE_LAYOUT_UNDEFINED then 0_u64 else ACCESS_COLOR_ATT_RW | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE end
-  _ = s.hcmd_rec.cmd_pipeline_barrier2_image64!(
-    src_st, src_ac, STAGE_TRANSFER, ACCESS_TRANSFER_WRITE,
-    s.fbo_img_h, s.fbo_layout, vgw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-    vgw.VK_IMAGE_ASPECT_COLOR, 0_u32, 1_u32, 0_u32, 1_u32
-  )
+  barrier_fbo_to!(mut s, STAGE_TRANSFER, ACCESS_TRANSFER_WRITE, vgw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
   _ = s.hcmd_rec.cmd_clear_color_image!(
     s.fbo_img_h, vgw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
     r_bits, g_bits, b_bits, a_bits, vgw.VK_IMAGE_ASPECT_COLOR, 0_u32, 1_u32, 0_u32, 1_u32
   )
-  s.fbo_layout = vgw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
   s.has_pending_cmds = true
   store_session!(sess_ptr, s)
   true
@@ -405,28 +431,17 @@ pub trusted def ogl_gpu_draw_ffp!(
   return false if Ffi.null?(sess_ptr) || Ffi.null?(vtx_ptr) || vtx_bytes == 0_u64 || vtx_bytes > OGL_FFP_VB_BYTES || vtx_count == 0_u32
   mut s = load_session(sess_ptr)
   return false if !ensure_fbo_on_session!(mut s, fbo_w, fbo_h) || s.ffp_pipe_h == 0_u64 || s.ffp_vb_mem_h == 0_u64
-  # Flush any previous draw sharing ffp_vb before overwriting vertex buffer memory
-  if s.has_pending_cmds
-    _ = submit_and_wait_session!(mut s)
+  if s.has_pending_cmds then _ = submit_and_wait_session!(mut s) end
+  vb_mem = s.ffp_vb_mem_h
+  if vk_write_mem_safe!(mut s, vb_mem, 0_u64, vtx_ptr, vtx_bytes) != vgw.VK_SUCCESS
+    store_session!(sess_ptr, s); return false
   end
-  if s.vk.write_memory_range!(s.ffp_vb_mem_h, 0_u64, vtx_ptr, vtx_bytes) != vgw.VK_SUCCESS
-    store_session!(sess_ptr, s)
-    return false
-  end
-  src_st = if s.fbo_layout == vgw.VK_IMAGE_LAYOUT_UNDEFINED then STAGE_TOP_OF_PIPE else STAGE_COLOR_ATT_OUT | STAGE_TRANSFER end
-  src_ac = if s.fbo_layout == vgw.VK_IMAGE_LAYOUT_UNDEFINED then 0_u64 else ACCESS_COLOR_ATT_RW | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE end
-  _ = s.hcmd_rec.cmd_pipeline_barrier2_image64!(
-    src_st, src_ac, STAGE_COLOR_ATT_OUT, ACCESS_COLOR_ATT_RW,
-    s.fbo_img_h, s.fbo_layout, vgw.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-    vgw.VK_IMAGE_ASPECT_COLOR, 0_u32, 1_u32, 0_u32, 1_u32
-  )
-  # LOAD_OP_LOAD (0), STORE_OP_STORE (0) preserves prior glClear/draws
+  barrier_fbo_to!(mut s, STAGE_COLOR_ATT_OUT, ACCESS_COLOR_ATT_RW, vgw.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
   _ = s.hcmd_rec.cmd_begin_rendering_1rt!(
     0_i32, 0_i32, s.fbo_w, s.fbo_h, s.fbo_iv_h, 0_u32, 0_u32,
     0_u32, 0_u32, 0_u32, 0_u32, 0_u64, 2_u32, 1_u32, 0_u32, 0_u32
   )
   _ = s.hcmd_rec.cmd_bind_pipeline!(0_u32, s.ffp_pipe_h)
-  # OpenGL bottom-left origin -> Vulkan negative viewport height Y-flip!
   _ = s.hcmd_rec.cmd_set_viewport!(
     0_u16, f32_to_bits(vp_x.to_f32), f32_to_bits((s.fbo_h.to_i32 - vp_y).to_f32),
     f32_to_bits(vp_w.to_f32), f32_to_bits((0_i32 - vp_h).to_f32), 0_u32, vgw.VK_F32_ONE_BITS
@@ -435,7 +450,6 @@ pub trusted def ogl_gpu_draw_ffp!(
   _ = s.hcmd_rec.cmd_bind_vertex_buffer_one!(0_u32, s.ffp_vb_h, 0_u64)
   _ = s.hcmd_rec.cmd_draw!(vtx_count, 1_u32, 0_u32, 0_u32)
   _ = s.hcmd_rec.cmd_end_rendering!
-  s.fbo_layout = vgw.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
   s.has_pending_cmds = true
   ok = submit_and_wait_session!(mut s)
   store_session!(sess_ptr, s)
@@ -487,13 +501,7 @@ pub trusted def ogl_gpu_draw_arrays!(
   mut s = load_session(sess_ptr)
   eff_pipe = if pipe_h != 0_u64 then pipe_h else s.ffp_pipe_h end
   return false if !ensure_fbo_on_session!(mut s, fbo_w, fbo_h) || eff_pipe == 0_u64
-  src_st = if s.fbo_layout == vgw.VK_IMAGE_LAYOUT_UNDEFINED then STAGE_TOP_OF_PIPE else STAGE_COLOR_ATT_OUT | STAGE_TRANSFER end
-  src_ac = if s.fbo_layout == vgw.VK_IMAGE_LAYOUT_UNDEFINED then 0_u64 else ACCESS_COLOR_ATT_RW | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE end
-  _ = s.hcmd_rec.cmd_pipeline_barrier2_image64!(
-    src_st, src_ac, STAGE_COLOR_ATT_OUT, ACCESS_COLOR_ATT_RW,
-    s.fbo_img_h, s.fbo_layout, vgw.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-    vgw.VK_IMAGE_ASPECT_COLOR, 0_u32, 1_u32, 0_u32, 1_u32
-  )
+  barrier_fbo_to!(mut s, STAGE_COLOR_ATT_OUT, ACCESS_COLOR_ATT_RW, vgw.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
   _ = s.hcmd_rec.cmd_begin_rendering_1rt!(
     0_i32, 0_i32, s.fbo_w, s.fbo_h, s.fbo_iv_h, 0_u32, 0_u32,
     0_u32, 0_u32, 0_u32, 0_u32, 0_u64, 2_u32, 1_u32, 0_u32, 0_u32
@@ -506,7 +514,6 @@ pub trusted def ogl_gpu_draw_arrays!(
   _ = s.hcmd_rec.cmd_set_scissor!(0_u16, 0_i32, 0_i32, s.fbo_w, s.fbo_h)
   _ = s.hcmd_rec.cmd_draw!(count, 1_u32, first, 0_u32)
   _ = s.hcmd_rec.cmd_end_rendering!
-  s.fbo_layout = vgw.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
   s.has_pending_cmds = true
   store_session!(sess_ptr, s)
   true
@@ -528,38 +535,42 @@ pub trusted def ogl_gpu_read_pixels!(
   return false if Ffi.null?(sess_ptr) || Ffi.null?(out_data) || w <= 0_i32 || h <= 0_i32
   mut s = load_session(sess_ptr)
   return false if !ensure_fbo_on_session!(mut s, fbo_w, fbo_h)
-  src_st = if s.fbo_layout == vgw.VK_IMAGE_LAYOUT_UNDEFINED then STAGE_TOP_OF_PIPE else STAGE_COLOR_ATT_OUT | STAGE_TRANSFER end
-  src_ac = if s.fbo_layout == vgw.VK_IMAGE_LAYOUT_UNDEFINED then 0_u64 else ACCESS_COLOR_ATT_RW | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE end
-  _ = s.hcmd_rec.cmd_pipeline_barrier2_image64!(
-    src_st, src_ac, STAGE_TRANSFER, ACCESS_TRANSFER_READ,
-    s.fbo_img_h, s.fbo_layout, vgw.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-    vgw.VK_IMAGE_ASPECT_COLOR, 0_u32, 1_u32, 0_u32, 1_u32
-  )
+  barrier_fbo_to!(mut s, STAGE_TRANSFER, ACCESS_TRANSFER_READ, vgw.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
   _ = s.hcmd_rec.cmd_copy_image_to_buffer2!(
     s.fbo_img_h, vgw.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.rb_buf_h,
     0_u64, 0_u32, 0_u32, vgw.VK_IMAGE_ASPECT_COLOR, 0_u32, 0_u32, 1_u32,
     0_i32, 0_i32, 0_i32, s.fbo_w, s.fbo_h, 1_u32
   )
   _ = s.hcmd_rec.cmd_pipeline_barrier2_global64!(STAGE_TRANSFER, ACCESS_TRANSFER_WRITE, STAGE_HOST, ACCESS_HOST_READ)
-  s.fbo_layout = vgw.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
   s.has_pending_cmds = true
   if !submit_and_wait_session!(mut s)
-    store_session!(sess_ptr, s)
-    return false
+    store_session!(sess_ptr, s); return false
   end
-
+  fw = s.fbo_w.to_i32; fh = s.fbo_h.to_i32
+  bpp: Int64 = if format == 0x1907_u32 then 3 else 4 end
+  is_bgra = format == 0x80E1_u32
+  if w == 1_i32 && h == 1_i32 && x >= 0_i32 && x < fw && y >= 0_i32 && y < fh
+    mut px: UInt32 = 0_u32
+    off1 = ((fh - 1_i32 - y).to_u64 * fw.to_u64 + x.to_u64) * 4_u64
+    rc1 = s.vk.read_memory_range!(s.rb_mem_h, off1, Mem.addr_of(px), 4_u64)
+    if rc1 == vgw.VK_SUCCESS
+      if bpp == 3
+        Mem.volatile_write_u8(out_data, (px & 255_u32).to_u8); Mem.volatile_write_u8(Ffi.ptr_add(out_data, 1), ((px >> 8_u32) & 255_u32).to_u8); Mem.volatile_write_u8(Ffi.ptr_add(out_data, 2), ((px >> 16_u32) & 255_u32).to_u8)
+      elsif is_bgra
+        Mem.volatile_write_u8(out_data, ((px >> 16_u32) & 255_u32).to_u8); Mem.volatile_write_u8(Ffi.ptr_add(out_data, 1), ((px >> 8_u32) & 255_u32).to_u8); Mem.volatile_write_u8(Ffi.ptr_add(out_data, 2), (px & 255_u32).to_u8); Mem.volatile_write_u8(Ffi.ptr_add(out_data, 3), ((px >> 24_u32) & 255_u32).to_u8)
+      else Mem.volatile_write_u32(out_data, px) end
+    end
+    store_session!(sess_ptr, s); return rc1 == vgw.VK_SUCCESS
+  end
   tmp = wheap.win_heap_alloc(s.rb_bytes, 16_u64)
   if Ffi.null?(tmp)
-    store_session!(sess_ptr, s)
-    return false
+    store_session!(sess_ptr, s); return false
   end
-  rc_rd = s.vk.read_memory_range!(s.rb_mem_h, 0_u64, tmp, s.rb_bytes)
+  rb_mem = s.rb_mem_h; rb_len = s.rb_bytes
+  rc_rd = vk_read_mem_safe!(mut s, rb_mem, 0_u64, tmp, rb_len)
   if rc_rd == vgw.VK_SUCCESS
-    bpp: Int64 = if format == 0x1907_u32 then 3 else 4 end
-    is_bgra = format == 0x80E1_u32
     raw_row = w.to_i64 * bpp
     stride = if pack_align == 2_i32 then (raw_row + 1) & (1 ^ -1) elsif pack_align == 4_i32 then (raw_row + 3) & (3 ^ -1) elsif pack_align == 8_i32 then (raw_row + 7) & (7 ^ -1) else raw_row end
-    fw = s.fbo_w.to_i32; fh = s.fbo_h.to_i32
     mut row: Int32 = 0_i32
     while row < h
       vk_row = fh - 1_i32 - (y + row)
@@ -571,17 +582,10 @@ pub trusted def ogl_gpu_read_pixels!(
         else 0_u32 end
         dst = Ffi.ptr_add(out_data, row.to_i64 * stride + col.to_i64 * bpp)
         if bpp == 3
-          Mem.volatile_write_u8(dst, (px & 255_u32).to_u8)
-          Mem.volatile_write_u8(Ffi.ptr_add(dst, 1), ((px >> 8_u32) & 255_u32).to_u8)
-          Mem.volatile_write_u8(Ffi.ptr_add(dst, 2), ((px >> 16_u32) & 255_u32).to_u8)
+          Mem.volatile_write_u8(dst, (px & 255_u32).to_u8); Mem.volatile_write_u8(Ffi.ptr_add(dst, 1), ((px >> 8_u32) & 255_u32).to_u8); Mem.volatile_write_u8(Ffi.ptr_add(dst, 2), ((px >> 16_u32) & 255_u32).to_u8)
         elsif is_bgra
-          Mem.volatile_write_u8(dst, ((px >> 16_u32) & 255_u32).to_u8)
-          Mem.volatile_write_u8(Ffi.ptr_add(dst, 1), ((px >> 8_u32) & 255_u32).to_u8)
-          Mem.volatile_write_u8(Ffi.ptr_add(dst, 2), (px & 255_u32).to_u8)
-          Mem.volatile_write_u8(Ffi.ptr_add(dst, 3), ((px >> 24_u32) & 255_u32).to_u8)
-        else
-          Mem.volatile_write_u32(dst, px)
-        end
+          Mem.volatile_write_u8(dst, ((px >> 16_u32) & 255_u32).to_u8); Mem.volatile_write_u8(Ffi.ptr_add(dst, 1), ((px >> 8_u32) & 255_u32).to_u8); Mem.volatile_write_u8(Ffi.ptr_add(dst, 2), (px & 255_u32).to_u8); Mem.volatile_write_u8(Ffi.ptr_add(dst, 3), ((px >> 24_u32) & 255_u32).to_u8)
+        else Mem.volatile_write_u32(dst, px) end
         col += 1_i32
       end
       row += 1_i32
