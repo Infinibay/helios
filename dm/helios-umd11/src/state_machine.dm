@@ -740,6 +740,8 @@ pub struct Umd11Device
   vk_fence_epoch: UInt64
   hcmd_buf_ptr: RawPtr
   hcmd_buf_cap: UInt64
+  rpc_lock: Int32
+  hcmd_lock: Int32
   ds_ps_handles: FixedArray[UInt64, 46]
   ds_vs_handles: FixedArray[UInt64, 46]
   ds_ps_cb_off: FixedArray[UInt64, 14]
@@ -825,16 +827,35 @@ pub trusted def device_gpu_ready?(dev_ptr: RawPtr) -> Bool
 end
 
 def empty_win_shm_transport -> cc_tr.WinShmTransport
-  cc_tr.WinShmTransport.new(
-    shm_base: 0_u64, shm_len: 0_u64, queue_id: 0_u32, max_inline: 4096_u32,
-    status_off: 0_u64, qt_off: 0_u64, cmd_off: 0_u64, cmd_cap: 0_u64,
-    comp_off: 0_u64, comp_cap: 0_u64, ba_off: 0_u64, ba_sz: 0_u64,
-    g2h_off: 0_u64, g2h_cap: 0_u64, h2g_off: 0_u64, h2g_cap: 0_u64,
-    coh_heap_off: 0_u64, coh_heap_sz: 0_u64, slab_size: 0_u64, slab_count: 0_u32,
-    active_features: 0_u64, context_id: 0_u32, next_seq_id: 1_u64,
-    host_sem_id: 0_u64, next_timeline_val: 1_u64, last_submitted_val: 0_u64,
-    kmd_sync_slot: 0xFFFF_FFFF_u32
-  )
+  cc_tr.WinShmTransport.empty
+end
+
+pub trusted def device_rpc_lock_addr(dev_ptr: RawPtr) -> UInt64
+  return 0_u64 if Ffi.null?(dev_ptr)
+  cc_heap.fs_ptr_to_u64(Ffi.ptr_add(dev_ptr, Mem.offset_of[Umd11Device, :rpc_lock]()))
+end
+
+trusted def device_hcmd_lock_acquire!(dev_ptr: RawPtr)
+  return if Ffi.null?(dev_ptr)
+  addr = cc_heap.fs_ptr_to_u64(Ffi.ptr_add(dev_ptr, Mem.offset_of[Umd11Device, :hcmd_lock]()))
+  mut spins: UInt32 = 0_u32
+  while true
+    if Atomic.load_i32_relaxed(addr) == 0_i32 && Atomic.cas_i32(addr, 0_i32, 1_i32)
+      return
+    end
+    spins += 1_u32
+    if spins < 64_u32
+      Cpu.spin_hint
+    else
+      cc_heap.win_thread_yield!
+    end
+  end
+end
+
+trusted def device_hcmd_lock_release!(dev_ptr: RawPtr)
+  return if Ffi.null?(dev_ptr)
+  addr = cc_heap.fs_ptr_to_u64(Ffi.ptr_add(dev_ptr, Mem.offset_of[Umd11Device, :hcmd_lock]()))
+  Atomic.store_i32_release(addr, 0_i32)
 end
 
 pub trusted def device_load_gpu_cli(dev_ptr: RawPtr) -> cc_gpu.VkGpuClient
@@ -1561,6 +1582,9 @@ pub trusted def device_attach_live_shm_for_test!(
     when None then false
     when Some(tr0)
       mut tr = tr0
+      u_hcmd.write_u32_at!(dev_ptr, Mem.offset_of[Umd11Device, :rpc_lock](), 0_u32)
+      u_hcmd.write_u32_at!(dev_ptr, Mem.offset_of[Umd11Device, :hcmd_lock](), 0_u32)
+      tr.set_rpc_lock_addr!(device_rpc_lock_addr(dev_ptr))
       u_hcmd.mem_copy!(
         Ffi.ptr_add(dev_ptr, Mem.offset_of[Umd11Device, :shm_tr]()),
         Mem.addr_of(tr),
@@ -1571,12 +1595,7 @@ pub trusted def device_attach_live_shm_for_test!(
   end
 end
 
-# Submits recorded real DXVK HCMD stream to host physical GPU via OP_VK_QUEUE_SUBMIT2 (0x0200),
-# optionally waiting for the real host VkFence (OP_VK_WAIT_FOR_FENCES 0x01E3), then resets recorder.
-pub trusted def device_submit_hcmd_and_wait!(dev_ptr: RawPtr, wait_gpu: Bool) -> Bool
-  return false if Ffi.null?(dev_ptr)
-  return true if !device_gpu_ready?(dev_ptr)
-
+trusted def device_submit_hcmd_and_wait_locked!(dev_ptr: RawPtr, wait_gpu: Bool) -> Bool
   mut rec = device_load_hcmd_rec(dev_ptr)
   return true if rec.cmd_count == 0_u32
   if !rec.finish!
@@ -1610,6 +1629,17 @@ pub trusted def device_submit_hcmd_and_wait!(dev_ptr: RawPtr, wait_gpu: Bool) ->
 
   _ = rec.begin!
   device_store_hcmd_rec!(dev_ptr, rec)
+  ok
+end
+
+# Submits recorded real DXVK HCMD stream to host physical GPU via OP_VK_QUEUE_SUBMIT2 (0x0200),
+# optionally waiting for the real host VkFence (OP_VK_WAIT_FOR_FENCES 0x01E3), then resets recorder.
+pub trusted def device_submit_hcmd_and_wait!(dev_ptr: RawPtr, wait_gpu: Bool) -> Bool
+  return false if Ffi.null?(dev_ptr)
+  return true if !device_gpu_ready?(dev_ptr)
+  device_hcmd_lock_acquire!(dev_ptr)
+  ok = device_submit_hcmd_and_wait_locked!(dev_ptr, wait_gpu)
+  device_hcmd_lock_release!(dev_ptr)
   ok
 end
 
@@ -1861,6 +1891,7 @@ pub trusted def init_device_in_place!(
           mut tr = tr0
           tr.set_context_id!(context_id)
           tr.set_timeline_sem!(context_id.to_u64 + 1000_u64, 320_u32)
+          tr.set_rpc_lock_addr!(device_rpc_lock_addr(dev_ptr))
           u_hcmd.mem_copy!(
             Ffi.ptr_add(dev_ptr, Mem.offset_of[Umd11Device, :shm_tr]()),
             Mem.addr_of(tr),

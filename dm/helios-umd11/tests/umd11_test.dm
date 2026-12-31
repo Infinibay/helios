@@ -758,9 +758,24 @@ trusted def test_live_kmd_escape_and_shm_cmdring!
   assert(u_sm.clamp_ubo_bind_range(1024_u64, 256_u64, 256_u64) == 256_u64)
   assert(u_sm.clamp_ubo_bind_range(131072_u64, 0_u64, 0_u64) == 65536_u64)
 
+  # Verify per-device atomic rpc_lock is shared across shm_tr and gpu_cli.tr and cleanly unlocked (`#859`/`#863`)
+  exp_lock_addr = u_sm.device_rpc_lock_addr(h_dev)
+  assert(exp_lock_addr != 0_u64)
+  tr_lock_addr = u_hcmd.read_u64_at(
+    Ffi.ptr_add(h_dev, Mem.offset_of[u_sm.Umd11Device, :shm_tr]()),
+    Mem.offset_of[cc_tr.WinShmTransport, :rpc_lock_addr]()
+  )
+  assert(tr_lock_addr == exp_lock_addr)
+  cli_live = u_sm.device_load_gpu_cli(h_dev)
+  assert(cli_live.tr.rpc_lock_addr == exp_lock_addr)
+  assert(u_hcmd.read_u32_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :rpc_lock]()) == 0_u32)
+  assert(u_hcmd.read_u32_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :hcmd_lock]()) == 0_u32)
+
   # DestroyDevice must cleanly destroy Vulkan session, free HCMD buffer, and invoke ESC_UNMAP + ESC_RELEASE!
   u_t0.ddi_destroy_device(h_dev)
   assert(u_hcmd.read_u32_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :gpu_ready]()) == 0_u32)
+  assert(u_hcmd.read_u32_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :rpc_lock]()) == 0_u32)
+  assert(u_hcmd.read_u32_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :hcmd_lock]()) == 0_u32)
   assert(u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_ds_ps]()) == 0_u64)
   assert(u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_ds_vs]()) == 0_u64)
   assert(u_hcmd.read_u32_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :shm_attached]()) == 0_u32)
