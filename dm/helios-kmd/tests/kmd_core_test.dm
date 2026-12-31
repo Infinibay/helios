@@ -411,6 +411,11 @@ def test_allocation_segment_sets_wddm20!
   test.eq!(gpuva.allocation_supported_segment_set(false), 0x3_u32)
   # EvictionSegmentSet must never specify an aperture segment (0 = system memory)
   test.eq!(gpuva.allocation_eviction_segment_set(), 0_u32)
+  # Exact live Win11 26100 dxgkrnl.sys DXGKRNL_INTERFACE WDDM 2.0 handle callback offsets
+  test.eq!(Mem.offset_of[abi.DxgkrnlInterface, :dxgk_cb_get_handle_data](), 0x68_u64)
+  test.eq!(Mem.offset_of[abi.DxgkrnlInterface, :dxgk_cb_notify_interrupt](), 0x80_u64)
+  test.eq!(Mem.offset_of[abi.DxgkrnlInterface, :dxgk_cb_acquire_handle_data](), 0x120_u64)
+  test.eq!(Mem.offset_of[abi.DxgkrnlInterface, :dxgk_cb_release_handle_data](), 0x128_u64)
 end
 
 def main

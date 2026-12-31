@@ -499,10 +499,6 @@ pub trusted def ddi_open_allocation(h_device: RawPtr, arg_ptr: RawPtr) -> Int32
   adp_addr = Mem.volatile_read_u64(dev_addr + Mem.offset_of[adp.HeliosKmdDevice, :adapter_addr]())
   return abi.STATUS_INVALID_PARAMETER if adp_addr == 0_u64
 
-  dxgk_off = adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :dxgk]()
-  pfn_get_hd = Mem.volatile_read_u64(dxgk_off + Mem.offset_of[abi.DxgkrnlInterface, :dxgk_cb_get_handle_data]())
-  return abi.STATUS_INVALID_PARAMETER if pfn_get_hd == 0_u64
-
   # DXGKARG_OPENALLOCATION: NumAllocations(+0), pOpenAllocation(+8), pPrivateDriverData(+16), PrivateDriverDataSize(+24), Flags(+28)
   num = Mem.volatile_read_u32(arg + 0_u64)
   arr = Mem.volatile_read_u64(arg + 8_u64)
@@ -517,20 +513,18 @@ pub trusted def ddi_open_allocation(h_device: RawPtr, arg_ptr: RawPtr) -> Int32
     kmt_h = Mem.volatile_read_u32(item + 0_u64)
     return abi.STATUS_INVALID_PARAMETER if kmt_h == 0_u32
 
-    # Resolve 32-bit D3DKMT_HANDLE -> HeliosKmdAllocation* via DxgkCbGetHandleData(Type = 1 = Allocation)
-    mut hd_arg: FixedArray[UInt32, 4] = FixedArray.filled(0_u32)
-    hd_arg[0] = kmt_h
-    hd_arg[1] = 1_u32 # DXGK_HANDLE_ALLOCATION
-    hd_arg[2] = 0_u32 # Flags = 0 (adapter-global handle)
-    p_obj = trusted(reason: "resolves 32-bit D3DKMT_HANDLE to HeliosKmdAllocation via DxgkCbGetHandleData") do
-      Ffi.call_system[RawPtr](nt.u64_to_ptr(pfn_get_hd), Mem.addr_of(hd_arg))
+    # Resolve 32-bit D3DKMT_HANDLE -> HeliosKmdAllocation* via WDDM 2.0 DxgkCbAcquireHandleData (+0x120)
+    mut rel_buf: FixedArray[UInt64, 2] = FixedArray.filled(0_u64)
+    a_addr = adp.dxgk_cb_acquire_alloc_handle(adp_addr, kmt_h, nt.ptr_to_u64(Mem.addr_of(rel_buf)))
+    if a_addr == 0_u64
+      adp.dxgk_cb_release_alloc_handle(adp_addr, nt.ptr_to_u64(Mem.addr_of(rel_buf)))
+      return abi.STATUS_INVALID_PARAMETER
     end
-    a_addr = nt.ptr_to_u64(p_obj)
-    return abi.STATUS_INVALID_PARAMETER if a_addr == 0_u64
 
     ctx_ref_addr = a_addr + Mem.offset_of[adp.HeliosKmdAllocation, :ref_state]() + Mem.offset_of[astate.AllocRefState, :ctx_refs]()
     cr = Mem.volatile_read_u32(ctx_ref_addr)
     Mem.volatile_write_u32(ctx_ref_addr, cr + 1_u32)
+    adp.dxgk_cb_release_alloc_handle(adp_addr, nt.ptr_to_u64(Mem.addr_of(rel_buf)))
     Mem.volatile_write_u64(item + 24_u64, a_addr) # hDeviceSpecificAllocation [OUT]
     i += 1_u64
   end

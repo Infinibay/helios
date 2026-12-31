@@ -701,26 +701,19 @@ pub trusted def ddi_escape(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> Int32
     return abi.STATUS_INVALID_PARAMETER if buf_sz < req_sz
     kmt_h = Mem.volatile_read_u32(buf + Mem.offset_of[abi.HeliosKmdEscapeAllocGlobalId, :kmt_alloc_handle]())
     return abi.STATUS_INVALID_PARAMETER if kmt_h == 0_u32
-    # Resolve KMD allocation handle via DxgkCbGetHandleData(DXGK_HANDLE_ALLOCATION = 1)
-    dxgk_off = adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :dxgk]()
-    pfn_get_hd = Mem.volatile_read_u64(dxgk_off + Mem.offset_of[abi.DxgkrnlInterface, :dxgk_cb_get_handle_data]())
-    mut a_addr: UInt64 = 0_u64
-    if pfn_get_hd != 0_u64
-      # DXGKARGCB_GETHANDLEDATA: hObject(u32 +0), Type(u32 +4: 1=Allocation), Flags(u32 +8)
-      mut hd_arg: FixedArray[UInt32, 4] = FixedArray.filled(0_u32)
-      hd_arg[0] = kmt_h
-      hd_arg[1] = 1_u32
-      p_obj = trusted(reason: "resolves D3DKMT_HANDLE to HeliosKmdAllocation via DxgkCbGetHandleData") do
-        Ffi.call_system[RawPtr](nt.u64_to_ptr(pfn_get_hd), Mem.addr_of(hd_arg))
-      end
-      a_addr = nt.ptr_to_u64(p_obj)
+    # Resolve KMD allocation handle via WDDM 2.0 DxgkCbAcquireHandleData (+0x120) / Release (+0x128)
+    mut rel_buf: FixedArray[UInt64, 2] = FixedArray.filled(0_u64)
+    a_addr = adp.dxgk_cb_acquire_alloc_handle(adp_addr, kmt_h, nt.ptr_to_u64(Mem.addr_of(rel_buf)))
+    if a_addr == 0_u64
+      adp.dxgk_cb_release_alloc_handle(adp_addr, nt.ptr_to_u64(Mem.addr_of(rel_buf)))
+      return abi.STATUS_INVALID_PARAMETER
     end
-    return abi.STATUS_INVALID_PARAMETER if a_addr == 0_u64
     umd = a_addr + Mem.offset_of[adp.HeliosKmdAllocation, :umd_data]()
-    Mem.volatile_write_u64(buf + Mem.offset_of[abi.HeliosKmdEscapeAllocGlobalId, :global_surf_id](),
-      Mem.volatile_read_u64(a_addr + Mem.offset_of[adp.HeliosKmdAllocation, :global_surf_id]()))
-    Mem.volatile_write_u64(buf + Mem.offset_of[abi.HeliosKmdEscapeAllocGlobalId, :allocation_size](),
-      Mem.volatile_read_u64(umd + Mem.offset_of[abi.HeliosUmdPrivateDriverData, :allocation_size]()))
+    gid = Mem.volatile_read_u64(a_addr + Mem.offset_of[adp.HeliosKmdAllocation, :global_surf_id]())
+    asz = Mem.volatile_read_u64(umd + Mem.offset_of[abi.HeliosUmdPrivateDriverData, :allocation_size]())
+    adp.dxgk_cb_release_alloc_handle(adp_addr, nt.ptr_to_u64(Mem.addr_of(rel_buf)))
+    Mem.volatile_write_u64(buf + Mem.offset_of[abi.HeliosKmdEscapeAllocGlobalId, :global_surf_id](), gid)
+    Mem.volatile_write_u64(buf + Mem.offset_of[abi.HeliosKmdEscapeAllocGlobalId, :allocation_size](), asz)
     Mem.volatile_write_u32(buf + Mem.offset_of[abi.HeliosKmdEscapeHeader, :status](), 0_u32)
     abi.STATUS_SUCCESS
   elsif opcode == abi.ESC_ALLOC_SYNC_SLOT

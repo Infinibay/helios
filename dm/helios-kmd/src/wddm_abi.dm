@@ -669,11 +669,11 @@ pub struct DxgkrnlInterface
   dxgk_cb_complete_f_state_transition: RawPtr
   dxgk_cb_report_diagnostic: RawPtr
   dxgk_cb_invalidate_hw_context: RawPtr
-  dxgk_cb_indicate_connector_change: RawPtr
-  dxgk_cb_unmap_mdl: RawPtr
-  dxgk_cb_map_mdl_to_iommu: RawPtr
-  dxgk_cb_unmap_mdl_from_iommu: RawPtr
-  dxgk_cb_report_chunk_info: RawPtr
+  dxgk_cb_indicate_connector_change: RawPtr # 0x110
+  dxgk_cb_reserved_118: RawPtr              # 0x118
+  dxgk_cb_acquire_handle_data: RawPtr       # 0x120 (WDDM 2.0 mandatory replacement for DxgkCbGetHandleData!)
+  dxgk_cb_release_handle_data: RawPtr       # 0x128 (WDDM 2.0 paired release for DxgkCbAcquireHandleData)
+  dxgk_cb_report_chunk_info: RawPtr         # 0x130
   dxgk_cb_pin_frame_buffer_for_save: RawPtr
   dxgk_cb_unpin_frame_buffer_for_save: RawPtr
   dxgk_cb_map_frame_buffer_pointer: RawPtr

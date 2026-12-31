@@ -407,3 +407,47 @@ pub trusted def dxgk_cb_query_vidpn_interface(adp_addr: UInt64, h_vidpn: RawPtr,
     Ffi.call_system[Int32](nt.u64_to_ptr(pfn), h_vidpn, abi.DXGK_VIDPN_INTERFACE_VERSION_V1, nt.u64_to_ptr(out_if_ptr_addr))
   end
 end
+
+# WDDM 2.0 mandatory handle resolution via DxgkCbAcquireHandleData (+0x120) /
+# DxgkCbReleaseHandleData (+0x128). Win11 dxgkrnl.sys hard-rejects legacy
+# DxgkCbGetHandleData (+0x68) from WDDM 2.0+ drivers ("WDDM2 driver calls WDDM1.x DDI!")
+# by returning NULL on 100% of calls!
+# `rel_buf_addr` must point to a 16-byte buffer (DXGKARGCB_RELEASEHANDLEDATA: [ReleaseHandle, Type]).
+pub trusted def dxgk_cb_acquire_alloc_handle(adp_addr: UInt64, kmt_h: UInt32, rel_buf_addr: UInt64) -> UInt64
+  return 0_u64 if adp_addr == 0_u64 || kmt_h == 0_u32 || rel_buf_addr == 0_u64
+  dxgk_off = adp_addr + Mem.offset_of[HeliosKmdAdapter, :dxgk]()
+  pfn_acq = Mem.volatile_read_u64(dxgk_off + Mem.offset_of[abi.DxgkrnlInterface, :dxgk_cb_acquire_handle_data]())
+  mut hd_arg: FixedArray[UInt32, 4] = FixedArray.filled(0_u32)
+  hd_arg[0] = kmt_h
+  hd_arg[1] = 1_u32 # DXGK_HANDLE_ALLOCATION
+  hd_arg[2] = 0_u32 # Flags = 0 (adapter-global handle)
+  Mem.volatile_write_u64(rel_buf_addr + 0_u64, 0_u64)
+  Mem.volatile_write_u64(rel_buf_addr + 8_u64, 1_u64) # Type = DXGK_HANDLE_ALLOCATION
+  if pfn_acq != 0_u64
+    p_obj = trusted(reason: "resolves 32-bit D3DKMT_HANDLE via WDDM 2.0 DxgkCbAcquireHandleData") do
+      Ffi.call_system[RawPtr](nt.u64_to_ptr(pfn_acq), Mem.addr_of(hd_arg), nt.u64_to_ptr(rel_buf_addr))
+    end
+    return nt.ptr_to_u64(p_obj)
+  end
+  # Legacy fallback only if running on pre-WDDM 2.0 host without DxgkCbAcquireHandleData
+  pfn_get = Mem.volatile_read_u64(dxgk_off + Mem.offset_of[abi.DxgkrnlInterface, :dxgk_cb_get_handle_data]())
+  return 0_u64 if pfn_get == 0_u64
+  p_obj = trusted(reason: "legacy fallback DxgkCbGetHandleData when DxgkCbAcquireHandleData is null") do
+    Ffi.call_system[RawPtr](nt.u64_to_ptr(pfn_get), Mem.addr_of(hd_arg))
+  end
+  nt.ptr_to_u64(p_obj)
+end
+
+pub trusted def dxgk_cb_release_alloc_handle(adp_addr: UInt64, rel_buf_addr: UInt64)
+  return if adp_addr == 0_u64 || rel_buf_addr == 0_u64
+  rel_h = Mem.volatile_read_u64(rel_buf_addr + 0_u64)
+  return if rel_h == 0_u64
+  dxgk_off = adp_addr + Mem.offset_of[HeliosKmdAdapter, :dxgk]()
+  pfn_rel = Mem.volatile_read_u64(dxgk_off + Mem.offset_of[abi.DxgkrnlInterface, :dxgk_cb_release_handle_data]())
+  return if pfn_rel == 0_u64
+  # Win64 ABI passes 16-byte by-value DXGKARGCB_RELEASEHANDLEDATA via pointer in RCX
+  trusted(reason: "releases rundown lock acquired by DxgkCbAcquireHandleData via DxgkCbReleaseHandleData") do
+    _ = Ffi.call_system[UInt64](nt.u64_to_ptr(pfn_rel), nt.u64_to_ptr(rel_buf_addr))
+  end
+  Mem.volatile_write_u64(rel_buf_addr + 0_u64, 0_u64)
+end
