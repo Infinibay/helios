@@ -995,6 +995,15 @@ def test_dxvk_hcmd_exact_byte_layouts_and_blake3!
     test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(pbuf1), ms_off)), 1_u32)
     test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(pbuf4), ms_off)), 4_u32)
     test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(pbuf0), ms_off)), 1_u32)
+
+    # 7f. Dynamic VK_DYNAMIC_STATE_BLEND_CONSTANTS (5) encoding parity for DWM opacity / ClearType
+    mut spec_bc = wire.VkGfxPipelineDynSpec.create(0x11_u64, 0x22_u64, 0x33_u64, 37_i32)
+    spec_bc.dyn_blend_constants = true
+    mut pbuf_bc: FixedArray[UInt8, 1024] = FixedArray.filled(0_u8)
+    mut w_bc = wire.WireBuf.create(Mem.addr_of(pbuf_bc), 1024_u64)
+    wire.encode_create_gfx_pipeline_dyn!(mut w_bc, 0x99_u64, spec_bc)
+    test.eq!(w_bc.ok?, true)
+    test.eq!(w_bc.byte_len, w1.byte_len + 4_u64)
   end
 
   # 7e. Atomic handle uniqueness across value-copied VkGpuClient instances (#859)

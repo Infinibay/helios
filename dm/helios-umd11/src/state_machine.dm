@@ -249,6 +249,92 @@ pub verified total def d3d11_topology_to_vk(topo: UInt32) -> res: Int32
   end
 end
 
+# Maps D3D10_DDI_BLEND (1..19) -> VkBlendFactor (0..18).
+pub verified total def d3d11_blend_factor_to_vk(bf: UInt32) -> res: UInt32
+  ensures res <= 18_u32
+
+  if bf == 1_u32
+    0_u32
+  else
+    if bf == 2_u32
+      1_u32
+    else
+      if bf == 3_u32
+        2_u32
+      else
+        if bf == 4_u32
+          3_u32
+        else
+          if bf == 5_u32
+            6_u32
+          else
+            if bf == 6_u32
+              7_u32
+            else
+              if bf == 7_u32
+                8_u32
+              else
+                if bf == 8_u32
+                  9_u32
+                else
+                  if bf == 9_u32
+                    4_u32
+                  else
+                    if bf == 10_u32
+                      5_u32
+                    else
+                      if bf == 11_u32
+                        14_u32
+                      else
+                        if bf == 14_u32
+                          10_u32
+                        else
+                          if bf == 15_u32
+                            11_u32
+                          else
+                            if bf == 16_u32
+                              15_u32
+                            else
+                              if bf == 17_u32
+                                16_u32
+                              else
+                                if bf == 18_u32
+                                  17_u32
+                                else
+                                  if bf == 19_u32
+                                    18_u32
+                                  else
+                                    1_u32
+                                  end
+                                end
+                              end
+                            end
+                          end
+                        end
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
+# Maps D3D10_DDI_BLEND_OP (1..5) -> VkBlendOp (0..4).
+pub verified total def d3d11_blend_op_to_vk(op: UInt32) -> res: UInt32
+  ensures res <= 4_u32
+
+  if op >= 1_u32 && op <= 5_u32
+    op - 1_u32
+  else
+    0_u32
+  end
+end
+
 # Maps D3D10_DDI_CULL_MODE (1=NONE, 2=FRONT, 3=BACK) -> VkCullModeFlags (0=NONE, 1=FRONT, 2=BACK).
 pub verified total def d3d11_cull_mode_to_vk(cull: UInt32) -> res: UInt32
   ensures res <= 2_u32
@@ -501,6 +587,7 @@ pub struct Umd11View
   plane_slice: UInt32      # 0=Y/color, 1=UV (NV12/P010 planar views!)
   uav_flags: UInt32        # bit0=RAW, bit1=APPEND, bit2=COUNTER
   host_view_handle: UInt64 # Real host VkImageView handle when GPU-backed
+  bound_vk_img_h: UInt64   # Resource vk_img_h this VkImageView was created for (detects RotateResourceIdentities!)
   counter_buf_handle: UInt64
   resource_ptr: RawPtr
 end
@@ -544,6 +631,12 @@ pub struct Umd11BlendState
   logic_op_enable: UInt32
   rt0_blend_enable: UInt32
   rt0_write_mask: UInt32
+  rt0_src_color: UInt32
+  rt0_dst_color: UInt32
+  rt0_color_op: UInt32
+  rt0_src_alpha: UInt32
+  rt0_dst_alpha: UInt32
+  rt0_alpha_op: UInt32
 end
 
 #[repr(C)]
@@ -879,6 +972,9 @@ end
 
 # Inline-safe chunk size (3 KiB) when WoW64 SHM views lack mapped G2H/H2G BulkArena (`cap == 0`).
 pub const WOW64_INLINE_IO_CHUNK: UInt64 = 3072_u64
+# BulkArena-safe max single RPC chunk (256 KiB) so payload + 20B G2H / 8B H2G RPC header
+# NEVER exceeds 1 MiB BulkArena slots (fixes `BulkArena H2G spill failed len=1048584; quarantining q=14`!).
+pub const BULK_SAFE_IO_CHUNK: UInt64 = 262_144_u64
 
 pub verified total def gpu_io_chunk_len(remaining: UInt64, max_chunk: UInt64) -> res: UInt64
   requires remaining > 0_u64
@@ -890,6 +986,19 @@ pub verified total def gpu_io_chunk_len(remaining: UInt64, max_chunk: UInt64) ->
   if remaining > max_chunk then max_chunk else remaining end
 end
 
+pub verified total def effective_gpu_io_chunk_limit(arena_cap: UInt64) -> res: UInt64
+  ensures res >= 3072_u64
+  ensures res <= 262_144_u64
+  ensures (arena_cap > 65536_u64 ==> res + 64_u64 <= arena_cap / 2_u64)
+
+  if arena_cap > 65536_u64
+    half = arena_cap / 2_u64 - 64_u64
+    if half > BULK_SAFE_IO_CHUNK then BULK_SAFE_IO_CHUNK else half end
+  else
+    WOW64_INLINE_IO_CHUNK
+  end
+end
+
 pub trusted def gpu_write_memory_chunked!(
   mut cli: cc_gpu.VkGpuClient,
   mem_h: UInt64,
@@ -899,13 +1008,14 @@ pub trusted def gpu_write_memory_chunked!(
 ) -> Int32
   return cc_gw.VK_SUCCESS if byte_len == 0_u64
   return cc_gw.VK_ERROR_UNKNOWN if mem_h == 0_u64 || Ffi.null?(data_ptr)
-  if cli.tr.g2h_cap > 0_u64 || byte_len <= WOW64_INLINE_IO_CHUNK
+  max_chunk = effective_gpu_io_chunk_limit(cli.tr.g2h_cap)
+  if byte_len <= max_chunk
     return cli.write_memory_range!(mem_h, offset, data_ptr, byte_len)
   end
   mut pos: UInt64 = 0_u64
   mut rc = cc_gw.VK_SUCCESS
   while pos < byte_len
-    chunk = gpu_io_chunk_len(byte_len - pos, WOW64_INLINE_IO_CHUNK)
+    chunk = gpu_io_chunk_len(byte_len - pos, max_chunk)
     rc = cli.write_memory_range!(mem_h, offset + pos, Ffi.ptr_add(data_ptr, pos.to_i64), chunk)
     break if rc != cc_gw.VK_SUCCESS
     pos += chunk
@@ -922,13 +1032,14 @@ pub trusted def gpu_read_memory_chunked!(
 ) -> Int32
   return cc_gw.VK_SUCCESS if byte_len == 0_u64
   return cc_gw.VK_ERROR_UNKNOWN if mem_h == 0_u64 || Ffi.null?(out_ptr)
-  if cli.tr.h2g_cap > 0_u64 || byte_len <= WOW64_INLINE_IO_CHUNK
+  max_chunk = effective_gpu_io_chunk_limit(cli.tr.h2g_cap)
+  if byte_len <= max_chunk
     return cli.read_memory_range!(mem_h, offset, out_ptr, byte_len)
   end
   mut pos: UInt64 = 0_u64
   mut rc = cc_gw.VK_SUCCESS
   while pos < byte_len
-    chunk = gpu_io_chunk_len(byte_len - pos, WOW64_INLINE_IO_CHUNK)
+    chunk = gpu_io_chunk_len(byte_len - pos, max_chunk)
     rc = cli.read_memory_range!(mem_h, offset + pos, Ffi.ptr_add(out_ptr, pos.to_i64), chunk)
     break if rc != cc_gw.VK_SUCCESS
     pos += chunk
@@ -1347,12 +1458,14 @@ trusted def sync_one_stage_descriptors!(
     srv_obj = u_hcmd.read_vtable_slot(srv_base, t)
     mut iv = dummy_iv
     if !Ffi.null?(srv_obj) && u_hcmd.read_u32_at(srv_obj, Mem.offset_of[Umd11View, :magic]()) == UMD11_VIEW_MAGIC
-      cand_iv = u_hcmd.read_u64_at(srv_obj, Mem.offset_of[Umd11View, :host_view_handle]())
       sres = u_hcmd.read_ptr_at(srv_obj, Mem.offset_of[Umd11View, :resource_ptr]())
-      if cand_iv != 0_u64 && !Ffi.null?(sres) && u_hcmd.read_u32_at(sres, Mem.offset_of[Umd11Resource, :magic]()) == UMD11_RESOURCE_MAGIC
+      if !Ffi.null?(sres) && u_hcmd.read_u32_at(sres, Mem.offset_of[Umd11Resource, :magic]()) == UMD11_RESOURCE_MAGIC
         simg = u_hcmd.read_u64_at(sres, Mem.offset_of[Umd11Resource, :vk_img_h]())
         if simg != 0_u64 && simg != rt_img_h && simg != dsv_img_h
-          iv = cand_iv
+          cand_iv = device_ensure_view_vk_handle!(dev_ptr, srv_obj)
+          if cand_iv != 0_u64
+            iv = cand_iv
+          end
         end
       end
     end
@@ -1643,6 +1756,108 @@ pub trusted def device_submit_hcmd_and_wait!(dev_ptr: RawPtr, wait_gpu: Bool) ->
   ok
 end
 
+# Ensures an Umd11View's cached VkImageView still matches its resource's current vk_img_h
+# (recreates the VkImageView if DXGI RotateResourceIdentities rotated swapchain backbuffers!).
+pub trusted def device_ensure_view_vk_handle!(dev_ptr: RawPtr, h_view: RawPtr) -> UInt64
+  return 0_u64 if Ffi.null?(dev_ptr) || Ffi.null?(h_view)
+  iv_h = u_hcmd.read_u64_at(h_view, Mem.offset_of[Umd11View, :host_view_handle]())
+  return iv_h if !device_gpu_ready?(dev_ptr)
+  res_ptr = u_hcmd.read_ptr_at(h_view, Mem.offset_of[Umd11View, :resource_ptr]())
+  return iv_h if Ffi.null?(res_ptr)
+  return iv_h if u_hcmd.read_u32_at(res_ptr, Mem.offset_of[Umd11Resource, :magic]()) != UMD11_RESOURCE_MAGIC
+  cur_img = u_hcmd.read_u64_at(res_ptr, Mem.offset_of[Umd11Resource, :vk_img_h]())
+  return iv_h if cur_img == 0_u64
+  bound_img = u_hcmd.read_u64_at(h_view, Mem.offset_of[Umd11View, :bound_vk_img_h]())
+  return iv_h if iv_h != 0_u64 && bound_img == cur_img
+
+  # Swapchain resource was rotated -> flush in-flight HCMD, create fresh VkImageView for cur_img!
+  _ = device_submit_hcmd_and_wait!(dev_ptr, true)
+  vk_fmt = u_hcmd.read_u32_at(h_view, Mem.offset_of[Umd11View, :vk_format]())
+  eff_vk_fmt = if vk_fmt != 0_u32
+    vk_fmt.to_i32
+  else
+    rfmt = u_hcmd.read_u32_at(res_ptr, Mem.offset_of[Umd11Resource, :vk_format]())
+    if rfmt != 0_u32 then rfmt.to_i32 else u_fmts.VK_FORMAT_R8G8B8A8_UNORM.to_i32 end
+  end
+  res_dim = u_hcmd.read_u32_at(res_ptr, Mem.offset_of[Umd11Resource, :dimension]())
+  view_ty = if res_dim == u_ddi.D3D10DDIRESOURCE_TEXTURE1D
+    0_i32
+  elsif res_dim == u_ddi.D3D10DDIRESOURCE_TEXTURE3D
+    2_i32
+  else
+    1_i32
+  end
+  kind = u_hcmd.read_u32_at(h_view, Mem.offset_of[Umd11View, :view_kind]())
+  res_dxgi = u_hcmd.read_u32_at(res_ptr, Mem.offset_of[Umd11Resource, :dxgi_format]())
+  view_dxgi_raw = u_hcmd.read_u32_at(h_view, Mem.offset_of[Umd11View, :dxgi_format]())
+  eff_dxgi = if view_dxgi_raw != 0_u32 then view_dxgi_raw else res_dxgi end
+  swz_rgb = u_fmts.dxgi_view_swizzle_rgb(kind, eff_dxgi)
+  swz_a = u_fmts.dxgi_view_swizzle_a(kind, eff_dxgi)
+  is_depth = kind == 3_u32 ||
+    res_dxgi == u_fmts.DXGI_FORMAT_D32_FLOAT ||
+    res_dxgi == u_fmts.DXGI_FORMAT_D24_UNORM_S8_UINT ||
+    res_dxgi == u_fmts.DXGI_FORMAT_D16_UNORM ||
+    res_dxgi == u_fmts.DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+    res_dxgi == u_fmts.DXGI_FORMAT_R24G8_TYPELESS ||
+    res_dxgi == u_fmts.DXGI_FORMAT_R32G8X24_TYPELESS
+  aspect = if is_depth then cc_gw.VK_IMAGE_ASPECT_DEPTH else cc_gw.VK_IMAGE_ASPECT_COLOR end
+  res_mips = u_hcmd.read_u32_at(res_ptr, Mem.offset_of[Umd11Resource, :mip_levels]())
+  view_mips = if kind == 2_u32 && res_mips > 0_u32 then res_mips else 1_u32 end
+
+  mut new_iv: UInt64 = 0_u64
+  mut cli = device_load_gpu_cli(dev_ptr)
+  if cli.create_image_view_swizzled!(cur_img, view_ty, eff_vk_fmt, swz_rgb, swz_rgb, swz_rgb, swz_a, aspect, 0_u32, view_mips, 0_u32, 1_u32, mut new_iv) == cc_gw.VK_SUCCESS && new_iv != 0_u64
+    if iv_h != 0_u64
+      _ = cli.destroy_image_view!(iv_h)
+    end
+    device_store_gpu_cli!(dev_ptr, cli)
+    u_hcmd.write_u64_at!(h_view, Mem.offset_of[Umd11View, :host_view_handle](), new_iv)
+    u_hcmd.write_u64_at!(h_view, Mem.offset_of[Umd11View, :bound_vk_img_h](), cur_img)
+    return new_iv
+  end
+  device_store_gpu_cli!(dev_ptr, cli)
+  iv_h
+end
+
+# Flushes the recorded HCMD stream early if less than `needed_bytes` remain in the 64 KiB buffer.
+pub trusted def device_ensure_hcmd_space!(dev_ptr: RawPtr, needed_bytes: UInt64)
+  return if Ffi.null?(dev_ptr) || !device_gpu_ready?(dev_ptr)
+  rec = device_load_hcmd_rec(dev_ptr)
+  if rec.byte_len + needed_bytes > HCMD_STREAM_CAP
+    _ = device_submit_hcmd_and_wait!(dev_ptr, false)
+  end
+end
+
+# Transitions a presented/shared VkImage into VK_IMAGE_LAYOUT_GENERAL under hcmd_lock so
+# helios-host WDDM scanout copy_image_to_buffer_with_waits!(..., VK_IMAGE_LAYOUT_GENERAL)
+# always observes a valid layout (never undefined/black pixels from COLOR_ATTACHMENT_OPTIMAL).
+pub trusted def device_transition_resource_to_general!(dev_ptr: RawPtr, res_ptr: RawPtr)
+  return if Ffi.null?(dev_ptr) || Ffi.null?(res_ptr) || !device_gpu_ready?(dev_ptr)
+  img_h = u_hcmd.read_u64_at(res_ptr, Mem.offset_of[Umd11Resource, :vk_img_h]())
+  return if img_h == 0_u64
+  cur_lay = u_hcmd.read_u32_at(res_ptr, Mem.offset_of[Umd11Resource, :vk_layout]())
+  return if cur_lay == cc_gw.VK_IMAGE_LAYOUT_GENERAL
+  raw_ml = u_hcmd.read_u32_at(res_ptr, Mem.offset_of[Umd11Resource, :mip_levels]())
+  raw_layers = u_hcmd.read_u32_at(res_ptr, Mem.offset_of[Umd11Resource, :depth_or_layers]())
+  ml = if raw_ml > 0_u32 then raw_ml else 1_u32 end
+  layers = if raw_layers > 0_u32 then raw_layers else 1_u32 end
+  device_hcmd_lock_acquire!(dev_ptr)
+  mut rec = device_load_hcmd_rec(dev_ptr)
+  if rec.byte_len + 128_u64 > HCMD_STREAM_CAP
+    _ = device_submit_hcmd_and_wait_locked!(dev_ptr, false)
+    rec = device_load_hcmd_rec(dev_ptr)
+  end
+  _ = rec.cmd_pipeline_barrier2_image64!(
+    VK_STAGE2_ALL_COMMANDS, VK_ACCESS2_COLOR_ATTACHMENT_WRITE | VK_ACCESS2_MEMORY_WRITE,
+    VK_STAGE2_TRANSFER, VK_ACCESS2_TRANSFER_READ,
+    img_h, cur_lay, cc_gw.VK_IMAGE_LAYOUT_GENERAL, cc_gw.VK_IMAGE_ASPECT_COLOR,
+    0_u32, ml, 0_u32, layers
+  )
+  device_store_hcmd_rec!(dev_ptr, rec)
+  u_hcmd.write_u32_at!(res_ptr, Mem.offset_of[Umd11Resource, :vk_layout](), cc_gw.VK_IMAGE_LAYOUT_GENERAL)
+  device_hcmd_lock_release!(dev_ptr)
+end
+
 # Looks up or compiles a real host-GPU Vulkan 1.3 Dynamic Rendering graphics pipeline via
 # OP_VK_CREATE_GRAPHICS_PIPELINES (0x0196) matching the currently bound shaders, IA layout, MSAA & states.
 pub trusted def device_get_or_create_gfx_pipeline!(
@@ -1669,11 +1884,19 @@ pub trusted def device_get_or_create_gfx_pipeline!(
   fill_d3d = if !Ffi.null?(rs_ptr) then u_hcmd.read_u32_at(rs_ptr, Mem.offset_of[Umd11RasterizerState, :fill_mode]()) else 3_u32 end
   rast_key = (cull_d3d & 0xF_u32) | ((front_ccw & 1_u32) << 4_u32) | ((fill_d3d & 0xF_u32) << 8_u32) | ((eff_samples & 0xF_u32) << 12_u32)
 
-  # Blend state (D3D11 default: blend disabled, write mask 0xF)
+  # Blend state (D3D11 default: blend disabled, ONE/ZERO/ADD, write mask 0xF)
   bs_ptr = u_hcmd.read_ptr_at(cp, Mem.offset_of[Umd11ContextState, :blend_state]())
   rt0_bl = if !Ffi.null?(bs_ptr) then u_hcmd.read_u32_at(bs_ptr, Mem.offset_of[Umd11BlendState, :rt0_blend_enable]()) else 0_u32 end
   rt0_wm = if !Ffi.null?(bs_ptr) then u_hcmd.read_u32_at(bs_ptr, Mem.offset_of[Umd11BlendState, :rt0_write_mask]()) else 0xF_u32 end
-  blend_key = (rt0_bl & 1_u32) | ((rt0_wm & 0xF_u32) << 4_u32)
+  rt0_sc = if !Ffi.null?(bs_ptr) then u_hcmd.read_u32_at(bs_ptr, Mem.offset_of[Umd11BlendState, :rt0_src_color]()) else 1_u32 end
+  rt0_dc = if !Ffi.null?(bs_ptr) then u_hcmd.read_u32_at(bs_ptr, Mem.offset_of[Umd11BlendState, :rt0_dst_color]()) else 0_u32 end
+  rt0_cop = if !Ffi.null?(bs_ptr) then u_hcmd.read_u32_at(bs_ptr, Mem.offset_of[Umd11BlendState, :rt0_color_op]()) else 0_u32 end
+  rt0_sa = if !Ffi.null?(bs_ptr) then u_hcmd.read_u32_at(bs_ptr, Mem.offset_of[Umd11BlendState, :rt0_src_alpha]()) else 1_u32 end
+  rt0_da = if !Ffi.null?(bs_ptr) then u_hcmd.read_u32_at(bs_ptr, Mem.offset_of[Umd11BlendState, :rt0_dst_alpha]()) else 0_u32 end
+  rt0_aop = if !Ffi.null?(bs_ptr) then u_hcmd.read_u32_at(bs_ptr, Mem.offset_of[Umd11BlendState, :rt0_alpha_op]()) else 0_u32 end
+  blend_key = (rt0_bl & 1_u32) | ((rt0_wm & 0xF_u32) << 1_u32) |
+    ((rt0_sc & 0x1F_u32) << 5_u32) | ((rt0_dc & 0x1F_u32) << 10_u32) | ((rt0_cop & 0x7_u32) << 15_u32) |
+    ((rt0_sa & 0x1F_u32) << 18_u32) | ((rt0_da & 0x1F_u32) << 23_u32) | ((rt0_aop & 0x7_u32) << 28_u32)
 
   # Depth-stencil state (only enable depth test/write if a DSV is actually bound!)
   ds_ptr = u_hcmd.read_ptr_at(cp, Mem.offset_of[Umd11ContextState, :ds_state]())
@@ -1707,6 +1930,7 @@ pub trusted def device_get_or_create_gfx_pipeline!(
   # Cache miss -> construct exact VkGfxPipelineDynSpec and compile on host physical GPU!
   pl_h = u_hcmd.read_u64_at(dev_ptr, Mem.offset_of[Umd11Device, :vk_pipe_layout]())
   mut spec = cc_gw.VkGfxPipelineDynSpec.create(vs_vk_h, ps_vk_h, pl_h, rtv_vk_fmt.to_i32)
+  spec.dyn_blend_constants = true
   spec.topology = d3d11_topology_to_vk(topo)
   spec.polygon_mode = if fill_d3d == 2_u32 then 1_i32 else 0_i32 end
   spec.cull_mode = d3d11_cull_mode_to_vk(cull_d3d)
@@ -1717,7 +1941,16 @@ pub trusted def device_get_or_create_gfx_pipeline!(
   spec.depth_test = d_en != 0_u32
   spec.depth_write = d_wr != 0_u32
   if rt0_bl != 0_u32
-    spec.blend_atts[0] = cc_gw.VkColorBlendAtt.alpha_blend
+    spec.blend_atts[0] = cc_gw.VkColorBlendAtt.new(
+      blend_enable: 1_u32,
+      src_color: rt0_sc,
+      dst_color: rt0_dc,
+      color_op: rt0_cop,
+      src_alpha: rt0_sa,
+      dst_alpha: rt0_da,
+      alpha_op: rt0_aop,
+      write_mask: rt0_wm & 0xF_u32
+    )
   else
     mut ba = cc_gw.VkColorBlendAtt.opaque
     ba.write_mask = rt0_wm & 0xF_u32
@@ -1920,6 +2153,44 @@ pub trusted def init_device_in_place!(
   u_hcmd.write_u32_at!(cp, Mem.offset_of[Umd11ContextState, :sample_mask](), 0xFFFF_FFFF_u32)
   u_hcmd.write_u32_at!(cp, Mem.offset_of[Umd11ContextState, :text_filter_w](), 1_u32)
   u_hcmd.write_u32_at!(cp, Mem.offset_of[Umd11ContextState, :text_filter_h](), 1_u32)
+  # D3D11 default BlendFactor is (1.0, 1.0, 1.0, 1.0), NOT (0, 0, 0, 0)!
+  bf_p = Ffi.ptr_add(cp, Mem.offset_of[Umd11ContextState, :blend_factor]())
+  u_hcmd.write_u32_at!(bf_p, 0_u64, cc_gw.VK_F32_ONE_BITS)
+  u_hcmd.write_u32_at!(bf_p, 4_u64, cc_gw.VK_F32_ONE_BITS)
+  u_hcmd.write_u32_at!(bf_p, 8_u64, cc_gw.VK_F32_ONE_BITS)
+  u_hcmd.write_u32_at!(bf_p, 12_u64, cc_gw.VK_F32_ONE_BITS)
+end
+
+# Formally verified D3D10_DDI_TEXTURE_ADDRESS_MODE (1..5) -> VkSamplerAddressMode (0..4)
+pub verified total def d3d11_address_mode_to_vk(addr: UInt32) -> res: Int32
+  ensures res >= 0_i32 && res <= 4_i32
+  ensures (addr == 1_u32 ==> res == 0_i32)
+  ensures (addr == 2_u32 ==> res == 1_i32)
+  ensures (addr == 3_u32 ==> res == 2_i32)
+  ensures (addr == 4_u32 ==> res == 3_i32)
+  ensures (addr == 5_u32 ==> res == 4_i32)
+
+  if addr == 1_u32
+    0_i32
+  else
+    if addr == 2_u32
+      1_i32
+    else
+      if addr == 3_u32
+        2_i32
+      else
+        if addr == 4_u32
+          3_i32
+        else
+          if addr == 5_u32
+            4_i32
+          else
+            2_i32
+          end
+        end
+      end
+    end
+  end
 end
 
 pub trusted def device_set_error!(dev_ptr: RawPtr, hr: Int32)

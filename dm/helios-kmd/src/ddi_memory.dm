@@ -468,6 +468,12 @@ pub trusted def ddi_create_allocation(miniport_ctx: RawPtr, arg_ptr: RawPtr) -> 
         Mem.volatile_write_u64(sid_slot, global_id + 1_u64)
       end
       Mem.volatile_write_u64(umd_dst + Mem.offset_of[abi.HeliosUmdPrivateDriverData, :global_surf_id](), global_id)
+      # Write authoritative host gid back to [IN/OUT] pAllocationPrivateDriverData so dxgkrnl hands
+      # the live global_surf_id to DWM / UMD11 ddi_open_resource (prevents vk_img_h == 0 black primary!).
+      if p_priv != 0_u64 && priv_sz.to_u64 >= Mem.size_of[abi.HeliosUmdPrivateDriverData]() &&
+         Mem.volatile_read_u32(p_priv) == abi.HELIOS_UMD_PRIVATE_DATA_MAGIC
+        Mem.volatile_write_u64(p_priv + Mem.offset_of[abi.HeliosUmdPrivateDriverData, :global_surf_id](), global_id)
+      end
       Mem.volatile_write_u8(a_addr + Mem.offset_of[adp.HeliosKmdAllocation, :is_standard_surface](), 1_u8)
     else
       pay = wire.encode_surface_id(global_id)

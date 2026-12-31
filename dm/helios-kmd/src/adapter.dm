@@ -125,6 +125,7 @@ pub struct HeliosKmdAdapter
   edid_size: UInt32
   edid_data: FixedArray[UInt8, 128]
   active_primary_surf_id: UInt64
+  active_primary_phys_addr: UInt64
   active_present_id: UInt64
   last_vsync_seq: UInt64
   last_vsync_ts: UInt64
@@ -199,7 +200,7 @@ pub def adapter_send_wddm_cmd(
   payload: wire.EncodedWddmPayload,
   use_present_db: Bool
 ) -> Bool
-  return false if adp_addr == 0_u64
+  return false if adp_addr == 0_u64 || nt.current_irql > 2_u8
   shm_ready = Mem.volatile_read_u8(adp_addr + Mem.offset_of[HeliosKmdAdapter, :shm_ready]())
   return false if shm_ready == 0_u8
 

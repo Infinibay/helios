@@ -959,7 +959,7 @@ def find_matching_endswitch(insts: Array[dec.DxbcInst], start_idx: Int64) -> Opt
   None
 end
 
-pub def compile_dxbc_full(dxbc_bytes: Bytes, spirv_ver: UInt32 = ops.SPIRV_VERSION_1_5) -> Result[t0.LoweredShader, t0.LowerError]
+pub def compile_dxbc_full(dxbc_bytes: Bytes, spirv_ver: UInt32 = ops.SPIRV_VERSION_1_5, dual_src_o1: Bool = false) -> Result[t0.LoweredShader, t0.LowerError]
   container = match cont.parse_dxbc_container(dxbc_bytes)
     when Ok(c)  then c
     when Err(e) then return Err(t0.LowerError::ContainerError(e))
@@ -1054,7 +1054,7 @@ pub def compile_dxbc_full(dxbc_bytes: Bytes, spirv_ver: UInt32 = ops.SPIRV_VERSI
     cf_stack: Array[t0.CfFrame].new
   )
 
-  _ = try ctx.init_declarations!(d_t0, prog)
+  _ = try ctx.init_declarations!(d_t0, prog, dual_src_o1)
   t1_st = t1.Tier1State.create
   t1_st.init_indexable_temps!(mut ctx.b, d)
   t2_st = Tier2State.create

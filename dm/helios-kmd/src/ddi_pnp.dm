@@ -457,13 +457,17 @@ pub trusted def ddi_interrupt_routine(miniport_ctx: RawPtr, message_number: UInt
   mut need_dpc = false
 
   # Vec 0: 60 Hz VSync -> DXGK_INTERRUPT_CRTC_VSYNC strictly at DIRQL
+  # Must populate CrtcVsync.PhysicalAddress (+16) so dxgkrnl retires pending VSync flips (prevents TDR 0x116!).
   if (bits & abi.HELIOS_IRQ_VSYNC) != 0_u32
     seq_lo = adp.bar2_read32(adp_addr, abi.REG_VSYNC_SEQ_LO).to_u64
     seq_hi = adp.bar2_read32(adp_addr, abi.REG_VSYNC_SEQ_HI).to_u64
     Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :last_vsync_seq](), seq_lo | (seq_hi << 32_u64))
+    prim_phys = Mem.volatile_read_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :active_primary_phys_addr]())
     nt.zero_mem(notify_buf, 160_u64)
     Mem.volatile_write_u32(notify_buf + 0_u64, abi.DXGK_INTERRUPT_CRTC_VSYNC)
-    Mem.volatile_write_u32(notify_buf + 8_u64, 0_u32) # VidPnTargetId = 0
+    Mem.volatile_write_u32(notify_buf + 8_u64, 0_u32)       # VidPnTargetId = 0
+    Mem.volatile_write_u64(notify_buf + 16_u64, prim_phys)  # CrtcVsync.PhysicalAddress
+    Mem.volatile_write_u32(notify_buf + 24_u64, 0_u32)      # PhysicalAdapterIndex = 0
     adp.dxgk_cb_notify_interrupt(adp_addr, notify_buf)
     need_dpc = true
   end

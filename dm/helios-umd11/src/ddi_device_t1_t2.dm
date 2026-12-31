@@ -366,7 +366,8 @@ end
   mut v = u_sm.Umd11View.new(
     magic: u_sm.UMD11_VIEW_MAGIC, view_kind: 4_u32, dxgi_format: fmt, vk_format: u_fmts.dxgi_format_to_vk(fmt),
     first_mip: 0_u32, mip_count: 1_u32, first_slice: 0_u32, slice_count: 1_u32,
-    plane_slice: 0_u32, uav_flags: 1_u32, host_view_handle: hh, counter_buf_handle: cnt_h, resource_ptr: res_ptr
+    plane_slice: 0_u32, uav_flags: 1_u32, host_view_handle: hh, bound_vk_img_h: 0_u64,
+    counter_buf_handle: cnt_h, resource_ptr: res_ptr
   )
   u_hcmd.mem_copy!(h_uav, Mem.addr_of(v), Mem.size_of[u_sm.Umd11View]())
 end
@@ -649,8 +650,45 @@ pub trusted def ddi_ds_set_shader(h_device: RawPtr, h_shader: RawPtr)
 end
 
 #[extern_c(no_unwind, system)]
-pub trusted def ddi_set_shader_with_ifaces(h_device: RawPtr, h_shader: RawPtr, num_ifaces: UInt32, p_ifaces: RawPtr, p_iface_data: RawPtr)
-  _ = h_device; _ = h_shader; _ = num_ifaces; _ = p_ifaces; _ = p_iface_data
+pub trusted def ddi_ps_set_shader_with_ifaces(h_device: RawPtr, h_shader: RawPtr, num_ifaces: UInt32, p_ifaces: RawPtr, p_iface_data: RawPtr)
+  _ = num_ifaces; _ = p_ifaces; _ = p_iface_data
+  return if Ffi.null?(h_device)
+  u_hcmd.write_ptr_at!(stage_bindings_ptr(h_device, u_sm.STAGE_PS), Mem.offset_of[u_sm.StageBindings, :shader](), h_shader)
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_vs_set_shader_with_ifaces(h_device: RawPtr, h_shader: RawPtr, num_ifaces: UInt32, p_ifaces: RawPtr, p_iface_data: RawPtr)
+  _ = num_ifaces; _ = p_ifaces; _ = p_iface_data
+  return if Ffi.null?(h_device)
+  u_hcmd.write_ptr_at!(stage_bindings_ptr(h_device, u_sm.STAGE_VS), Mem.offset_of[u_sm.StageBindings, :shader](), h_shader)
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_gs_set_shader_with_ifaces(h_device: RawPtr, h_shader: RawPtr, num_ifaces: UInt32, p_ifaces: RawPtr, p_iface_data: RawPtr)
+  _ = num_ifaces; _ = p_ifaces; _ = p_iface_data
+  return if Ffi.null?(h_device)
+  u_hcmd.write_ptr_at!(stage_bindings_ptr(h_device, u_sm.STAGE_GS), Mem.offset_of[u_sm.StageBindings, :shader](), h_shader)
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_hs_set_shader_with_ifaces(h_device: RawPtr, h_shader: RawPtr, num_ifaces: UInt32, p_ifaces: RawPtr, p_iface_data: RawPtr)
+  _ = num_ifaces; _ = p_ifaces; _ = p_iface_data
+  return if Ffi.null?(h_device)
+  u_hcmd.write_ptr_at!(stage_bindings_ptr(h_device, u_sm.STAGE_HS), Mem.offset_of[u_sm.StageBindings, :shader](), h_shader)
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_ds_set_shader_with_ifaces(h_device: RawPtr, h_shader: RawPtr, num_ifaces: UInt32, p_ifaces: RawPtr, p_iface_data: RawPtr)
+  _ = num_ifaces; _ = p_ifaces; _ = p_iface_data
+  return if Ffi.null?(h_device)
+  u_hcmd.write_ptr_at!(stage_bindings_ptr(h_device, u_sm.STAGE_DS), Mem.offset_of[u_sm.StageBindings, :shader](), h_shader)
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def ddi_cs_set_shader_with_ifaces(h_device: RawPtr, h_shader: RawPtr, num_ifaces: UInt32, p_ifaces: RawPtr, p_iface_data: RawPtr)
+  _ = num_ifaces; _ = p_ifaces; _ = p_iface_data
+  return if Ffi.null?(h_device)
+  u_hcmd.write_ptr_at!(stage_bindings_ptr(h_device, u_sm.STAGE_CS), Mem.offset_of[u_sm.StageBindings, :shader](), h_shader)
 end
 
 #[extern_c(no_unwind, system)]
@@ -904,12 +942,12 @@ trusted def fill_d3d11_1_device_funcs_part3!(p_funcs: RawPtr)
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CREATE_CMDLIST, Ffi.fn_addr(ddi_create_cmdlist))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DESTROY_CMDLIST, Ffi.fn_addr(ddi_destroy_cmdlist))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CALC_PRIV_TESS_SHADER_SIZE, Ffi.fn_addr(u_t0.ddi_calc_private_shader_size))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_PS_SET_SHADER_WITH_IFACES, Ffi.fn_addr(ddi_set_shader_with_ifaces))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_VS_SET_SHADER_WITH_IFACES, Ffi.fn_addr(ddi_set_shader_with_ifaces))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_GS_SET_SHADER_WITH_IFACES, Ffi.fn_addr(ddi_set_shader_with_ifaces))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_HS_SET_SHADER_WITH_IFACES, Ffi.fn_addr(ddi_set_shader_with_ifaces))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DS_SET_SHADER_WITH_IFACES, Ffi.fn_addr(ddi_set_shader_with_ifaces))
-  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CS_SET_SHADER_WITH_IFACES, Ffi.fn_addr(ddi_set_shader_with_ifaces))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_PS_SET_SHADER_WITH_IFACES, Ffi.fn_addr(ddi_ps_set_shader_with_ifaces))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_VS_SET_SHADER_WITH_IFACES, Ffi.fn_addr(ddi_vs_set_shader_with_ifaces))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_GS_SET_SHADER_WITH_IFACES, Ffi.fn_addr(ddi_gs_set_shader_with_ifaces))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_HS_SET_SHADER_WITH_IFACES, Ffi.fn_addr(ddi_hs_set_shader_with_ifaces))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_DS_SET_SHADER_WITH_IFACES, Ffi.fn_addr(ddi_ds_set_shader_with_ifaces))
+  u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CS_SET_SHADER_WITH_IFACES, Ffi.fn_addr(ddi_cs_set_shader_with_ifaces))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CREATE_COMPUTE_SHADER, Ffi.fn_addr(ddi_create_compute_shader))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CS_SET_SHADER, Ffi.fn_addr(ddi_cs_set_shader))
   u_hcmd.write_vtable_slot!(p_funcs, u_ddi.DF_CS_SET_SHADER_RESOURCES, Ffi.fn_addr(ddi_cs_set_srvs))

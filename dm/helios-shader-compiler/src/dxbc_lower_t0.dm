@@ -208,7 +208,7 @@ impl DxbcLowerCtx
     end
   end
 
-  pub def init_declarations!(d: decls.DxbcDecls, prog: dec.DxbcProgram) -> Result[Unit, LowerError]
+  pub def init_declarations!(d: decls.DxbcDecls, prog: dec.DxbcProgram, dual_src_o1: Bool = false) -> Result[Unit, LowerError]
     v4f = @b.ty_vec4_f32!
     zero_v4f = @b.const_null!(v4f)
 
@@ -425,8 +425,18 @@ impl DxbcLowerCtx
         ety = comp_type_to_spv_scalar!(outp.comp_type)
         vty = @b.ty_vec!(ety, cc)
         v_id = @b.add_global_var!(ops.SC_OUTPUT, vty)
-        loc = if @stage == abi.STAGE_PS && outp.sys_val == cont.SV_TARGET then outp.semantic_index else outp.reg_idx end
+        is_dual = dual_src_o1 && @stage == abi.STAGE_PS && d.outputs.size == 2 && outp.sys_val == cont.SV_TARGET && outp.reg_idx <= 1_u32
+        loc = if is_dual
+          0_u32
+        elsif @stage == abi.STAGE_PS && outp.sys_val == cont.SV_TARGET
+          outp.semantic_index
+        else
+          outp.reg_idx
+        end
         @b.decorate1!(v_id, ops.DEC_LOCATION, loc)
+        if is_dual
+          @b.decorate1!(v_id, ops.DEC_INDEX, outp.reg_idx)
+        end
         if outp.first_comp > 0_u32
           @b.decorate1!(v_id, ops.DEC_COMPONENT, outp.first_comp)
         end

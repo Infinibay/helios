@@ -9,7 +9,6 @@ import helios_shader_compiler.main as sc_main
 import helios_shader_compiler.shader_cache as sc_cache
 import helios_shader_compiler.binding_abi as sc_abi
 import helios_shader_compiler.spirv_ops as sc_ops
-import helios_shader_compiler.dxbc_lower_t0 as sc_t0
 import helios_shader_compiler.dxbc_lower_t2 as sc_t2
 import helios_client_core.win_heap as cc_heap
 import ddi_abi as u_ddi
@@ -151,7 +150,7 @@ pub trusted def compile_raw_sm4_for_umd11!(
     wi += 1_u32
   end
 
-  lowered = match sc_t2.compile_dxbc_full(dxbc.as_bytes, sc_ops.SPIRV_VERSION_1_5)
+  lowered = match sc_t2.compile_dxbc_full(dxbc.as_bytes, sc_ops.SPIRV_VERSION_1_5, stage == u_hcmd.STAGE_PS)
     when Ok(v)  then v
     when Err(_) then return None
   end

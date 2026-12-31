@@ -372,6 +372,13 @@ pub struct D3dDdiCbDeallocate
   HandleList: RawPtr
 end
 
+# D3DDDICB_SETDISPLAYMODE (8B x64 & x86; verified vs live Win11 d3d11!0x88DA0)
+#[repr(C)]
+pub struct D3dDdiCbSetDisplayMode
+  hPrimaryAllocation: UInt32
+  PrivateDriverFormatAttribute: UInt32
+end
+
 # D3DDDI_OPENALLOCATIONINFO (24B x64 / 12B x86)
 #[repr(C)]
 pub struct D3dDdiOpenAllocationInfo

@@ -142,6 +142,7 @@ pub const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN: Int32 = 5_i32
 
 pub const VK_DYNAMIC_STATE_VIEWPORT: Int32 = 0_i32
 pub const VK_DYNAMIC_STATE_SCISSOR: Int32 = 1_i32
+pub const VK_DYNAMIC_STATE_BLEND_CONSTANTS: Int32 = 5_i32
 pub const VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT: Int32 = 1000267003_i32
 pub const VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT: Int32 = 1000267004_i32
 
@@ -373,6 +374,7 @@ pub struct VkGfxPipelineDynSpec
   depth_fmt: Int32
   stencil_fmt: Int32
   dyn_viewport_scissor_with_count: Bool
+  dyn_blend_constants: Bool
   depth_clip_neg_one_to_one: Bool
   rasterization_samples: UInt32
 end
@@ -403,7 +405,8 @@ impl VkGfxPipelineDynSpec
       va_count: 0_u32, vas: FixedArray.filled(VkVertexAttr.new(location: 0_u32, binding: 0_u32, format: 0_i32, offset: 0_u32)),
       color_att_count: if color_fmt != 0_i32 then 1_u32 else 0_u32 end,
       color_fmts: cfmts, blend_atts: bls, depth_fmt: 0_i32, stencil_fmt: 0_i32,
-      dyn_viewport_scissor_with_count: false, depth_clip_neg_one_to_one: false,
+      dyn_viewport_scissor_with_count: false, dyn_blend_constants: false,
+      depth_clip_neg_one_to_one: false,
       rasterization_samples: 1_u32
     )
   end
@@ -529,13 +532,16 @@ def write_gfx_fixed_states!(mut w: WireBuf, spec: VkGfxPipelineDynSpec)
     w.write_u32!(ba.src_alpha); w.write_u32!(ba.dst_alpha); w.write_u32!(ba.alpha_op)
     w.write_u32!(ba.write_mask)
   end
-  w.write_u32!(0_u32); w.write_u32!(0_u32); w.write_u32!(0_u32); w.write_u32!(0_u32)
-  # Dynamic states: VIEWPORT + SCISSOR (or WITH_COUNT variants)
-  w.write_u32!(2_u32)
+  w.write_u32!(VK_F32_ONE_BITS); w.write_u32!(VK_F32_ONE_BITS); w.write_u32!(VK_F32_ONE_BITS); w.write_u32!(VK_F32_ONE_BITS)
+  # Dynamic states: VIEWPORT + SCISSOR (or WITH_COUNT variants) + optional BLEND_CONSTANTS
+  w.write_u32!(if spec.dyn_blend_constants then 3_u32 else 2_u32 end)
   if spec.dyn_viewport_scissor_with_count
     w.write_i32!(VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT); w.write_i32!(VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT)
   else
     w.write_i32!(VK_DYNAMIC_STATE_VIEWPORT); w.write_i32!(VK_DYNAMIC_STATE_SCISSOR)
+  end
+  if spec.dyn_blend_constants
+    w.write_i32!(VK_DYNAMIC_STATE_BLEND_CONSTANTS)
   end
 end
 

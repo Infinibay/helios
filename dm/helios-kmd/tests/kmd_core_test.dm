@@ -498,6 +498,39 @@ def test_wddm_submit_fence_clamp_and_irql_regressions!
   test.eq!(pnp_src.contains?("adapter_reset_hw_fences"), true)
   test.eq!(pnp_src.contains?("sync.clamp_hw_fence_to_submitted"), true)
   test.eq!(pnp_src.contains?("abi.DXGK_INTERRUPT_DMA_PREEMPTED"), true)
+
+  # Bug 5 (DIRQL spinlock BSOD / WinRE regression):
+  # adapter_send_wddm_cmd MUST reject DIRQL (nt.current_irql > 2) BEFORE calling ke_acquire_spin_lock_raise_to_dpc,
+  # and ddi_set_vidpn_source_address MUST guard nt.current_irql <= 2 before calling adapter_send_wddm_cmd!
+  adp_src = match fs.read_string("src/adapter.dm") when Ok(s) then s when Err(_) then "".to_string end
+  test.eq!(adp_src.len > 0, true)
+  send_body = extract_fn_section(adp_src, "pub def adapter_send_wddm_cmd(", "pub def adapter_call_wddm_rpc_u64(")
+  test.eq!(send_body.len > 0, true)
+  test.eq!(send_body.contains?("nt.current_irql > 2_u8"), true)
+  svsa_body = extract_fn_section(submit_src, "pub trusted def ddi_set_vidpn_source_address", "pub trusted def ddi_pin_direct_flip_resources")
+  test.eq!(svsa_body.len > 0, true)
+  test.eq!(svsa_body.contains?("nt.current_irql <= 2_u8"), true)
+  test.eq!(svsa_body.contains?("ring_present_doorbell"), true)
+  test.eq!(svsa_body.contains?("active_primary_phys_addr"), true)
+
+  # Bug 6 (0x116 VIDEO_TDR_FAILURE regression):
+  # DXGK_INTERRUPT_CRTC_VSYNC MUST report CrtcVsync.PhysicalAddress (+16) from active_primary_phys_addr
+  # so dxgkrnl retires VSync flips instead of timing out every 2s into BugCheck 0x116, and
+  # ddi_reset_from_timeout MUST call adapter_reset_hw_fences!
+  isr_body = extract_fn_section(pnp_src, "pub trusted def ddi_interrupt_routine", "pub trusted def ddi_dpc_routine")
+  test.eq!(isr_body.len > 0, true)
+  test.eq!(isr_body.contains?("active_primary_phys_addr"), true)
+  test.eq!(isr_body.contains?("notify_buf + 16_u64"), true)
+  rft_body = extract_fn_section(submit_src, "pub trusted def ddi_reset_from_timeout", "pub trusted def ddi_restart_from_timeout")
+  test.eq!(rft_body.len > 0, true)
+  test.eq!(rft_body.contains?("adapter_reset_hw_fences"), true)
+
+  # Bug 7 (Black DWM standard primary regression):
+  # ddi_create_allocation MUST write authoritative host gid back to [IN/OUT] p_priv so OpenResource imports it!
+  mem_src = match fs.read_string("src/ddi_memory.dm") when Ok(s) then s when Err(_) then "".to_string end
+  ca_body = extract_fn_section(mem_src, "pub trusted def ddi_create_allocation", "pub trusted def ddi_open_allocation")
+  test.eq!(ca_body.len > 0, true)
+  test.eq!(ca_body.contains?("p_priv + Mem.offset_of[abi.HeliosUmdPrivateDriverData, :global_surf_id]()"), true)
 end
 
 def main

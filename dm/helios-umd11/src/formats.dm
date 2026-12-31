@@ -206,10 +206,60 @@ pub const D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED: UInt32 = 0x8000_0000_u32
 # 3. Formally Verified Total Format Translation & Properties (dm verify)
 # ============================================================================
 
+# Vulkan VkComponentSwizzle enum values
+pub const VK_COMPONENT_SWIZZLE_IDENTITY: Int32 = 0_i32
+pub const VK_COMPONENT_SWIZZLE_ZERO: Int32 = 1_i32
+pub const VK_COMPONENT_SWIZZLE_ONE: Int32 = 2_i32
+pub const VK_COMPONENT_SWIZZLE_R: Int32 = 3_i32
+
 pub verified total def dxgi_format_a8_swizzle_needed?(fmt: UInt32) -> res: Bool
   ensures res == (fmt == 65_u32)
 
   fmt == DXGI_FORMAT_A8_UNORM
+end
+
+pub verified total def dxgi_format_xrgb_alpha_one_needed?(fmt: UInt32) -> res: Bool
+  ensures res == (fmt == 88_u32 || fmt == 93_u32)
+
+  fmt == DXGI_FORMAT_B8G8R8X8_UNORM || fmt == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+end
+
+# SRV (view_kind == 2) RGB component swizzle: A8_UNORM -> ZERO (1), all other formats/views -> IDENTITY (0).
+# Guarantees RTV (kind == 1) and DSV (kind == 3) always keep identity swizzle (Vulkan VUID-06129).
+pub verified total def dxgi_view_swizzle_rgb(view_kind: UInt32, fmt: UInt32) -> res: Int32
+  ensures (view_kind != 2_u32 ==> res == 0_i32)
+  ensures (view_kind == 2_u32 && fmt == 65_u32 ==> res == 1_i32)
+  ensures (view_kind == 2_u32 && fmt != 65_u32 ==> res == 0_i32)
+
+  if view_kind == 2_u32 && fmt == 65_u32
+    VK_COMPONENT_SWIZZLE_ZERO
+  else
+    VK_COMPONENT_SWIZZLE_IDENTITY
+  end
+end
+
+# SRV (view_kind == 2) Alpha component swizzle:
+#   - A8_UNORM (65) mapped to VK_FORMAT_R8_UNORM -> R (3) so DirectWrite glyph masks sample coverage in .a
+#   - B8G8R8X8_UNORM (88) / SRGB (93) -> ONE (2) so XRGB surfaces with X=0x00 sample opaque alpha=1.0
+#   - RTV (kind == 1) / DSV (kind == 3) / all other formats -> IDENTITY (0) (Vulkan VUID-06129).
+pub verified total def dxgi_view_swizzle_a(view_kind: UInt32, fmt: UInt32) -> res: Int32
+  ensures (view_kind != 2_u32 ==> res == 0_i32)
+  ensures (view_kind == 2_u32 && fmt == 65_u32 ==> res == 3_i32)
+  ensures (view_kind == 2_u32 && (fmt == 88_u32 || fmt == 93_u32) ==> res == 2_i32)
+
+  if view_kind == 2_u32
+    if fmt == 65_u32
+      VK_COMPONENT_SWIZZLE_R
+    else
+      if fmt == 88_u32 || fmt == 93_u32
+        VK_COMPONENT_SWIZZLE_ONE
+      else
+        VK_COMPONENT_SWIZZLE_IDENTITY
+      end
+    end
+  else
+    VK_COMPONENT_SWIZZLE_IDENTITY
+  end
 end
 
 pub verified total def dxgi_format_is_planar_yuv?(fmt: UInt32) -> res: Bool

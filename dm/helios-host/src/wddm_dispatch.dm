@@ -335,13 +335,13 @@ def handle_wddm_create_standard_surface!(
   vk_fmt = match r.read_i32! when Ok(v) then v when Err(_) then 44_i32 end
   raw_u = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
   return wddm_rc_u64_reply(slab.VK_ERROR_UNKNOWN, 0_u64) if !abi.vk_image_extent_valid?(w_px, h_px, 1_u32)
-  eff_u = raw_u | abi.VK_IMAGE_USAGE_TRANSFER_SRC | abi.VK_IMAGE_USAGE_TRANSFER_DST | abi.VK_IMAGE_USAGE_COLOR_ATTACHMENT
+  eff_u = raw_u | abi.VK_IMAGE_USAGE_TRANSFER_SRC | abi.VK_IMAGE_USAGE_TRANSFER_DST | abi.VK_IMAGE_USAGE_SAMPLED | abi.VK_IMAGE_USAGE_COLOR_ATTACHMENT
   mut vk_img: UInt64 = 0_u64; mut vk_mem: UInt64 = 0_u64; mut msz: UInt64 = 0_u64
   if vk_dev.alive?
     desc = vs.VkImageDesc.new(
       width: w_px, height: h_px, depth: 1_u32, image_type: 1_u32,
       vk_format: vk_fmt.to_u32, mip_levels: 1_u32, array_layers: 1_u32,
-      samples: 1_u32, tiling: 0_u32, usage: eff_u, flags: 0_u32
+      samples: 1_u32, tiling: 0_u32, usage: eff_u, flags: 0x0000_0008_u32
     )
     vk_img = match vk_dev.create_image_ext!(desc)
       when Ok(im)  then im

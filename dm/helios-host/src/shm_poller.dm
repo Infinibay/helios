@@ -101,6 +101,14 @@ pub verified total def queue_is_quarantined?(mask: UInt64, q_idx: UInt64) -> res
   mask != 0_u64 && q_idx < 64_u64 && ((mask >> q_idx) & 1_u64) != 0_u64
 end
 
+pub verified total def should_reset_quarantine?(prev_host_state: UInt32, next_host_state: UInt32, prev_guest_state: UInt32) -> res: Bool
+  ensures (prev_guest_state == 1_u32 ==> res == true)
+  ensures (prev_host_state != next_host_state ==> res == true)
+  ensures (prev_host_state == next_host_state && prev_guest_state != 1_u32 ==> res == false)
+
+  prev_host_state != next_host_state || prev_guest_state == 1_u32
+end
+
 # ============================================================================
 # 2. Cross-Queue Causal Barrier & Pump Counters
 # ============================================================================
@@ -562,10 +570,11 @@ def update_shm_diag_and_check_stop!(
   host_sess: shm_region.ShmHostSession,
   sb_view: shm_layout.StatusBlockView,
   gpu_counters: sess.GpuExecCounters,
+  faulted_queues_mask: UInt64,
   mut locked_reg: sync_mu.Locked[api.VmRegistry]
 ) -> Bool
   sb_view.store_heartbeat_ns!(now_ns.to_u64)
-  diag = api.read_shm_diag_from_views(vm_id, host_sess.superblock, sb_view)
+  diag = api.read_shm_diag_from_views_with_faults(vm_id, host_sess.superblock, sb_view, faulted_queues_mask)
   locked_reg.lock! do |mut reg|
     if reg.shm_worker_should_stop?(vm_id, epoch)
       true
@@ -632,10 +641,11 @@ pub def serve_vm_shm_session_locked!(
     mut state_changed = false
     if hs == shm_c.HOST_STATE_READY || gs == shm_c.GUEST_STATE_NEGOTIATING
       _ = host_sess.poll_guest_handshake
-      if host_sess.superblock.load_host_state != hs
+      next_hs = host_sess.superblock.load_host_state
+      if should_reset_quarantine?(hs, next_hs, gs)
         state_changed = true
         faulted_queues_mask = 0_u64
-        dt.trace_category_line(debug_mask, dt.TRACE_SHM, "helios-host", "handshake", "vm=#{vm_id} state=#{hs}->#{host_sess.superblock.load_host_state}")
+        dt.trace_category_line(debug_mask, dt.TRACE_SHM, "helios-host", "handshake", "vm=#{vm_id} state=#{hs}->#{next_hs} gs=#{gs}")
       end
     end
 
@@ -660,7 +670,7 @@ pub def serve_vm_shm_session_locked!(
     if state_changed || (now_ns - last_diag_ns) >= DIAG_THROTTLE_NS
       last_diag_ns = now_ns
       _ = vm_sess.ensure_wddm_irq_connected!
-      break if update_shm_diag_and_check_stop!(vm_id, epoch, now_ns, host_sess, sb_view, vm_sess.gpu_counters, mut locked_reg)
+      break if update_shm_diag_and_check_stop!(vm_id, epoch, now_ns, host_sess, sb_view, vm_sess.gpu_counters, faulted_queues_mask, mut locked_reg)
     end
 
     if round_pkts > 0_u64

@@ -13,6 +13,8 @@ import dynamic_ring as u_ring
 import hcmd_bridge as u_hcmd
 import state_machine as u_sm
 import helios_client_core.win_heap as cc_heap
+import helios_client_core.wddm_abi as cc_wabi
+import helios_client_core.win_shm_transport as cc_tr
 import helios_client_core.vk_gpu_wire as cc_gw
 import helios_client_core.vk_wire_client as cc_vk
 
@@ -32,6 +34,20 @@ end
 pub trusted def ddi_flush(h_device: RawPtr, ctx_type: UInt32, flush_flags: UInt32) -> Int32
   _ = ctx_type; _ = flush_flags
   return 0_i32 if Ffi.null?(h_device)
+  # If a shared/presentable RTV is currently bound, transition it to VK_IMAGE_LAYOUT_GENERAL before
+  # flushing so cross-process consumers (dwm.exe OpenResource) never observe an incompatible layout.
+  if u_sm.device_gpu_ready?(h_device)
+    cp = ctx_ptr(h_device)
+    if u_hcmd.read_u32_at(cp, Mem.offset_of[u_sm.Umd11ContextState, :rtv_count]()) > 0_u32
+      rtv0 = u_hcmd.read_vtable_slot(Ffi.ptr_add(cp, Mem.offset_of[u_sm.Umd11ContextState, :rtvs]()), 0_u32)
+      if !Ffi.null?(rtv0) && u_hcmd.read_u32_at(rtv0, Mem.offset_of[u_sm.Umd11View, :magic]()) == u_sm.UMD11_VIEW_MAGIC
+        rt_res = u_hcmd.read_ptr_at(rtv0, Mem.offset_of[u_sm.Umd11View, :resource_ptr]())
+        if !Ffi.null?(rt_res) && u_hcmd.read_u64_at(rt_res, Mem.offset_of[u_sm.Umd11Resource, :global_surf_id]()) != 0_u64
+          u_sm.device_transition_resource_to_general!(h_device, rt_res)
+        end
+      end
+    end
+  end
   u_sm.device_flush_timeline_and_token!(
     h_device,
     u_ddi.HLDT_OP_SUBMIT_DMA_BATCH,
@@ -284,8 +300,14 @@ trusted def upload_bytes_to_gpu_image!(
       0_u64, 0_u32, 0_u32, aspect, reg.mip_level, reg.array_layer, 1_u32,
       reg.box_x, reg.box_y, 0_i32, reg.box_w, reg.box_h, 1_u32
     )
+    # Transition immediately to GENERAL so cross-process OpenResource (DWM) & scanout see valid layout!
+    _ = rec.cmd_pipeline_barrier2_image64!(
+      u_sm.VK_STAGE2_TRANSFER, u_sm.VK_ACCESS2_TRANSFER_WRITE,
+      u_sm.VK_STAGE2_ALL_COMMANDS, u_sm.VK_ACCESS2_SHADER_READ | u_sm.VK_ACCESS2_TRANSFER_READ | u_sm.VK_ACCESS2_MEMORY_WRITE,
+      img_h, cc_gw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, cc_gw.VK_IMAGE_LAYOUT_GENERAL, aspect, 0_u32, ml, 0_u32, layers
+    )
     u_sm.device_store_hcmd_rec!(h_device, rec)
-    u_hcmd.write_u32_at!(h_dst_res, Mem.offset_of[u_sm.Umd11Resource, :vk_layout](), cc_gw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+    u_hcmd.write_u32_at!(h_dst_res, Mem.offset_of[u_sm.Umd11Resource, :vk_layout](), cc_gw.VK_IMAGE_LAYOUT_GENERAL)
     _ = u_sm.device_submit_hcmd_and_wait!(h_device, true)
   end
 
@@ -373,7 +395,7 @@ pub trusted def ddi_create_resource(h_device: RawPtr, p_create_res: RawPtr, h_re
   mut vk_img_h: UInt64 = 0_u64
   mut vk_mem_h: UInt64 = 0_u64
   mut vk_mem_sz: UInt64 = alloc_sz
-  mut is_hv: UInt32 = if is_staging || is_dynamic || mf != 0_u32 then 1_u32 else 0_u32 end
+  mut is_hv: UInt32 = if use_vk_buf || is_dynamic || mf != 0_u32 then 1_u32 else 0_u32 end
 
   if u_sm.device_gpu_ready?(h_device)
     mut cli = u_sm.device_load_gpu_cli(h_device)
@@ -391,9 +413,10 @@ pub trusted def ddi_create_resource(h_device: RawPtr, p_create_res: RawPtr, h_re
       if cli.create_buffer!(eff_sz, buf_usage, 0_u32, mut vk_buf_h) == cc_gw.VK_SUCCESS && vk_buf_h != 0_u64
         mut buf_bound = false
         if cli.get_buffer_mem_reqs!(vk_buf_h, mut reqs) == cc_gw.VK_SUCCESS
-          want_hv = is_hv != 0_u32 || !Ffi.null?(p_init)
-          if want_hv then is_hv = 1_u32 end
-          mt = if want_hv then cli.find_host_visible_mt(reqs.memory_type_bits) else cli.find_device_local_mt(reqs.memory_type_bits) end
+          # Always allocate HOST_VISIBLE memory for all VkBuffers (including D3D11_USAGE_DEFAULT
+          # CB/VB/IBs with pInitialDataUP == NULL) so UpdateSubresource & Map/Unmap always succeed!
+          is_hv = 1_u32
+          mt = cli.find_host_visible_mt(reqs.memory_type_bits)
           if cli.allocate_memory!(reqs.size, mt, 0_u32, 0_u64, vk_buf_h, mut vk_mem_h) == cc_gw.VK_SUCCESS && vk_mem_h != 0_u64
             if cli.bind_buffer_memory2!(vk_buf_h, vk_mem_h, 0_u64) == cc_gw.VK_SUCCESS
               buf_bound = true
@@ -430,7 +453,11 @@ pub trusted def ddi_create_resource(h_device: RawPtr, p_create_res: RawPtr, h_re
         (if is_depth then cc_gw.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT elsif want_rt then cc_gw.VK_IMAGE_USAGE_COLOR_ATTACHMENT else 0_u32 end)
       img_layers = if img_type == 2_i32 then 1_u32 else eff_layers end
       img_depth = if img_type == 2_i32 then d else 1_u32 end
-      if cli.create_image!(0_u32, img_type, eff_vk_fmt, w, h, img_depth, eff_mips, img_layers, eff_samples, 0_i32, img_usage, 0_i32, mut vk_img_h) == cc_gw.VK_SUCCESS && vk_img_h != 0_u64
+      # Set VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT (0x08) on non-planar color images so _TYPELESS resources
+      # and _SRGB/_UNORM view reinterpretation (DWM/WinUI/SwapChains!) always pass vkCreateImageView!
+      img_flags = if !is_depth && !u_fmts.dxgi_format_is_planar_yuv?(fmt) then 0x0000_0008_u32 else 0_u32 end
+      rc_img = cli.create_image!(img_flags, img_type, eff_vk_fmt, w, h, img_depth, eff_mips, img_layers, eff_samples, 0_i32, img_usage, 0_i32, mut vk_img_h)
+      if rc_img == cc_gw.VK_SUCCESS && vk_img_h != 0_u64
         mut img_bound = false
         if cli.get_image_mem_reqs!(vk_img_h, mut reqs) == cc_gw.VK_SUCCESS
           mt = cli.find_device_local_mt(reqs.memory_type_bits)
@@ -607,6 +634,24 @@ pub trusted def ddi_open_resource(h_device: RawPtr, p_open_res: RawPtr, h_resour
     end
   end
 
+  # If dxgkrnl handed back a standard allocation (e.g. DWM SharedPrimarySurface) whose cached
+  # private data still has global_surf_id == 0, resolve the authoritative host gid from KMD via ESC_ALLOC_GET_GLOBAL_ID!
+  if priv.global_surf_id == 0_u64 && kmt_alloc_h != 0_u32
+    p_kt = u_hcmd.read_ptr_at(h_device, Mem.offset_of[u_sm.Umd11Device, :p_kt_callbacks]())
+    if !Ffi.null?(p_kt)
+      pfn_esc = u_hcmd.read_vtable_slot(p_kt, u_hcmd.KTCB_ESCAPE)
+      if !Ffi.null?(pfn_esc)
+        adp_p = u_hcmd.read_ptr_at(h_device, Mem.offset_of[u_sm.Umd11Device, :adapter_ptr]())
+        h_rt_adp = if !Ffi.null?(adp_p) then u_hcmd.read_ptr_at(adp_p, Mem.offset_of[u_sm.Umd11Adapter, :h_rt_adapter]()) else Ffi.null end
+        h_rt_dev = u_hcmd.read_ptr_at(h_device, Mem.offset_of[u_sm.Umd11Device, :h_rt_device]())
+        mut esc_gid = cc_wabi.HeliosKmdEscapeAllocGlobalId.create(kmt_alloc_h)
+        if cc_tr.escape_alloc_get_global_id!(pfn_esc, h_rt_adp, h_rt_dev, Ffi.null, kmt_alloc_h, mut esc_gid) == 0_i32 && esc_gid.global_surf_id != 0_u64
+          priv.global_surf_id = esc_gid.global_surf_id
+        end
+      end
+    end
+  end
+
   mut hh = u_sm.device_alloc_host_handle!(h_device)
   mut vk_img_h: UInt64 = 0_u64
   mut eff_w = priv.width
@@ -614,7 +659,8 @@ pub trusted def ddi_open_resource(h_device: RawPtr, p_open_res: RawPtr, h_resour
   if u_sm.device_gpu_ready?(h_device) && priv.global_surf_id != 0_u64
     mut cli = u_sm.device_load_gpu_cli(h_device)
     mut info = cc_vk.SharedSurfaceImportInfo.new(vk_result: -13_i32, width: 0_u32, height: 0_u32, vk_format: 0_i32, usage: 0_u32)
-    if cli.import_shared_surface!(priv.global_surf_id, mut vk_img_h, mut info) == cc_gw.VK_SUCCESS && vk_img_h != 0_u64
+    rc_imp = cli.import_shared_surface!(priv.global_surf_id, mut vk_img_h, mut info)
+    if rc_imp == cc_gw.VK_SUCCESS && vk_img_h != 0_u64
       hh = vk_img_h
       if info.width > 0_u32 && info.height > 0_u32
         eff_w = info.width
@@ -638,7 +684,9 @@ pub trusted def ddi_open_resource(h_device: RawPtr, p_open_res: RawPtr, h_resour
     priority: 0_u32, offered: 0_u32, staging_busy: 0_u32,
     a8_swizzle: if u_fmts.dxgi_format_a8_swizzle_needed?(priv.dxgi_format) then 1_u32 else 0_u32 end,
     is_buffer: 0_u32, is_staging: 0_u32, is_host_visible: 0_u32,
-    vk_layout: cc_gw.VK_IMAGE_LAYOUT_UNDEFINED,
+    # Opened shared surfaces already contain live producer pixels in GENERAL layout — NEVER start
+    # at UNDEFINED, which allows NVIDIA Ampere DCC to discard pixel contents on first SRV barrier!
+    vk_layout: cc_gw.VK_IMAGE_LAYOUT_GENERAL,
     vk_buf_h: 0_u64, vk_img_h: vk_img_h, vk_mem_h: 0_u64,
     host_handle: hh, global_surf_id: priv.global_surf_id,
     h_rt_resource: h_rt_resource,
@@ -743,12 +791,13 @@ pub trusted def ddi_resource_map(h_device: RawPtr, h_resource: RawPtr, subres: U
   end
   u_hcmd.mem_copy!(rptr, Mem.addr_of(dr), Mem.size_of[u_ring.DynamicStagingRing]())
 
-  # Allocate temporary CPU map window (freed on Unmap) & pull real GPU bytes on MAP_READ/READWRITE!
+  # Allocate temporary CPU map window (freed on Unmap) & pull real GPU bytes on MAP_READ/READWRITE/NOOVERWRITE!
+  is_buf = u_hcmd.read_u32_at(h_resource, Mem.offset_of[u_sm.Umd11Resource, :is_buffer]()) != 0_u32
   mut map_buf = u_hcmd.read_ptr_at(h_resource, Mem.offset_of[u_sm.Umd11Resource, :map_cpu_ptr]())
   if Ffi.null?(map_buf)
     map_buf = cc_heap.win_heap_alloc_zeroed(sz, 64_u64)
   end
-  if !Ffi.null?(map_buf) && (map_type == u_ddi.D3D10_DDI_MAP_READ || map_type == u_ddi.D3D10_DDI_MAP_READWRITE)
+  if !Ffi.null?(map_buf) && is_buf && (map_type == u_ddi.D3D10_DDI_MAP_READ || map_type == u_ddi.D3D10_DDI_MAP_READWRITE || map_type == u_ddi.D3D10_DDI_MAP_WRITE_NOOVERWRITE)
     mem_h = u_hcmd.read_u64_at(h_resource, Mem.offset_of[u_sm.Umd11Resource, :vk_mem_h]())
     if u_sm.device_gpu_ready?(h_device) && mem_h != 0_u64
       _ = u_sm.device_submit_hcmd_and_wait!(h_device, true)
@@ -768,18 +817,29 @@ end
 
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_resource_unmap(h_device: RawPtr, h_resource: RawPtr, subres: UInt32)
-  _ = subres
   return if Ffi.null?(h_resource)
   map_buf = u_hcmd.read_ptr_at(h_resource, Mem.offset_of[u_sm.Umd11Resource, :map_cpu_ptr]())
   map_sz = u_hcmd.read_u64_at(h_resource, Mem.offset_of[u_sm.Umd11Resource, :map_cpu_size]())
   map_mode = u_hcmd.read_u32_at(h_resource, Mem.offset_of[u_sm.Umd11Resource, :map_mode]())
   return if Ffi.null?(map_buf)
   if !Ffi.null?(h_device) && map_mode != u_ddi.D3D10_DDI_MAP_READ && u_sm.device_gpu_ready?(h_device)
-    mem_h = u_hcmd.read_u64_at(h_resource, Mem.offset_of[u_sm.Umd11Resource, :vk_mem_h]())
-    if mem_h != 0_u64 && map_sz > 0_u64
-      mut cli = u_sm.device_load_gpu_cli(h_device)
-      _ = u_sm.gpu_write_memory_chunked!(mut cli, mem_h, 0_u64, map_buf, map_sz)
-      u_sm.device_store_gpu_cli!(h_device, cli)
+    is_buf = u_hcmd.read_u32_at(h_resource, Mem.offset_of[u_sm.Umd11Resource, :is_buffer]()) != 0_u32
+    if is_buf
+      mem_h = u_hcmd.read_u64_at(h_resource, Mem.offset_of[u_sm.Umd11Resource, :vk_mem_h]())
+      if mem_h != 0_u64 && map_sz > 0_u64
+        # Flush pending draws referencing this buffer before overwriting offset 0!
+        _ = u_sm.device_submit_hcmd_and_wait!(h_device, true)
+        mut cli = u_sm.device_load_gpu_cli(h_device)
+        _ = u_sm.gpu_write_memory_chunked!(mut cli, mem_h, 0_u64, map_buf, map_sz)
+        u_sm.device_store_gpu_cli!(h_device, cli)
+      end
+    else
+      # Dynamic/mapped Texture2D (DirectWrite A8 glyph atlases, D2D bitmaps, Wallpaper, WinUI!):
+      # VkImage lives in DEVICE_LOCAL OPTIMAL memory (cannot vkMapMemory directly), so upload via
+      # host-visible staging VkBuffer + vkCmdCopyBufferToImage2 + GENERAL layout barrier!
+      rp = u_hcmd.read_u32_at(h_resource, Mem.offset_of[u_sm.Umd11Resource, :row_pitch]())
+      _ = u_sm.device_submit_hcmd_and_wait!(h_device, true)
+      upload_bytes_to_gpu_image!(h_device, h_resource, subres, Ffi.null, map_buf, rp)
     end
   end
   cc_heap.win_heap_free(map_buf, map_sz, 64_u64)
@@ -817,6 +877,8 @@ pub trusted def ddi_resource_update_subresource_up(
         end
       end
       if mem_h != 0_u64 && copy_len > 0_u64
+        # Flush pending draws referencing this buffer before overwriting in-place!
+        _ = u_sm.device_submit_hcmd_and_wait!(h_device, true)
         mut cli = u_sm.device_load_gpu_cli(h_device)
         _ = u_sm.gpu_write_memory_chunked!(mut cli, mem_h, dst_off, p_sys_mem_up, copy_len)
         u_sm.device_store_gpu_cli!(h_device, cli)
@@ -951,6 +1013,7 @@ trusted def emit_real_gpu_copy_region!(
   dst_dl_raw = u_hcmd.read_u32_at(h_dst, Mem.offset_of[u_sm.Umd11Resource, :depth_or_layers]())
   dst_layers = if dst_dim == u_ddi.D3D10DDIRESOURCE_TEXTURE3D then 1_u32 else dst_dl_raw end
 
+  u_sm.device_ensure_hcmd_space!(h_device, 512_u64)
   mut rec = u_sm.device_load_hcmd_rec(h_device)
   if !src_is_buf && dst_is_buf && src_img_h != 0_u64 && dst_buf_h != 0_u64
     # Real GPU Image -> Staging VkBuffer readback copy (strictly bounds/rowLength checked!)
@@ -1185,6 +1248,7 @@ trusted def create_view_common!(h_device: RawPtr, h_view: RawPtr, kind: UInt32, 
     u_fmts.dxgi_format_to_vk(fmt)
   end
   mut hh: UInt64 = 0_u64
+  mut bound_img_h: UInt64 = 0_u64
   if u_sm.device_gpu_ready?(h_device) && !Ffi.null?(res_ptr)
     img_h = u_hcmd.read_u64_at(res_ptr, Mem.offset_of[u_sm.Umd11Resource, :vk_img_h]())
     if img_h != 0_u64
@@ -1203,13 +1267,18 @@ trusted def create_view_common!(h_device: RawPtr, h_view: RawPtr, kind: UInt32, 
         1_i32
       end
       res_dxgi = u_hcmd.read_u32_at(res_ptr, Mem.offset_of[u_sm.Umd11Resource, :dxgi_format]())
+      eff_dxgi = if fmt != 0_u32 then fmt else res_dxgi end
+      swz_rgb = u_fmts.dxgi_view_swizzle_rgb(kind, eff_dxgi)
+      swz_a = u_fmts.dxgi_view_swizzle_a(kind, eff_dxgi)
       aspect = if kind == 3_u32 || dxgi_format_is_depth?(res_dxgi) then cc_gw.VK_IMAGE_ASPECT_DEPTH else cc_gw.VK_IMAGE_ASPECT_COLOR end
       res_mips = u_hcmd.read_u32_at(res_ptr, Mem.offset_of[u_sm.Umd11Resource, :mip_levels]())
       view_mips = if kind == 2_u32 && res_mips > 0_u32 then res_mips else 1_u32 end
       mut iv_h: UInt64 = 0_u64
       mut cli = u_sm.device_load_gpu_cli(h_device)
-      if cli.create_image_view!(img_h, view_ty, eff_vk_fmt, aspect, 0_u32, view_mips, 0_u32, 1_u32, mut iv_h) == cc_gw.VK_SUCCESS && iv_h != 0_u64
+      rc_iv = cli.create_image_view_swizzled!(img_h, view_ty, eff_vk_fmt, swz_rgb, swz_rgb, swz_rgb, swz_a, aspect, 0_u32, view_mips, 0_u32, 1_u32, mut iv_h)
+      if rc_iv == cc_gw.VK_SUCCESS && iv_h != 0_u64
         hh = iv_h
+        bound_img_h = img_h
       end
       u_sm.device_store_gpu_cli!(h_device, cli)
     end
@@ -1217,8 +1286,8 @@ trusted def create_view_common!(h_device: RawPtr, h_view: RawPtr, kind: UInt32, 
   mut v = u_sm.Umd11View.new(
     magic: u_sm.UMD11_VIEW_MAGIC, view_kind: kind, dxgi_format: fmt, vk_format: vk_fmt,
     first_mip: 0_u32, mip_count: 1_u32, first_slice: 0_u32, slice_count: 1_u32,
-    plane_slice: plane, uav_flags: 0_u32, host_view_handle: hh, counter_buf_handle: 0_u64,
-    resource_ptr: res_ptr
+    plane_slice: plane, uav_flags: 0_u32, host_view_handle: hh, bound_vk_img_h: bound_img_h,
+    counter_buf_handle: 0_u64, resource_ptr: res_ptr
   )
   u_hcmd.mem_copy!(h_view, Mem.addr_of(v), Mem.size_of[u_sm.Umd11View]())
 end
@@ -1262,6 +1331,7 @@ pub trusted def ddi_destroy_view(h_device: RawPtr, h_view: RawPtr)
     u_sm.device_store_gpu_cli!(h_device, cli)
   end
   u_hcmd.write_u64_at!(h_view, Mem.offset_of[u_sm.Umd11View, :host_view_handle](), 0_u64)
+  u_hcmd.write_u64_at!(h_view, Mem.offset_of[u_sm.Umd11View, :bound_vk_img_h](), 0_u64)
   u_hcmd.write_u32_at!(h_view, Mem.offset_of[u_sm.Umd11View, :magic](), 0_u32)
 end
 
@@ -1299,7 +1369,8 @@ pub trusted def create_shader_stage!(
       if u_sm.device_gpu_ready?(h_device)
         mut vk_sh_h: UInt64 = 0_u64
         mut cli = u_sm.device_load_gpu_cli(h_device)
-        if cli.create_shader_module_cached!(spv_ptr, spv_len.to_u64, mut vk_sh_h) == cc_gw.VK_SUCCESS && vk_sh_h != 0_u64
+        rc_sh = cli.create_shader_module_cached!(spv_ptr, spv_len.to_u64, mut vk_sh_h)
+        if rc_sh == cc_gw.VK_SUCCESS && vk_sh_h != 0_u64
           hh = vk_sh_h
         end
         u_sm.device_store_gpu_cli!(h_device, cli)
@@ -1425,12 +1496,26 @@ pub trusted def ddi_create_blend_state(h_device: RawPtr, p_desc: RawPtr, h_state
   mut lo_en: UInt32 = 0_u32
   mut rt0_bl: UInt32 = 0_u32
   mut rt0_wm: UInt32 = 0xF_u32
+  mut rt0_sc: UInt32 = 1_u32
+  mut rt0_dc: UInt32 = 0_u32
+  mut rt0_cop: UInt32 = 0_u32
+  mut rt0_sa: UInt32 = 1_u32
+  mut rt0_da: UInt32 = 0_u32
+  mut rt0_aop: UInt32 = 0_u32
   if !Ffi.null?(p_desc)
     a2c = u_hcmd.read_u32_at(p_desc, 0_u64)
     ind = u_hcmd.read_u32_at(p_desc, 4_u64)
     rt0_bl = u_hcmd.read_u32_at(p_desc, 8_u64)
     lo_en = u_hcmd.read_u32_at(p_desc, 12_u64)
-    # D3D11_1_DDI_BLEND_DESC: RenderTarget[0] at +8; RenderTargetWriteMask at +8 + 36 = +44!
+    # D3D11_1_DDI_BLEND_DESC: RenderTarget[0] at +8:
+    #   +8=BlendEnable, +12=LogicOpEnable, +16=SrcBlend, +20=DestBlend, +24=BlendOp,
+    #   +28=SrcBlendAlpha, +32=DestBlendAlpha, +36=BlendOpAlpha, +40=LogicOp, +44=RenderTargetWriteMask
+    rt0_sc = u_sm.d3d11_blend_factor_to_vk(u_hcmd.read_u32_at(p_desc, 16_u64))
+    rt0_dc = u_sm.d3d11_blend_factor_to_vk(u_hcmd.read_u32_at(p_desc, 20_u64))
+    rt0_cop = u_sm.d3d11_blend_op_to_vk(u_hcmd.read_u32_at(p_desc, 24_u64))
+    rt0_sa = u_sm.d3d11_blend_factor_to_vk(u_hcmd.read_u32_at(p_desc, 28_u64))
+    rt0_da = u_sm.d3d11_blend_factor_to_vk(u_hcmd.read_u32_at(p_desc, 32_u64))
+    rt0_aop = u_sm.d3d11_blend_op_to_vk(u_hcmd.read_u32_at(p_desc, 36_u64))
     wm = trusted(reason: "read D3D11_1_DDI_RENDER_TARGET_BLEND_DESC.RenderTargetWriteMask at offset 44") do
       Mem.volatile_read_u8(Ffi.ptr_add(p_desc, 44_u64)).to_u32
     end
@@ -1438,7 +1523,9 @@ pub trusted def ddi_create_blend_state(h_device: RawPtr, p_desc: RawPtr, h_state
   end
   mut s = u_sm.Umd11BlendState.new(
     magic: u_sm.UMD11_DEVICE_MAGIC, alpha_to_coverage: a2c, independent_blend: ind,
-    logic_op_enable: lo_en, rt0_blend_enable: rt0_bl, rt0_write_mask: rt0_wm
+    logic_op_enable: lo_en, rt0_blend_enable: rt0_bl, rt0_write_mask: rt0_wm,
+    rt0_src_color: rt0_sc, rt0_dst_color: rt0_dc, rt0_color_op: rt0_cop,
+    rt0_src_alpha: rt0_sa, rt0_dst_alpha: rt0_da, rt0_alpha_op: rt0_aop
   )
   u_hcmd.mem_copy!(h_state, Mem.addr_of(s), Mem.size_of[u_sm.Umd11BlendState]())
 end
@@ -1523,20 +1610,49 @@ end
 
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_create_sampler(h_device: RawPtr, p_desc: RawPtr, h_sampler: RawPtr, h_rt_sampler: RawPtr)
-  _ = p_desc; _ = h_rt_sampler
+  _ = h_rt_sampler
   return if Ffi.null?(h_device) || Ffi.null?(h_sampler)
+  # Parse D3D10_DDI_SAMPLER_DESC:
+  # +0 Filter, +4 AddressU, +8 AddressV, +12 AddressW, +16 MipLODBias, +20 MaxAnisotropy,
+  # +24 ComparisonFunc, +28 BorderColor[4], +44 MinLOD, +48 MaxLOD
+  mut flt: UInt32 = 0x15_u32
+  mut au_d3d: UInt32 = 3_u32
+  mut av_d3d: UInt32 = 3_u32
+  mut aw_d3d: UInt32 = 3_u32
+  mut max_aniso: UInt32 = 1_u32
+  mut cmp_fn: UInt32 = 1_u32
+  mut min_lod_bits: UInt32 = 0_u32
+  mut max_lod_bits: UInt32 = 0x447A_0000_u32
+  if !Ffi.null?(p_desc)
+    flt = u_hcmd.read_u32_at(p_desc, 0_u64)
+    au_d3d = u_hcmd.read_u32_at(p_desc, 4_u64)
+    av_d3d = u_hcmd.read_u32_at(p_desc, 8_u64)
+    aw_d3d = u_hcmd.read_u32_at(p_desc, 12_u64)
+    ma_raw = u_hcmd.read_u32_at(p_desc, 20_u64)
+    max_aniso = if ma_raw >= 1_u32 && ma_raw <= 16_u32 then ma_raw else 1_u32 end
+    cmp_fn = u_hcmd.read_u32_at(p_desc, 24_u64)
+    min_lod_bits = u_hcmd.read_u32_at(p_desc, 44_u64)
+    max_lod_bits = u_hcmd.read_u32_at(p_desc, 48_u64)
+  end
+  is_aniso = (flt & 0x40_u32) != 0_u32
+  vk_min = if is_aniso || (flt & 0x10_u32) != 0_u32 then 1_i32 else 0_i32 end
+  vk_mag = if is_aniso || (flt & 0x04_u32) != 0_u32 then 1_i32 else 0_i32 end
+  vk_mip = if is_aniso || (flt & 0x01_u32) != 0_u32 then 1_i32 else 0_i32 end
+  vk_au = u_sm.d3d11_address_mode_to_vk(au_d3d)
+  vk_av = u_sm.d3d11_address_mode_to_vk(av_d3d)
+  vk_aw = u_sm.d3d11_address_mode_to_vk(aw_d3d)
   mut hh: UInt64 = 0_u64
   if u_sm.device_gpu_ready?(h_device)
     mut sh: UInt64 = 0_u64
     mut cli = u_sm.device_load_gpu_cli(h_device)
-    if cli.create_sampler!(1_i32, 1_i32, 1_i32, 0_i32, 0_i32, 0_i32, false, cc_gw.VK_F32_ONE_BITS, false, 0_i32, 0_u32, 0x447A_0000_u32, 0_i32, mut sh) == cc_gw.VK_SUCCESS && sh != 0_u64
+    if cli.create_sampler!(vk_mag, vk_min, vk_mip, vk_au, vk_av, vk_aw, false, cc_gw.VK_F32_ONE_BITS, false, 0_i32, min_lod_bits, max_lod_bits, 0_i32, mut sh) == cc_gw.VK_SUCCESS && sh != 0_u64
       hh = sh
     end
     u_sm.device_store_gpu_cli!(h_device, cli)
   end
   mut s = u_sm.Umd11SamplerState.new(
-    magic: u_sm.UMD11_DEVICE_MAGIC, filter: 0_u32, addr_u: 1_u32, addr_v: 1_u32, addr_w: 1_u32,
-    max_anisotropy: 1_u32, comparison_func: 1_u32, host_sampler_handle: hh
+    magic: u_sm.UMD11_DEVICE_MAGIC, filter: flt, addr_u: au_d3d, addr_v: av_d3d, addr_w: aw_d3d,
+    max_anisotropy: max_aniso, comparison_func: cmp_fn, host_sampler_handle: hh
   )
   u_hcmd.mem_copy!(h_sampler, Mem.addr_of(s), Mem.size_of[u_sm.Umd11SamplerState]())
 end
@@ -1631,8 +1747,14 @@ pub trusted def ddi_set_blend_state(h_device: RawPtr, h_state: RawPtr, p_blend_f
   cp = ctx_ptr(h_device)
   u_hcmd.write_ptr_at!(cp, Mem.offset_of[u_sm.Umd11ContextState, :blend_state](), h_state)
   u_hcmd.write_u32_at!(cp, Mem.offset_of[u_sm.Umd11ContextState, :sample_mask](), sample_mask)
+  bf_p = Ffi.ptr_add(cp, Mem.offset_of[u_sm.Umd11ContextState, :blend_factor]())
   if !Ffi.null?(p_blend_factor)
-    u_hcmd.mem_copy!(Ffi.ptr_add(cp, Mem.offset_of[u_sm.Umd11ContextState, :blend_factor]()), p_blend_factor, 16_u64)
+    u_hcmd.mem_copy!(bf_p, p_blend_factor, 16_u64)
+  else
+    u_hcmd.write_u32_at!(bf_p, 0_u64, cc_gw.VK_F32_ONE_BITS)
+    u_hcmd.write_u32_at!(bf_p, 4_u64, cc_gw.VK_F32_ONE_BITS)
+    u_hcmd.write_u32_at!(bf_p, 8_u64, cc_gw.VK_F32_ONE_BITS)
+    u_hcmd.write_u32_at!(bf_p, 12_u64, cc_gw.VK_F32_ONE_BITS)
   end
   u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_SET_BLEND_CONSTANTS, sample_mask, 0_u32, 0_u32, 0_u32)
 end
@@ -1741,13 +1863,14 @@ trusted def emit_real_gpu_clear_rtv!(h_device: RawPtr, h_rtv: RawPtr, p_color_rg
   g_bits = u_hcmd.read_u32_at(p_color_rgba, 4_u64)
   b_bits = u_hcmd.read_u32_at(p_color_rgba, 8_u64)
   a_bits = u_hcmd.read_u32_at(p_color_rgba, 12_u64)
-  mut rec = u_sm.device_load_hcmd_rec(h_device)
   if rt_samples > 1_u32
     # VUID-vkCmdClearColorImage-image-00007 forbids vkCmdClearColorImage on MSAA images -> use Dynamic Rendering LOAD_OP_CLEAR!
-    rt_iv_h = u_hcmd.read_u64_at(h_rtv, Mem.offset_of[u_sm.Umd11View, :host_view_handle]())
+    rt_iv_h = u_sm.device_ensure_view_vk_handle!(h_device, h_rtv)
     rt_w = u_hcmd.read_u32_at(res_ptr, Mem.offset_of[u_sm.Umd11Resource, :width]())
     rt_h = u_hcmd.read_u32_at(res_ptr, Mem.offset_of[u_sm.Umd11Resource, :height]())
     return if rt_iv_h == 0_u64 || rt_w == 0_u32 || rt_h == 0_u32
+    u_sm.device_ensure_hcmd_space!(h_device, 512_u64)
+    mut rec = u_sm.device_load_hcmd_rec(h_device)
     if cur_lay != cc_gw.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
       _ = rec.cmd_pipeline_barrier2_image64!(
         u_sm.VK_STAGE2_ALL_COMMANDS, u_sm.VK_ACCESS2_MEMORY_WRITE,
@@ -1764,6 +1887,8 @@ trusted def emit_real_gpu_clear_rtv!(h_device: RawPtr, h_rtv: RawPtr, p_color_rg
     _ = rec.cmd_end_rendering!
     u_sm.device_store_hcmd_rec!(h_device, rec)
   else
+    u_sm.device_ensure_hcmd_space!(h_device, 512_u64)
+    mut rec = u_sm.device_load_hcmd_rec(h_device)
     _ = rec.cmd_pipeline_barrier2_image64!(
       u_sm.VK_STAGE2_ALL_COMMANDS, u_sm.VK_ACCESS2_MEMORY_WRITE,
       u_sm.VK_STAGE2_TRANSFER, u_sm.VK_ACCESS2_TRANSFER_WRITE,
@@ -1799,13 +1924,14 @@ pub trusted def ddi_clear_depth_stencil_view(h_device: RawPtr, h_dsv: RawPtr, fl
         dsv_samples = u_hcmd.read_u32_at(res_ptr, Mem.offset_of[u_sm.Umd11Resource, :sample_count]())
         mut d_f = depth
         d_bits = u_hcmd.read_u32_at(Mem.addr_of(d_f), 0_u64)
-        mut rec = u_sm.device_load_hcmd_rec(h_device)
         if dsv_samples > 1_u32
           # VUID-vkCmdClearDepthStencilImage-image-00014 forbids vkCmdClearDepthStencilImage on MSAA images
-          dsv_iv_h = u_hcmd.read_u64_at(h_dsv, Mem.offset_of[u_sm.Umd11View, :host_view_handle]())
+          dsv_iv_h = u_sm.device_ensure_view_vk_handle!(h_device, h_dsv)
           dsv_w = u_hcmd.read_u32_at(res_ptr, Mem.offset_of[u_sm.Umd11Resource, :width]())
           dsv_h = u_hcmd.read_u32_at(res_ptr, Mem.offset_of[u_sm.Umd11Resource, :height]())
           if dsv_iv_h != 0_u64 && dsv_w > 0_u32 && dsv_h > 0_u32
+            u_sm.device_ensure_hcmd_space!(h_device, 512_u64)
+            mut rec = u_sm.device_load_hcmd_rec(h_device)
             if cur_lay != cc_gw.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
               _ = rec.cmd_pipeline_barrier2_image64!(
                 u_sm.VK_STAGE2_ALL_COMMANDS, u_sm.VK_ACCESS2_MEMORY_WRITE,
@@ -1824,6 +1950,8 @@ pub trusted def ddi_clear_depth_stencil_view(h_device: RawPtr, h_dsv: RawPtr, fl
             u_sm.device_store_hcmd_rec!(h_device, rec)
           end
         else
+          u_sm.device_ensure_hcmd_space!(h_device, 512_u64)
+          mut rec = u_sm.device_load_hcmd_rec(h_device)
           _ = rec.cmd_pipeline_barrier2_image64!(
             u_sm.VK_STAGE2_ALL_COMMANDS, u_sm.VK_ACCESS2_MEMORY_WRITE,
             u_sm.VK_STAGE2_TRANSFER, u_sm.VK_ACCESS2_TRANSFER_WRITE,
@@ -1879,7 +2007,7 @@ trusted def emit_real_gpu_draw!(
   rt_res = u_hcmd.read_ptr_at(rtv0, Mem.offset_of[u_sm.Umd11View, :resource_ptr]())
   return if Ffi.null?(rt_res)
   rt_img_h = u_hcmd.read_u64_at(rt_res, Mem.offset_of[u_sm.Umd11Resource, :vk_img_h]())
-  rt_iv_h = u_hcmd.read_u64_at(rtv0, Mem.offset_of[u_sm.Umd11View, :host_view_handle]())
+  rt_iv_h = u_sm.device_ensure_view_vk_handle!(h_device, rtv0)
   return if rt_img_h == 0_u64 || rt_iv_h == 0_u64
 
   rt_w = u_hcmd.read_u32_at(rt_res, Mem.offset_of[u_sm.Umd11Resource, :width]())
@@ -1899,7 +2027,7 @@ trusted def emit_real_gpu_draw!(
   mut dsv_lay: UInt32 = 0_u32
   if !Ffi.null?(dsv)
     cand_res = u_hcmd.read_ptr_at(dsv, Mem.offset_of[u_sm.Umd11View, :resource_ptr]())
-    cand_iv = u_hcmd.read_u64_at(dsv, Mem.offset_of[u_sm.Umd11View, :host_view_handle]())
+    cand_iv = u_sm.device_ensure_view_vk_handle!(h_device, dsv)
     cand_fmt = u_hcmd.read_u32_at(dsv, Mem.offset_of[u_sm.Umd11View, :vk_format]())
     if !Ffi.null?(cand_res) && cand_iv != 0_u64 && cand_fmt != 0_u32
       cand_img = u_hcmd.read_u64_at(cand_res, Mem.offset_of[u_sm.Umd11Resource, :vk_img_h]())
@@ -1924,13 +2052,15 @@ trusted def emit_real_gpu_draw!(
   return if Ffi.null?(vs_obj)
   vs_vk_h = u_hcmd.read_u64_at(vs_obj, Mem.offset_of[u_sm.Umd11Shader, :host_module_handle]())
   ps_vk_h = if !Ffi.null?(ps_obj) then u_hcmd.read_u64_at(ps_obj, Mem.offset_of[u_sm.Umd11Shader, :host_module_handle]()) else 0_u64 end
-  return if vs_vk_h == 0_u64 || (!Ffi.null?(ps_obj) && ps_vk_h == 0_u64)
+  return if vs_vk_h == 0_u64
+  return if !Ffi.null?(ps_obj) && ps_vk_h == 0_u64
 
   pipe_h = u_sm.device_get_or_create_gfx_pipeline!(h_device, vs_vk_h, ps_vk_h, eff_rt_fmt, dsv_vk_fmt, rt_samples)
   return if pipe_h == 0_u64
 
   # Sync Set 0 (PS) and Set 1 (VS) descriptor sets (flushes prior draws if any binding changed)
   _ = u_sm.device_sync_stage_descriptors!(h_device, rt_img_h, dsv_img_h)
+  u_sm.device_ensure_hcmd_space!(h_device, 2048_u64)
 
   mut rec = u_sm.device_load_hcmd_rec(h_device)
   # Transition all active non-aliasing PS/VS SRV images to SHADER_READ_ONLY_OPTIMAL before rendering
@@ -1995,6 +2125,13 @@ trusted def emit_real_gpu_draw!(
     dsv_iv_h, 0_u32, 0_u32, cc_gw.VK_F32_ONE_BITS, 0_u32
   )
   _ = rec.cmd_bind_pipeline!(0_u32, pipe_h)
+  bf_p = Ffi.ptr_add(cp, Mem.offset_of[u_sm.Umd11ContextState, :blend_factor]())
+  _ = rec.cmd_set_blend_constants!(
+    u_hcmd.read_u32_at(bf_p, 0_u64),
+    u_hcmd.read_u32_at(bf_p, 4_u64),
+    u_hcmd.read_u32_at(bf_p, 8_u64),
+    u_hcmd.read_u32_at(bf_p, 12_u64)
+  )
   pl_h = u_hcmd.read_u64_at(h_device, Mem.offset_of[u_sm.Umd11Device, :vk_pipe_layout]())
   ds_ps = u_hcmd.read_u64_at(h_device, Mem.offset_of[u_sm.Umd11Device, :vk_ds_ps]())
   ds_vs = u_hcmd.read_u64_at(h_device, Mem.offset_of[u_sm.Umd11Device, :vk_ds_vs]())

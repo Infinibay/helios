@@ -12,6 +12,7 @@ import std.sync.mutex as sync_mu
 import std.sync.thread as sthread
 import config as cfg
 import control_api as api
+import shm_poller as poller
 import transport as xport
 import session as sess
 import vram_ledger as ledger
@@ -110,11 +111,12 @@ def test_control_api_routes_auth_and_idempotency
       assert(false)
       return
   end
-  diag = api.read_shm_diag_from_views("win11", host_shm.superblock, host_shm.status_block)
+  diag = api.read_shm_diag_from_views_with_faults("win11", host_shm.superblock, host_shm.status_block, 16388_u64)
   reg.set_shm_diag!(diag)
   r_diag = api.handle_http_request!(mut reg, api.HttpRequest.new(method: "GET", path: "/v1/vms/win11/shm-diag", secret_header: None, body: ""))
   t.eq!(r_diag.status, 200_u16)
   assert(r_diag.body_json.contains?("\"now_monotonic_ms\":"))
+  assert(r_diag.body_json.contains?("\"faulted_queues_mask\":16388"))
   assert(r_diag.body_json.contains?("\"queues\":["))
   assert(r_diag.body_json.contains?("\"first_async_error_vk_result\":"))
   assert(r_diag.body_json.contains?("\"first_async_error_seq\":"))
@@ -123,6 +125,21 @@ def test_control_api_routes_auth_and_idempotency
   assert(r_diag.body_json.contains?("\"last_present_timestamp_ns\":"))
   assert(r_diag.body_json.contains?("\"encoder_queue_depth\":"))
   assert(r_diag.body_json.contains?("\"last_encode_us\":"))
+
+  # Verify /v1/vms also surfaces faulted_queues_mask for L3-SHM-01 self-diagnostics
+  r_vms_f = api.handle_http_request!(mut reg, api.HttpRequest.new(method: "GET", path: "/v1/vms", secret_header: None, body: ""))
+  t.eq!(r_vms_f.status, 200_u16)
+  assert(r_vms_f.body_json.contains?("\"faulted_queues_mask\":16388"))
+
+  # Verify queue quarantine resets on guest soft reboot (GUEST_STATE_NEGOTIATING while HOST_STATE_ACTIVE)
+  qmask0 = poller.queue_fault_mask_mark(poller.queue_fault_mask_mark(0_u64, 2_u64), 14_u64)
+  t.eq!(qmask0, 16388_u64)
+  assert(poller.queue_is_quarantined?(qmask0, 2_u64))
+  assert(poller.queue_is_quarantined?(qmask0, 14_u64))
+  assert(!poller.queue_is_quarantined?(qmask0, 0_u64))
+  assert(poller.should_reset_quarantine?(shm_c.HOST_STATE_ACTIVE, shm_c.HOST_STATE_ACTIVE, shm_c.GUEST_STATE_NEGOTIATING))
+  assert(poller.should_reset_quarantine?(shm_c.HOST_STATE_READY, shm_c.HOST_STATE_ACTIVE, shm_c.GUEST_STATE_ACTIVE))
+  assert(!poller.should_reset_quarantine?(shm_c.HOST_STATE_ACTIVE, shm_c.HOST_STATE_ACTIVE, shm_c.GUEST_STATE_ACTIVE))
 
   # DELETE /v1/vms/win11 -> 200 OK, second DELETE -> 404 Not Found
   r_del1 = api.handle_http_request!(mut reg, api.HttpRequest.new(method: "DELETE", path: "/v1/vms/win11", secret_header: Some("ctrl-secret-42"), body: ""))

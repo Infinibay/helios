@@ -419,21 +419,33 @@ impl VkGpuClient
     trusted(reason: "call OP_VK_BIND_IMAGE_MEMORY2") do call_vk_rc!(wire.OP_VK_BIND_IMAGE_MEMORY2, Mem.addr_of(buf), w.byte_len) end
   end
 
-  pub def create_image_view!(
-    img_h: UInt64, view_type: Int32, vk_format: Int32, aspect_mask: UInt32,
-    base_mip: UInt32, level_count: UInt32, base_layer: UInt32, layer_count: UInt32,
+  pub def create_image_view_swizzled!(
+    img_h: UInt64, view_type: Int32, vk_format: Int32,
+    swz_r: Int32, swz_g: Int32, swz_b: Int32, swz_a: Int32,
+    aspect_mask: UInt32, base_mip: UInt32, level_count: UInt32, base_layer: UInt32, layer_count: UInt32,
     mut out_view_h: UInt64
   ) -> Int32
     h = alloc_handle!(ph.HANDLE_TYPE_IMAGE_VIEW)
     mut buf: FixedArray[UInt8, 80] = FixedArray.filled(0_u8)
     mut w = trusted(reason: "encode CreateImageView(DXVK)") do wire.WireBuf.create(Mem.addr_of(buf), 80_u64) end
     w.write_u64!(h); w.write_u32!(0_u32); w.write_u64!(img_h); w.write_i32!(view_type); w.write_i32!(vk_format)
-    w.write_i32!(0_i32); w.write_i32!(0_i32); w.write_i32!(0_i32); w.write_i32!(0_i32)
+    w.write_i32!(swz_r); w.write_i32!(swz_g); w.write_i32!(swz_b); w.write_i32!(swz_a)
     w.write_u32!(aspect_mask); w.write_u32!(base_mip); w.write_u32!(level_count); w.write_u32!(base_layer); w.write_u32!(layer_count)
     w.write_u32!(0_u32); w.write_u32!(0_u32); w.write_u64!(0_u64)
     rc = trusted(reason: "call OP_VK_CREATE_IMAGE_VIEW") do call_vk_rc!(wire.OP_VK_CREATE_IMAGE_VIEW, Mem.addr_of(buf), w.byte_len) end
     if rc == wire.VK_SUCCESS then out_view_h = h end
     rc
+  end
+
+  pub def create_image_view!(
+    img_h: UInt64, view_type: Int32, vk_format: Int32, aspect_mask: UInt32,
+    base_mip: UInt32, level_count: UInt32, base_layer: UInt32, layer_count: UInt32,
+    mut out_view_h: UInt64
+  ) -> Int32
+    create_image_view_swizzled!(
+      img_h, view_type, vk_format, 0_i32, 0_i32, 0_i32, 0_i32,
+      aspect_mask, base_mip, level_count, base_layer, layer_count, mut out_view_h
+    )
   end
 
   pub def destroy_image_view!(view_h: UInt64) -> Int32 = destroy_handle_u64!(wire.OP_VK_DESTROY_IMAGE_VIEW, view_h)

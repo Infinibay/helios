@@ -354,9 +354,12 @@ end
 pub trusted def ddi_reset_from_timeout(miniport_ctx: RawPtr) -> Int32
   adp_addr = nt.ptr_to_u64(miniport_ctx)
   return abi.STATUS_INVALID_PARAMETER if adp_addr == 0_u64
+  adp.adapter_reset_hw_fences(adp_addr)
   adp.bar2_write32(adp_addr, abi.REG_RESET_ENGINE, 0x3_u32)
-  pay = wire.encode_engine_control(0_u32, 0_u64)
-  _ = adp.adapter_send_wddm_cmd(adp_addr, wire.OP_WDDM_RESET_ENGINE, 0_u16, 0_u64, pay, false)
+  pay0 = wire.encode_engine_control(0_u32, 0_u64)
+  _ = adp.adapter_send_wddm_cmd(adp_addr, wire.OP_WDDM_RESET_ENGINE, 0_u16, 0_u64, pay0, false)
+  pay1 = wire.encode_engine_control(1_u32, 0_u64)
+  _ = adp.adapter_send_wddm_cmd(adp_addr, wire.OP_WDDM_RESET_ENGINE, 0_u16, 0_u64, pay1, false)
   abi.STATUS_SUCCESS
 end
 
@@ -460,6 +463,8 @@ pub trusted def ddi_set_vidpn_source_address(miniport_ctx: RawPtr, arg_ptr: RawP
 
   # DXGKARG_SETVIDPNSOURCEADDRESS: VidPnSourceId(+0), PrimarySegment(+4), PrimaryAddress(+8),
   #   hAllocation(+16), ContextCount(+24), ..., Flags(+360)
+  prim_phys = Mem.volatile_read_u64(arg + 8_u64)
+  Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :active_primary_phys_addr](), prim_phys)
   a_addr = Mem.volatile_read_u64(arg + 16_u64)
   mut gid = read_alloc_global_surf_id(adp_addr, a_addr)
   if gid == 0_u64
@@ -470,10 +475,11 @@ pub trusted def ddi_set_vidpn_source_address(miniport_ctx: RawPtr, arg_ptr: RawP
   next_pid = Mem.volatile_read_u64(pid_addr) + 1_u64
   adp.adapter_publish_active_primary(adp_addr, gid, next_pid)
 
-  if gid != 0_u64
+  if gid != 0_u64 && nt.current_irql <= 2_u8
     pay = wire.encode_present_primary(gid, next_pid, wire.HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP)
     _ = adp.adapter_send_wddm_cmd(adp_addr, wire.OP_WDDM_PRESENT_PRIMARY, wire.FLAG_END_OF_FRAME, 0_u64, pay, true)
   else
+    # At DIRQL (> DISPATCH_LEVEL), KeAcquireSpinLockRaiseToDpc is illegal; HSB is already published above.
     adp.ring_present_doorbell(adp_addr, next_pid.to_u32)
   end
   abi.STATUS_SUCCESS
