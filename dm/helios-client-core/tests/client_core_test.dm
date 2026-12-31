@@ -413,6 +413,152 @@ def test_win_shm_transport_escape_ring_bulk_and_cl3!
   test.eq!(nop_op, tr.SHM_OP_NOP_PAD)
   test.eq!(wrap_op, vkw.OP_VK_SYNC_SHARED_SURFACE)
 
+  # Regression tests for 8/16/24-byte OP_NOP_PAD wrap on BOTH CmdRing (1-part & 2-part) and CompRing (#789)
+  test.eq!(tr.shm_ring_valid_nop_pad?(8_u64, 8_u64, 48_u64), true)
+  test.eq!(tr.shm_ring_valid_nop_pad?(16_u64, 16_u64, 96_u64), true)
+  test.eq!(tr.shm_ring_valid_nop_pad?(24_u64, 24_u64, 64_u64), true)
+  test.eq!(tr.shm_ring_valid_nop_pad?(4_u64, 8_u64, 48_u64), false)
+  test.eq!(tr.shm_ring_valid_nop_pad?(12_u64, 16_u64, 48_u64), false)
+  test.eq!(tr.shm_ring_valid_nop_pad?(24_u64, 16_u64, 48_u64), false)
+  test.eq!(tr.shm_ring_valid_nop_pad?(16_u64, 16_u64, 8_u64), false)
+
+  # CmdRing wrap at rem = 8, 16, 24 for both `cmd_ring_try_push!` and `cmd_ring_try_push_2part!`:
+  # Guard bytes immediately after CmdRing end (CompRing[0..32] at 0x14000..0x14020) MUST stay untouched!
+  mut wrap_rems: FixedArray[UInt64, 3] = FixedArray.filled(0_u64)
+  wrap_rems[0] = 8_u64
+  wrap_rems[1] = 16_u64
+  wrap_rems[2] = 24_u64
+  guard_pat: UInt64 = 0xA5A5_5A5A_DEAD_BEEF_u64
+  for wi in 0...3
+    rem = wrap_rems[wi]
+    # Test 1-part `cmd_ring_try_push!`
+    trusted(reason: "stamp CompRing[0..32] guard bytes before CmdRing wrap") do
+      for gi in 0...4
+        Mem.volatile_write_u64(Ffi.ptr_add(shm_ptr, (0x14000_u64 + gi.to_u64 * 8_u64).to_i64), guard_pat)
+      end
+      # Also stamp trailing bytes inside CmdRing past the 8B sentinel when rem > 8
+      if rem > 8_u64
+        Mem.volatile_write_u64(Ffi.ptr_add(shm_ptr, (0x4000_u64 + 65536_u64 - rem + 8_u64).to_i64), guard_pat)
+      end
+    end
+    pos = 65536_u64 + (65536_u64 - rem)
+    Atomic.store_u64_release(trs.ctrl_addr + tr.QPC_OFF_CMD_HEAD, pos)
+    Atomic.store_u64_release(trs.ctrl_addr + tr.QPC_OFF_CMD_TAIL, pos)
+    rc_w1 = trusted(reason: "push 1-part CmdRing packet wrapping at rem=8/16/24") do
+      trs.cmd_ring_try_push!(vkw.OP_VK_SYNC_SHARED_SURFACE, 0_u16, 100_u64 + rem, 9_u64, Mem.addr_of(req_bytes), 16_u64)
+    end
+    test.eq!(rc_w1, tr.SHM_TR_OK)
+    trusted(reason: "verify 8B OP_NOP_PAD and zero OOB into CompRing") do
+      pad_base = Ffi.ptr_add(shm_ptr, (0x4000_u64 + 65536_u64 - rem).to_i64)
+      test.eq!(Mem.volatile_read_u32(pad_base), rem.to_u32)
+      test.eq!(Mem.volatile_read_u16(Ffi.ptr_add(pad_base, 4)), tr.SHM_OP_NOP_PAD)
+      test.eq!(Mem.volatile_read_u16(Ffi.ptr_add(pad_base, 6)), 0_u16)
+      if rem > 8_u64
+        test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(pad_base, 8)), guard_pat)
+      end
+      for gi in 0...4
+        test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(shm_ptr, (0x14000_u64 + gi.to_u64 * 8_u64).to_i64)), guard_pat)
+      end
+      test.eq!(Mem.volatile_read_u16(Ffi.ptr_add(shm_ptr, (0x4000_u64 + 4_u64).to_i64)), vkw.OP_VK_SYNC_SHARED_SURFACE)
+      test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(shm_ptr, (0x4000_u64 + 8_u64).to_i64)), 100_u64 + rem)
+    end
+    test.eq!(Atomic.load_u64_acquire(trs.ctrl_addr + tr.QPC_OFF_CMD_HEAD), pos + rem + 48_u64)
+
+    # Test 2-part `cmd_ring_try_push_2part!`
+    mut p2_hdr: FixedArray[UInt8, 8] = FixedArray.filled(0x33_u8)
+    mut p2_body: FixedArray[UInt8, 8] = FixedArray.filled(0x77_u8)
+    trusted(reason: "stamp guard bytes before 2-part CmdRing wrap") do
+      for gi in 0...4
+        Mem.volatile_write_u64(Ffi.ptr_add(shm_ptr, (0x14000_u64 + gi.to_u64 * 8_u64).to_i64), guard_pat)
+      end
+      if rem > 8_u64
+        Mem.volatile_write_u64(Ffi.ptr_add(shm_ptr, (0x4000_u64 + 65536_u64 - rem + 8_u64).to_i64), guard_pat)
+      end
+    end
+    pos2 = 131072_u64 + (65536_u64 - rem)
+    Atomic.store_u64_release(trs.ctrl_addr + tr.QPC_OFF_CMD_HEAD, pos2)
+    Atomic.store_u64_release(trs.ctrl_addr + tr.QPC_OFF_CMD_TAIL, pos2)
+    rc_w2 = trusted(reason: "push 2-part CmdRing packet wrapping at rem=8/16/24") do
+      trs.cmd_ring_try_push_2part!(wire.OP_VK_QUEUE_SUBMIT2, tr.SHM_FLAG_SYNC_REPLY, 200_u64 + rem, 9_u64, Mem.addr_of(p2_hdr), 8_u64, Mem.addr_of(p2_body), 8_u64)
+    end
+    test.eq!(rc_w2, tr.SHM_TR_OK)
+    trusted(reason: "verify 2-part 8B OP_NOP_PAD and zero OOB into CompRing") do
+      pad_base = Ffi.ptr_add(shm_ptr, (0x4000_u64 + 65536_u64 - rem).to_i64)
+      test.eq!(Mem.volatile_read_u32(pad_base), rem.to_u32)
+      test.eq!(Mem.volatile_read_u16(Ffi.ptr_add(pad_base, 4)), tr.SHM_OP_NOP_PAD)
+      test.eq!(Mem.volatile_read_u16(Ffi.ptr_add(pad_base, 6)), 0_u16)
+      if rem > 8_u64
+        test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(pad_base, 8)), guard_pat)
+      end
+      for gi in 0...4
+        test.eq!(Mem.volatile_read_u64(Ffi.ptr_add(shm_ptr, (0x14000_u64 + gi.to_u64 * 8_u64).to_i64)), guard_pat)
+      end
+      test.eq!(Mem.volatile_read_u16(Ffi.ptr_add(shm_ptr, (0x4000_u64 + 4_u64).to_i64)), wire.OP_VK_QUEUE_SUBMIT2)
+      test.eq!(Mem.volatile_read_u8(Ffi.ptr_add(shm_ptr, (0x4000_u64 + 32_u64).to_i64)), 0x33_u8)
+      test.eq!(Mem.volatile_read_u8(Ffi.ptr_add(shm_ptr, (0x4000_u64 + 40_u64).to_i64)), 0x77_u8)
+    end
+    test.eq!(Atomic.load_u64_acquire(trs.ctrl_addr + tr.QPC_OFF_CMD_HEAD), pos2 + rem + 48_u64)
+
+    # CompRing wrap pop at rem = 8, 16, 24 (exact live #789 scenario: 8B OP_NOP_PAD at cap-rem, reply at 0)
+    cpos = 131072_u64 + (65536_u64 - rem)
+    reply_seq = 0x3F_u64 + rem
+    reply_magic: UInt64 = 0xCAFE_BABE_1234_5678_u64 ^ rem
+    trusted(reason: "stage 8B OP_NOP_PAD at CompRing end and real reply at CompRing[0]") do
+      pad_p = Ffi.ptr_add(shm_ptr, (0x14000_u64 + 65536_u64 - rem).to_i64)
+      Mem.volatile_write_u32(pad_p, rem.to_u32)
+      Mem.volatile_write_u16(Ffi.ptr_add(pad_p, 4), tr.SHM_OP_NOP_PAD)
+      Mem.volatile_write_u16(Ffi.ptr_add(pad_p, 6), 0_u16)
+      r0 = Ffi.ptr_add(shm_ptr, 0x14000)
+      Mem.volatile_write_u32(r0, 40_u32)
+      Mem.volatile_write_u16(Ffi.ptr_add(r0, 4), wire.OP_VK_CREATE_GRAPHICS_PIPELINES)
+      Mem.volatile_write_u16(Ffi.ptr_add(r0, 6), 0_u16)
+      Mem.volatile_write_u64(Ffi.ptr_add(r0, 8), reply_seq)
+      Mem.volatile_write_u64(Ffi.ptr_add(r0, 16), 9_u64)
+      Mem.volatile_write_u32(Ffi.ptr_add(r0, 24), 8_u32)
+      Mem.volatile_write_u32(Ffi.ptr_add(r0, 28), 0_u32)
+      Mem.volatile_write_u64(Ffi.ptr_add(r0, 32), reply_magic)
+    end
+    Atomic.store_u64_release(trs.ctrl_addr + tr.QPC_OFF_COMP_TAIL, cpos)
+    Atomic.store_u64_release(trs.ctrl_addr + tr.QPC_OFF_COMP_HEAD, cpos + rem + 40_u64)
+    mut comp_out: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+    popped = trusted(reason: "pop CompRing reply across 8/16/24-byte OP_NOP_PAD wrap") do
+      trs.comp_ring_try_pop!(Mem.addr_of(comp_out), 16_u64)
+    end
+    match popped
+      when Some(ph)
+        test.eq!(ph.opcode, wire.OP_VK_CREATE_GRAPHICS_PIPELINES)
+        test.eq!(ph.seq_id, reply_seq)
+        test.eq!(ph.payload_len, 8_u32)
+        got_magic = trusted(reason: "read popped CompRing reply payload") do
+          Mem.volatile_read_u64(Mem.addr_of(comp_out))
+        end
+        test.eq!(got_magic, reply_magic)
+      when None
+        test.eq!(true, false)
+    end
+    test.eq!(Atomic.load_u64_acquire(trs.ctrl_addr + tr.QPC_OFF_COMP_TAIL), cpos + rem + 40_u64)
+    test.eq!(Atomic.load_u64_acquire(trs.ctrl_addr + tr.QPC_OFF_CONSUMED_COMP_SEQ), reply_seq)
+  end
+
+  # Negative check: corrupt OP_NOP_PAD (non-zero flags) MUST be rejected without advancing COMP_TAIL
+  bad_cpos = 262144_u64 - 16_u64
+  trusted(reason: "stage corrupt OP_NOP_PAD with non-zero flags") do
+    pad_p = Ffi.ptr_add(shm_ptr, (0x14000_u64 + 65536_u64 - 16_u64).to_i64)
+    Mem.volatile_write_u32(pad_p, 16_u32)
+    Mem.volatile_write_u16(Ffi.ptr_add(pad_p, 4), tr.SHM_OP_NOP_PAD)
+    Mem.volatile_write_u16(Ffi.ptr_add(pad_p, 6), 1_u16)
+  end
+  Atomic.store_u64_release(trs.ctrl_addr + tr.QPC_OFF_COMP_TAIL, bad_cpos)
+  Atomic.store_u64_release(trs.ctrl_addr + tr.QPC_OFF_COMP_HEAD, bad_cpos + 16_u64)
+  mut dummy_out: FixedArray[UInt8, 8] = FixedArray.filled(0_u8)
+  bad_pop = trusted(reason: "verify corrupt OP_NOP_PAD rejected") do
+    trs.comp_ring_try_pop!(Mem.addr_of(dummy_out), 8_u64)
+  end
+  match bad_pop
+    when Some(_) then test.eq!(true, false)
+    when None    then test.eq!(Atomic.load_u64_acquire(trs.ctrl_addr + tr.QPC_OFF_COMP_TAIL), bad_cpos)
+  end
+
   mut hdr4: FixedArray[UInt8, 4] = FixedArray.filled(0x11_u8)
   mut body8: FixedArray[UInt8, 8] = FixedArray.filled(0x22_u8)
   g2h_ref = match trusted(reason: "test BulkArena G2H 2-part write") do

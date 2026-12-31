@@ -170,6 +170,18 @@ pub verified total def shm_ring_free_space(head: UInt64, tail: UInt64, cap: UInt
   cap - (head - tail)
 end
 
+# Proves valid 8-byte `OP_NOP_PAD` wrap sentinel bounds (`step >= 8`, 8B-aligned, within `rem` & `used`).
+pub verified total def shm_ring_valid_nop_pad?(
+  step: UInt64,
+  rem: UInt64,
+  used: UInt64
+) -> res: Bool
+  requires rem >= 8_u64
+  ensures  res ==> (step >= 8_u64 && step <= rem && step <= used && (step % 8_u64) == 0_u64)
+
+  step >= 8_u64 && step <= rem && step <= used && (step % 8_u64) == 0_u64
+end
+
 # Proves BulkArena 64-byte aligned slice length and max slice invariant (`<= cap / 2 - 64`).
 pub verified total def bulk_slice_aligned_len(byte_len: UInt64) -> res: UInt64
   requires byte_len > 0_u64 && byte_len <= 67108864_u64
@@ -417,6 +429,14 @@ def atomic_store_shm_u64!(addr: UInt64, v: UInt64)
   Atomic.store_u64_release(addr, v)
 end
 
+# Writes ONLY the canonical 8-byte `OP_NOP_PAD` wrap sentinel (`[u32 pad_len, u16 0, u16 0]`),
+# matching `helios-shm/src/ring.dm:515-522` with zero out-of-bounds writes past ring capacity.
+def write_nop_pad_to_shm!(addr: UInt64, pad_len: UInt32)
+  write_shm_u32!(addr, pad_len)
+  write_shm_u16!(addr + 4_u64, SHM_OP_NOP_PAD)
+  write_shm_u16!(addr + 6_u64, 0_u16)
+end
+
 def write_pkt_hdr_to_shm!(
   addr: UInt64,
   total_len: UInt32,
@@ -435,12 +455,17 @@ def write_pkt_hdr_to_shm!(
   write_shm_u32!(addr + 28_u64, 0_u32)
 end
 
-def read_pkt_hdr_from_shm(addr: UInt64) -> ShmPoppedHeader
-  op_fl = read_shm_u32(addr + 4_u64)
+# Reads the trailing 24 bytes of a validated 32-byte packet header (bytes 0..8 already read once).
+def read_pkt_hdr_tail_from_shm(
+  addr: UInt64,
+  total_len: UInt32,
+  opcode: UInt16,
+  flags: UInt16
+) -> ShmPoppedHeader
   ShmPoppedHeader.new(
-    total_len: read_shm_u32(addr),
-    opcode: (op_fl & 0xFFFF_u32).to_u16,
-    flags: ((op_fl >> 16_u32) & 0xFFFF_u32).to_u16,
+    total_len: total_len,
+    opcode: opcode,
+    flags: flags,
     seq_id: read_shm_u64(addr + 8_u64),
     context_id: read_shm_u64(addr + 16_u64),
     payload_len: read_shm_u32(addr + 24_u64),
@@ -601,6 +626,7 @@ impl WinShmTransport
     return SHM_TR_ERR_INVALID if head < tail || head - tail > @cmd_cap
     head_mod = head % @cmd_cap
     tail_space = @cmd_cap - head_mod
+    return SHM_TR_ERR_INVALID if (head_mod & 7_u64) != 0_u64 || tail_space < 8_u64
     free_sp = shm_ring_free_space(head, tail, @cmd_cap)
     ring_base = @shm_base + @cmd_off
     if padded <= tail_space
@@ -618,8 +644,8 @@ impl WinShmTransport
     else
       need = tail_space + padded
       return SHM_TR_ERR_FULL if need > free_sp
-      # Write OP_NOP_PAD sentinel to fill the remaining tail_space before wrapping to offset 0
-      write_pkt_hdr_to_shm!(ring_base + head_mod, tail_space.to_u32, SHM_OP_NOP_PAD, 0_u16, 0_u64, 0_u64, 0_u32)
+      # Write ONLY the 8-byte OP_NOP_PAD sentinel [u32 tail_space, u16 0, u16 0] before wrapping
+      write_nop_pad_to_shm!(ring_base + head_mod, tail_space.to_u32)
       write_pkt_hdr_to_shm!(ring_base, padded.to_u32, opcode, flags, seq_id, context_id, payload_len.to_u32)
       if payload_len > 0_u64 && !Ffi.null?(payload_ptr)
         trusted(reason: "copy wrapped CmdRing packet payload at ring offset 0") do
@@ -657,7 +683,7 @@ impl WinShmTransport
     SHM_TR_ERR_TIMEOUT
   end
 
-  # Lock-free SPSC CompRing pop (skips `OP_NOP_PAD`, copies payload into caller's `out_buf_ptr`).
+  # Lock-free SPSC CompRing pop (skips 8-byte `OP_NOP_PAD`, copies payload into caller's `out_buf_ptr`).
   pub trusted def comp_ring_try_pop!(
     out_buf_ptr: RawPtr,
     out_buf_cap: UInt64
@@ -668,28 +694,38 @@ impl WinShmTransport
     head = atomic_load_shm_u64(ctrl + QPC_OFF_COMP_HEAD)
     return None if head <= tail || head - tail > @comp_cap
     while tail < head
+      used = head - tail
       tail_mod = tail % @comp_cap
-      hdr = read_pkt_hdr_from_shm(ring_base + tail_mod)
-      step = hdr.total_len.to_u64
-      return None if step < 32_u64 || step > head - tail || tail_mod + step > @comp_cap
-      if hdr.opcode == SHM_OP_NOP_PAD
+      rem = @comp_cap - tail_mod
+      return None if (tail_mod & 7_u64) != 0_u64 || rem < 8_u64
+      # Read ONLY the 8-byte prefix [u32 total_len, u16 opcode, u16 flags] first so
+      # 8/16/24-byte `OP_NOP_PAD` sentinels at `comp_cap - {8,16,24}` never read OOB.
+      pkt_addr = ring_base + tail_mod
+      step = read_shm_u32(pkt_addr).to_u64
+      op_fl = read_shm_u32(pkt_addr + 4_u64)
+      opcode = (op_fl & 0xFFFF_u32).to_u16
+      flags = ((op_fl >> 16_u32) & 0xFFFF_u32).to_u16
+      if opcode == SHM_OP_NOP_PAD
+        return None if flags != 0_u16 || !shm_ring_valid_nop_pad?(step, rem, used)
         tail += step
         atomic_store_shm_u64!(ctrl + QPC_OFF_COMP_TAIL, tail)
-      else
-        plen = hdr.payload_len.to_u64
-        if plen > 0_u64 && !Ffi.null?(out_buf_ptr)
-          n = if plen <= out_buf_cap then plen else out_buf_cap end
-          if n > 0_u64 && 32_u64 + n <= step
-            trusted(reason: "copy CompRing reply payload into caller scratch buffer") do
-              wheap.fs_copy_bytes!(out_buf_ptr, wheap.fs_u64_to_ptr(ring_base + tail_mod + 32_u64), n)
-            end
+        next
+      end
+      return None if step < 32_u64 || (step & 7_u64) != 0_u64 || step > used || step > rem
+      hdr = read_pkt_hdr_tail_from_shm(pkt_addr, step.to_u32, opcode, flags)
+      plen = hdr.payload_len.to_u64
+      if plen > 0_u64 && !Ffi.null?(out_buf_ptr)
+        n = if plen <= out_buf_cap then plen else out_buf_cap end
+        if n > 0_u64 && 32_u64 + n <= step
+          trusted(reason: "copy CompRing reply payload into caller scratch buffer") do
+            wheap.fs_copy_bytes!(out_buf_ptr, wheap.fs_u64_to_ptr(pkt_addr + 32_u64), n)
           end
         end
-        tail += step
-        atomic_store_shm_u64!(ctrl + QPC_OFF_CONSUMED_COMP_SEQ, hdr.seq_id)
-        atomic_store_shm_u64!(ctrl + QPC_OFF_COMP_TAIL, tail)
-        return Some(hdr)
       end
+      tail += step
+      atomic_store_shm_u64!(ctrl + QPC_OFF_CONSUMED_COMP_SEQ, hdr.seq_id)
+      atomic_store_shm_u64!(ctrl + QPC_OFF_COMP_TAIL, tail)
+      return Some(hdr)
     end
     None
   end
@@ -877,6 +913,7 @@ impl WinShmTransport
     return SHM_TR_ERR_INVALID if head < tail || head - tail > @cmd_cap
     head_mod = head % @cmd_cap
     tail_space = @cmd_cap - head_mod
+    return SHM_TR_ERR_INVALID if (head_mod & 7_u64) != 0_u64 || tail_space < 8_u64
     free_sp = shm_ring_free_space(head, tail, @cmd_cap)
     ring_base = @shm_base + @cmd_off
     mut dst_pkt = ring_base + head_mod
@@ -884,7 +921,7 @@ impl WinShmTransport
     if padded > tail_space
       need = tail_space + padded
       return SHM_TR_ERR_FULL if need > free_sp
-      write_pkt_hdr_to_shm!(ring_base + head_mod, tail_space.to_u32, SHM_OP_NOP_PAD, 0_u16, 0_u64, 0_u64, 0_u32)
+      write_nop_pad_to_shm!(ring_base + head_mod, tail_space.to_u32)
       dst_pkt = ring_base
       advance = need
     else
