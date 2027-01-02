@@ -97,6 +97,18 @@ struct DxilResVar
   range_id: UInt32
   var_id: UInt32
   is_bindless_heap: Bool
+  is_texture: Bool
+  img_ty: UInt32
+  shape: UInt32
+end
+
+struct DxilHandleBinding
+  handle_vid: UInt32
+  res_class: UInt32
+  var_id: UInt32
+  is_texture: Bool
+  img_ty: UInt32
+  shape: UInt32
 end
 
 struct DxilCtx
@@ -108,8 +120,11 @@ struct DxilCtx
   val_dtys: Array[UInt32]        # SSA value_id -> DTY_*
   const_map: Array[ir.DxilConstVal]
   in_vars: Array[UInt32]
+  in_var_kinds: Array[UInt32]    # 0=vec4f, 1=u32 scalar, 2=bool scalar
   out_vars: Array[UInt32]
+  out_var_kinds: Array[UInt32]   # 0=vec4f, 1=f32 scalar
   res_vars: Array[DxilResVar]
+  handle_bindings: Array[DxilHandleBinding]
   bindless_ssbo_var: UInt32      # Set 0 Bindless CBV/SRV/UAV array (ZERO BDA!)
   bindless_sampler_var: UInt32   # Set 1 Bindless Sampler array (<= 2048)
   push_const_var: UInt32         # <= 128B Push Constants
@@ -257,16 +272,53 @@ impl DxilCtx
 
     # Inputs
     v4f = @b.ty_vec4_f32!
+    f32_ty = @b.ty_f32!
+    u32_ty = @b.ty_u32!
     i: Int64 = 0
     while i < isgn.size
       sg = isgn[i]
-      vid = @b.add_global_var!(ops.SC_INPUT, v4f)
-      if @stage == abi.STAGE_PS && sg.sys_val == cont.SV_POSITION
-        @b.decorate1!(vid, ops.DEC_BUILT_IN, ops.BI_FRAG_COORD)
+      if @stage == abi.STAGE_VS && sg.sys_val == cont.SV_VERTEX_ID
+        vid = @b.add_global_var!(ops.SC_INPUT, u32_ty)
+        @b.decorate1!(vid, ops.DEC_BUILT_IN, ops.BI_VERTEX_INDEX)
+        @in_vars.push!(vid)
+        @in_var_kinds.push!(1_u32)
+      elsif @stage == abi.STAGE_VS && sg.sys_val == cont.SV_INSTANCE_ID
+        vid = @b.add_global_var!(ops.SC_INPUT, u32_ty)
+        @b.decorate1!(vid, ops.DEC_BUILT_IN, ops.BI_INSTANCE_INDEX)
+        @in_vars.push!(vid)
+        @in_var_kinds.push!(1_u32)
+      elsif @stage == abi.STAGE_PS && sg.sys_val == cont.SV_IS_FRONT_FACE
+        vid = @b.add_global_var!(ops.SC_INPUT, @b.ty_bool!)
+        @b.decorate1!(vid, ops.DEC_BUILT_IN, ops.BI_FRONT_FACING)
+        @in_vars.push!(vid)
+        @in_var_kinds.push!(2_u32)
+      elsif @stage == abi.STAGE_PS && sg.sys_val == cont.SV_SAMPLE_INDEX
+        @b.add_capability!(ops.CAP_SAMPLE_RATE_SHADING)
+        vid = @b.add_global_var!(ops.SC_INPUT, u32_ty)
+        @b.decorate1!(vid, ops.DEC_BUILT_IN, ops.BI_SAMPLE_ID)
+        @b.decorate!(vid, ops.DEC_FLAT)
+        @in_vars.push!(vid)
+        @in_var_kinds.push!(1_u32)
       else
-        @b.decorate1!(vid, ops.DEC_LOCATION, sg.reg_idx)
+        vid = @b.add_global_var!(ops.SC_INPUT, v4f)
+        if @stage == abi.STAGE_PS && sg.sys_val == cont.SV_POSITION
+          @b.decorate1!(vid, ops.DEC_BUILT_IN, ops.BI_FRAG_COORD)
+        else
+          @b.decorate1!(vid, ops.DEC_LOCATION, sg.reg_idx)
+        end
+        @in_vars.push!(vid)
+        @in_var_kinds.push!(0_u32)
       end
-      @in_vars.push!(vid)
+      @manifest.inputs.push!(abi.IoSignatureElem.new(
+        semantic_name: sg.semantic_name.clone,
+        semantic_index: sg.semantic_index,
+        sys_val: sg.sys_val,
+        comp_type: sg.comp_type,
+        reg_idx: sg.reg_idx,
+        mask: sg.mask,
+        location: sg.reg_idx,
+        component: 0_u32
+      ))
       i += 1
     end
 
@@ -274,19 +326,49 @@ impl DxilCtx
     i = 0
     while i < osgn.size
       sg = osgn[i]
-      vid = @b.add_global_var!(ops.SC_OUTPUT, v4f)
-      if @stage == abi.STAGE_VS && sg.sys_val == cont.SV_POSITION
-        @b.decorate1!(vid, ops.DEC_BUILT_IN, ops.BI_POSITION)
+      if @stage == abi.STAGE_PS && sg.sys_val == cont.SV_DEPTH
+        @b.add_exec_mode!(ops.EXEC_MODE_DEPTH_REPLACING)
+        vid = @b.add_global_var!(ops.SC_OUTPUT, f32_ty)
+        @b.decorate1!(vid, ops.DEC_BUILT_IN, ops.BI_FRAG_DEPTH)
+        @out_vars.push!(vid)
+        @out_var_kinds.push!(1_u32)
+        @manifest.outputs.push!(abi.IoSignatureElem.new(
+          semantic_name: sg.semantic_name.clone,
+          semantic_index: sg.semantic_index,
+          sys_val: sg.sys_val,
+          comp_type: sg.comp_type,
+          reg_idx: sg.reg_idx,
+          mask: sg.mask,
+          location: 0_u32,
+          component: 0_u32
+        ))
       else
-        loc = if @stage == abi.STAGE_PS && sg.sys_val == cont.SV_TARGET then sg.semantic_index else sg.reg_idx end
-        @b.decorate1!(vid, ops.DEC_LOCATION, loc)
+        vid = @b.add_global_var!(ops.SC_OUTPUT, v4f)
+        loc: UInt32 = if @stage == abi.STAGE_VS && sg.sys_val == cont.SV_POSITION
+          @b.decorate1!(vid, ops.DEC_BUILT_IN, ops.BI_POSITION)
+          0_u32
+        else
+          l = if @stage == abi.STAGE_PS && sg.sys_val == cont.SV_TARGET then sg.semantic_index else sg.reg_idx end
+          @b.decorate1!(vid, ops.DEC_LOCATION, l)
+          l
+        end
+        @out_vars.push!(vid)
+        @out_var_kinds.push!(0_u32)
+        @manifest.outputs.push!(abi.IoSignatureElem.new(
+          semantic_name: sg.semantic_name.clone,
+          semantic_index: sg.semantic_index,
+          sys_val: sg.sys_val,
+          comp_type: sg.comp_type,
+          reg_idx: sg.reg_idx,
+          mask: sg.mask,
+          location: loc,
+          component: 0_u32
+        ))
       end
-      @out_vars.push!(vid)
       i += 1
     end
 
     # Resources bound via 4-Set Logical DxilRootSig ABI (ZERO BDA!)
-    u32_ty = @b.ty_u32!
     rta_u32 = @b.ty_runtime_array!(u32_ty, 4_u32)
     i = 0
     while i < dmod.resources.size
@@ -301,7 +383,15 @@ impl DxilCtx
         @b.decorate1!(vid, ops.DEC_DESCRIPTOR_SET, vk_set)
         @b.decorate1!(vid, ops.DEC_BINDING, vk_bind)
         @manifest.add_binding!(vk_set, vk_bind, abi.RES_CBV, r.lower_bound, 0_u32)
-        @res_vars.push!(DxilResVar.new(res_class: r.res_class, range_id: r.range_id, var_id: vid, is_bindless_heap: false))
+        @res_vars.push!(DxilResVar.new(res_class: r.res_class, range_id: r.range_id, var_id: vid, is_bindless_heap: false, is_texture: false, img_ty: 0_u32, shape: r.shape))
+      elsif r.res_class == rsig.RANGE_SRV && r.shape >= 1_u32 && r.shape <= 4_u32
+        dim = if r.shape == 1_u32 then ops.DIM_1D elsif r.shape == 3_u32 then ops.DIM_3D elsif r.shape == 4_u32 then ops.DIM_CUBE else ops.DIM_2D end
+        img_ty = @b.ty_image!(f32_ty, dim, 0_u32, 0_u32, 0_u32, 1_u32, ops.IMG_FMT_UNKNOWN)
+        vid = @b.add_global_var!(ops.SC_UNIFORM_CONSTANT, img_ty)
+        @b.decorate1!(vid, ops.DEC_DESCRIPTOR_SET, vk_set)
+        @b.decorate1!(vid, ops.DEC_BINDING, vk_bind)
+        @manifest.add_binding!(vk_set, vk_bind, abi.RES_SRV, r.lower_bound, r.shape)
+        @res_vars.push!(DxilResVar.new(res_class: r.res_class, range_id: r.range_id, var_id: vid, is_bindless_heap: false, is_texture: true, img_ty: img_ty, shape: r.shape))
       elsif r.res_class == rsig.RANGE_UAV || r.res_class == rsig.RANGE_SRV
         st = @b.ty_struct!([rta_u32])
         @b.decorate!(st, ops.DEC_BLOCK)
@@ -314,27 +404,55 @@ impl DxilCtx
         @b.decorate1!(vid, ops.DEC_BINDING, vk_bind)
         rk = if r.res_class == rsig.RANGE_SRV then abi.RES_SRV else abi.RES_UAV end
         @manifest.add_binding!(vk_set, vk_bind, rk, r.lower_bound, r.shape)
-        @res_vars.push!(DxilResVar.new(res_class: r.res_class, range_id: r.range_id, var_id: vid, is_bindless_heap: false))
+        @res_vars.push!(DxilResVar.new(res_class: r.res_class, range_id: r.range_id, var_id: vid, is_bindless_heap: false, is_texture: false, img_ty: 0_u32, shape: r.shape))
       elsif r.res_class == rsig.RANGE_SAMPLER
         vid = @b.add_global_var!(ops.SC_UNIFORM_CONSTANT, @b.ty_sampler!)
         @b.decorate1!(vid, ops.DEC_DESCRIPTOR_SET, vk_set)
         @b.decorate1!(vid, ops.DEC_BINDING, vk_bind)
         @manifest.add_binding!(vk_set, vk_bind, abi.RES_SAMPLER, r.lower_bound, 0_u32)
-        @res_vars.push!(DxilResVar.new(res_class: r.res_class, range_id: r.range_id, var_id: vid, is_bindless_heap: false))
+        @res_vars.push!(DxilResVar.new(res_class: r.res_class, range_id: r.range_id, var_id: vid, is_bindless_heap: false, is_texture: false, img_ty: 0_u32, shape: 0_u32))
       end
       i += 1
     end
   end
 
-  def find_res_var(res_class: UInt32, range_id: UInt32) -> UInt32
+  def find_res_entry(res_class: UInt32, range_id: UInt32) -> Option[DxilResVar]
     i: Int64 = 0
     while i < @res_vars.size
       if @res_vars[i].res_class == res_class && @res_vars[i].range_id == range_id
-        return @res_vars[i].var_id
+        return Some(@res_vars[i])
       end
       i += 1
     end
-    0_u32
+    None
+  end
+
+  def find_handle_binding(handle_vid: UInt32) -> Option[DxilHandleBinding]
+    i: Int64 = @handle_bindings.size - 1
+    while i >= 0
+      if @handle_bindings[i].handle_vid == handle_vid
+        return Some(@handle_bindings[i])
+      end
+      i -= 1
+    end
+    None
+  end
+
+  def emit_buf_elem_ptr!(handle_vid: UInt32, word_idx: UInt32) -> UInt32
+    u32_ty = @b.ty_u32!
+    ptr_u = @b.ty_ptr!(ops.SC_STORAGE_BUFFER, u32_ty)
+    match find_handle_binding(handle_vid)
+      when Some(hb)
+        if !hb.is_texture && hb.var_id != 0_u32
+          return @b.emit_access_chain!(ptr_u, hb.var_id, [@b.const_u32!(0_u32), word_idx])
+        end
+      when None then ()
+    end
+    h_idx = load_val!(handle_vid, ir.DTY_HANDLE)
+    heap = ensure_bindless_ssbo!
+    p = @b.emit_access_chain!(ptr_u, heap, [h_idx, @b.const_u32!(0_u32), word_idx])
+    @b.decorate!(p, ops.DEC_NON_UNIFORM)
+    p
   end
 
   def lower_dxop!(inst: ir.DxilInst)
@@ -355,9 +473,18 @@ impl DxilCtx
         when None    then 0_u32
       end
       if in_idx >= 0 && in_idx < @in_vars.size
-        vec = @b.emit_load!(v4f, @in_vars[in_idx])
-        sc = @b.emit_composite_extract!(f32_ty, vec, col)
-        store_val!(inst.val_id, ir.DTY_F32, sc)
+        ikind = @in_var_kinds[in_idx]
+        if ikind == 1_u32
+          sv = @b.emit_load!(u32_ty, @in_vars[in_idx])
+          store_val!(inst.val_id, ir.DTY_I32, sv)
+        elsif ikind == 2_u32
+          bv = @b.emit_load!(bty, @in_vars[in_idx])
+          store_val!(inst.val_id, ir.DTY_I1, bv)
+        else
+          vec = @b.emit_load!(v4f, @in_vars[in_idx])
+          sc = @b.emit_composite_extract!(f32_ty, vec, col)
+          store_val!(inst.val_id, ir.DTY_F32, sc)
+        end
       end
     elsif op == DXOP_STORE_OUTPUT && inst.args.size >= 5
       out_idx = match find_const_bits(inst.args[1])
@@ -370,9 +497,13 @@ impl DxilCtx
       end
       if out_idx >= 0 && out_idx < @out_vars.size
         val = load_val!(inst.args[4], ir.DTY_F32)
-        ptr_f = @b.ty_ptr!(ops.SC_OUTPUT, f32_ty)
-        p = @b.emit_access_chain!(ptr_f, @out_vars[out_idx], [@b.const_u32!(col)])
-        @b.emit_store!(p, val)
+        if @out_var_kinds[out_idx] == 1_u32
+          @b.emit_store!(@out_vars[out_idx], val)
+        else
+          ptr_f = @b.ty_ptr!(ops.SC_OUTPUT, f32_ty)
+          p = @b.emit_access_chain!(ptr_f, @out_vars[out_idx], [@b.const_u32!(col)])
+          @b.emit_store!(p, val)
+        end
       end
     elsif op == DXOP_DISCARD && inst.args.size >= 2
       cond = load_val!(inst.args[1], ir.DTY_I1)
@@ -389,37 +520,173 @@ impl DxilCtx
       idx_v = load_val!(inst.args[1], ir.DTY_I32)
       _ = ensure_bindless_ssbo!
       store_val!(inst.val_id, ir.DTY_HANDLE, idx_v)
-    elsif op == DXOP_CREATE_HANDLE && inst.args.size >= 3
+    elsif (op == DXOP_CREATE_HANDLE || op == DXOP_CREATE_HANDLE_FROM_BINDING) && inst.args.size >= 3
+      rclass = match find_const_bits(inst.args[1])
+        when Some(c) then c
+        when None    then 0_u32
+      end
+      rid_c = match find_const_bits(inst.args[2])
+        when Some(r) then r
+        when None    then 0_u32
+      end
+      match find_res_entry(rclass, rid_c)
+        when Some(re)
+          @handle_bindings.push!(DxilHandleBinding.new(
+            handle_vid: inst.val_id,
+            res_class: re.res_class,
+            var_id: re.var_id,
+            is_texture: re.is_texture,
+            img_ty: re.img_ty,
+            shape: re.shape
+          ))
+        when None then ()
+      end
       rid = load_val!(inst.args[2], ir.DTY_I32)
       store_val!(inst.val_id, ir.DTY_HANDLE, rid)
     elsif op == DXOP_CBUFFER_LOAD_LEGACY && inst.args.size >= 3
-      # Load from Push Constants (<= 128B) or Set 2 push_descriptor UBO
+      # Load from bound CBV (Set 2 push_descriptor / Set 0) or Push Constants (<= 128B)
       idx_v = load_val!(inst.args[2], ir.DTY_I32)
-      pc = ensure_push_const!
-      ptr_u = @b.ty_ptr!(ops.SC_PUSH_CONSTANT, u32_ty)
-      p = @b.emit_access_chain!(ptr_u, pc, [@b.const_u32!(0_u32), idx_v])
+      bound_cbv: UInt32 = match find_handle_binding(inst.args[1])
+        when Some(hb)
+          if hb.res_class == rsig.RANGE_CBV && hb.var_id != 0_u32 then hb.var_id else 0_u32 end
+        when None then 0_u32
+      end
+      if bound_cbv != 0_u32
+        ptr_f = @b.ty_ptr!(ops.SC_UNIFORM, f32_ty)
+        p = @b.emit_access_chain!(ptr_f, bound_cbv, [@b.const_u32!(0_u32), idx_v, @b.const_u32!(0_u32)])
+        v = @b.emit_load!(f32_ty, p)
+        store_val!(inst.val_id, ir.DTY_F32, v)
+      else
+        pc = ensure_push_const!
+        ptr_u = @b.ty_ptr!(ops.SC_PUSH_CONSTANT, u32_ty)
+        p = @b.emit_access_chain!(ptr_u, pc, [@b.const_u32!(0_u32), idx_v])
+        v = @b.emit_load!(u32_ty, p)
+        store_val!(inst.val_id, ir.DTY_F32, @b.emit_bitcast!(f32_ty, v))
+      end
+    elsif op == DXOP_SAMPLE && inst.args.size >= 5
+      # DXIL @dx.op.sample(60, srv_h, smp_h, coord_x, coord_y, ...)
+      match find_handle_binding(inst.args[1])
+        when Some(srv_b)
+          match find_handle_binding(inst.args[2])
+            when Some(smp_b)
+              if srv_b.is_texture && srv_b.var_id != 0_u32 && smp_b.var_id != 0_u32
+                img_v = @b.emit_load!(srv_b.img_ty, srv_b.var_id)
+                smp_v = @b.emit_load!(@b.ty_sampler!, smp_b.var_id)
+                si_ty = @b.ty_sampled_image!(srv_b.img_ty)
+                si_v = @b.emit_op2!(ops.OP_SAMPLED_IMAGE, si_ty, img_v, smp_v)
+                u_c = load_val!(inst.args[3], ir.DTY_F32)
+                v_c = load_val!(inst.args[4], ir.DTY_F32)
+                uv = @b.emit_composite_construct!(@b.ty_vec2_f32!, [u_c, v_c])
+                rgba = @b.emit_op2!(ops.OP_IMAGE_SAMPLE_IMPLICIT_LOD, v4f, si_v, uv)
+                r0 = @b.emit_composite_extract!(f32_ty, rgba, 0_u32)
+                store_val!(inst.val_id, ir.DTY_F32, r0)
+              end
+            when None then ()
+          end
+        when None then ()
+      end
+    elsif op == DXOP_SAMPLE_LEVEL && inst.args.size >= 6
+      # DXIL @dx.op.sampleLevel(62, srv_h, smp_h, coord_x, coord_y, lod_or_z, ...)
+      match find_handle_binding(inst.args[1])
+        when Some(srv_b)
+          match find_handle_binding(inst.args[2])
+            when Some(smp_b)
+              if srv_b.is_texture && srv_b.var_id != 0_u32 && smp_b.var_id != 0_u32
+                img_v = @b.emit_load!(srv_b.img_ty, srv_b.var_id)
+                smp_v = @b.emit_load!(@b.ty_sampler!, smp_b.var_id)
+                si_ty = @b.ty_sampled_image!(srv_b.img_ty)
+                si_v = @b.emit_op2!(ops.OP_SAMPLED_IMAGE, si_ty, img_v, smp_v)
+                u_c = load_val!(inst.args[3], ir.DTY_F32)
+                v_c = load_val!(inst.args[4], ir.DTY_F32)
+                lod_arg = if inst.args.size >= 11 then inst.args[10] else inst.args[5] end
+                lod_v = load_val!(lod_arg, ir.DTY_F32)
+                uv = @b.emit_composite_construct!(@b.ty_vec2_f32!, [u_c, v_c])
+                rgba = @b.emit_op_n!(ops.OP_IMAGE_SAMPLE_EXPLICIT_LOD, v4f, [si_v, uv, ops.IMG_OP_LOD, lod_v])
+                r0 = @b.emit_composite_extract!(f32_ty, rgba, 0_u32)
+                store_val!(inst.val_id, ir.DTY_F32, r0)
+              end
+            when None then ()
+          end
+        when None then ()
+      end
+    elsif op == DXOP_BUFFER_LOAD && inst.args.size >= 3
+      # DXIL @dx.op.bufferLoad(68, handle, index [, elemOffset])
+      idx_w = load_val!(inst.args[2], ir.DTY_I32)
+      dw = if inst.args.size >= 4
+        eo = load_val!(inst.args[3], ir.DTY_I32)
+        eo_w = @b.emit_op2!(ops.OP_SHIFT_RIGHT_LOGICAL, u32_ty, eo, @b.const_u32!(2_u32))
+        @b.emit_op2!(ops.OP_I_ADD, u32_ty, idx_w, eo_w)
+      else
+        idx_w
+      end
+      p = emit_buf_elem_ptr!(inst.args[1], dw)
       v = @b.emit_load!(u32_ty, p)
-      store_val!(inst.val_id, ir.DTY_F32, @b.emit_bitcast!(f32_ty, v))
+      if inst.dty == ir.DTY_I32
+        store_val!(inst.val_id, ir.DTY_I32, v)
+      else
+        store_val!(inst.val_id, ir.DTY_F32, @b.emit_bitcast!(f32_ty, v))
+      end
+    elsif op == DXOP_BUFFER_STORE && inst.args.size >= 5
+      # DXIL @dx.op.bufferStore(69, handle, coord0, coord1, val0, ...)
+      idx_w = load_val!(inst.args[2], ir.DTY_I32)
+      eo = load_val!(inst.args[3], ir.DTY_I32)
+      eo_w = @b.emit_op2!(ops.OP_SHIFT_RIGHT_LOGICAL, u32_ty, eo, @b.const_u32!(2_u32))
+      dw = @b.emit_op2!(ops.OP_I_ADD, u32_ty, idx_w, eo_w)
+      val_u = load_val!(inst.args[4], ir.DTY_I32)
+      p = emit_buf_elem_ptr!(inst.args[1], dw)
+      @b.emit_store!(p, val_u)
     elsif op == DXOP_RAW_BUFFER_LOAD && inst.args.size >= 3
-      h_idx = load_val!(inst.args[1], ir.DTY_HANDLE)
       byte_off = load_val!(inst.args[2], ir.DTY_I32)
       dw = @b.emit_op2!(ops.OP_SHIFT_RIGHT_LOGICAL, u32_ty, byte_off, @b.const_u32!(2_u32))
-      heap = ensure_bindless_ssbo!
-      ptr_u = @b.ty_ptr!(ops.SC_STORAGE_BUFFER, u32_ty)
-      p = @b.emit_access_chain!(ptr_u, heap, [h_idx, @b.const_u32!(0_u32), dw])
-      @b.decorate!(p, ops.DEC_NON_UNIFORM)
+      p = emit_buf_elem_ptr!(inst.args[1], dw)
       v = @b.emit_load!(u32_ty, p)
-      store_val!(inst.val_id, ir.DTY_F32, @b.emit_bitcast!(f32_ty, v))
+      if inst.dty == ir.DTY_I32
+        store_val!(inst.val_id, ir.DTY_I32, v)
+      else
+        store_val!(inst.val_id, ir.DTY_F32, @b.emit_bitcast!(f32_ty, v))
+      end
     elsif op == DXOP_RAW_BUFFER_STORE && inst.args.size >= 5
-      h_idx = load_val!(inst.args[1], ir.DTY_HANDLE)
       byte_off = load_val!(inst.args[2], ir.DTY_I32)
       val_u = load_val!(inst.args[4], ir.DTY_I32)
       dw = @b.emit_op2!(ops.OP_SHIFT_RIGHT_LOGICAL, u32_ty, byte_off, @b.const_u32!(2_u32))
-      heap = ensure_bindless_ssbo!
-      ptr_u = @b.ty_ptr!(ops.SC_STORAGE_BUFFER, u32_ty)
-      p = @b.emit_access_chain!(ptr_u, heap, [h_idx, @b.const_u32!(0_u32), dw])
-      @b.decorate!(p, ops.DEC_NON_UNIFORM)
+      p = emit_buf_elem_ptr!(inst.args[1], dw)
       @b.emit_store!(p, val_u)
+    elsif op == DXOP_ATOMIC_BINOP && inst.args.size >= 7
+      # DXIL @dx.op.atomicBinOp(78, handle, atomicOp, coord0, coord1, coord2, newValue)
+      aop = match find_const_bits(inst.args[2])
+        when Some(a) then a
+        when None    then 0_u32
+      end
+      coord0 = load_val!(inst.args[3], ir.DTY_I32)
+      dw = @b.emit_op2!(ops.OP_SHIFT_RIGHT_LOGICAL, u32_ty, coord0, @b.const_u32!(2_u32))
+      new_v = load_val!(inst.args[6], ir.DTY_I32)
+      p = emit_buf_elem_ptr!(inst.args[1], dw)
+      spv_aop = if aop == 1_u32 then ops.OP_ATOMIC_AND
+      elsif aop == 2_u32 then ops.OP_ATOMIC_OR
+      elsif aop == 3_u32 then ops.OP_ATOMIC_XOR
+      elsif aop == 4_u32 then ops.OP_ATOMIC_S_MIN
+      elsif aop == 5_u32 then ops.OP_ATOMIC_S_MAX
+      elsif aop == 6_u32 then ops.OP_ATOMIC_U_MIN
+      elsif aop == 7_u32 then ops.OP_ATOMIC_U_MAX
+      elsif aop == 8_u32 then ops.OP_ATOMIC_EXCHANGE
+      else ops.OP_ATOMIC_I_ADD
+      end
+      old_v = @b.emit_op4!(spv_aop, u32_ty, p, @b.const_u32!(ops.SCOPE_DEVICE), @b.const_u32!(ops.SEM_NONE), new_v)
+      store_val!(inst.val_id, ir.DTY_I32, old_v)
+    elsif op == DXOP_DOT2 && inst.args.size >= 5
+      v2f = @b.ty_vec2_f32!
+      a = @b.emit_composite_construct!(v2f, [load_val!(inst.args[1], ir.DTY_F32), load_val!(inst.args[2], ir.DTY_F32)])
+      bv = @b.emit_composite_construct!(v2f, [load_val!(inst.args[3], ir.DTY_F32), load_val!(inst.args[4], ir.DTY_F32)])
+      store_val!(inst.val_id, ir.DTY_F32, @b.emit_op2!(ops.OP_DOT, f32_ty, a, bv))
+    elsif op == DXOP_DOT3 && inst.args.size >= 7
+      v3f = @b.ty_vec3_f32!
+      a = @b.emit_composite_construct!(v3f, [load_val!(inst.args[1], ir.DTY_F32), load_val!(inst.args[2], ir.DTY_F32), load_val!(inst.args[3], ir.DTY_F32)])
+      bv = @b.emit_composite_construct!(v3f, [load_val!(inst.args[4], ir.DTY_F32), load_val!(inst.args[5], ir.DTY_F32), load_val!(inst.args[6], ir.DTY_F32)])
+      store_val!(inst.val_id, ir.DTY_F32, @b.emit_op2!(ops.OP_DOT, f32_ty, a, bv))
+    elsif op == DXOP_DOT4 && inst.args.size >= 9
+      a = @b.emit_composite_construct!(v4f, [load_val!(inst.args[1], ir.DTY_F32), load_val!(inst.args[2], ir.DTY_F32), load_val!(inst.args[3], ir.DTY_F32), load_val!(inst.args[4], ir.DTY_F32)])
+      bv = @b.emit_composite_construct!(v4f, [load_val!(inst.args[5], ir.DTY_F32), load_val!(inst.args[6], ir.DTY_F32), load_val!(inst.args[7], ir.DTY_F32), load_val!(inst.args[8], ir.DTY_F32)])
+      store_val!(inst.val_id, ir.DTY_F32, @b.emit_op2!(ops.OP_DOT, f32_ty, a, bv))
     elsif op == DXOP_BARRIER
       @b.emit_void_op!(ops.OP_CONTROL_BARRIER, [
         @b.const_u32!(ops.SCOPE_WORKGROUP),
@@ -447,6 +714,17 @@ impl DxilCtx
         when None    then 0_u32
       end
       v3 = @b.emit_load!(v3u, @bi_group_id)
+      store_val!(inst.val_id, ir.DTY_I32, @b.emit_composite_extract!(u32_ty, v3, if comp > 2_u32 then 0_u32 else comp end))
+    elsif op == DXOP_THREAD_ID_IN_GROUP && inst.args.size >= 2
+      if @bi_local_id == 0_u32
+        @bi_local_id = @b.add_global_var!(ops.SC_INPUT, v3u)
+        @b.decorate1!(@bi_local_id, ops.DEC_BUILT_IN, ops.BI_LOCAL_INVOCATION_ID)
+      end
+      comp = match find_const_bits(inst.args[1])
+        when Some(c) then c & 3_u32
+        when None    then 0_u32
+      end
+      v3 = @b.emit_load!(v3u, @bi_local_id)
       store_val!(inst.val_id, ir.DTY_I32, @b.emit_composite_extract!(u32_ty, v3, if comp > 2_u32 then 0_u32 else comp end))
     elsif op == DXOP_FLATTENED_THREAD_ID_IN_GROUP
       if @bi_local_idx == 0_u32
@@ -490,6 +768,11 @@ impl DxilCtx
       c = load_val!(inst.args[1], ir.DTY_I1)
       r = @b.emit_op2!(ops.OP_GROUP_NON_UNIFORM_ALL, bty, @b.const_u32!(ops.SCOPE_SUBGROUP), c)
       store_val!(inst.val_id, ir.DTY_I1, r)
+    elsif op == DXOP_WAVE_ACTIVE_ALL_EQUAL && inst.args.size >= 2
+      @b.add_capability!(ops.CAP_GROUP_NON_UNIFORM_VOTE)
+      v = load_val!(inst.args[1], ir.DTY_I32)
+      r = @b.emit_op2!(ops.OP_GROUP_NON_UNIFORM_ALL_EQUAL, bty, @b.const_u32!(ops.SCOPE_SUBGROUP), v)
+      store_val!(inst.val_id, ir.DTY_I1, r)
     elsif op == DXOP_WAVE_ACTIVE_BALLOT && inst.args.size >= 2
       @b.add_capability!(ops.CAP_GROUP_NON_UNIFORM_BALLOT)
       c = load_val!(inst.args[1], ir.DTY_I1)
@@ -530,6 +813,31 @@ impl DxilCtx
       end
       r = @b.emit_op3!(spv_op, dty_to_spv!(inst.dty), @b.const_u32!(ops.SCOPE_SUBGROUP), g_op, v)
       store_val!(inst.val_id, inst.dty, r)
+    elsif op == DXOP_WAVE_ACTIVE_BIT && inst.args.size >= 3
+      @b.add_capability!(ops.CAP_GROUP_NON_UNIFORM_ARITHMETIC)
+      v = load_val!(inst.args[1], ir.DTY_I32)
+      sub = match find_const_bits(inst.args[2])
+        when Some(s) then s
+        when None    then 0_u32
+      end
+      spv_op = if sub == 1_u32
+        ops.OP_GROUP_NON_UNIFORM_BITWISE_OR
+      elsif sub == 2_u32
+        ops.OP_GROUP_NON_UNIFORM_BITWISE_XOR
+      else
+        ops.OP_GROUP_NON_UNIFORM_BITWISE_AND
+      end
+      r = @b.emit_op3!(spv_op, u32_ty, @b.const_u32!(ops.SCOPE_SUBGROUP), 0_u32, v)
+      store_val!(inst.val_id, ir.DTY_I32, r)
+    elsif op == DXOP_QUAD_READ_LANE_AT && inst.args.size >= 3
+      @b.add_capability!(ops.CAP_GROUP_NON_UNIFORM_QUAD)
+      v = load_val!(inst.args[1], inst.dty)
+      lane = match find_const_bits(inst.args[2])
+        when Some(l) then l & 3_u32
+        when None    then 0_u32
+      end
+      r = @b.emit_op3!(ops.OP_GROUP_NON_UNIFORM_QUAD_BROADCAST, dty_to_spv!(inst.dty), @b.const_u32!(ops.SCOPE_SUBGROUP), v, @b.const_u32!(lane))
+      store_val!(inst.val_id, inst.dty, r)
     elsif op == DXOP_QUAD_OP && inst.args.size >= 3
       @b.add_capability!(ops.CAP_GROUP_NON_UNIFORM_QUAD)
       v = load_val!(inst.args[1], inst.dty)
@@ -569,10 +877,32 @@ impl DxilCtx
     elsif op == DXOP_DERIV_COARSE_X && inst.args.size >= 2
       @b.add_capability!(ops.CAP_DERIVATIVE_CONTROL)
       store_val!(inst.val_id, ir.DTY_F32, @b.emit_op1!(ops.OP_DPDX_COARSE, f32_ty, load_val!(inst.args[1], ir.DTY_F32)))
+    elsif op == DXOP_DERIV_COARSE_Y && inst.args.size >= 2
+      @b.add_capability!(ops.CAP_DERIVATIVE_CONTROL)
+      store_val!(inst.val_id, ir.DTY_F32, @b.emit_op1!(ops.OP_DPDY_COARSE, f32_ty, load_val!(inst.args[1], ir.DTY_F32)))
     elsif op == DXOP_DERIV_FINE_X && inst.args.size >= 2
       @b.add_capability!(ops.CAP_DERIVATIVE_CONTROL)
       store_val!(inst.val_id, ir.DTY_F32, @b.emit_op1!(ops.OP_DPDX_FINE, f32_ty, load_val!(inst.args[1], ir.DTY_F32)))
+    elsif op == DXOP_DERIV_FINE_Y && inst.args.size >= 2
+      @b.add_capability!(ops.CAP_DERIVATIVE_CONTROL)
+      store_val!(inst.val_id, ir.DTY_F32, @b.emit_op1!(ops.OP_DPDY_FINE, f32_ty, load_val!(inst.args[1], ir.DTY_F32)))
     end
+  end
+
+  def eval_phi_val!(inst: ir.DxilInst, prev_bb_var: UInt32) -> UInt32
+    u32_ty = @b.ty_u32!
+    bty = @b.ty_bool!
+    prev_bb = @b.emit_load!(u32_ty, prev_bb_var)
+    cur = load_val!(inst.args[0], inst.dty)
+    k: Int64 = 2
+    while k + 1 < inst.args.size
+      v_k = load_val!(inst.args[k], inst.dty)
+      p_k = @b.const_u32!(inst.args[k + 1])
+      eq = @b.emit_op2!(ops.OP_I_EQUAL, bty, prev_bb, p_k)
+      cur = @b.emit_select!(dty_to_spv!(inst.dty), eq, v_k, cur)
+      k += 2
+    end
+    cur
   end
 
   def lower_non_term_inst!(inst: ir.DxilInst, prev_bb_var: UInt32)
@@ -596,8 +926,12 @@ impl DxilCtx
         spv_op = if inst.sub_op == ir.LLVM_SUB then ops.OP_I_SUB
         elsif inst.sub_op == ir.LLVM_MUL then ops.OP_I_MUL
         elsif inst.sub_op == ir.LLVM_UDIV then ops.OP_U_DIV
+        elsif inst.sub_op == ir.LLVM_SDIV then ops.OP_S_DIV
+        elsif inst.sub_op == ir.LLVM_UREM then ops.OP_U_MOD
+        elsif inst.sub_op == ir.LLVM_SREM then ops.OP_S_REM
         elsif inst.sub_op == ir.LLVM_SHL then ops.OP_SHIFT_LEFT_LOGICAL
         elsif inst.sub_op == ir.LLVM_LSHR then ops.OP_SHIFT_RIGHT_LOGICAL
+        elsif inst.sub_op == ir.LLVM_ASHR then ops.OP_SHIFT_RIGHT_ARITHMETIC
         elsif inst.sub_op == ir.LLVM_AND then ops.OP_BITWISE_AND
         elsif inst.sub_op == ir.LLVM_OR then ops.OP_BITWISE_OR
         elsif inst.sub_op == ir.LLVM_XOR then ops.OP_BITWISE_XOR
@@ -623,12 +957,36 @@ impl DxilCtx
         bv = load_val!(inst.args[1], ir.DTY_I32)
         spv_op = if inst.sub_op == ir.ICMP_EQ then ops.OP_I_EQUAL
         elsif inst.sub_op == ir.ICMP_NE then ops.OP_I_NOT_EQUAL
-        elsif inst.sub_op == ir.ICMP_UGT || inst.sub_op == ir.ICMP_SGT then ops.OP_U_GREATER_THAN
-        elsif inst.sub_op == ir.ICMP_UGE || inst.sub_op == ir.ICMP_SGE then ops.OP_U_GREATER_THAN_EQUAL
-        elsif inst.sub_op == ir.ICMP_ULT || inst.sub_op == ir.ICMP_SLT then ops.OP_U_LESS_THAN
+        elsif inst.sub_op == ir.ICMP_UGT then ops.OP_U_GREATER_THAN
+        elsif inst.sub_op == ir.ICMP_SGT then ops.OP_S_GREATER_THAN
+        elsif inst.sub_op == ir.ICMP_UGE then ops.OP_U_GREATER_THAN_EQUAL
+        elsif inst.sub_op == ir.ICMP_SGE then ops.OP_S_GREATER_THAN_EQUAL
+        elsif inst.sub_op == ir.ICMP_ULT then ops.OP_U_LESS_THAN
+        elsif inst.sub_op == ir.ICMP_SLT then ops.OP_S_LESS_THAN
+        elsif inst.sub_op == ir.ICMP_SLE then ops.OP_S_LESS_THAN_EQUAL
         else ops.OP_U_LESS_THAN_EQUAL
         end
         store_val!(inst.val_id, ir.DTY_I1, @b.emit_op2!(spv_op, bty, a, bv))
+      end
+    elsif inst.kind == ir.IK_CAST && !inst.args.empty?
+      # LLVM 3.7 cast opcodes: 3=FPTOUI, 4=FPTOSI, 5=UITOFP, 6=SITOFP, 11=BITCAST
+      if inst.sub_op == 3_u32
+        v = load_val!(inst.args[0], ir.DTY_F32)
+        store_val!(inst.val_id, ir.DTY_I32, @b.emit_op1!(ops.OP_CONVERT_F_TO_U, u32_ty, v))
+      elsif inst.sub_op == 4_u32
+        v = load_val!(inst.args[0], ir.DTY_F32)
+        sv = @b.emit_op1!(ops.OP_CONVERT_F_TO_S, @b.ty_i32!, v)
+        store_val!(inst.val_id, ir.DTY_I32, @b.emit_bitcast!(u32_ty, sv))
+      elsif inst.sub_op == 5_u32
+        v = load_val!(inst.args[0], ir.DTY_I32)
+        store_val!(inst.val_id, ir.DTY_F32, @b.emit_op1!(ops.OP_CONVERT_U_TO_F, f32_ty, v))
+      elsif inst.sub_op == 6_u32
+        v = load_val!(inst.args[0], ir.DTY_I32)
+        sv = @b.emit_bitcast!(@b.ty_i32!, v)
+        store_val!(inst.val_id, ir.DTY_F32, @b.emit_op1!(ops.OP_CONVERT_S_TO_F, f32_ty, sv))
+      else
+        v = load_val!(inst.args[0], inst.dty)
+        store_val!(inst.val_id, inst.dty, v)
       end
     elsif inst.kind == ir.IK_SELECT && inst.args.size >= 3
       c = load_val!(inst.args[0], ir.DTY_I1)
@@ -637,16 +995,7 @@ impl DxilCtx
       store_val!(inst.val_id, inst.dty, @b.emit_select!(dty_to_spv!(inst.dty), c, tv, fv))
     elsif inst.kind == ir.IK_PHI && inst.args.size >= 2
       # SSA Phi Demotion via `prev_bb_var`: picks exact incoming value based on predecessor block ID!
-      prev_bb = @b.emit_load!(u32_ty, prev_bb_var)
-      cur = load_val!(inst.args[0], inst.dty)
-      k: Int64 = 2
-      while k + 1 < inst.args.size
-        v_k = load_val!(inst.args[k], inst.dty)
-        p_k = @b.const_u32!(inst.args[k + 1])
-        eq = @b.emit_op2!(ops.OP_I_EQUAL, bty, prev_bb, p_k)
-        cur = @b.emit_select!(dty_to_spv!(inst.dty), eq, v_k, cur)
-        k += 2
-      end
+      cur = eval_phi_val!(inst, prev_bb_var)
       store_val!(inst.val_id, inst.dty, cur)
     elsif inst.kind == ir.IK_DXOP
       lower_dxop!(inst)
@@ -697,8 +1046,11 @@ pub def lower_dxil_module(
     val_dtys: take v_dtys,
     const_map: dmod.consts,
     in_vars: Array[UInt32].new,
+    in_var_kinds: Array[UInt32].new,
     out_vars: Array[UInt32].new,
+    out_var_kinds: Array[UInt32].new,
     res_vars: Array[DxilResVar].new,
+    handle_bindings: Array[DxilHandleBinding].new,
     bindless_ssbo_var: 0_u32,
     bindless_sampler_var: 0_u32,
     push_const_var: 0_u32,
@@ -767,7 +1119,25 @@ pub def lower_dxil_module(
     while bi < dmod.blocks.size
       ctx.b.emit_label!(bb_lbls[bi])
       bb = dmod.blocks[bi]
+      # Evaluate all leading parallel PHI nodes before committing stores so swap-PHIs never clobber each other!
+      phi_vids = Array[UInt32].new
+      phi_dtys = Array[UInt32].new
+      phi_spvs = Array[UInt32].new
       ii: Int64 = 0
+      while ii < bb.insts.size && bb.insts[ii].kind == ir.IK_PHI
+        pinst = bb.insts[ii]
+        if pinst.args.size >= 2
+          phi_vids.push!(pinst.val_id)
+          phi_dtys.push!(pinst.dty)
+          phi_spvs.push!(ctx.eval_phi_val!(pinst, prev_bb_var))
+        end
+        ii += 1
+      end
+      pi: Int64 = 0
+      while pi < phi_vids.size
+        ctx.store_val!(phi_vids[pi], phi_dtys[pi], phi_spvs[pi])
+        pi += 1
+      end
       while ii < bb.insts.size
         inst = bb.insts[ii]
         if inst.kind == ir.IK_BR && !inst.args.empty?
@@ -776,6 +1146,20 @@ pub def lower_dxil_module(
         elsif inst.kind == ir.IK_COND_BR && inst.args.size >= 3
           c = ctx.load_val!(inst.args[0], ir.DTY_I1)
           nxt = ctx.b.emit_select!(u32_ty, c, ctx.b.const_u32!(inst.args[1]), ctx.b.const_u32!(inst.args[2]))
+          ctx.b.emit_store!(prev_bb_var, ctx.b.const_u32!(bi.to_u32))
+          ctx.b.emit_store!(state_var, nxt)
+        elsif inst.kind == ir.IK_SWITCH && inst.args.size >= 2
+          # args = [sel_val_id, def_bb, case0_const_vid, case0_bb, ...]
+          sel_v = ctx.load_val!(inst.args[0], ir.DTY_I32)
+          nxt = ctx.b.const_u32!(inst.args[1])
+          si2: Int64 = 2
+          while si2 + 1 < inst.args.size
+            c_val = ctx.load_val!(inst.args[si2], ir.DTY_I32)
+            c_bb = ctx.b.const_u32!(inst.args[si2 + 1])
+            eq = ctx.b.emit_op2!(ops.OP_I_EQUAL, ctx.b.ty_bool!, sel_v, c_val)
+            nxt = ctx.b.emit_select!(u32_ty, eq, c_bb, nxt)
+            si2 += 2
+          end
           ctx.b.emit_store!(prev_bb_var, ctx.b.const_u32!(bi.to_u32))
           ctx.b.emit_store!(state_var, nxt)
         elsif inst.kind == ir.IK_RET

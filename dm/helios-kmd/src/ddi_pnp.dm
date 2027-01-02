@@ -174,6 +174,12 @@ def init_shm_superblock(adp_addr: UInt64)
   Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :kmd_comp_off](), c_off)
   Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :kmd_comp_cap](), c_cap)
   Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :kmd_sync_rpc_lock](), 0_u64)
+  # Seed kmd_seq_counter from SHM Q0 produced_cmd_seq & drain stale CompRing bytes from any prior guest boot
+  # so new-boot synchronous RPCs can never collide with leftover CompRing replies.
+  prev_seq = Atomic.load_u64_acquire(q0_va + wire.QPC_OFF_PRODUCED_CMD_SEQ)
+  Mem.volatile_write_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :kmd_seq_counter](), prev_seq)
+  stale_comp_head = Atomic.load_u64_acquire(q0_va + wire.QPC_OFF_COMP_HEAD)
+  Atomic.store_u64_release(q0_va + wire.QPC_OFF_COMP_TAIL, stale_comp_head)
   # Flat BAR4 SHM aperture [0..eff_sz) contains Superblock(0x0000), HostStatusBlock(0x1000),
   # QueueTable(0x2000), Queues 0..N-1, BulkArena, and CoherentHeap. Queue 0 exclusivity is enforced
   # by ESC_LEASE_SHM_QUEUE (which strictly forbids queue 0), so UMDs map [0..map_len) cleanly.
@@ -192,6 +198,11 @@ def init_shm_superblock(adp_addr: UInt64)
   Atomic.store_i32_release(bar4_va + wire.SB_OFF_GUEST_STATE, wire.GUEST_STATE_ACTIVE.to_i32)
   Atomic.store_i32_release(sb_va + wire.HSB_OFF_KMD_IRQ_ARMED, 1_i32)
   Mem.volatile_write_u8(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :shm_ready](), 1_u8)
+
+  # Synchronously reclaim ALL prior-boot guest contexts, shared surfaces, syncs, CUDA allocs, and VRAM
+  # on helios-host BEFORE StartDevice returns (eliminates post-soft-reboot context/VRAM leaks!).
+  pay_reclaim_all = wire.encode_reclaim_queue(wire.RECLAIM_ALL_VM_QUEUES_ID)
+  _ = adp.adapter_call_wddm_rpc_u64(adp_addr, wire.OP_CTRL_DESTROY_CONTEXT, wire.RECLAIM_QUEUE_CONTEXT_ID, pay_reclaim_all)
 
   # Tell helios-host to reset its monotonic WDDM fence epoch for this new StartDevice session
   pay_rst0 = wire.encode_engine_control(0_u32, 0_u64)

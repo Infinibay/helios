@@ -112,9 +112,18 @@ def dispatch_vk_create_buffer_icd!(
         return vk_result_ok_reply(rc)
     end
   end
-  contexts[ctx_idx].icd_buffers.push!(res.IcdBufferEntry.new(
+  entry_b = res.IcdBufferEntry.new(
     guest_handle: buf_h, alive: true, size: size, sanitized_usage: sanitized, flags: flags, bound_memory: 0_u64, vk_handle: vk_h
-  ))
+  )
+  mut placed_b = false
+  for bi in 0_u64...contexts[ctx_idx].icd_buffers.size.to_u64
+    if !contexts[ctx_idx].icd_buffers[bi].alive
+      contexts[ctx_idx].icd_buffers[bi] = entry_b
+      placed_b = true
+      break
+    end
+  end
+  if !placed_b then contexts[ctx_idx].icd_buffers.push!(entry_b) end
   if vk_h != 0_u64 then contexts[ctx_idx].replay_table.add_buffer!(buf_h, vk_h) end
   vk_result_ok_reply(gpu.VK_SUCCESS)
 end
@@ -383,11 +392,20 @@ def dispatch_vk_allocate_memory_icd!(
         return vk_result_ok_reply(rc)
     end
   end
-  contexts[ctx_idx].icd_memories.push!(res.IcdMemoryEntry.new(
+  entry_m = res.IcdMemoryEntry.new(
     guest_handle: mem_h, alive: true, size: alloc_sz, is_device_local: charge_vram,
     is_host_visible: is_host_vis, zero_initialized: zero_init, is_shm_suballoc: false,
     shm_slab_offset: 0_u64, vk_handle: vk_mem, owned_by_shared: false
-  ))
+  )
+  mut placed_m = false
+  for mi in 0_u64...contexts[ctx_idx].icd_memories.size.to_u64
+    if !contexts[ctx_idx].icd_memories[mi].alive
+      contexts[ctx_idx].icd_memories[mi] = entry_m
+      placed_m = true
+      break
+    end
+  end
+  if !placed_m then contexts[ctx_idx].icd_memories.push!(entry_m) end
   match sb
     when Some(status_view) then _ = vram.mirror_to_status_block(vm_id, status_view)
     when None              then ()
@@ -562,11 +580,20 @@ def dispatch_vk_register_shm_memory!(
   match contexts[ctx_idx].memories.insert!(mem)
     when Ok(h)
       if is_icd
-        contexts[ctx_idx].icd_memories.push!(res.IcdMemoryEntry.new(
+        entry_sm = res.IcdMemoryEntry.new(
           guest_handle: h.raw, alive: true, size: size, is_device_local: false,
           is_host_visible: true, zero_initialized: zero_init, is_shm_suballoc: false,
           shm_slab_offset: 0_u64, vk_handle: vk_mem, owned_by_shared: false
-        ))
+        )
+        mut placed_sm = false
+        for mi in 0_u64...contexts[ctx_idx].icd_memories.size.to_u64
+          if !contexts[ctx_idx].icd_memories[mi].alive
+            contexts[ctx_idx].icd_memories[mi] = entry_sm
+            placed_sm = true
+            break
+          end
+        end
+        if !placed_sm then contexts[ctx_idx].icd_memories.push!(entry_sm) end
       end
       mut w = codec.BinWriter.create
       w.write_u64!(h.raw)

@@ -97,7 +97,16 @@ def dispatch_vk_create_fence!(mut contexts: Array[res.VmContextEntry], ctx_idx: 
       end
     end
     init_ep: UInt64 = if signaled then 1_u64 else 0_u64 end
-    contexts[ctx_idx].icd_fences.push!(res.IcdFenceEntry.new(guest_handle: fence_h, alive: true, signaled: signaled, sync_slot: sync_slot, pending_epoch: init_ep, vk_handle: vk_f))
+    entry_f = res.IcdFenceEntry.new(guest_handle: fence_h, alive: true, signaled: signaled, sync_slot: sync_slot, pending_epoch: init_ep, vk_handle: vk_f)
+    mut placed_f = false
+    for fi in 0_u64...contexts[ctx_idx].icd_fences.size.to_u64
+      if !contexts[ctx_idx].icd_fences[fi].alive
+        contexts[ctx_idx].icd_fences[fi] = entry_f
+        placed_f = true
+        break
+      end
+    end
+    if !placed_f then contexts[ctx_idx].icd_fences.push!(entry_f) end
     dxstate.sb_reset_slot!(sb, sync_slot, init_ep)
     return vk_result_ok_reply(gpu.VK_SUCCESS)
   end

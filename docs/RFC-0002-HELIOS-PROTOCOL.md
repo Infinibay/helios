@@ -49,6 +49,7 @@ All 4-byte protocol magic signatures are ASCII strings stored in sequential byte
 | `"GPIP"` (`"PIPG"` LE) | `0x47504950` | Extended Graphics Pipeline State Marker (Section 4.6) |
 | `"HLPC"` | `0x43504C48` | Pipeline Cache Persistence Header (Section 3.9) |
 | `"HPRS"` | `0x53525048` | Host Zero-Copy Present IPC (Section 6.2) |
+| `"HIRQ"` | `0x51524948` | Hyperion <-> Helios WDDM Eventfd/IRQ Handshake (Section 6.3) |
 
 ---
 
@@ -133,7 +134,7 @@ Offset (Hex)            Size                              Region
 
 #### Sizing and Alignment Constraints
 
-- `queue_count`: MUST be in `[1, 64]` (default `4`).
+- `queue_count`: MUST be in `[1, 64]` (default `48` for multi-process / WDDM hosts; `4` for compact regions).
 - `queue_ctrl_stride`: MUST equal `512` bytes (`0x200`, 8 cache lines).
 - Ring capacities (`cmd_ring_capacity`, `comp_ring_capacity`): MUST be powers of two in `[64 KiB, 4 GiB]`. Default capacities are `CmdRing = 2 MiB`, `CompRing = 256 KiB`, `BulkPerQueue = 4 MiB` (split equally into `2 MiB` G2H and `2 MiB` H2G per queue).
 - **Automatic Tiering for Small SHM Regions**: When configuring a VM's BAR2 region, a host SHOULD step down per-queue ring and bulk capacities across tiers (`2 MiB / 256 KiB / 4 MiB` -> `2 MiB / 256 KiB / 2 MiB` -> `256 KiB / 64 KiB / 512 KiB` -> `64 KiB / 64 KiB / 256 KiB`) so that non-zero `COHERENT_SHM` heap headroom remains available.
@@ -252,6 +253,7 @@ The Superblock is divided into four cache-line-isolated ownership domains (`CL0.
 2. Guest broker attaches, reads `host_features` and `session_epoch`, writes `guest_features`, `guest_requested_queues`, `guest_pid_hash`, `guest_os_kind`, and sets `guest_state = GUEST_STATE_NEGOTIATING (1)` with Release ordering.
 3. Host computes `active_features = host_features & guest_features`, writes `active_features`, and publishes `host_state = HOST_STATE_ACTIVE (2)` with Release ordering.
 4. Guest broker observes `HOST_STATE_ACTIVE` with Acquire ordering and sets `guest_state = GUEST_STATE_ACTIVE (2)`.
+5. **Guest Soft-Reboot Reset (Edge-Triggered)**: When the host is already in `HOST_STATE_ACTIVE (2)` and observes a rising-edge transition of `guest_state` into `GUEST_STATE_NEGOTIATING (1)` (i.e., `prev_guest_state != GUEST_STATE_NEGOTIATING`), the host MUST execute a full boot-session reset (`reset_guest_boot_session!`: tearing down all prior VM contexts, shared surfaces/syncs, and WDDM scanout state, resetting `active_contexts = 0`, and re-initializing queue rings/bulk arenas), re-compute `active_features = host_features & guest_features`, and remain in `HOST_STATE_ACTIVE (2)`. Because the reset is strictly edge-triggered, the host MUST NOT re-reset repeatedly while the guest completes its `NEGOTIATING -> ACTIVE` transition.
 
 > **Rationale / Failure Modes Prevented (L2 Session Epoch Fencing):**
 > If the host daemon restarts while a VM continues running, the VM's BAR2 mapping remains valid in guest physical memory. Without a non-zero `session_epoch` (and `host_state == HOST_STATE_READY` transition), guest ICDs would continue pushing packets referencing stale handles and ring cursors from the dead host session into freshly zeroed rings, causing silent corruption or permanent hangs. Detecting a changed `session_epoch` or `HOST_STATE_READY` triggers an immediate broker generation bump, cleanly severing stale leases and re-initializing the handshake.
@@ -286,10 +288,16 @@ Offset   Width  Field                         Description
 +0x09C   u32    pacing_flags                  Display/encoder status bitmask (below)
 +0x0A0   i64    pacing_phase_offset_ns        VSync/encode phase adjustment (ns)
 +0x0A8   24 B   reserved_cl2                  Zero-filled
---- CL3 (+0x0C0) ---
-+0x0C0   64 B   reserved_cl3                  Zero-filled
+--- CL3 (+0x0C0) — WDDM 2.x KMD Live Telemetry & Fence Watermarks (RFC-0003) ---
++0x0C0   u64    kmd_fence_completed           Highest completed WDDM Engine 0 (3D/Render) fence ID
++0x0C8   u64    kmd_fence_node1_completed     Highest completed WDDM Engine 1 (Copy/Paging) fence ID
++0x0D0   u64    kmd_vsync_seq                 Monotonic host VSync/present sequence counter
++0x0D8   u32    kmd_irq_armed                 Non-zero while KMD requests HIRQ fence/VSync pulses
++0x0DC   u32    kmd_active_primary_surface_id Active WDDM primary scanout surface global ID
++0x0E0   u64    kmd_active_present_id         Latest completed WDDM present ID on primary scanout
++0x0E8   24 B   reserved_cl3                  Zero-filled
 --- CL4..CL63 (+0x100..+0xFFF) ---
-+0x100   3840 B sync_slots[480]               480 x atomic u64 timeline/WSI slots
++0x100   3840 B sync_slots[480]               480 x atomic u64 timeline/KMD/WSI slots
 ```
 
 #### `pacing_flags` (`u32` at `+0x09C`)
@@ -303,8 +311,10 @@ Offset   Width  Field                         Description
 #### `sync_slots[480]` Partitioning & WSI `2*k` Parity Invariant (`0x1100`)
 
 - `SYNC_SLOT_NONE = 0xFFFF` (`u16` sentinel indicating no assigned slot).
-- Slots `0..383`: Dynamically allocated fence / timeline semaphore progress counters (host writes monotonic `u64` counter with Release ordering; guest polls locally with zero RPC round-trips for `vkGetSemaphoreCounterValue`, `vkWaitSemaphores`, and `vkWaitForFences`).
-- Slots `384..479` (96 slots = 48 even/odd pairs): Reserved for WSI swapchain acquire/present synchronization pairs `(acquire_slot = 384 + 2*j, present_slot = 384 + 2*j + 1)` for `j in 0..47`, returned by `OP_WSI_CREATE_SWAPCHAIN` as `(timeline_sync_slot, present_id_sync_slot)`.
+- **3-Way Disjoint Ownership Partitioning**:
+  - **Slots `0..319` (320 slots)**: User-mode driver (UMD) dynamically allocated Vulkan / DX11 / DX12 / OpenGL fence and timeline semaphore progress counters (host writes monotonic `u64` counter with Release ordering; guest polls locally with zero RPC round-trips for `vkGetSemaphoreCounterValue`, `vkWaitSemaphores`, and `vkWaitForFences`).
+  - **Slots `320..383` (64 slots)**: Reserved exclusively for WDDM 2.x KMD per-node DMA and paging fence synchronization (RFC-0003), isolated from UMD slot allocation.
+  - **Slots `384..479` (96 slots = 48 even/odd pairs)**: Reserved for WSI swapchain acquire/present synchronization pairs `(acquire_slot = 384 + 2*j, present_slot = 384 + 2*j + 1)` for `j in 0..47`, returned by `OP_WSI_CREATE_SWAPCHAIN` as `(timeline_sync_slot, present_id_sync_slot)`.
 - **MANDATORY WSI Timeline Slot Odd/Even (`2*k`) Parity Protocol**:
   - On `OP_WSI_CREATE_SWAPCHAIN`, the host MUST initialize both `sync_slots[acquire_slot]` and `sync_slots[present_slot]` to `0` (Release) and initialize the swapchain's internal `encode_done_val = 0`.
   - Each swapchain present `k` (`k = 1, 2, 3, ...`) uses a **2-phase odd/even timeline counter** satisfying strict monotonicity `2*(k - 1) < 2*k - 1 < 2*k`:
@@ -505,13 +515,13 @@ Multiple guest processes (e.g., desktop compositor, multiple games, CUDA inferen
 
 ### 2.1 Linux Broker Transport & BAR2 Discovery
 
-- **Socket Path**: `/run/helios/guest-broker.sock` (AF_UNIX, `SOCK_STREAM`, filesystem mode `0666`).
+- **Socket Path**: `/run/helios/guest-broker.sock` (AF_UNIX, `SOCK_STREAM`, filesystem mode `0666`). Single-owner exclusion is enforced via advisory file lock `helios-shm-owner.lock` in the socket's parent directory.
 - **BAR2 Discovery Order**:
   1. Explicit configured path (if provided).
   2. `HELIOS_SHM_PATH` environment variable.
-  3. `/dev/helios-shm0` (custom Write-Back kernel driver, preferred; ensures OVMF 64-bit UC MTRR does not degrade BAR2 to uncacheable speeds).
+  3. `/dev/helios-shm0` (custom Write-Back kernel driver, preferred; ensures OVMF 64-bit UC MTRRs—including `KB`, `MB`, and `GB` size entries in `/proc/mtrr`—do not degrade BAR2 to uncacheable speeds).
   4. PCI sysfs device matching vendor `0x1af4`, device `0x1110` (IVSHMEM): `resource2_wc` (Write-Combining) preferred over `resource2`.
-- **Handshake Delivery**: Immediately upon `accept()`, the broker assigns a queue lease and sends the 32-byte `BrokerLeaseReply` via `sendmsg()` accompanied by **1 ancillary file descriptor** (`SOL_SOCKET = 1`, `SCM_RIGHTS = 1`) for the BAR2 device (when `status == GRANTED`). Clients MUST keep the broker socket connection open for the entire lifetime of their lease; closing the socket releases the lease.
+- **Handshake Delivery**: Immediately upon `accept()`, the broker assigns a queue lease and sends the 32-byte `BrokerLeaseReply` via `sendmsg()` accompanied by **1 ancillary file descriptor** (`SOL_SOCKET = 1`, `SCM_RIGHTS = 1`) for the BAR2 device (when `status == GRANTED`). Clients MUST keep the broker socket connection open for the entire lifetime of their lease; closing the socket releases the lease. Clients MUST close any extra or unused ancillary FDs received in `SCM_RIGHTS` control messages on all code paths.
 
 ### 2.2 Windows Broker Transport & Kernel Driver IOCTLs
 
@@ -525,6 +535,7 @@ Multiple guest processes (e.g., desktop compositor, multiple games, CUDA inferen
     - `+0x00 ptr(u64)`, `+0x08 size(u64)`, `+0x10 cache_mode(u32)`, `+0x14 reserved(u32)`.
   - **`IOCTL_HELIOS_SHM_UNMAP` (`0x80002008`)** -> Unmaps BAR2 from the calling process.
 - On Windows, the broker delivers the 32-byte `BrokerLeaseReply` over the Named Pipe; upon receiving `GRANTED`, the guest ICD maps BAR2 directly via `\\.\HeliosShm` (`IOCTL_HELIOS_SHM_MAP`).
+- **Process Overflow Policy**: The Windows broker SHOULD load process overflow rules (`HELIOS_BROKER_OVERFLOW_PROCS` environment variable and/or `shm-broker-overflow.txt`) and reply `status = OVERFLOW_VSOCK (1)` to configured low-priority desktop UI/shell executables so high-throughput 3D/compute apps retain SHM queues.
 
 ### 2.3 Initial Lease Reply (`BrokerLeaseReply`, 32 Bytes)
 
@@ -534,7 +545,7 @@ Multiple guest processes (e.g., desktop compositor, multiple games, CUDA inferen
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |                    magic = "HLBR" (0x52424C48)                | +0x00 (u32)
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|         status (0=GRANTED, 1=OVERFLOW_VSOCK, 2+=DENIED)       | +0x04 (u32)
+|         status (0=GRANTED, 1=OVERFLOW_VSOCK)                    | +0x04 (u32)
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |                        queue_start (u32)                      | +0x08 (u32)
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -591,7 +602,8 @@ After the initial `BrokerLeaseReply`, the persistent broker connection accepts s
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
-- **`status`**: `0 = GRANTED`, `1 = EXHAUSTED`.
+- **`status`**: `0 = GRANTED`, `1 = EXHAUSTED` (also returned for unrecognized `opcode` values).
+- **Buddy Alignment & Rounding**: `ACQUIRE` rounds requested chunk counts up to power-of-two buddy orders `{1, 2, 4, 8, 16, 32}` (8 MiB..256 MiB) and allocates at naturally aligned chunk indices within a single super-slab.
 - Granted byte length is `chunk_count * 8 MiB`; absolute BAR2 offset is `coherent_heap_offset + slab_id * slab_size + base_offset`.
 
 ### 2.5 Disconnect Reclamation & Host-Restart State Machine
@@ -714,8 +726,13 @@ String field caps on `AuthHelloReq`: `vm_id <= 256` bytes, `jti <= 128` bytes, `
 #### Control Operations (`0x0003..0x0007`)
 
 - `OP_CTRL_PING (0x0003)`: Echoes request payload (`u64 client_timestamp_ns` or empty) to verify liveness and measure RTT.
-- `OP_CTRL_CREATE_CONTEXT (0x0004)`: Allocates a new logical session context using the same `CreateContextReq` request (`app_name(str)`, `api_version(u32)`) and `context_id(u64) | PhysicalDeviceSnapshot` reply as `OP_VK_CREATE_INSTANCE (0x0100)`, but initializes legacy wire mode (`icd_wire_mode = false`); Vulkan ICDs use `OP_VK_CREATE_INSTANCE (0x0100)` / `OP_VK_CREATE_DEVICE (0x0105)` to enable ICD wire mode (`icd_wire_mode = true`, documented in Section 4).
-- `OP_CTRL_DESTROY_CONTEXT (0x0005)`: Destroys `header.context_id` and all GPU objects owned by it. When `header.context_id == 0xFFFFFFFFFFFFFFFF`, destroys all contexts owned by the receiving queue (`owner_group_id = queue_id + 1`, broker disconnect reclamation).
+- `OP_CTRL_CREATE_CONTEXT (0x0004)`: Allocates a new logical session context using the same `CreateContextReq` request (`app_name(str)`, `api_version(u32)`) and `context_id(u64) | PhysicalDeviceSnapshot` reply as `OP_VK_CREATE_INSTANCE (0x0100)`. Contexts created via `OP_CTRL_CREATE_CONTEXT` set `created_via_ctrl_context = true` (which enables `dxvk_proto_mode` on child logical devices created via `OP_VK_CREATE_DEVICE`), whereas Vulkan ICDs bootstrapping via `OP_VK_CREATE_INSTANCE (0x0100)` use canonical ICD wire mode (`icd_wire_mode = true`, `dxvk_proto_mode = false`, documented in Section 4).
+- `OP_CTRL_DESTROY_CONTEXT (0x0005)`: Destroys `header.context_id` and all GPU objects owned by it (enforcing `owner_group_id` isolation so a queue cannot destroy another queue's context). When `header.context_id == 0xFFFFFFFFFFFFFFFF` (`RECLAIM_QUEUE_CONTEXT_ID`):
+  - **Self-Queue Reclamation (any queue `q`, empty payload or non-Q0)**: Destroys all contexts belonging to the receiving queue's `owner_group_id = q + 1` (broker disconnect reclamation).
+  - **Q0 Delegated Queue Reclamation & Boot-Session Reset (`is_shm_queue && owner_group_id == 1` [Q0 / `SHM_KMD_OWNER_GROUP_ID`] with 8-byte LE `u64 target_q` payload)**:
+    - If `target_q in 1..64`: Reclaims all contexts and GPU resources belonging to `owner_group_id = target_q + 1` on behalf of the KMD / guest supervisor (allowing Q0 to reclaim a wedged or terminated UMD queue without opening that queue's ring).
+    - If `target_q == 0xFFFFFFFFFFFFFFFF` (`RECLAIM_ALL_VM_QUEUES_ID`): Executes `reset_guest_boot_session!`, tearing down all contexts across all queues, clearing VM-wide shared surfaces/syncs and WDDM scanout state, and resetting `active_contexts = 0`.
+    - Non-Q0 queues supplying an 8-byte `target_q` payload MUST NOT be permitted to reclaim other queues and fall back strictly to reclaiming their own `owner_group_id`.
 - `OP_CTRL_WAIT_QUEUE_SEQ (0x0006)`: Cross-queue barrier. Payload is 16-byte `WaitQueueSeqPayload`:
   - `+0x00 target_queue(u16)`, `+0x02 pad(bytes[6])`, `+0x08 target_seq(u64)`.
   - Host MUST ignore (no-op without waiting, advancing `consumed_cmd_seq`) if `target_queue == self_queue` or `target_queue >= queue_count` (prevents self-deadlock), and MUST bound valid waits to at most `500 ms` (`500,000,000 ns`).
@@ -741,6 +758,7 @@ All remoted Vulkan object handles use a uniform 64-bit generational encoding (`0
 - `generation` starts at `1` and wraps `65535 -> 1` (**NEVER `0`**), ensuring no valid handle ever equals `0` and preventing use-after-free aliasing across handle reuse.
 - **Canonical Type Tags (`0x00..0x20`)**:
   `0x00 Null`, `0x01 Instance`, `0x02 PhysicalDevice`, `0x03 Device`, `0x04 Queue`, `0x05 CommandBuffer`, `0x06 DeviceMemory`, `0x07 Buffer`, `0x08 BufferView`, `0x09 Image`, `0x0A ImageView`, `0x0B Sampler`, `0x0C SamplerYcbcrConversion`, `0x0D ShaderModule`, `0x0E DescriptorSetLayout`, `0x0F DescriptorPool`, `0x10 DescriptorSet`, `0x11 PipelineLayout`, `0x12 Pipeline`, `0x13 PipelineCache`, `0x14 RenderPass`, `0x15 Framebuffer`, `0x16 Fence`, `0x17 Semaphore`, `0x18 Event`, `0x19 QueryPool`, `0x1A Swapchain`, `0x1B Surface`, `0x1C CommandPool`, `0x1D DescriptorUpdateTemplate`, `0x1E PrivateDataSlot`, `0x1F AccelerationStructure`, `0x20 DeferredOperation`. (CUDA handles in Section 5 use opaque host-assigned 64-bit IDs independent of Vulkan `HeliosHandle` tags.)
+- **Per-VM Active Context Cap (`MAX_VM_CONTEXTS = 512`)**: Each VM session MUST enforce a hard cap of `512` concurrently live contexts (`OP_CTRL_CREATE_CONTEXT`, `OP_VK_CREATE_INSTANCE`, and `OP_VK_CREATE_DEVICE` child contexts combined). Exceeding `512` MUST increment `context_cap_rejections` and fail with `FLAG_ERROR` (`vk_result = VK_ERROR_OUT_OF_HOST_MEMORY`, `helios_err = HandleCapExceeded (4)`). Each context is tagged with `owner_group_id = queue_id + 1` (`1..=64`, with `owner_group_id = 1` reserved for Q0 / KMD).
 - **Mandatory Per-VM Hard Handle Caps** (host returns `HandleCapExceeded (4)` if exceeded):
   `MAX_DEVICE_MEMORY = 16,384` (`MAX_HOST_DEVICE_MEMORY = 4,096`, `MAX_SHM_SUBALLOC_HANDLES = 16,384`), `MAX_BUFFERS = 131,072`, `MAX_BUFFER_VIEWS = 65,536`, `MAX_IMAGES = 65,536`, `MAX_IMAGE_VIEWS = 131,072`, `MAX_DESCRIPTOR_SETS = 131,072`, `MAX_DESCRIPTOR_SET_LAYOUTS = 16,384`, `MAX_DESCRIPTOR_POOLS = 4,096`, `MAX_PIPELINES = 65,536`, `MAX_PIPELINE_LAYOUTS = 16,384`, `MAX_PIPELINE_CACHES = 256`, `MAX_SHADER_MODULES = 65,536`, `MAX_SAMPLERS = 4,096`, `MAX_RENDER_PASSES = 16,384`, `MAX_FRAMEBUFFERS = 32,768`, `MAX_FENCES = 16,384`, `MAX_SEMAPHORES = 32,768`, `MAX_EVENTS = 4,096`, `MAX_QUERY_POOLS = 4,096`, `MAX_SWAPCHAINS = 64`, `MAX_COMMAND_POOLS = 512`, `MAX_COMMAND_BUFFERS = 8,192`, `MAX_ACCELERATION_STRUCTURES = 65,536`, `MAX_DEFERRED_OPERATIONS = 4,096`.
 
@@ -750,11 +768,12 @@ All remoted Vulkan object handles use a uniform 64-bit generational encoding (`0
 | :--- | :--- | :--- |
 | `0x0000` | `NOP_PAD` | SHM ring wrap-around sentinel (forbidden on streams) |
 | `0x0001..0x0007` | `CTRL` | Auth, ping, context lifecycle, cross-queue sync |
-| `0x0100..0x021F` | `VULKAN` | Vulkan 1.3 Core & Extension remoting (Section 4) |
+| `0x0100..0x021F` | `VULKAN` | Vulkan 1.3 Core & Extension remoting, incl. cross-process shared resources `0x0160..0x0164` (Section 4) |
 | `0x0220..0x023F` | `VULKAN_RT` | Vulkan Ray Tracing extensions (Section 4) |
-| `0x0801..0x0806` | `WSI` | Swapchain lifecycle, present, cursor (Section 6) |
+| `0x0801..0x0806` | `WSI` | Swapchain lifecycle, present, cursor (Section 6.1) |
 | `0x0901..0x0905` | `EVENT` | Host -> Guest async notifications (Section 3.9) |
 | `0x0A01..0x0A28` | `CUDA` | Unified CUDA Driver API remoting (Section 5) |
+| `0x0B00..0x0B08` | `WDDM` | WDDM 2.x KMD scanout, shared surfaces & DMA engine control (Section 6.3, RFC-0003) |
 
 ### 3.8 Error Reporting (`FLAG_ERROR` & `HeliosErrorCode`)
 
@@ -797,13 +816,13 @@ All async events carry `FLAG_ASYNC_EVENT (0x0010)`:
 
 ### 4.1 Instance, Physical Device Snapshot & Logical Device (`0x0100..0x0106`)
 
-All wire layouts in Section 4 specify canonical **ICD wire mode** (`icd_wire_mode = true`), activated when a guest bootstraps via `OP_VK_CREATE_INSTANCE (0x0100)` or `OP_VK_CREATE_DEVICE (0x0105)`.
+All wire layouts in Section 4 specify canonical **ICD wire mode** (`icd_wire_mode = true`), activated when a guest bootstraps via `OP_VK_CREATE_INSTANCE (0x0100)` or `OP_VK_CREATE_DEVICE (0x0105)`. (Contexts bootstrapped via `OP_CTRL_CREATE_CONTEXT (0x0004)` and their child `OP_VK_CREATE_DEVICE` contexts operate in `dxvk_proto_mode`, a compatibility framing profile used by DXVK/WDDM UMD clients that carries guest-assigned handles on create opcodes and uses legacy DXVK `HCMD` layouts such as `(face, val, kind)` for `CMD_OP_STENCIL_MASK_REF`.)
 
 | Opcode | Name | Sync | Request Payload | Reply Payload |
 | :--- | :--- | :--- | :--- | :--- |
 | `0x0100` | `OP_VK_CREATE_INSTANCE` | Sync | `app_name(str, max 256 B)` \| `api_version(u32)` *(identical to `OP_CTRL_CREATE_CONTEXT`)* | `context_id(u64)` \| `PhysicalDeviceSnapshot` |
 | `0x0101` | `OP_VK_DESTROY_INSTANCE` | Async/Sync | `empty (0 B)` *(routed via `header.context_id`; optional `instance_handle(u64)` ignored)* | `vk_result(i32)` (if sync) |
-| `0x0102` | `OP_VK_GET_FORMAT_PROPS` | Sync | `format(u32)` | `linear_tiling(u32)` \| `optimal_tiling(u32)` \| `buffer_features(u32)` |
+| `0x0102` | `OP_VK_GET_FORMAT_PROPS` | Sync | `format(u32)` | `28 B`: `vk_result(i32)` \| `linear_tiling(u64)` \| `optimal_tiling(u64)` \| `buffer_features(u64)` *(`VkFormatFeatureFlags2`)* |
 | `0x0103` | `OP_VK_GET_IMAGE_FORMAT_PROPS` | Sync | `format(u32)` \| `type(u32)` \| `tiling(u32)` \| `usage(u32)` \| `flags(u32)` | `vk_result(i32)` \| `max_extent(3xu32)` \| `max_mip_levels(u32)` \| `max_array_layers(u32)` \| `sample_counts(u32)` \| `max_resource_size(u64)` |
 | `0x0104` | `OP_VK_GET_DESC_SET_LAYOUT_SUPPORT` | Sync | `binding_count(u32)` \| `bindings[...]` | `supported(u8)` |
 | `0x0105` | `OP_VK_CREATE_DEVICE` | Sync | `device_handle(u64)` \| `phys_dev_idx(u32)` \| `ext_count(u32)` \| `exts[str]` \| `qf_count(u32)` \| `qfs[qf_idx(u32), q_cnt(u32)]` \| `request_bda(u8)` | `vk_result(i32)` \| `coherent_shm_active(u8)` \| `super_slab_size(u64)` \| `super_slab_count(u32)` \| `bda_active(u8)` \| `BufferMemoryReqTable` (`20 B+`: `max_coherent_align(u64=256)` \| `min_map_align(u64=64)` \| `entry_count(u32=0)` \| `entries[...]`) |
@@ -891,6 +910,13 @@ Returned directly inside `OP_VK_CREATE_INSTANCE` / `OP_CTRL_CREATE_CONTEXT` foll
 | `0x0158` | `OP_VK_DESTROY_SAMPLER` | Async/Sync | `sampler_handle(u64)` | `empty (0 B)` on success |
 | `0x0159`–`0x015A` | `OP_VK_CREATE/DESTROY_SAMPLER_YCBCR` | Sync/Async | YCbCr conversion descriptor / handle | `vk_result(i32)` \| `handle(u64)` |
 | `0x015B`–`0x015C` | `OP_VK_GET_DEVICE_IMAGE_MEM_REQS / SUBRESOURCE_LAYOUT` | Sync | Maintenance4 image create info | Memory reqs / subresource layout |
+| `0x0160` | `OP_VK_EXPORT_SHARED_SURFACE` | Sync | `global_id(u64)` \| `img_handle(u64)` \| `width(u32)` \| `height(u32)` \| `vk_format(u32)` \| `usage(u32)` | `vk_result(i32)` \| `global_id(u64)` |
+| `0x0161` | `OP_VK_IMPORT_SHARED_SURFACE` | Sync | `global_id(u64)` \| `guest_img_handle(u64)` | `vk_result(i32)` \| `width(u32)` \| `height(u32)` \| `vk_format(u32)` \| `usage(u32)` |
+| `0x0162` | `OP_VK_SYNC_SHARED_SURFACE` | Sync | `global_id(u64)` \| `direction(u32)` | `vk_result(i32)` |
+| `0x0163` | `OP_VK_EXPORT_SHARED_SYNC` | Sync | `global_id(u64)` \| `sem_handle(u64)` \| `initial_value(u64)` \| `sync_slot(u16)` | `vk_result(i32)` \| `global_id(u64)` |
+| `0x0164` | `OP_VK_IMPORT_SHARED_SYNC` | Sync | `global_id(u64)` \| `guest_sem_handle(u64)` | `vk_result(i32)` \| `current_value(u64)` \| `sync_slot(u16)` |
+
+- **Shared Surface & Shared Sync Ownership Invariant (`0x0160..0x0164`)**: Cross-process shared surfaces and timeline semaphores are owned by the VM-wide `SharedResourceTable` / `SharedSyncTable` (supporting WDDM 2.x DWM/DXGI/OpenGL/Vulkan interop, RFC-0003). Once a context exports an existing `VkSemaphore` via `OP_VK_EXPORT_SHARED_SYNC`, ownership transfers to `SharedSyncTable`; destroying the handle in either the exporter or an importer context (`OP_VK_DESTROY_SEMAPHORE`) MUST only detach the context-local alias and MUST NOT invoke `vkDestroySemaphore` until the VM-wide shared sync entry is released.
 
 - **Sampler `maxLod` Default**: If the 12-byte compact sampler creation message omits explicit LOD bounds, the host MUST default `maxLod` to `1000.0f` (`0x447A0000`, `VK_LOD_CLAMP_NONE`-compatible) rather than `0.0f`, preventing mipmapped textures from collapsing to mip level 0.
 
@@ -1150,12 +1176,12 @@ Every CUDA reply payload begins with a 1-byte variant tag followed immediately b
 
 | Opcode | Name | Sync | Request Payload | Reply Payload |
 | :--- | :--- | :--- | :--- | :--- |
-| `0x0801` | `OP_WSI_CREATE_SWAPCHAIN` | Sync | `swapchain_handle(u64)` \| `old_swapchain(u64)` \| `image_handles[u64]` \| `width(u32)` \| `height(u32)` \| `vk_format(i32)` \| `image_usage(u32)` \| `present_mode_vk(i32)` \| `helios_present_mode(u8)` \| optional `[view_formats[i32], allow_direct_export(u8)]` | `21 B`: `vk_result(i32)` \| `timeline_sync_slot(u16)` \| `present_id_sync_slot(u16)` \| `image_count(u32)` \| `direct_present_capable(u8)` \| `swapchain_handle(u64)` *(legacy `12 B` prefix omits trailing fields; `direct_present_capable` defaults to `0`)* |
+| `0x0801` | `OP_WSI_CREATE_SWAPCHAIN` | Sync | `swapchain_handle(u64)` \| `old_swapchain(u64)` \| `image_handles[u64]` \| `width(u32)` \| `height(u32)` \| `vk_format(i32)` \| `image_usage(u32)` \| `present_mode_vk(i32)` \| `helios_present_mode(u8)` \| optional `[view_formats[i32], allow_direct_export(u8)]` | `21 B` (ICD wire mode) / `13 B` (DXVK mode): `vk_result(i32)` \| `timeline_sync_slot(u16)` \| `present_id_sync_slot(u16)` \| `image_count(u32)` \| `direct_present_capable(u8)` \| `[swapchain_handle(u64)]` *(encoders MUST always emit `direct_present_capable(u8)` so trailing `swapchain_handle` stays aligned; standalone decoders MAY accept legacy `12 B` replies defaulting `direct_present_capable = 0`)* |
 | `0x0802` | `OP_WSI_DESTROY_SWAPCHAIN` | Sync | `swapchain_handle(u64)` | `empty (0 B)` on success |
 | `0x0803` | `OP_WSI_ACQUIRE_SYNC` | Sync | `36 B`: `swapchain_handle(u64)` \| `image_index(u32)` \| `semaphore_handle(u64)` \| `fence_handle(u64)` \| `fence_epoch(u64)` | `vk_result(i32)` |
 | `0x0804` | `OP_WSI_PRESENT` | Async/Sync | `swapchain_handle(u64)` \| `qf_idx(u32)` \| `q_idx(u32)` \| `image_index(u32)` \| `mode(u8)` \| `flags(u16)` \| `present_id(u64)` \| `guest_submit_ns(u64)` \| `readback_buffer_handle(u64)` \| `wait_semaphores[u64]` | `vk_result(i32)` \| `width(u32)` \| `height(u32)` \| `stride(u32)` \| `stream_pixels(blob)` \| optional `[pixel_encoding(u8), [dirty_y_start(u32), dirty_y_end(u32), shm_payload_len(u32)]]` |
 | `0x0805` | `OP_WSI_WAIT_FOR_PRESENT` | Sync | `swapchain_handle(u64)` \| `present_id(u64)` \| `timeout_ns(u64)` | `vk_result(i32)` |
-| `0x0806` | `OP_WSI_SET_CURSOR` | Async | `20 B` hdr: `swapchain_handle(u64)` \| `visible(u8)` \| `pad0(u8)` \| `width(u16)` \| `height(u16)` \| `hotspot_x(u16)` \| `hotspot_y(u16)` \| `pad1(u16)` + `rgba(blob)` | *(none)* |
+| `0x0806` | `OP_WSI_SET_CURSOR` | Async/Sync | **Context form (`context_id > 0`)**: `20 B` hdr `swapchain_handle(u64)` \| `visible(u8)` \| `pad0(u8)` \| `width(u16 <= 128)` \| `height(u16 <= 128)` \| `hotspot_x(u16)` \| `hotspot_y(u16)` \| `pad1(u16)` + `rgba(blob)` (`width*height*4` B). **WDDM KMD Q0 form (`context_id == 0`, `20 B`)**: `surface_id(u64)` \| `x(u32)` \| `y(u32)` \| `flags(u32; bit 0 = visible)` | `vk_result(i32)` (if sync) |
 
 - **`OP_WSI_PRESENT` `flags` (`u16`) Constants**: `WSI_PRESENT_FLAG_ASYNC_READBACK = 0x1000`, `WSI_PRESENT_FLAG_ALLOW_SHM_DELTA = 0x2000`, `WSI_PRESENT_FLAG_FULL_FRAME = 0x4000`, `WSI_PRESENT_FLAG_ALLOW_RLE4 = 0x8000`.
 - **`pixel_encoding` (`u8`) Constants**: `PIXEL_ENCODING_RAW = 0`, `PIXEL_ENCODING_RLE4 = 1`.
@@ -1255,6 +1281,10 @@ Offset  Size  Field                   Description
   - Bit 2 (`4`): `PRESENT_FLAG_HAS_SYNC_FD` (1 `sync_file` fence FD attached via `SCM_RIGHTS`).
   - Bit 3 (`8`): `PRESENT_FLAG_HDR10` (PQ/BT.2020 color pipeline).
   - Bit 4 (`16`): `PRESENT_FLAG_DEMOTE_DESKTOP` (release fullscreen overlay back to desktop compositor).
+  - Bit 5 (`32` / `0x0020`): `PRESENT_FLAG_PERSISTENT_DESKTOP` (marks the WDDM 2.x persistent desktop primary scanout surface, canonically registered under `WDDM_DESKTOP_SURFACE_ID = 0xFFFF_0001`).
+- **Surface Registration Generation (`reg_generation`) & Restart Recovery (MUST)**:
+  - The HPRS display streamer MUST maintain a strictly monotonic `reg_generation` counter per `(vm_id, surface_id)` (or globally) that increments on every `RegisterSwapchainImage` replacement. Encoder/importer threads MUST compare `reg_generation` before sampling a cached GPU import and re-import whenever `reg_generation` advances (preventing stale FD/buffer aliasing across resolution changes or guest reboots).
+  - When `helios-host` receives `PresentAck.status == PRESENT_ACK_STATUS_SURFACE_NOT_FOUND (2)` (e.g., after a display streamer restart), it MUST invalidate its cached `direct_exported` state for that swapchain/scanout surface (and for WDDM primary scanout, immediately teardown, re-export via `RegisterSwapchainImage`, and retry `PresentSlot` once).
 
 #### Message 3: `PresentAck` (`msg_type = 3`, 48 Bytes, Streamer -> Host)
 
@@ -1278,7 +1308,29 @@ Offset  Size  Field                   Description
 
 #### Message 5: `SetCursorHeader` (`msg_type = 5`, 32 Bytes + RGBA Payload)
 
-`+0x00 magic("HPRS", 4B)`, `+0x04 msg_type(u16=5)`, `+0x06 flags(u16; bit 0 = CURSOR_FLAG_VISIBLE)`, `+0x08 vm_id_hash(u64)`, `+0x10 surface_id(u64)`, `+0x18 width(u16, <= 128)`, `+0x1A height(u16, <= 128)`, `+0x1C hotspot_x(u16)`, `+0x1E hotspot_y(u16)`, followed immediately by `width * height * 4` RGBA pixel bytes (maximum `65,536` bytes).
+`+0x00 magic("HPRS", 4B)`, `+0x04 msg_type(u16=5)`, `+0x06 flags(u16; bit 0 = CURSOR_FLAG_VISIBLE)`, `+0x08 vm_id_hash(u64)`, `+0x10 surface_id(u64)`, `+0x18 width(u16, <= 128)`, `+0x1A height(u16, <= 128)`, `+0x1C hotspot_x(u16)`, `+0x1E hotspot_y(u16)`, followed immediately by `width * height * 4` RGBA pixel bytes (maximum `65,536` bytes; `width = height = 0` with `0` RGBA bytes is valid for cursor position/visibility-only updates).
+
+### 6.3 WDDM 2.x Host Scanout/DMA Opcodes (`0x0B00..0x0B08`) & `HIRQ` Eventfd Handshake
+
+Windows guests running the native Helios WDDM 2.x KMD (`helios_kmd.sys`, specified normatively in **RFC-0003**) issue `DOMAIN_WDDM` commands over SHM Queue `0` (`context_id = 0`) and receive hardware-accelerated MSI-X fence/VSync interrupts from the Hyperion VMM (**RFC-0004**) bridged via `HIRQ`:
+
+| Opcode | Name | Sync | Purpose |
+| :--- | :--- | :--- | :--- |
+| `0x0B00` | `OP_WDDM_CREATE_STANDARD_SURFACE` | Sync | Create VM-wide WDDM primary/staging/shadow surface in `SharedResourceTable` |
+| `0x0B01` | `OP_WDDM_PIN_SHARED_SURFACE` | Sync | Pin/verify a shared surface for scanout or paging access |
+| `0x0B02` | `OP_WDDM_RELEASE_SHARED_SURFACE` | Async/Sync | Release a WDDM shared surface and reclaim VRAM ledger quota |
+| `0x0B03` | `OP_WDDM_SET_SCANOUT_MODE` | Sync | Configure active desktop scanout geometry `(width, height, vk_format)` & HPRS export |
+| `0x0B04` | `OP_WDDM_PRESENT_PRIMARY` | Sync | Blit primary surface to `WDDM_DESKTOP_SURFACE_ID (0xFFFF_0001)` (`PRESENT_FLAG_PERSISTENT_DESKTOP`) & update `HostStatusBlock` CL3 |
+| `0x0B05` | `OP_WDDM_SUBMIT_DMA_BATCH` | Sync | Execute/complete KMD DMA or paging batch and advance CL3 / `sync_slots[320..383]` fence |
+| `0x0B06` | `OP_WDDM_SIGNAL_FENCE` | Sync | Advance KMD engine fence watermark in CL3 / `sync_slots[320..383]` and pulse `helios_fence_efd` |
+| `0x0B07` | `OP_WDDM_PREEMPT_ENGINE` | Sync | Preempt pending KMD DMA engine submission |
+| `0x0B08` | `OP_WDDM_RESET_ENGINE` | Sync | Reset KMD DMA engine state and reconnect `HIRQ` if VM rebooted |
+
+#### `HIRQ` v1 Interrupt & Doorbell Handshake (`/run/hyperion/<vm_id>.helios-irq.sock`)
+
+- **Transport**: `AF_UNIX`, `SOCK_STREAM` (registered via HTTP `POST /v1/vms/{vm_id}/register` field `irq_sock_path`).
+- **Handshake Message (`16 Bytes` + `3` `SCM_RIGHTS` Eventfds)**: Upon `connect()`, the VMM transmits a 16-byte header (`+0x00 magic = "HIRQ" [0x51524948]`, `+0x04 version(u32 = 1)`, `+0x08 fd_count(u32 = 3)`, `+0x0C pad(u32 = 0)`) accompanied by exactly 3 `eventfd` descriptors in order: `[kmd_doorbell_efd, present_doorbell_efd, helios_fence_efd]`.
+- **Reboot Inode Reconnect (MUST)**: `helios-host` MUST cache the socket path's `st_ino` at connect time and periodically verify it (and immediately on `OP_WDDM_RESET_ENGINE` / `OP_WDDM_SET_SCANOUT_MODE`). If the inode changes or disappears (VM reboot/restart), the host MUST close the orphaned eventfds and reconnect so MSI-X fence delivery never stalls post-reboot.
 
 ---
 
@@ -1324,8 +1376,8 @@ The Helios host exposes a lightweight HTTP/1.1 JSON control plane (default TCP p
 | `GET /v1/health` | `200` | Read-only | *(none)* | `{"status":"ok","gpu_count":N,"active_vms":M,"sandbox_mode":"...","cuda_available":bool}` |
 | `GET /v1/gpus` | `200` | Read-only | *(none)* | Array of `{"gpu_index":u32,"pci_bus":null\|str,"device_name":str,"vendor":str,"vendor_id":u32,"device_id":u32,"api_version":u32,"vram_bytes":u64,"supports_external_memory_host":bool,"supports_robustness2":bool,"supports_device_fault":bool,"bda_allowed":bool}` |
 | `GET /v1/vms` | `200` | Read-only | *(none)* | Array of VM records (see `POST /v1/vms/{vm_id}/register` response) |
-| `POST /v1/vms/{vm_id}/register` | `200` / `400` | `X-Helios-Secret` | `{"shm_path":str,"shm_size_mib":u64,"queues"\|"queue_count":1..32,"gpu_index":0..64,"vsock_cid":u32,"vram_hard_mb"\|"vram_hard_mib":u64,"vram_soft_mb"\|"vram_soft_mib":u64,"drr_weight":1..16}` | `{"vm_id":str,"shm_path":str,"shm_size_mib":u64,"vsock_cid":u32\|null,"gpu_index":u32,"mode":str,"pid":i64,"vram_used_bytes":u64,"vram_soft_limit_bytes":u64,"vram_hard_limit_bytes":u64,"pressure_level":0..2}` |
-| `GET /v1/vms/{vm_id}/shm-diag` | `200` / `404` | Read-only | *(none)* | `{"vm_id":str,"now_monotonic_ms":i64,"host_state":u32,"guest_state":u32,"queue_count":u32,"session_epoch":u64,"active_features":u64,"status_block":{...12 fields...},"queues":[{"queue_id":u32,"cmd_head":u64,"cmd_tail":u64,"cmd_pending_bytes":u64,"produced_cmd_seq":u64,"consumed_cmd_seq":u64,"comp_head":u64,"comp_tail":u64,"comp_pending_bytes":u64,"produced_comp_seq":u64,"consumed_comp_seq":u64}]}` |
+| `POST /v1/vms/{vm_id}/register` | `200` / `400` | `X-Helios-Secret` | `{"shm_path":str,"shm_size_mib":u64,"queues"\|"queue_count":1..64 (default 48),"gpu_index":0..64,"vsock_cid":u32,"vram_hard_mb"\|"vram_hard_mib":u64,"vram_soft_mb"\|"vram_soft_mib":u64,"drr_weight":1..16,"wddm_mode":bool,"irq_sock_path":str\|null}` | `{"vm_id":str,"shm_path":str,"shm_size_mib":u64,"vsock_cid":u32\|null,"gpu_index":u32,"mode":str,"wddm_mode":bool,"irq_sock_path":str\|null,"pid":i64,"vram_used_bytes":u64,"vram_soft_limit_bytes":u64,"vram_hard_limit_bytes":u64,"pressure_level":0..2,"shaders_created":u64,"pipelines_created":u64,"draws_executed":u64,"dispatches_executed":u64,"copies_executed":u64,"gpu_readbacks_executed":u64,"queue_submits":u64,"wddm_presents_executed":u64,"active_contexts":u64,"max_contexts":u64,"context_cap_rejections":u64,"faulted_queues_mask":u64}` |
+| `GET /v1/vms/{vm_id}/shm-diag` | `200` / `404` | Read-only | *(none)* | `{"vm_id":str,"now_monotonic_ms":i64,"host_state":u32,"guest_state":u32,"queue_count":u32,"session_epoch":u64,"active_features":u64,"faulted_queues_mask":u64,"active_contexts":u64,"max_contexts":u64,"context_cap_rejections":u64,"status_block":{...12 fields...},"queues":[{"queue_id":u32,"cmd_head":u64,"cmd_tail":u64,"cmd_pending_bytes":u64,"produced_cmd_seq":u64,"consumed_cmd_seq":u64,"comp_head":u64,"comp_tail":u64,"comp_pending_bytes":u64,"produced_comp_seq":u64,"consumed_comp_seq":u64}]}` |
 | `POST /v1/vms/{vm_id}/vram-policy` | `200` / `400` / `404` | `X-Helios-Secret` | `{"vram_hard_mb"\|"hard_limit_mib":u64(>0),"vram_soft_mb"\|"soft_limit_mib":u64}` | `{"vm_id":str,"used_bytes":u64,"soft_limit_bytes":u64,"hard_limit_bytes":u64,"pressure_level":0..2}` |
 | `POST /v1/vms/{vm_id}/debug-trace` | `200` / `400` | `X-Helios-Secret` | `{"enabled":bool (default true),"ttl_sec":u32}` *(clamped to `[60, 7200]`; `0`/omitted -> `1800`)* | `{"vm_id_registered":bool,"enabled":bool,"ttl_sec":u32,"remaining_sec":u64,"entries_count":u32}` |
 | `GET /v1/vms/{vm_id}/debug-trace` | `200` / `400` | Read-only | *(none)* | `{"enabled":bool,"remaining_sec":u64,"entries":[{"ts_ms":u64,"opcode":u16,"code":i32,"counter":u64}]}` *(max `256` entries, chronological order)* |
@@ -1367,5 +1419,5 @@ An independent guest, broker, host, or display-streamer implementation MUST pass
 | **C8** | `HostShadow` Coherency | 256-byte dirty-block readback preserves concurrent unflushed CPU writes (`preserve_cpu_dirty`), forces merge gap `0` when GPU readbacks are pending, and clears OS write-watch bits only on fully covered 4 KiB pages. |
 | **C9** | `HCMD` Stream & Compute/Gfx | `"HCMD"` v1 16B header + 8B-aligned records splice secondary CBs cleanly, execute real compute/graphics shaders with `"GPIP"` state, dynamic UBO offsets, depth-only render passes, and authentic hardware memory requirements. |
 | **C10** | CUDA Proxy & Tags | All 40 `OP_CUDA_*` opcodes (`0x0A01..0x0A28`) emit exact 1-byte tags `0..8`, enforce `ParamInfo` caching & `cuModuleUnload` eviction, pipeline async launches/copies, execute single-copy BulkArena HtoD/DtoH, and return `CUDA_ERROR_NO_DEVICE (100)` on non-NVIDIA hosts. |
-| **C11** | WSI & `HPRS` Zero-Copy | `/run/helios/present.sock` (`SOCK_SEQPACKET`, `0660`, `SO_PEERCRED`) completes 168B `RegisterSwapchainImage` (`SCM_RIGHTS` FD + `device_uuid`) -> 64B `PresentSlot` (`wait = 2*k - 1`, `signal = 2*k`) -> 48B `PresentAck`; `OP_WSI_PRESENT` gates HPRS strictly on `req.mode == DirectZeroCopy (0)`, honors `ReadbackShm`/`ReadbackStream` (with `RLE4`) even on exported swapchains, and advances `sync_slots[acquire_slot]` by `+2` (strictly even `2*k`) on every present across all modes. |
-| **C12** | Multi-Vendor, HTTP `:9454` & Diag | Headless host never enables swapchain extensions, selects `HOST_VISIBLE` `COHERENT_SHM` via `vkGetMemoryHostPointerPropertiesEXT`, applies iGPU unified-memory quota rule, enforces `64 KiB` HTTP cap (`413`) and constant-time `X-Helios-Secret` (`HELIOS_SECRET` -> `HELIOS_AUTH_SECRET` fallback, `401`), publishes atomic `/run/helios/daemon-meta.json`, clamps `/v1/vms/{vm_id}/debug-trace` TTL to `[60, 7200]` (`256`-entry ring), and passes `/v1/diag/gpu-caps` & `/v1/diag/active-probe` (`__diag_ephemeral__`, `vram_delta_bytes == 0`). |
+| **C11** | WSI, `HPRS` & WDDM/`HIRQ` | `/run/helios/present.sock` (`SOCK_SEQPACKET`, `0660`, `SO_PEERCRED`) completes 168B `RegisterSwapchainImage` (`SCM_RIGHTS` FD + `device_uuid`, monotonic `reg_generation`) -> 64B `PresentSlot` (`wait = 2*k - 1`, `signal = 2*k`, `PRESENT_FLAG_PERSISTENT_DESKTOP = 32` for `WDDM_DESKTOP_SURFACE_ID = 0xFFFF_0001`) -> 48B `PresentAck` (re-exporting on `SURFACE_NOT_FOUND`); `OP_WSI_CREATE_SWAPCHAIN` always emits `direct_present_capable(u8)`; `OP_WSI_PRESENT` gates HPRS strictly on `req.mode == DirectZeroCopy (0)` and advances `sync_slots[acquire_slot]` by `+2` across all modes; `OP_WDDM_*` (`0x0B00..0x0B08`) updates CL3 / `sync_slots[320..383]` and bridges `HIRQ` v1 (`AF_UNIX SOCK_STREAM`, 3 eventfds) with inode-based reboot reconnect. |
+| **C12** | Multi-Vendor, Context Caps, HTTP `:9454` & Diag | Enforces `MAX_VM_CONTEXTS = 512`, `owner_group_id = queue_id + 1`, Q0 delegated queue reclamation & edge-triggered boot-session reset; headless host never enables swapchain extensions, selects `HOST_VISIBLE` `COHERENT_SHM` via `vkGetMemoryHostPointerPropertiesEXT`, applies iGPU unified-memory quota rule, enforces `64 KiB` HTTP cap (`413`) and constant-time `X-Helios-Secret` (`HELIOS_SECRET` -> `HELIOS_AUTH_SECRET` fallback, `401`), exposes `queues` up to `64` / `faulted_queues_mask` / `active_contexts` / `max_contexts` / `context_cap_rejections`, publishes atomic `/run/helios/daemon-meta.json`, clamps `/v1/vms/{vm_id}/debug-trace` TTL to `[60, 7200]` (`256`-entry ring), and passes `/v1/diag/gpu-caps` & `/v1/diag/active-probe` (`__diag_ephemeral__`, `vram_delta_bytes == 0`). |

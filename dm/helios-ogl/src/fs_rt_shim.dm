@@ -255,7 +255,7 @@ trusted def str_push_bytes_impl!(s: RawPtr, add_ptr: RawPtr, add_len: UInt64)
     cap = read_usize(Ffi.ptr_add(hdr, ps))
     add_u = ptr_to_u64(add_ptr)
     cur_u = ptr_to_u64(cur_ptr)
-    self_alias = add_u >= cur_u && add_u < cur_u + cur_len
+    self_alias = add_u < cur_u + cur_len && (add_u >= cur_u || cur_u - add_u < add_len)
     if rc == 1_u64 && !self_alias
       if new_len <= cap
         copy_bytes_safe(Ffi.ptr_add(cur_ptr, cur_len.to_i64), add_ptr, add_len)
@@ -338,7 +338,7 @@ pub trusted def fs_array_with_capacity(out: RawPtr, elem_sz_p: RawPtr, cap_p: Ra
   es0 = ptr_to_u64(elem_sz_p)
   es = if es0 == 0_u64 then 1_u64 else es0 end
   cap = ptr_to_u64(cap_p)
-  data = if cap > 0_u64 then win_alloc(cap * es) else Ffi.null end
+  data = if cap > 0_u64 && cap <= (0x7FFF_FFFF_u64 / es) then win_alloc(cap * es) else Ffi.null end
   eff_cap = if Ffi.null?(data) then 0_u64 else cap end
   write_usize(out, ptr_to_u64(data))
   write_usize(Ffi.ptr_add(out, ps), 0_u64)
@@ -353,7 +353,7 @@ pub trusted def fs_array_filled_zero(out: RawPtr, elem_sz_p: RawPtr, len_p: RawP
   es0 = ptr_to_u64(elem_sz_p)
   es = if es0 == 0_u64 then 1_u64 else es0 end
   ln = ptr_to_u64(len_p)
-  data = if ln > 0_u64 then win_alloc_zero(ln * es) else Ffi.null end
+  data = if ln > 0_u64 && ln <= (0x7FFF_FFFF_u64 / es) then win_alloc_zero(ln * es) else Ffi.null end
   eff_ln = if Ffi.null?(data) then 0_u64 else ln end
   write_usize(out, ptr_to_u64(data))
   write_usize(Ffi.ptr_add(out, ps), eff_ln)
@@ -369,7 +369,16 @@ pub trusted def fs_array_grow_one(arr: RawPtr)
   cap = read_usize(Ffi.ptr_add(arr, 2 * ps))
   es0 = read_usize(Ffi.ptr_add(arr, 3 * ps))
   es = if es0 == 0_u64 then 1_u64 else es0 end
-  new_cap = if cap == 0_u64 then 8_u64 else cap * 2_u64 end
+  max_cap = 0x7FFF_FFFF_u64 / es
+  return if cap >= max_cap
+  new_cap = if cap == 0_u64
+    if 8_u64 <= max_cap then 8_u64 else max_cap end
+  elsif cap <= max_cap / 2_u64
+    cap * 2_u64
+  else
+    max_cap
+  end
+  return if new_cap <= cap
   np = if Ffi.null?(data) then win_alloc(new_cap * es) else win_realloc(data, new_cap * es) end
   return if Ffi.null?(np)
   write_usize(arr, ptr_to_u64(np))
@@ -400,6 +409,8 @@ pub trusted def fs_array_push(arr: RawPtr, elem: RawPtr)
       end
     end
     fs_array_grow_one(arr)
+    cap_after = read_usize(Ffi.ptr_add(arr, 2 * ps))
+    return if ln >= cap_after
     if has_self
       src = Ffi.ptr_add(u64_to_ptr(read_usize(arr)), self_off.to_i64)
     end

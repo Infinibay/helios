@@ -20,12 +20,35 @@ pub const CMD_OP_DRAW_INSTANCED: UInt32 = 5_u32
 
 static mut G_PRESENT_COUNT: UInt64 = 0_u64
 
+const MAX_CMD_RECORD_GROW_CAP: UInt32 = 4096_u32
+
+trusted def copy_bytes_raw!(dst: RawPtr, src: RawPtr, bytes: UInt64)
+  mut i: UInt64 = 0_u64
+  while i < bytes
+    Mem.volatile_write_u8(Ffi.ptr_add(dst, i.to_i64), Mem.volatile_read_u8(Ffi.ptr_add(src, i.to_i64)))
+    i += 1_u64
+  end
+end
+
 trusted def append_cmd_slot(h_cl: RawPtr) -> RawPtr
   return Ffi.null if Ffi.null?(h_cl)
-  buf = rt.read_ptr_at(Ffi.ptr_add(h_cl, Mem.offset_of[rt.Umd12CmdList, :cmds_ptr]().to_i64))
+  return Ffi.null if Mem.volatile_read_u32(Ffi.ptr_add(h_cl, Mem.offset_of[rt.Umd12CmdList, :closed]().to_i64)) != 0_u32
+  mut buf = rt.read_ptr_at(Ffi.ptr_add(h_cl, Mem.offset_of[rt.Umd12CmdList, :cmds_ptr]().to_i64))
   cnt = Mem.volatile_read_u32(Ffi.ptr_add(h_cl, Mem.offset_of[rt.Umd12CmdList, :cmd_count]().to_i64))
   cap = Mem.volatile_read_u32(Ffi.ptr_add(h_cl, Mem.offset_of[rt.Umd12CmdList, :cmd_cap]().to_i64))
-  return Ffi.null if Ffi.null?(buf) || cnt >= cap
+  return Ffi.null if Ffi.null?(buf)
+  if cnt >= cap
+    return Ffi.null if cap >= MAX_CMD_RECORD_GROW_CAP
+    new_cap = if cap * 2_u32 > MAX_CMD_RECORD_GROW_CAP then MAX_CMD_RECORD_GROW_CAP else cap * 2_u32 end
+    rec_sz = Mem.size_of[rt.Umd12CmdRecord]()
+    nbuf = rt.alloc_win_zeroed(new_cap.to_u64 * rec_sz)
+    return Ffi.null if Ffi.null?(nbuf)
+    copy_bytes_raw!(nbuf, buf, cnt.to_u64 * rec_sz)
+    rt.free_win_mem(buf)
+    rt.write_ptr_at(Ffi.ptr_add(h_cl, Mem.offset_of[rt.Umd12CmdList, :cmds_ptr]().to_i64), nbuf)
+    Mem.volatile_write_u32(Ffi.ptr_add(h_cl, Mem.offset_of[rt.Umd12CmdList, :cmd_cap]().to_i64), new_cap)
+    buf = nbuf
+  end
   Mem.volatile_write_u32(Ffi.ptr_add(h_cl, Mem.offset_of[rt.Umd12CmdList, :cmd_count]().to_i64), cnt + 1_u32)
   slot = Ffi.ptr_add(buf, (cnt.to_u64 * Mem.size_of[rt.Umd12CmdRecord]()).to_i64)
   rt.zero_mem(slot, Mem.size_of[rt.Umd12CmdRecord]())
@@ -407,13 +430,12 @@ end
 # Separate DXGI 1.4/1.6.1 DDI Present1 callback (NEVER emit OP_WSI_PRESENT; KMD owns HPRS!)
 #[extern_c(no_unwind, system)]
 pub trusted def dxgi_present1(p_args: RawPtr) -> Int32
+  return uabi.E_INVALIDARG if Ffi.null?(p_args)
   G_PRESENT_COUNT = G_PRESENT_COUNT + 1_u64
-  if !Ffi.null?(p_args)
-    dev = rt.read_ptr_at(p_args)
-    sess = rt.dev_shm_session(dev)
-    if !Ffi.null?(sess)
-      _ = shmb.umd12_submit_batch!(sess, 1_u32, 14_u32, 0x3_0001_u64)
-    end
+  dev = rt.read_ptr_at(p_args)
+  sess = rt.dev_shm_session(dev)
+  if !Ffi.null?(sess)
+    _ = shmb.umd12_submit_batch!(sess, 1_u32, 14_u32, 0x3_0001_u64)
   end
   uabi.S_OK
 end

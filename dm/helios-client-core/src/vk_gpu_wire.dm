@@ -30,6 +30,8 @@ pub const OP_VK_DESTROY_BUFFER: UInt16 = 0x0129_u16
 pub const OP_VK_GET_BUFFER_MEM_REQS: UInt16 = 0x012A_u16
 pub const OP_VK_BIND_BUFFER_MEMORY2: UInt16 = 0x012B_u16
 pub const OP_VK_GET_BUFFER_DEVICE_ADDRESS: UInt16 = 0x012C_u16
+pub const OP_VK_CREATE_BUFFER_VIEW: UInt16 = 0x012D_u16
+pub const OP_VK_DESTROY_BUFFER_VIEW: UInt16 = 0x012E_u16
 
 pub const OP_VK_CREATE_IMAGE: UInt16 = 0x0150_u16
 pub const OP_VK_DESTROY_IMAGE: UInt16 = 0x0151_u16
@@ -96,6 +98,8 @@ pub const VK_MEM_PROP_HOST_CACHED: UInt32 = 0x0000_0008_u32
 
 pub const VK_BUFFER_USAGE_TRANSFER_SRC: UInt32 = 0x0000_0001_u32
 pub const VK_BUFFER_USAGE_TRANSFER_DST: UInt32 = 0x0000_0002_u32
+pub const VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER: UInt32 = 0x0000_0004_u32
+pub const VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER: UInt32 = 0x0000_0008_u32
 pub const VK_BUFFER_USAGE_UNIFORM_BUFFER: UInt32 = 0x0000_0010_u32
 pub const VK_BUFFER_USAGE_STORAGE_BUFFER: UInt32 = 0x0000_0020_u32
 pub const VK_BUFFER_USAGE_INDEX_BUFFER: UInt32 = 0x0000_0040_u32
@@ -122,6 +126,9 @@ pub const VK_IMAGE_ASPECT_DEPTH: UInt32 = 2_u32
 pub const VK_IMAGE_ASPECT_STENCIL: UInt32 = 4_u32
 
 pub const VK_SHADER_STAGE_VERTEX: UInt32 = 0x0000_0001_u32
+pub const VK_SHADER_STAGE_TESSELLATION_CONTROL: UInt32 = 0x0000_0002_u32
+pub const VK_SHADER_STAGE_TESSELLATION_EVALUATION: UInt32 = 0x0000_0004_u32
+pub const VK_SHADER_STAGE_GEOMETRY: UInt32 = 0x0000_0008_u32
 pub const VK_SHADER_STAGE_FRAGMENT: UInt32 = 0x0000_0010_u32
 pub const VK_SHADER_STAGE_COMPUTE: UInt32 = 0x0000_0020_u32
 pub const VK_SHADER_STAGE_ALL_GRAPHICS: UInt32 = 0x0000_001F_u32
@@ -130,6 +137,8 @@ pub const VK_DESCRIPTOR_TYPE_SAMPLER: Int32 = 0_i32
 pub const VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: Int32 = 1_i32
 pub const VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: Int32 = 2_i32
 pub const VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: Int32 = 3_i32
+pub const VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: Int32 = 4_i32
+pub const VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: Int32 = 5_i32
 pub const VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: Int32 = 6_i32
 pub const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: Int32 = 7_i32
 
@@ -138,11 +147,13 @@ pub const VK_PRIMITIVE_TOPOLOGY_LINE_LIST: Int32 = 1_i32
 pub const VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: Int32 = 2_i32
 pub const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: Int32 = 3_i32
 pub const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: Int32 = 4_i32
+pub const VK_PRIMITIVE_TOPOLOGY_PATCH_LIST: Int32 = 10_i32
 pub const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN: Int32 = 5_i32
 
 pub const VK_DYNAMIC_STATE_VIEWPORT: Int32 = 0_i32
 pub const VK_DYNAMIC_STATE_SCISSOR: Int32 = 1_i32
 pub const VK_DYNAMIC_STATE_BLEND_CONSTANTS: Int32 = 5_i32
+pub const VK_DYNAMIC_STATE_STENCIL_REFERENCE: Int32 = 8_i32
 pub const VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT: Int32 = 1000267003_i32
 pub const VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT: Int32 = 1000267004_i32
 
@@ -179,6 +190,40 @@ pub verified total def read_memory_icd_reply_bytes(byte_len: UInt64) -> res: UIn
   ensures  res >= 8_u64 && res <= 67108864_u64
 
   8_u64 + byte_len
+end
+
+pub const SHM_INLINE_SAFE_IO_CHUNK: UInt64 = 3072_u64
+pub const SHM_BULK_SAFE_IO_CHUNK_CAP: UInt64 = 262144_u64
+
+# Proves single-RPC G2H/H2G memory I/O chunk size NEVER exceeds `arena_cap / 2`
+# (`BulkArena.max_slice_len`) even after adding `header_bytes` (e.g. 8B H2G reply
+# header or 20B G2H write header). Falls back to 3072B inline when `arena_cap < 8192`.
+pub verified total def safe_shm_io_chunk_bytes(arena_cap: UInt64, header_bytes: UInt64) -> res: UInt64
+  requires header_bytes <= 256_u64
+  ensures  res >= 1024_u64
+  ensures  res <= 262144_u64
+  ensures  (arena_cap >= 8192_u64 ==> res + header_bytes <= arena_cap / 2_u64)
+  ensures  (arena_cap < 8192_u64 ==> res == 3072_u64)
+
+  if arena_cap >= 8192_u64
+    half = arena_cap / 2_u64
+    avail = half - header_bytes
+    if avail > 262144_u64
+      262144_u64
+    else
+      avail
+    end
+  else
+    3072_u64
+  end
+end
+
+# Proves bounded single chunk step for memory range read/write loops.
+pub verified total def shm_io_chunk_step(remaining: UInt64, max_chunk: UInt64) -> res: UInt64
+  requires remaining >= 1_u64 && max_chunk >= 1_u64
+  ensures  res >= 1_u64 && res <= remaining && res <= max_chunk
+
+  if remaining > max_chunk then max_chunk else remaining end
 end
 
 # ============================================================================
@@ -351,12 +396,36 @@ impl VkColorBlendAtt
   end
 end
 
+#[repr(C)]
+pub struct VkStencilOpState
+  fail_op: UInt32
+  pass_op: UInt32
+  depth_fail_op: UInt32
+  compare_op: UInt32
+  compare_mask: UInt32
+  write_mask: UInt32
+  reference: UInt32
+end
+
+impl VkStencilOpState
+  pub def keep -> VkStencilOpState
+    VkStencilOpState.new(
+      fail_op: 0_u32, pass_op: 0_u32, depth_fail_op: 0_u32, compare_op: 7_u32,
+      compare_mask: 0xFF_u32, write_mask: 0xFF_u32, reference: 0_u32
+    )
+  end
+end
+
 pub struct VkGfxPipelineDynSpec
   vs_shader: UInt64
+  hs_shader: UInt64
+  ds_shader: UInt64
+  gs_shader: UInt64
   fs_shader: UInt64
   layout_h: UInt64
   topology: Int32
   prim_restart: Bool
+  patch_control_points: UInt32
   polygon_mode: Int32
   cull_mode: UInt32
   front_face: Int32
@@ -364,6 +433,8 @@ pub struct VkGfxPipelineDynSpec
   depth_write: Bool
   depth_compare_op: Int32
   stencil_test: Bool
+  front_stencil: VkStencilOpState
+  back_stencil: VkStencilOpState
   vb_count: UInt32
   vbs: FixedArray[VkVertexBinding, 16]
   va_count: UInt32
@@ -375,6 +446,7 @@ pub struct VkGfxPipelineDynSpec
   stencil_fmt: Int32
   dyn_viewport_scissor_with_count: Bool
   dyn_blend_constants: Bool
+  dyn_stencil_reference: Bool
   depth_clip_neg_one_to_one: Bool
   rasterization_samples: UInt32
 end
@@ -397,15 +469,16 @@ impl VkGfxPipelineDynSpec
     cfmts[0] = color_fmt
     mut bls: FixedArray[VkColorBlendAtt, 8] = FixedArray.filled(VkColorBlendAtt.opaque)
     VkGfxPipelineDynSpec.new(
-      vs_shader: vs_shader, fs_shader: fs_shader, layout_h: layout_h,
-      topology: VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, prim_restart: false,
+      vs_shader: vs_shader, hs_shader: 0_u64, ds_shader: 0_u64, gs_shader: 0_u64, fs_shader: fs_shader, layout_h: layout_h,
+      topology: VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, prim_restart: false, patch_control_points: 0_u32,
       polygon_mode: 0_i32, cull_mode: 0_u32, front_face: 0_i32,
       depth_test: false, depth_write: false, depth_compare_op: 1_i32, stencil_test: false,
+      front_stencil: VkStencilOpState.keep, back_stencil: VkStencilOpState.keep,
       vb_count: 0_u32, vbs: FixedArray.filled(VkVertexBinding.new(binding: 0_u32, stride: 0_u32, input_rate: 0_i32)),
       va_count: 0_u32, vas: FixedArray.filled(VkVertexAttr.new(location: 0_u32, binding: 0_u32, format: 0_i32, offset: 0_u32)),
       color_att_count: if color_fmt != 0_i32 then 1_u32 else 0_u32 end,
       color_fmts: cfmts, blend_atts: bls, depth_fmt: 0_i32, stencil_fmt: 0_i32,
-      dyn_viewport_scissor_with_count: false, dyn_blend_constants: false,
+      dyn_viewport_scissor_with_count: false, dyn_blend_constants: false, dyn_stencil_reference: false,
       depth_clip_neg_one_to_one: false,
       rasterization_samples: 1_u32
     )
@@ -503,7 +576,7 @@ def write_gfx_fixed_states!(mut w: WireBuf, spec: VkGfxPipelineDynSpec)
     va = spec.vas[i.to_i64]
     w.write_u32!(va.location); w.write_u32!(va.binding); w.write_i32!(va.format); w.write_u32!(va.offset)
   end
-  w.write_i32!(spec.topology); w.write_bool!(spec.prim_restart); w.write_u32!(0_u32)
+  w.write_i32!(spec.topology); w.write_bool!(spec.prim_restart); w.write_u32!(spec.patch_control_points)
   # Viewport/scissor counts (0 static; 0 total if *_WITH_COUNT else 1 total)
   vp_tot = if spec.dyn_viewport_scissor_with_count then 0_u32 else 1_u32 end
   w.write_u32!(0_u32); w.write_u32!(0_u32); w.write_u32!(vp_tot); w.write_u32!(vp_tot)
@@ -518,9 +591,12 @@ def write_gfx_fixed_states!(mut w: WireBuf, spec: VkGfxPipelineDynSpec)
   # Depth-stencil state
   w.write_bool!(spec.depth_test); w.write_bool!(spec.depth_write); w.write_i32!(spec.depth_compare_op)
   w.write_bool!(false); w.write_bool!(spec.stencil_test)
-  for _k in 0...14
-    w.write_u32!(0_u32)
-  end
+  fs = spec.front_stencil
+  w.write_u32!(fs.fail_op); w.write_u32!(fs.pass_op); w.write_u32!(fs.depth_fail_op)
+  w.write_u32!(fs.compare_op); w.write_u32!(fs.compare_mask); w.write_u32!(fs.write_mask); w.write_u32!(fs.reference)
+  bs = spec.back_stencil
+  w.write_u32!(bs.fail_op); w.write_u32!(bs.pass_op); w.write_u32!(bs.depth_fail_op)
+  w.write_u32!(bs.compare_op); w.write_u32!(bs.compare_mask); w.write_u32!(bs.write_mask); w.write_u32!(bs.reference)
   w.write_u32!(0_u32); w.write_u32!(VK_F32_ONE_BITS)
   # Color blend state
   ccnt = if spec.color_att_count > 8_u32 then 8_u32 else spec.color_att_count end
@@ -533,8 +609,9 @@ def write_gfx_fixed_states!(mut w: WireBuf, spec: VkGfxPipelineDynSpec)
     w.write_u32!(ba.write_mask)
   end
   w.write_u32!(VK_F32_ONE_BITS); w.write_u32!(VK_F32_ONE_BITS); w.write_u32!(VK_F32_ONE_BITS); w.write_u32!(VK_F32_ONE_BITS)
-  # Dynamic states: VIEWPORT + SCISSOR (or WITH_COUNT variants) + optional BLEND_CONSTANTS
-  w.write_u32!(if spec.dyn_blend_constants then 3_u32 else 2_u32 end)
+  # Dynamic states: VIEWPORT + SCISSOR (or WITH_COUNT variants) + optional BLEND_CONSTANTS + optional STENCIL_REFERENCE
+  dyn_n = 2_u32 + (if spec.dyn_blend_constants then 1_u32 else 0_u32 end) + (if spec.dyn_stencil_reference then 1_u32 else 0_u32 end)
+  w.write_u32!(dyn_n)
   if spec.dyn_viewport_scissor_with_count
     w.write_i32!(VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT); w.write_i32!(VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT)
   else
@@ -542,6 +619,9 @@ def write_gfx_fixed_states!(mut w: WireBuf, spec: VkGfxPipelineDynSpec)
   end
   if spec.dyn_blend_constants
     w.write_i32!(VK_DYNAMIC_STATE_BLEND_CONSTANTS)
+  end
+  if spec.dyn_stencil_reference
+    w.write_i32!(VK_DYNAMIC_STATE_STENCIL_REFERENCE)
   end
 end
 
@@ -551,9 +631,16 @@ pub def encode_create_gfx_pipeline_dyn!(mut w: WireBuf, pipe_h: UInt64, spec: Vk
   w.write_u32!(1_u32)   # pipeline count = 1
   w.write_u64!(pipe_h)
   w.write_u32!(0_u32)   # pipeline flags
-  scnt = (if spec.vs_shader != 0_u64 then 1_u32 else 0_u32 end) + (if spec.fs_shader != 0_u64 then 1_u32 else 0_u32 end)
+  scnt = (if spec.vs_shader != 0_u64 then 1_u32 else 0_u32 end) +
+         (if spec.hs_shader != 0_u64 then 1_u32 else 0_u32 end) +
+         (if spec.ds_shader != 0_u64 then 1_u32 else 0_u32 end) +
+         (if spec.gs_shader != 0_u64 then 1_u32 else 0_u32 end) +
+         (if spec.fs_shader != 0_u64 then 1_u32 else 0_u32 end)
   w.write_u32!(scnt)
   if spec.vs_shader != 0_u64 then write_gfx_stage!(mut w, VK_SHADER_STAGE_VERTEX, spec.vs_shader) end
+  if spec.hs_shader != 0_u64 then write_gfx_stage!(mut w, VK_SHADER_STAGE_TESSELLATION_CONTROL, spec.hs_shader) end
+  if spec.ds_shader != 0_u64 then write_gfx_stage!(mut w, VK_SHADER_STAGE_TESSELLATION_EVALUATION, spec.ds_shader) end
+  if spec.gs_shader != 0_u64 then write_gfx_stage!(mut w, VK_SHADER_STAGE_GEOMETRY, spec.gs_shader) end
   if spec.fs_shader != 0_u64 then write_gfx_stage!(mut w, VK_SHADER_STAGE_FRAGMENT, spec.fs_shader) end
   write_gfx_fixed_states!(mut w, spec)
   # Tail (`decode_gfx_tail!` in `vk_dxvk_gfx_pipe.dm:139-200`)
@@ -574,7 +661,7 @@ pub def encode_create_gfx_pipeline_dyn!(mut w: WireBuf, pipe_h: UInt64, spec: Vk
   w.write_bool!(false); w.write_i32!(0_i32)  # has_prov, prov_mode
   w.write_bool!(false); w.write_i32!(0_i32); w.write_bool!(false); w.write_u32!(1_u32); w.write_u16!(0xFFFF_u16)
   w.write_u32!(0_u32)  # color write enables len
-  w.write_bool!(false) # has_tess
+  w.write_bool!(spec.hs_shader != 0_u64 && spec.ds_shader != 0_u64) # has_tess
   w.write_u64!(0_u64)  # flags2
   w.write_bool!(true); w.write_bool!(true)   # has_vi, has_ia
   # Optional trailing fields (conservative rast, FSR, local read)

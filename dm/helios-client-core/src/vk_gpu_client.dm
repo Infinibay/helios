@@ -250,6 +250,17 @@ impl VkGpuClient
       wheap.win_heap_free(resp_buf, VK_GPU_SCRATCH_RESP_CAP, 64_u64)
     end
     if dev_rc != wire.VK_SUCCESS
+      # Clean up the already-created host instance context so failed CreateDevice never leaks it!
+      if @inst_ctx_id != 0_u64
+        mut c_resp: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+        mut c_rlen: UInt64 = 0_u64
+        _ = trusted(reason: "destroy leaked host instance context on CreateDevice failure") do
+          @tr.call_rpc_sync!(wire.OP_CTRL_DESTROY_CONTEXT, @inst_ctx_id, Ffi.null, 0_u64, Mem.addr_of(c_resp), 16_u64, @rpc_max_spins, mut c_rlen)
+        end
+      end
+      @inst_ctx_id = 0_u64
+      @dev_ctx_id = 0_u64
+      @device_h = 0_u64
       if own_lock_wired then @tr.set_rpc_lock_addr!(0_u64) end
       if alloc_sync_here
         trusted(reason: "free sync block on CreateDevice failure") do wheap.win_heap_free(@sync_blk_ptr, VK_GPU_SYNC_BLK_SIZE, 64_u64) end
@@ -260,14 +271,18 @@ impl VkGpuClient
   end
 
   pub def destroy_vk_session! -> Int32
-    if @initialized
+    if @initialized || @dev_ctx_id != 0_u64 || @inst_ctx_id != 0_u64
       mut resp: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
       mut rlen: UInt64 = 0_u64
-      _ = trusted(reason: "destroy Vulkan device context") do
-        @tr.call_rpc_sync!(wire.OP_VK_DESTROY_DEVICE, @dev_ctx_id, Ffi.null, 0_u64, Mem.addr_of(resp), 16_u64, @rpc_max_spins, mut rlen)
+      if @dev_ctx_id != 0_u64
+        _ = trusted(reason: "destroy Vulkan device context") do
+          @tr.call_rpc_sync!(wire.OP_VK_DESTROY_DEVICE, @dev_ctx_id, Ffi.null, 0_u64, Mem.addr_of(resp), 16_u64, @rpc_max_spins, mut rlen)
+        end
       end
-      _ = trusted(reason: "destroy Vulkan instance context") do
-        @tr.call_rpc_sync!(wire.OP_CTRL_DESTROY_CONTEXT, @inst_ctx_id, Ffi.null, 0_u64, Mem.addr_of(resp), 16_u64, @rpc_max_spins, mut rlen)
+      if @inst_ctx_id != 0_u64
+        _ = trusted(reason: "destroy Vulkan instance context") do
+          @tr.call_rpc_sync!(wire.OP_CTRL_DESTROY_CONTEXT, @inst_ctx_id, Ffi.null, 0_u64, Mem.addr_of(resp), 16_u64, @rpc_max_spins, mut rlen)
+        end
       end
       @initialized = false
       @dev_ctx_id = 0_u64
@@ -301,6 +316,18 @@ impl VkGpuClient
   end
 
   pub def destroy_buffer!(buf_h: UInt64) -> Int32 = destroy_handle_u64!(wire.OP_VK_DESTROY_BUFFER, buf_h)
+
+  pub def create_buffer_view!(buf_h: UInt64, vk_format: Int32, offset: UInt64, range: UInt64, mut out_bv_h: UInt64) -> Int32
+    h = alloc_handle!(ph.HANDLE_TYPE_BUFFER_VIEW)
+    mut buf: FixedArray[UInt8, 40] = FixedArray.filled(0_u8)
+    mut w = trusted(reason: "encode CreateBufferView(DXVK)") do wire.WireBuf.create(Mem.addr_of(buf), 40_u64) end
+    w.write_u64!(h); w.write_u32!(0_u32); w.write_u64!(buf_h); w.write_i32!(vk_format); w.write_u64!(offset); w.write_u64!(range)
+    rc = trusted(reason: "call OP_VK_CREATE_BUFFER_VIEW") do call_vk_rc!(wire.OP_VK_CREATE_BUFFER_VIEW, Mem.addr_of(buf), w.byte_len) end
+    if rc == wire.VK_SUCCESS then out_bv_h = h end
+    rc
+  end
+
+  pub def destroy_buffer_view!(bv_h: UInt64) -> Int32 = destroy_handle_u64!(wire.OP_VK_DESTROY_BUFFER_VIEW, bv_h)
 
   pub def get_buffer_mem_reqs!(buf_h: UInt64, mut out_reqs: wire.VkMemReqs) -> Int32
     return wire.VK_ERROR_DEVICE_LOST if !@initialized
@@ -343,17 +370,30 @@ impl VkGpuClient
     trusted(reason: "call OP_VK_BIND_BUFFER_MEMORY2") do call_vk_rc!(wire.OP_VK_BIND_BUFFER_MEMORY2, Mem.addr_of(buf), w.byte_len) end
   end
 
-  pub trusted def write_memory_range!(mem_h: UInt64, offset: UInt64, data_ptr: RawPtr, data_len: UInt64) -> Int32
-    return wire.VK_SUCCESS if data_len == 0_u64
-    return wire.VK_ERROR_UNKNOWN if Ffi.null?(data_ptr) || data_len > 67108800_u64
+  trusted def write_memory_range_chunk!(mem_h: UInt64, offset: UInt64, data_ptr: RawPtr, data_len: UInt64) -> Int32
     mut hdr = vkw.encode_write_memory_range_hdr(mem_h, offset, data_len.to_u32)
     call_vk_rc_2part!(wire.OP_VK_WRITE_MEMORY_RANGE, Mem.addr_of(hdr), 20_u64, data_ptr, data_len)
   end
 
-  pub trusted def read_memory_range!(mem_h: UInt64, offset: UInt64, out_ptr: RawPtr, byte_len: UInt64) -> Int32
-    return wire.VK_ERROR_DEVICE_LOST if !@initialized
-    return wire.VK_SUCCESS if byte_len == 0_u64
-    return wire.VK_ERROR_UNKNOWN if Ffi.null?(out_ptr) || byte_len > 67108856_u64
+  pub trusted def write_memory_range!(mem_h: UInt64, offset: UInt64, data_ptr: RawPtr, data_len: UInt64) -> Int32
+    return wire.VK_SUCCESS if data_len == 0_u64
+    return wire.VK_ERROR_UNKNOWN if Ffi.null?(data_ptr) || data_len > 67108800_u64
+    max_chunk = wire.safe_shm_io_chunk_bytes(@tr.g2h_cap, 20_u64)
+    if data_len <= max_chunk
+      return write_memory_range_chunk!(mem_h, offset, data_ptr, data_len)
+    end
+    mut pos: UInt64 = 0_u64
+    mut rc = wire.VK_SUCCESS
+    while pos < data_len
+      chunk = wire.shm_io_chunk_step(data_len - pos, max_chunk)
+      rc = write_memory_range_chunk!(mem_h, offset + pos, Ffi.ptr_add(data_ptr, pos.to_i64), chunk)
+      break if rc != wire.VK_SUCCESS
+      pos += chunk
+    end
+    rc
+  end
+
+  trusted def read_memory_range_chunk!(mem_h: UInt64, offset: UInt64, out_ptr: RawPtr, byte_len: UInt64) -> Int32
     mut req = vkw.encode_read_memory_range_req(mem_h, offset, byte_len)
     need_cap = wire.read_memory_icd_reply_bytes(byte_len)
     mut stack_rbuf: FixedArray[UInt8, 2048] = FixedArray.filled(0_u8)
@@ -374,6 +414,25 @@ impl VkGpuClient
     end
     if use_heap then wheap.win_heap_free(rbuf, need_cap, 64_u64) end
     res_rc
+  end
+
+  pub trusted def read_memory_range!(mem_h: UInt64, offset: UInt64, out_ptr: RawPtr, byte_len: UInt64) -> Int32
+    return wire.VK_ERROR_DEVICE_LOST if !@initialized
+    return wire.VK_SUCCESS if byte_len == 0_u64
+    return wire.VK_ERROR_UNKNOWN if Ffi.null?(out_ptr) || byte_len > 67108856_u64
+    max_chunk = wire.safe_shm_io_chunk_bytes(@tr.h2g_cap, 8_u64)
+    if byte_len <= max_chunk
+      return read_memory_range_chunk!(mem_h, offset, out_ptr, byte_len)
+    end
+    mut pos: UInt64 = 0_u64
+    mut rc = wire.VK_SUCCESS
+    while pos < byte_len
+      chunk = wire.shm_io_chunk_step(byte_len - pos, max_chunk)
+      rc = read_memory_range_chunk!(mem_h, offset + pos, Ffi.ptr_add(out_ptr, pos.to_i64), chunk)
+      break if rc != wire.VK_SUCCESS
+      pos += chunk
+    end
+    rc
   end
 
   # ---- 3. Images, ImageViews, Samplers & Shared Surfaces (0x0160..0x0162) ----
@@ -637,6 +696,21 @@ impl VkGpuClient
     w.write_u32!(0_u32); w.write_u32!(0_u32); w.write_u32!(0_u32) # tcnt, iub_len, ascnt
     w.write_u32!(0_u32) # 0 copies
     trusted(reason: "call OP_VK_UPDATE_DESC_SETS (image)") do call_vk_rc!(wire.OP_VK_UPDATE_DESC_SETS, Mem.addr_of(buf), w.byte_len) end
+  end
+
+  pub def update_desc_set_texel_buf!(
+    dst_set: UInt64, dst_binding: UInt32, dst_array_elem: UInt32, desc_type: Int32, bv_h: UInt64
+  ) -> Int32
+    mut buf: FixedArray[UInt8, 80] = FixedArray.filled(0_u8)
+    mut w = trusted(reason: "encode UpdateDescriptorSets texel buffer view write") do wire.WireBuf.create(Mem.addr_of(buf), 80_u64) end
+    w.write_u32!(1_u32) # 1 write
+    w.write_u64!(dst_set); w.write_u32!(dst_binding); w.write_u32!(dst_array_elem); w.write_u32!(1_u32); w.write_i32!(desc_type)
+    w.write_u32!(0_u32) # 0 images
+    w.write_u32!(0_u32) # 0 buffers
+    w.write_u32!(1_u32); w.write_u64!(bv_h) # 1 texel buffer view
+    w.write_u32!(0_u32); w.write_u32!(0_u32) # iub_len, ascnt
+    w.write_u32!(0_u32) # 0 copies
+    trusted(reason: "call OP_VK_UPDATE_DESC_SETS (texel buffer)") do call_vk_rc!(wire.OP_VK_UPDATE_DESC_SETS, Mem.addr_of(buf), w.byte_len) end
   end
 
   pub trusted def update_desc_sets!(req_ptr: RawPtr, req_len: UInt64) -> Int32

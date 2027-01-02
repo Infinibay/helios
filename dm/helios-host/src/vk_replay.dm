@@ -130,7 +130,27 @@ impl VkHandleMap
       return 0_u64 if cur == 0_u64
       if cur == guest_h
         old = @vals[idx]
-        @vals[idx] = 0_u64
+        mut hole = idx
+        @keys[hole] = 0_u64
+        @vals[hole] = 0_u64
+        if @count > 0_u64 then @count -= 1_u64 end
+        # Knuth Algorithm R backward-shift deletion: preserves probe chains without permanent tombstones.
+        mut scan = (hole + 1_u64) & mask
+        mut steps: UInt64 = 0_u64
+        while steps < @cap && @keys[scan] != 0_u64
+          nat = vk_handle_hash(@keys[scan], mask)
+          dist_hole = ((hole + @cap) - nat) & mask
+          dist_scan = ((scan + @cap) - nat) & mask
+          if dist_hole < dist_scan
+            @keys[hole] = @keys[scan]
+            @vals[hole] = @vals[scan]
+            @keys[scan] = 0_u64
+            @vals[scan] = 0_u64
+            hole = scan
+          end
+          scan = (scan + 1_u64) & mask
+          steps += 1_u64
+        end
         return old
       end
       idx = (idx + 1_u64) & mask; probes += 1_u64

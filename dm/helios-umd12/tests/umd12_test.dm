@@ -539,6 +539,67 @@ def test_prng_fuzzer_adversarial_inputs
   end
 end
 
+def test_umd12_07_audit_regressions
+  # 1. cmd_set_root_32bit_constants! rejects UInt32 overflow (dest_offset_dwords + num_values)
+  cl_ov = cl.command_list_new(10_u32, cl.CMD_LIST_TYPE_DIRECT, 1_u32)
+  assert(!cl.cmd_set_root_32bit_constants!(mut cl_ov, 0_u32, 8_u32, 0xFFFF_FFFC_u32))
+  t.eq!(cl_ov.cmd_count, 0_u32)
+
+  # 2. Failed cmd_* on closed/wrong-type list MUST NOT mutate state
+  t.eq!(cl.cmd_list_close!(mut cl_ov), uabi.S_OK)
+  assert(!cl.cmd_set_pipeline_state!(mut cl_ov, 77_u32))
+  t.eq!(cl_ov.bound_pso_id, 0_u32)
+  assert(!cl.cmd_begin_render_pass!(mut cl_ov, 1_u32, true, 1_u32, 640_u32, 480_u32))
+  assert(!cl_ov.render_pass.active)
+  assert(!cl.cmd_copy_buffer_region!(mut cl_ov, 1_u32, 2_u32, 4096_u64))
+  t.eq!(cl_ov.coherent_shm_dirty_bytes, 0_u64)
+  assert(!cl.cmd_resource_barrier!(mut cl_ov, br.BARRIER_TYPE_TRANSITION, br.BARRIER_FLAG_BEGIN_ONLY, 1_u32, 0_u32, br.STATE_COMMON, br.STATE_RENDER_TARGET).valid)
+  assert(!cl_ov.split_barrier_active)
+
+  # 3. Queue execution rejects direct BUNDLE submission and DIRECT list on COMPUTE queue
+  cl_bundle = cl.command_list_new(11_u32, cl.CMD_LIST_TYPE_BUNDLE, 1_u32)
+  t.eq!(cl.cmd_list_close!(mut cl_bundle), uabi.S_OK)
+  q_direct = cl.command_queue_new(10_u32, cl.CMD_LIST_TYPE_DIRECT, 1_u32, 0x9010_u64, 340_u32)
+  assert(!cl.queue_execute_command_list!(mut q_direct, cl_bundle).ok)
+  q_compute = cl.command_queue_new(11_u32, cl.CMD_LIST_TYPE_COMPUTE, 1_u32, 0x9011_u64, 341_u32)
+  assert(!cl.queue_execute_command_list!(mut q_compute, cl_ov).ok)
+
+  # 4. open_shared_heap_and_resource! returns E_INVALIDARG (not E_OUTOFMEMORY) for unsupported dxgi_format
+  dev = devf.device_state_new(12_u32)
+  bad_priv = uabi.HeliosUmdPrivateDriverData.new(
+    magic: uabi.HELIOS_UMD_PRIVATE_DATA_MAGIC, version: uabi.HELIOS_UMD_PRIVATE_DATA_VERSION,
+    global_surf_id: 0x1234_u64, width: 64_u32, height: 64_u32, depth_or_layers: 1_u32,
+    mip_levels: 1_u32, dxgi_format: 9999_u32, vk_format: 0_u32, pitch: 256_u32,
+    sample_count: 1_u32, flags: uabi.UMD_ALLOC_FLAG_SHARED,
+    usage_flags: 0_u32, allocation_size: 16384_u64
+  )
+  opened_bad = sdx.open_shared_heap_and_resource!(mut dev, bad_priv)
+  t.eq!(opened_bad.hr, uabi.E_INVALIDARG)
+end
+
+def test_umd12_08_wow64_adapter_funcs_stdcall_contract
+  # Regression test for Fase 4.1 (0xC0000005 in helios_umd12_32.dll!umd12_destroy_device):
+  # D3D12DDI_ADAPTERFUNCS has 8 slots:
+  #   [0] CalcPrivateDeviceSize(hAdapter, pArgs) -> 2 ptrs (8B x86 stdcall)
+  #   [1] CreateDevice(hAdapter, pArgs)          -> 2 ptrs (8B x86 stdcall)
+  #   [2] CloseAdapter(hAdapter)                 -> 1 ptr  (4B x86 stdcall)
+  #   [3] GetSupportedVersions(hAdapter, pN, pV) -> 3 ptrs (12B x86 stdcall)
+  #   [4] GetCaps(hAdapter, pArgs)               -> 2 ptrs (8B x86 stdcall)
+  #   [5] GetOptionalDdiTables(hAdapter, pN, pT) -> 3 ptrs (12B x86 stdcall)
+  #   [6] FillDdiTable(hA, t, pT, sz, v, hRT)    -> 6 args (24B x86 stdcall)
+  #   [7] DestroyDevice(hDrvDevice)              -> 1 ptr  (4B x86 stdcall; NO hAdapter param!)
+  t.eq!(uabi.SLOTS_ADAPTER_FUNCS, 8_u64)
+  t.eq!(uabi.SLOTS_ADAPTER_FUNCS * 4_u64, 32_u64)
+  t.eq!(uabi.SLOTS_ADAPTER_FUNCS * 8_u64, 64_u64)
+  # Verify x86-32 (4B pointer) table sizes for all 4 WDDM 2.0 DDI tables
+  t.eq!(adp.expected_ddi_table_bytes(uabi.D3D12DDI_TABLE_TYPE_DEVICE_CORE, uabi.D3D12DDI_VERSION_0002, 4_u64), 0x164_u64)
+  t.eq!(adp.expected_ddi_table_bytes(uabi.D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D, uabi.D3D12DDI_VERSION_0002, 4_u64), 0xCC_u64)
+  t.eq!(adp.expected_ddi_table_bytes(uabi.D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D, uabi.D3D12DDI_VERSION_0002, 4_u64), 0x1C_u64)
+  t.eq!(adp.expected_ddi_table_bytes(uabi.D3D12DDI_TABLE_TYPE_DXGI, uabi.D3D12DDI_VERSION_0002, 4_u64), 0x54_u64)
+  assert(adp.validate_ddi_table_fill_request(uabi.D3D12DDI_TABLE_TYPE_DEVICE_CORE, uabi.D3D12DDI_VERSION_0002, 4_u64, 0x164_u64))
+  assert(!adp.validate_ddi_table_fill_request(uabi.D3D12DDI_TABLE_TYPE_DEVICE_CORE, uabi.D3D12DDI_VERSION_0002, 4_u64, 0x160_u64))
+end
+
 def main
   test_umd12_01_adapter_and_strict_table_size
   test_umd12_02_caps_formats_and_copyable_footprints
@@ -546,5 +607,7 @@ def main
   test_umd12_04_device_cmdlist_barriers_and_queue
   test_umd12_05_monitored_fences_shared_nt_and_dxgi161
   test_umd12_06_live_shm_bridge_escape_and_fences
+  test_umd12_07_audit_regressions
+  test_umd12_08_wow64_adapter_funcs_stdcall_contract
   test_prng_fuzzer_adversarial_inputs
 end

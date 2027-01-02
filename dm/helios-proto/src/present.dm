@@ -42,6 +42,8 @@ pub const PRESENT_FLAG_RESIZE_PENDING: UInt16 = 2_u16
 pub const PRESENT_FLAG_HAS_SYNC_FD: UInt16 = 4_u16
 pub const PRESENT_FLAG_HDR10: UInt16 = 8_u16
 pub const PRESENT_FLAG_DEMOTE_DESKTOP: UInt16 = 16_u16
+pub const PRESENT_FLAG_PERSISTENT_DESKTOP: UInt16 = 32_u16
+pub const WDDM_DESKTOP_SURFACE_ID: UInt64 = 0xFFFF_0001_u64
 
 pub const PRESENT_ACK_STATUS_OK: UInt16 = 0_u16
 pub const PRESENT_ACK_STATUS_FALLBACK_STAGING: UInt16 = 1_u16
@@ -752,9 +754,7 @@ impl WsiCreateSwapchainResp
     w.write_u16!(@timeline_sync_slot)
     w.write_u16!(@present_id_sync_slot)
     w.write_u32!(@image_count)
-    if @direct_present_capable
-      w.write_bool!(true)
-    end
+    w.write_bool!(@direct_present_capable)
   end
 
   pub def decode(mut r: codec.BinReader) -> Result[WsiCreateSwapchainResp, codec.ProtoError]

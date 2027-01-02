@@ -458,6 +458,10 @@ def vk_enumerate_physical_device_groups(instance: RawPtr, p_count: RawPtr, p_gro
   if cap == 0_u32
     return 5_i32 # VK_INCOMPLETE
   end
+  # VkPhysicalDeviceGroupProperties: sType(0), pNext(8), physicalDeviceCount(off), physicalDevices[0](off+8)
+  off = vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())
+  Mem.volatile_write_u32(Ffi.ptr_add(p_groups, off), 1_u32)
+  write_raw_ptr_out(Ffi.ptr_add(p_groups, off + Mem.size_of[RawPtr]()), phys_handle_ptr)
   Mem.volatile_write_u32(p_count, 1_u32)
   sc.VK_SUCCESS
 end
@@ -611,11 +615,14 @@ def vk_free_memory(_dev: RawPtr, _mem: UInt64, _p_alloc: RawPtr)
 end
 
 #[extern_c(no_unwind)]
-def vk_map_memory(_dev: RawPtr, _mem: UInt64, offset: UInt64, _size: UInt64, _flags: UInt32, pp_data: RawPtr) -> Int32
+def vk_map_memory(_dev: RawPtr, _mem: UInt64, offset: UInt64, size: UInt64, _flags: UInt32, pp_data: RawPtr) -> Int32
   return sc.VK_ERROR_INITIALIZATION_FAILED if Ffi.null?(pp_data)
-  off = if offset < 4096_u64 then offset.to_i64 else 0 end
+  return -5_i32 if offset >= 4096_u64 # VK_ERROR_MEMORY_MAP_FAILED
+  if size != 0xFFFFFFFFFFFFFFFF_u64 && (size > 4096_u64 || offset + size > 4096_u64)
+    return -5_i32 # VK_ERROR_MEMORY_MAP_FAILED (exceeds 4 KiB freestanding scratch)
+  end
   trusted do
-    write_raw_ptr_out(pp_data, Ffi.ptr_add(Mem.addr_of(G_FREESTANDING_MAP_BUF), off))
+    write_raw_ptr_out(pp_data, Ffi.ptr_add(Mem.addr_of(G_FREESTANDING_MAP_BUF), offset.to_i64))
   end
   sc.VK_SUCCESS
 end

@@ -48,6 +48,13 @@ pub verified total def shm_reply_fits_inline?(payload_len: UInt64, max_inline_pa
   payload_len <= max_inline_packet_bytes - 32_u64
 end
 
+# Proves whether a reply payload fits inside an H2G `BulkArena` `max_slice_len` without overflowing.
+pub verified total def shm_reply_fits_bulk?(payload_len: UInt64, max_slice_len: UInt64) -> res: Bool
+  ensures res == (payload_len > 0_u64 && payload_len <= max_slice_len)
+
+  payload_len > 0_u64 && payload_len <= max_slice_len
+end
+
 pub verified total def opcode_needs_shared_services?(opcode: UInt16) -> res: Bool
   ensures (opcode == 0x0001_u16 ==> res == true)
   ensures (opcode == 0x0002_u16 ==> res == false)
@@ -306,34 +313,62 @@ def emit_shm_async_event_and_reply!(
     end
   end
 
-  # Spill large reply (e.g. >= 64 KiB CUDA DtoH / Vulkan readback) into H2G BulkArena with bounded wait
+  # Spill large reply (e.g. >= 64 KiB CUDA DtoH / Vulkan readback) into H2G BulkArena with bounded wait.
+  # CRITICAL: If `rep_bytes.size` exceeds `btx.max_slice_len` (or no BulkArena is present), the SHM rings
+  # and BulkArena cursors are completely healthy — send an inline `FLAG_ERROR` reply instead of quarantining
+  # the queue so a single oversized guest request cannot brick shared/reused queues!
   match take ch.bulk_tx
     when Some(btx0)
       mut btx = btx0
-      bref = match shm_region.arena_write_blocking_bytes!(mut btx, rep_bytes, true, H2G_BULK_WRITE_TIMEOUT_NS)
-        when Ok(r) then r
-        when Err(_)
-          ch.bulk_tx = Some(take btx)
-          return Err(dt.format_shm_error("helios-host", qid.to_u32, dt.SHM_FAULT_PACKET_TOO_LARGE, "BulkArena H2G spill failed len=#{rep_bytes.size}"))
+      max_slice = btx.max_slice_len.to_u64
+      if !shm_reply_fits_bulk?(rep_bytes.size, max_slice)
+        ch.bulk_tx = Some(take btx)
+        dt.log_error_line(dt.format_shm_error("helios-host", qid.to_u32, dt.SHM_FAULT_PACKET_TOO_LARGE, "reply len=#{rep_bytes.size} exceeds H2G BulkArena max_slice=#{max_slice} op=#{pkt_hdr.opcode} ctx=#{pkt_hdr.context_id}; returning FLAG_ERROR without quarantining"))
+        err_rep = sess.encode_error_payload(-13_i32, op.HeliosErrorCode::MalformedPayload, "reply exceeds H2G BulkArena max_slice")
+        match shm_region.ring_push_blocking_bytes!(
+          mut ch.comp_tx, pkt_hdr.opcode, op.FLAG_ERROR, pkt_hdr.seq_id, pkt_hdr.context_id, err_rep.as_bytes, true, H2G_BULK_WRITE_TIMEOUT_NS
+        )
+          when Ok(_)
+            stats.replies_sent += 1_u64
+            Ok(Unit)
+          when Err(_)
+            Err(dt.format_shm_error("helios-host", qid.to_u32, dt.SHM_FAULT_TIMEOUT, "CompRing inline FLAG_ERROR push failed after oversized H2G reply"))
+        end
+      else
+        bref_res = shm_region.arena_write_blocking_bytes!(mut btx, rep_bytes, true, H2G_BULK_WRITE_TIMEOUT_NS)
+        ch.bulk_tx = Some(take btx)
+        bref = match bref_res
+          when Ok(r)  then r
+          when Err(_) then return Err(dt.format_shm_error("helios-host", qid.to_u32, dt.SHM_FAULT_PACKET_TOO_LARGE, "BulkArena H2G spill failed len=#{rep_bytes.size}"))
+        end
+        ref_fixed = op.encode_bulk_ref(bref)
+        mut ref_arr = Array[UInt8].with_capacity(16_u64)
+        for ri in 0...16
+          ref_arr.push!(ref_fixed[ri])
+        end
+        match shm_region.ring_push_blocking_bytes!(
+          mut ch.comp_tx, pkt_hdr.opcode, outcome.reply_flags | op.FLAG_BULK_REF, pkt_hdr.seq_id, pkt_hdr.context_id, ref_arr.as_bytes, true, H2G_BULK_WRITE_TIMEOUT_NS
+        )
+          when Ok(_)
+            stats.replies_sent += 1_u64
+            stats.bulk_tx_packets += 1_u64
+            Ok(Unit)
+          when Err(_)
+            Err(dt.format_shm_error("helios-host", qid.to_u32, dt.SHM_FAULT_TIMEOUT, "CompRing H2G bulk ref push failed"))
+        end
       end
-      ch.bulk_tx = Some(take btx)
-      ref_fixed = op.encode_bulk_ref(bref)
-      mut ref_arr = Array[UInt8].with_capacity(16_u64)
-      for ri in 0...16
-        ref_arr.push!(ref_fixed[ri])
-      end
+    when None
+      dt.log_error_line(dt.format_shm_error("helios-host", qid.to_u32, dt.SHM_FAULT_PACKET_TOO_LARGE, "reply len=#{rep_bytes.size} exceeds CompRing cap #{comp_max_inline} without BulkArena op=#{pkt_hdr.opcode} ctx=#{pkt_hdr.context_id}; returning FLAG_ERROR without quarantining"))
+      err_rep = sess.encode_error_payload(-13_i32, op.HeliosErrorCode::MalformedPayload, "reply exceeds CompRing cap without BulkArena")
       match shm_region.ring_push_blocking_bytes!(
-        mut ch.comp_tx, pkt_hdr.opcode, outcome.reply_flags | op.FLAG_BULK_REF, pkt_hdr.seq_id, pkt_hdr.context_id, ref_arr.as_bytes, true, H2G_BULK_WRITE_TIMEOUT_NS
+        mut ch.comp_tx, pkt_hdr.opcode, op.FLAG_ERROR, pkt_hdr.seq_id, pkt_hdr.context_id, err_rep.as_bytes, true, H2G_BULK_WRITE_TIMEOUT_NS
       )
         when Ok(_)
           stats.replies_sent += 1_u64
-          stats.bulk_tx_packets += 1_u64
           Ok(Unit)
         when Err(_)
-          Err(dt.format_shm_error("helios-host", qid.to_u32, dt.SHM_FAULT_TIMEOUT, "CompRing H2G bulk ref push failed"))
+          Err(dt.format_shm_error("helios-host", qid.to_u32, dt.SHM_FAULT_TIMEOUT, "CompRing inline FLAG_ERROR push failed without BulkArena"))
       end
-    when None
-      Err(dt.format_shm_error("helios-host", qid.to_u32, dt.SHM_FAULT_PACKET_TOO_LARGE, "reply len=#{rep_bytes.size} exceeds CompRing cap #{comp_max_inline} without BulkArena"))
   end
 end
 
@@ -574,7 +609,10 @@ def update_shm_diag_and_check_stop!(
   mut locked_reg: sync_mu.Locked[api.VmRegistry]
 ) -> Bool
   sb_view.store_heartbeat_ns!(now_ns.to_u64)
-  diag = api.read_shm_diag_from_views_with_faults(vm_id, host_sess.superblock, sb_view, faulted_queues_mask)
+  mut diag = api.read_shm_diag_from_views_with_faults(vm_id, host_sess.superblock, sb_view, faulted_queues_mask)
+  diag.active_contexts = gpu_counters.active_contexts
+  diag.max_contexts = gpu_counters.max_contexts
+  diag.context_cap_rejections = gpu_counters.context_cap_rejections
   locked_reg.lock! do |mut reg|
     if reg.shm_worker_should_stop?(vm_id, epoch)
       true
@@ -633,6 +671,7 @@ pub def serve_vm_shm_session_locked!(
   mut rx_scratch = Array[UInt8].with_capacity(4096_u64)
   mut bulk_scratch = Array[UInt8].new
   mut faulted_queues_mask: UInt64 = 0_u64
+  mut prev_guest_state: UInt32 = 0_u32
 
   while true
     now_ns = Clock.monotonic_ns
@@ -640,6 +679,13 @@ pub def serve_vm_shm_session_locked!(
     gs = host_sess.superblock.load_guest_state
     mut state_changed = false
     if hs == shm_c.HOST_STATE_READY || gs == shm_c.GUEST_STATE_NEGOTIATING
+      if hs == shm_c.HOST_STATE_ACTIVE && gs == shm_c.GUEST_STATE_NEGOTIATING && prev_guest_state != shm_c.GUEST_STATE_NEGOTIATING
+        locked_reg.lock! do |mut reg|
+          _ = vm_sess.reset_guest_boot_session!(mut reg.services.vram_ledger, Some(sb_view))
+        end
+        faulted_queues_mask = 0_u64
+        state_changed = true
+      end
       _ = host_sess.poll_guest_handshake
       next_hs = host_sess.superblock.load_host_state
       if should_reset_quarantine?(hs, next_hs, gs)
@@ -648,6 +694,7 @@ pub def serve_vm_shm_session_locked!(
         dt.trace_category_line(debug_mask, dt.TRACE_SHM, "helios-host", "handshake", "vm=#{vm_id} state=#{hs}->#{next_hs} gs=#{gs}")
       end
     end
+    prev_guest_state = gs
 
     mut round_pkts: UInt64 = 0_u64
     for ci in 0_u64...channels.size.to_u64
@@ -665,7 +712,14 @@ pub def serve_vm_shm_session_locked!(
           faulted_queues_mask = queue_fault_mask_mark(faulted_queues_mask, ci)
       end
     end
+    if vm_sess.take_boot_reset_occurred!
+      faulted_queues_mask = 0_u64
+      state_changed = true
+    end
     vm_sess.poll_pending_sync_slots!(Some(sb_view))
+    if vm_sess.poll_dirql_present_flip!(Some(sb_view))
+      round_pkts += 1_u64
+    end
 
     if state_changed || (now_ns - last_diag_ns) >= DIAG_THROTTLE_NS
       last_diag_ns = now_ns
@@ -682,6 +736,7 @@ pub def serve_vm_shm_session_locked!(
       sthread.yield_now!
       idle_yields += 1_u32
     elsif vm_sess.poll_wddm_doorbells!(1_i32)
+      _ = vm_sess.poll_dirql_present_flip!(Some(sb_view))
       last_active_ns = now_ns
       idle_yields = 0_u32
     else

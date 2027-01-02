@@ -256,6 +256,23 @@ pub verified total def escape_query_shm_valid?(
     queue_count >= 1_u32
 end
 
+# Proves a rendered Helios surface matches WARP reference output with non-trivial rendered coverage.
+# Rejects silent all-black/empty renders (lit_helios < min_lit) and mismatched pixel channels.
+pub verified total def conformance_surface_matches?(
+  lit_helios: UInt32,
+  lit_warp: UInt32,
+  min_lit: UInt32,
+  mismatched_px: UInt32,
+  max_mismatched: UInt32
+) -> res: Bool
+  ensures lit_helios < min_lit ==> !res
+  ensures lit_warp < min_lit ==> !res
+  ensures mismatched_px > max_mismatched ==> !res
+  ensures res ==> (lit_helios >= min_lit && lit_warp >= min_lit && mismatched_px <= max_mismatched)
+
+  lit_helios >= min_lit && lit_warp >= min_lit && mismatched_px <= max_mismatched
+end
+
 # ============================================================================
 # 3. Verified ASCII Hex Digit & Zero-Alloc JSON Buffer Writer (`JsonBuf`)
 # ============================================================================

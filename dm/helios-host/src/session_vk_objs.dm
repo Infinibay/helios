@@ -788,12 +788,13 @@ end
 # 3. Shaders, Fences, Semaphores, QueryPools & QueueSubmit2
 # ============================================================================
 
-pub def dispatch_vk_create_shader!(
+pub def dispatch_vk_create_shader_with_policy!(
   mut contexts: Array[res.VmContextEntry],
   ctx_idx: UInt64,
   mut vk_dev: vk_exec.VkExecDevice,
   payload: Bytes,
-  mut spirv_cas: cache.SpirvCas
+  mut spirv_cas: cache.SpirvCas,
+  bda_allowed: Bool
 ) -> sa.DispatchOutcome
   mut r = codec.BinReader.from_bytes(payload)
   code = match r.read_bytes_capped!(sa.MAX_SHADER_UPLOAD_BYTES)
@@ -804,6 +805,9 @@ pub def dispatch_vk_create_shader!(
   validated = match spirv_cas.insert_and_validate!(zero_hash, code)
     when Ok(v)  then v
     when Err(_) then return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::SpirvValidationFailed, "SPIR-V structural validation failed")
+  end
+  if !bda_allowed && cache.spirv_uses_physical_storage_buffer?(validated.words)
+    return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::SpirvValidationFailed, "PhysicalStorageBufferAddresses forbidden in multi-tenant mode")
   end
   mut vk_sm: UInt64 = 0_u64
   if vk_dev.alive?
@@ -827,13 +831,24 @@ pub def dispatch_vk_create_shader!(
   end
 end
 
-# Real 32-byte BLAKE3 SpirvCas lookup for non-DXVK OP_VK_CREATE_SHADER_MODULE_BY_HASH (0x0181) (HOST-04).
-pub def dispatch_vk_create_shader_by_hash!(
+pub def dispatch_vk_create_shader!(
   mut contexts: Array[res.VmContextEntry],
   ctx_idx: UInt64,
   mut vk_dev: vk_exec.VkExecDevice,
   payload: Bytes,
-  spirv_cas: cache.SpirvCas
+  mut spirv_cas: cache.SpirvCas
+) -> sa.DispatchOutcome
+  dispatch_vk_create_shader_with_policy!(mut contexts, ctx_idx, mut vk_dev, payload, mut spirv_cas, true)
+end
+
+# Real 32-byte BLAKE3 SpirvCas lookup for non-DXVK OP_VK_CREATE_SHADER_MODULE_BY_HASH (0x0181) (HOST-04).
+pub def dispatch_vk_create_shader_by_hash_with_policy!(
+  mut contexts: Array[res.VmContextEntry],
+  ctx_idx: UInt64,
+  mut vk_dev: vk_exec.VkExecDevice,
+  payload: Bytes,
+  spirv_cas: cache.SpirvCas,
+  bda_allowed: Bool
 ) -> sa.DispatchOutcome
   mut r = codec.BinReader.from_bytes(payload)
   mut h32: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
@@ -843,6 +858,9 @@ pub def dispatch_vk_create_shader_by_hash!(
   validated = match spirv_cas.get(h32)
     when Some(v) then v
     when None    then return vk_result_ok_reply(-3_i32)
+  end
+  if !bda_allowed && cache.spirv_uses_physical_storage_buffer?(validated.words)
+    return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::SpirvValidationFailed, "PhysicalStorageBufferAddresses forbidden in multi-tenant mode")
   end
   mut code_bytes = Array[UInt8].with_capacity(validated.words.size.to_u64 * 4_u64)
   for i in 0_u64...validated.words.size.to_u64
@@ -868,6 +886,16 @@ pub def dispatch_vk_create_shader_by_hash!(
       if vk_dev.alive? && vk_sm != 0_u64 then vk_dev.destroy_shader_module!(vk_sm) end
       sa.DispatchOutcome.err_reply(slab.slab_error_vk_result(e), op.HeliosErrorCode::HandleCapExceeded, "shader handle cap exceeded")
   end
+end
+
+pub def dispatch_vk_create_shader_by_hash!(
+  mut contexts: Array[res.VmContextEntry],
+  ctx_idx: UInt64,
+  mut vk_dev: vk_exec.VkExecDevice,
+  payload: Bytes,
+  spirv_cas: cache.SpirvCas
+) -> sa.DispatchOutcome
+  dispatch_vk_create_shader_by_hash_with_policy!(mut contexts, ctx_idx, mut vk_dev, payload, spirv_cas, true)
 end
 
 def dispatch_vk_destroy_shader!(mut contexts: Array[res.VmContextEntry], ctx_idx: UInt64, mut vk_dev: vk_exec.VkExecDevice, payload: Bytes) -> sa.DispatchOutcome

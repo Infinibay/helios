@@ -223,6 +223,25 @@ def test_host_restart_reattach_discovery_and_error_paths!
   _ = fs.remove_file(tmp_shm)
   unix_srv.ensure_writeback_mtrr_for_ivshmem
   assert(unix_srv.run_unix_broker("/tmp/helios-dm-run-err-#{pid}.sock", Some("/tmp/nonexistent-helios-dm-shm.bin")).err?)
+  # MTRR GB/KB unit parsing regression (e.g., OVMF 32GB 64-bit uncachable window)
+  gb_line = "reg07: base=0x00800000000 (32768MB), size=32GB, count=1: uncachable"
+  match unix_srv.parse_mtrr_uncachable_reg(gb_line, 0x00810000000_u64)
+    when Some(rn) then test.eq!(rn, 7_u32)
+    when None     then assert(false)
+  end
+  kb_line = "reg08: base=0x00100000000 (4096MB), size=512KB, count=1: uncachable"
+  match unix_srv.parse_mtrr_uncachable_reg(kb_line, 0x00100001000_u64)
+    when Some(rn) then test.eq!(rn, 8_u32)
+    when None     then assert(false)
+  end
+  # LeaseManager.set_shm_len! propagates updated SHM size across host-restart geometry reset
+  mgr.lock! do |mut m|
+    m.set_shm_len!(16_u64 * 1024_u64 * 1024_u64)
+    _ = m.reset_geometry!(2_u32, 1_u32, 8_u64 * 1024_u64 * 1024_u64)
+    g = m.acquire_ondemand!
+    test.eq!(g.reply.shm_len, 16_u64 * 1024_u64 * 1024_u64)
+    if lid = g.lease_id then m.release!(lid) end
+  end
   puts("  [ok] Host-restart auto-reattach, discovery, MTRR & error paths")
 end
 

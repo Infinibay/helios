@@ -531,6 +531,46 @@ def test_wddm_submit_fence_clamp_and_irql_regressions!
   ca_body = extract_fn_section(mem_src, "pub trusted def ddi_create_allocation", "pub trusted def ddi_open_allocation")
   test.eq!(ca_body.len > 0, true)
   test.eq!(ca_body.contains?("p_priv + Mem.offset_of[abi.HeliosUmdPrivateDriverData, :global_surf_id]()"), true)
+
+  # Bug 8 (Post-soft-reboot / process-exit black screen regression):
+  # 1. StartDevice (init_shm_superblock) MUST seed kmd_seq_counter + reclaim ALL prior-boot contexts/VRAM!
+  # 2. ddi_destroy_process & ESC_RELEASE_SHM_QUEUE MUST emit Q0 delegated queue reclaim before freeing slot!
+  pay_q7 = wire.encode_reclaim_queue(7_u64)
+  test.eq!(pay_q7.len, 8_u32)
+  test.eq!(pay_q7.bytes[0], 7_u8)
+  test.eq!(pay_q7.bytes[7], 0_u8)
+  pay_all = wire.encode_reclaim_queue(wire.RECLAIM_ALL_VM_QUEUES_ID)
+  test.eq!(pay_all.len, 8_u32)
+  test.eq!(pay_all.bytes[0], 0xFF_u8)
+  test.eq!(pay_all.bytes[7], 0xFF_u8)
+
+  init_sb_body = extract_fn_section(pnp_src, "def init_shm_superblock", "pub trusted def hotplug_work_item_routine")
+  test.eq!(init_sb_body.len > 0, true)
+  test.eq!(init_sb_body.contains?("RECLAIM_ALL_VM_QUEUES_ID"), true)
+  test.eq!(init_sb_body.contains?("QPC_OFF_PRODUCED_CMD_SEQ"), true)
+
+  dp_body = extract_fn_section(mem_src, "pub trusted def ddi_destroy_process", "pub trusted def ddi_flush_heap_transitions")
+  test.eq!(dp_body.len > 0, true)
+  test.eq!(dp_body.contains?("RECLAIM_QUEUE_CONTEXT_ID"), true)
+  test.eq!(dp_body.contains?("encode_reclaim_queue"), true)
+
+  lease_body = extract_fn_section(submit_src, "def handle_escape_lease_queue", "def handle_escape_sync_slot")
+  test.eq!(lease_body.len > 0, true)
+  test.eq!(lease_body.contains?("RECLAIM_QUEUE_CONTEXT_ID"), true)
+  test.eq!(lease_body.contains?("Atomic.cas_i32"), true)
+
+  # Bug 9 (Cross-boundary HPRS_PRESENT_FLAG_DEMOTE_DESKTOP parity + Paging fence isolation + Sync slot ownership):
+  test.eq!(wire.HPRS_PRESENT_FLAG_DEMOTE_DESKTOP, 16_u16)
+  test.eq!(wire.HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP, 32_u16)
+  # Paging SIGNAL_MONITORED_FENCE MUST NOT emit OP_WDDM_SIGNAL_FENCE (would clobber Node 0 kmd_fence_completed!)
+  bpb_body = extract_fn_section(mem_src, "pub trusted def ddi_build_paging_buffer", "pub trusted def ddi_create_process")
+  test.eq!(bpb_body.len > 0, true)
+  test.eq!(bpb_body.contains?("OP_WDDM_SIGNAL_FENCE"), false)
+  # ESC_FREE_SYNC_SLOT MUST verify process ownership & ESC_ALLOC_SYNC_SLOT MUST use Atomic.cas_i32
+  ss_body = extract_fn_section(submit_src, "def handle_escape_sync_slot", "pub trusted def ddi_escape")
+  test.eq!(ss_body.len > 0, true)
+  test.eq!(ss_body.contains?("STATUS_ACCESS_DENIED"), true)
+  test.eq!(ss_body.contains?("Atomic.cas_i32"), true)
 end
 
 def main

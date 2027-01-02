@@ -196,11 +196,13 @@ def decode_gfx_tail!(mut r: codec.BinReader) -> Result[ParsedGfxTail, String]
   _ = r.read_bool!; _ = r.read_u32!; _ = r.read_u32!; _ = r.read_i32!; _ = r.read_i32!
   _ = r.read_bool!
   rl_cnt = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  return Err("rl_cnt") if rl_cnt > 64_u32
   for _i in 0_u32...rl_cnt
     _ = r.read_u32!
   end
   _ = r.read_bool!
   ri_cnt = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+  return Err("ri_cnt") if ri_cnt > 64_u32
   for _i in 0_u32...ri_cnt
     _ = r.read_u32!
   end
@@ -420,7 +422,7 @@ end
 
 def create_gfx_pipe_vk!(
   dev_ptr: RawPtr,
-  ctx_id: UInt32,
+  ctx_id: UInt64,
   vk_cache: UInt64,
   vk_pl: UInt64,
   vk_rp: UInt64,

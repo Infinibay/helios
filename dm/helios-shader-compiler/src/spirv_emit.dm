@@ -20,6 +20,7 @@ pub struct SpirvBuilder
   entry_fn_id: UInt32
   entry_name: String
   entry_interface_ids: Array[UInt32]
+  entry_interface_scs: Array[UInt32]
   exec_modes: Array[UInt32]
   debug_words: Array[UInt32]
   decorations: Array[UInt32]
@@ -124,6 +125,7 @@ impl SpirvBuilder
       entry_fn_id: 0_u32,
       entry_name: entry_name.to_string,
       entry_interface_ids: Array[UInt32].with_capacity(16_u64),
+      entry_interface_scs: Array[UInt32].with_capacity(16_u64),
       exec_modes: Array[UInt32].with_capacity(16_u64),
       debug_words: Array[UInt32].with_capacity(32_u64),
       decorations: Array[UInt32].with_capacity(64_u64),
@@ -163,7 +165,7 @@ impl SpirvBuilder
   end
 
   pub def add_extension!(ext: StrView)
-    return if ext == "SPV_KHR_physical_storage_buffer"
+    return if ext == "SPV_KHR_physical_storage_buffer" || ext == "SPV_EXT_physical_storage_buffer"
     return if contains_str?(@extensions, ext)
     @extensions.push!(ext.to_string)
   end
@@ -198,9 +200,10 @@ impl SpirvBuilder
     @entry_fn_id
   end
 
-  pub def add_entry_interface!(var_id: UInt32)
+  pub def add_entry_interface!(var_id: UInt32, storage_class: UInt32 = ops.SC_INPUT)
     return if contains_u32?(@entry_interface_ids, var_id)
     @entry_interface_ids.push!(var_id)
+    @entry_interface_scs.push!(storage_class)
   end
 
   pub def add_name!(target_id: UInt32, name: StrView)
@@ -573,8 +576,9 @@ impl SpirvBuilder
     else
       push_inst4!(mut @globals, ops.OP_VARIABLE, ptr_ty, var_id, storage_class, init_id)
     end
-    # SPIR-V 1.4+ requires ALL statically referenced global variables in OpEntryPoint!
-    add_entry_interface!(var_id)
+    # SPIR-V 1.4+ requires ALL statically referenced global variables in OpEntryPoint;
+    # SPIR-V 1.3 only permits Input and Output variables (filtered at finish_words! by final @version).
+    add_entry_interface!(var_id, storage_class)
     var_id
   end
 
@@ -869,7 +873,10 @@ impl SpirvBuilder
     end
     i = 0
     while i < @entry_interface_ids.size
-      ep_args.push!(@entry_interface_ids[i])
+      sc = @entry_interface_scs[i]
+      if @version >= ops.SPIRV_VERSION_1_4 || sc == ops.SC_INPUT || sc == ops.SC_OUTPUT
+        ep_args.push!(@entry_interface_ids[i])
+      end
       i += 1
     end
     push_inst!(mut out, ops.OP_ENTRY_POINT, ep_args)

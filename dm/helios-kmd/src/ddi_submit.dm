@@ -602,6 +602,8 @@ def handle_escape_lease_queue(adp_addr: UInt64, proc_tag: UInt32, buf: UInt64, b
     return abi.STATUS_INVALID_PARAMETER if !astate.umd_queue_id_valid?(qid, eff_qcnt)
     owner = Mem.volatile_read_u32(q_arr + qid.to_u64 * 4_u64)
     if owner == proc_tag || proc_tag == 0_u32
+      pay_q = wire.encode_reclaim_queue(qid.to_u64)
+      _ = adp.adapter_send_wddm_cmd(adp_addr, wire.OP_CTRL_DESTROY_CONTEXT, 0_u16, wire.RECLAIM_QUEUE_CONTEXT_ID, pay_q, false)
       Mem.volatile_write_u32(q_arr + qid.to_u64 * 4_u64, 0_u32)
       Mem.volatile_write_u32(buf + Mem.offset_of[abi.HeliosKmdEscapeHeader, :status](), 0_u32)
       return abi.STATUS_SUCCESS
@@ -609,12 +611,12 @@ def handle_escape_lease_queue(adp_addr: UInt64, proc_tag: UInt32, buf: UInt64, b
     return abi.STATUS_ACCESS_DENIED
   end
 
-  # Lease first free queue in [1..eff_qcnt-1] (Queue 0 is strictly reserved for Q_KMD!)
+  # Lease first free queue in [1..eff_qcnt-1] atomically (Queue 0 is strictly reserved for Q_KMD!)
   owner_tag = if proc_tag != 0_u32 then proc_tag else 1_u32 end
   mut q: UInt32 = 1_u32
   while q < eff_qcnt
-    if Mem.volatile_read_u32(q_arr + q.to_u64 * 4_u64) == 0_u32
-      Mem.volatile_write_u32(q_arr + q.to_u64 * 4_u64, owner_tag)
+    slot_addr = q_arr + q.to_u64 * 4_u64
+    if Atomic.cas_i32(slot_addr, 0_i32, owner_tag.to_i32)
       Mem.volatile_write_u32(buf + Mem.offset_of[abi.HeliosKmdEscapeLeaseQueue, :queue_id](), q)
       Mem.volatile_write_u16(buf + Mem.offset_of[abi.HeliosKmdEscapeLeaseQueue, :sync_slot_start](), 0_u16)
       Mem.volatile_write_u16(buf + Mem.offset_of[abi.HeliosKmdEscapeLeaseQueue, :sync_slot_count](), 0_u16)
@@ -637,17 +639,23 @@ def handle_escape_sync_slot(adp_addr: UInt64, proc_tag: UInt32, buf: UInt64, buf
   if is_free
     slot = Mem.volatile_read_u32(buf + Mem.offset_of[abi.HeliosKmdEscapeSyncSlot, :sync_slot]())
     return abi.STATUS_INVALID_PARAMETER if slot >= 320_u32
-    Mem.volatile_write_u32(s_arr + slot.to_u64 * 4_u64, 0_u32)
-    Mem.volatile_write_u32(buf + Mem.offset_of[abi.HeliosKmdEscapeHeader, :status](), 0_u32)
-    return abi.STATUS_SUCCESS
+    slot_addr = s_arr + slot.to_u64 * 4_u64
+    owner = Atomic.load_i32_acquire(slot_addr).to_u32
+    if owner == proc_tag || proc_tag == 0_u32
+      Atomic.store_i32_release(slot_addr, 0_i32)
+      Mem.volatile_write_u32(buf + Mem.offset_of[abi.HeliosKmdEscapeHeader, :status](), 0_u32)
+      return abi.STATUS_SUCCESS
+    end
+    Mem.volatile_write_u32(buf + Mem.offset_of[abi.HeliosKmdEscapeHeader, :status](), abi.STATUS_ACCESS_DENIED.to_u32)
+    return abi.STATUS_ACCESS_DENIED
   end
 
   init_val = Mem.volatile_read_u64(buf + Mem.offset_of[abi.HeliosKmdEscapeSyncSlot, :initial_value]())
   owner_tag = if proc_tag != 0_u32 then proc_tag else 1_u32 end
   mut s: UInt32 = 0_u32
   while s < 320_u32
-    if Mem.volatile_read_u32(s_arr + s.to_u64 * 4_u64) == 0_u32
-      Mem.volatile_write_u32(s_arr + s.to_u64 * 4_u64, owner_tag)
+    slot_addr = s_arr + s.to_u64 * 4_u64
+    if Atomic.cas_i32(slot_addr, 0_i32, owner_tag.to_i32)
       # Initialize SHM sync_slots[s] to requested initial_value if BAR4 is mapped
       bar4_va = Mem.volatile_read_u64(adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :bar4_va]())
       if bar4_va != 0_u64
@@ -660,6 +668,7 @@ def handle_escape_sync_slot(adp_addr: UInt64, proc_tag: UInt32, buf: UInt64, buf
     end
     s += 1_u32
   end
+  Mem.volatile_write_u32(buf + Mem.offset_of[abi.HeliosKmdEscapeHeader, :status](), abi.STATUS_INSUFFICIENT_RESOURCES.to_u32)
   abi.STATUS_INSUFFICIENT_RESOURCES
 end
 

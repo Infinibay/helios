@@ -19,10 +19,10 @@ cd "${SCRIPT_DIR}"
 
 echo "=== [1/5] Static Type/MVS/no_alloc Check (Host + Win64 x64 + Win32 x86) ==="
 "${DM}" check src/main.dm
-for src in src/test_d3d11.dm src/test_ogl.dm src/test_d3d12.dm src/test_wddm_chaos.dm; do
+for src in src/test_d3d11.dm src/test_d3d11_d2d_dwrite.dm src/test_ogl.dm src/test_d3d12.dm src/test_wddm_chaos.dm; do
   "${DM}" check --target x86_64-pc-windows-gnu "${src}"
 done
-for src in src/test_d3d11.dm src/test_ogl.dm src/test_d3d12.dm; do
+for src in src/test_d3d11.dm src/test_d3d11_d2d_dwrite.dm src/test_ogl.dm src/test_d3d12.dm; do
   "${DM}" check --target i686-pc-windows-gnu "${src}"
 done
 
@@ -33,10 +33,10 @@ else
   "${DM}" verify --all-modules --audit-specs --lock-specs "${SCRIPT_DIR}/specs.lock" src/main.dm
 fi
 "${DM}" audit --strict-ffi --check-caps src/main.dm
-for src in src/test_d3d11.dm src/test_ogl.dm src/test_d3d12.dm src/test_wddm_chaos.dm; do
+for src in src/test_d3d11.dm src/test_d3d11_d2d_dwrite.dm src/test_ogl.dm src/test_d3d12.dm src/test_wddm_chaos.dm; do
   "${DM}" audit --strict-ffi --target x86_64-pc-windows-gnu "${src}" > /dev/null
 done
-echo "  [PASS] dm audit --strict-ffi clean (0 violations) across src/main.dm + all 4 Windows EXEs"
+echo "  [PASS] dm audit --strict-ffi clean (0 violations) across src/main.dm + all 5 Windows EXEs"
 
 echo "=== [3/5] Host Unit Tests (DM_ALLOC_DEBUG=1) & Cross-Arch ABI Folding Gate ==="
 DM_ALLOC_DEBUG=1 "${DM}" test
@@ -84,8 +84,10 @@ build_exe_x86() {
     -o "${OUT_DIR}/${name}_32.exe" "${OUT_DIR}/${name}_x86.o" "$@"
 }
 
-build_exe_x64 test_d3d11      src/test_d3d11.dm      -ld3d11 -ld3dcompiler_47 -luser32 -lkernel32
-build_exe_x86 test_d3d11      src/test_d3d11.dm      -ld3d11 -ld3dcompiler_47 -luser32 -lkernel32
+build_exe_x64 test_d3d11            src/test_d3d11.dm            -ld3d11 -ld3dcompiler_47 -luser32 -lkernel32
+build_exe_x86 test_d3d11            src/test_d3d11.dm            -ld3d11 -ld3dcompiler_47 -luser32 -lkernel32
+build_exe_x64 test_d3d11_d2d_dwrite src/test_d3d11_d2d_dwrite.dm -ld3d11 -ld3dcompiler_47 -luser32 -lkernel32
+build_exe_x86 test_d3d11_d2d_dwrite src/test_d3d11_d2d_dwrite.dm -ld3d11 -ld3dcompiler_47 -luser32 -lkernel32
 build_exe_x64 test_ogl        src/test_ogl.dm        -lopengl32 -lgdi32 -luser32 -lkernel32
 build_exe_x86 test_ogl        src/test_ogl.dm        -lopengl32 -lgdi32 -luser32 -lkernel32
 build_exe_x64 test_d3d12      src/test_d3d12.dm      -ld3d12 -ld3dcompiler_47 -ldxgi -luser32 -lkernel32
@@ -102,8 +104,10 @@ out_dir = Path(sys.argv[1])
 FORBIDDEN_DLLS = {"msvcrt.dll", "ucrtbase.dll", "libgcc_s_seh-1.dll", "libgcc_s_dw2-1.dll", "libwinpthread-1.dll", "vcruntime140.dll"}
 
 TARGETS = [
-    ("test_d3d11.exe",      "x64", {"kernel32.dll", "user32.dll", "d3d11.dll", "d3dcompiler_47.dll"}),
-    ("test_d3d11_32.exe",   "x86", {"kernel32.dll", "user32.dll", "d3d11.dll", "d3dcompiler_47.dll"}),
+    ("test_d3d11.exe",            "x64", {"kernel32.dll", "user32.dll", "d3d11.dll", "d3dcompiler_47.dll"}),
+    ("test_d3d11_32.exe",         "x86", {"kernel32.dll", "user32.dll", "d3d11.dll", "d3dcompiler_47.dll"}),
+    ("test_d3d11_d2d_dwrite.exe",    "x64", {"kernel32.dll", "user32.dll", "d3d11.dll", "d3dcompiler_47.dll"}),
+    ("test_d3d11_d2d_dwrite_32.exe", "x86", {"kernel32.dll", "user32.dll", "d3d11.dll", "d3dcompiler_47.dll"}),
     ("test_ogl.exe",        "x64", {"kernel32.dll", "user32.dll", "gdi32.dll", "opengl32.dll"}),
     ("test_ogl_32.exe",     "x86", {"kernel32.dll", "user32.dll", "gdi32.dll", "opengl32.dll"}),
     ("test_d3d12.exe",      "x64", {"kernel32.dll", "user32.dll", "dxgi.dll", "d3d12.dll", "d3dcompiler_47.dll"}),

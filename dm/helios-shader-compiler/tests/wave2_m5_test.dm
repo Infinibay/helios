@@ -258,6 +258,31 @@ def test_suite_c_compute_and_tier2!
   test.eq!(r3.manifest.bindings[0].set_idx, 2_u32)
   test.eq!(r3.manifest.bindings[0].binding_idx, 512_u32)
 
+  # C03b: Geometry Shader — point-to-triangle with 2D v[1][0] SV_Position input + SV_Position & COLOR0 outputs (Fase 2.5 regression!)
+  w3b = Array[UInt32].new
+  b.push_w!(mut w3b, [b.inst_tok(dec.D3D_OP_DCL_GS_INPUT_PRIMITIVE, 1_u32, 1_u32)]) # point
+  b.push_w!(mut w3b, [b.inst_tok(dec.D3D_OP_DCL_GS_OUTPUT_PRIM_TOPOLOGY, 1_u32, 5_u32)]) # tristrip
+  b.push_w!(mut w3b, [b.inst_tok(dec.D3D_OP_DCL_MAX_OUTPUT_VERTEX_COUNT, 2_u32), 3_u32])
+  # dcl_input_siv v[1][0].xyzw, position (index_dim=2: idx0=1, idx1=0, sysval=1)
+  op_in2d = (2_u32) | (0_u32 << 2_u32) | (0x0F_u32 << 4_u32) | (dec.OPER_INPUT << 12_u32) | (2_u32 << 20_u32)
+  b.push_w!(mut w3b, [b.inst_tok(dec.D3D_OP_DCL_INPUT_SIV, 5_u32), op_in2d, 1_u32, 0_u32, cont.SV_POSITION])
+  b.push_w!(mut w3b, [b.inst_tok(dec.D3D_OP_DCL_OUTPUT_SIV, 4_u32), b.oper_dst(dec.OPER_OUTPUT, 0x0F_u32), 0_u32, cont.SV_POSITION])
+  b.push_w!(mut w3b, [b.inst_tok(dec.D3D_OP_DCL_OUTPUT, 3_u32), b.oper_dst(dec.OPER_OUTPUT, 0x0F_u32), 1_u32])
+  b.push_w!(mut w3b, [b.inst_tok(dec.D3D_OP_MOV, 8_u32), b.oper_dst(dec.OPER_OUTPUT, 0x0F_u32), 0_u32, b.oper_imm32_vec4, 0xBF80_0000_u32, 0xBF80_0000_u32, 0_u32, 0x3F80_0000_u32])
+  b.push_w!(mut w3b, [b.inst_tok(dec.D3D_OP_MOV, 8_u32), b.oper_dst(dec.OPER_OUTPUT, 0x0F_u32), 1_u32, b.oper_imm32_vec4, 0x3F66_6666_u32, 0x3E99_999A_u32, 0x3E4C_CCCD_u32, 0x3F80_0000_u32])
+  b.push_w!(mut w3b, [b.inst_tok(dec.D3D_OP_EMIT, 1_u32)])
+  b.push_w!(mut w3b, [b.inst_tok(dec.D3D_OP_CUT, 1_u32)])
+  b.push_w!(mut w3b, [b.inst_tok(dec.D3D_OP_RET, 1_u32)])
+  dxbc3b = b.pack_dxbc_container([
+    b.ChunkSpec.new(fourcc: cont.FOURCC_ISGN, data: b.build_sig_chunk([b.sig_elem("SV_POSITION", 0_u32, cont.SV_POSITION, cont.COMP_FLOAT32, 0_u32, 0x0F_u32)])),
+    b.ChunkSpec.new(fourcc: cont.FOURCC_OSGN, data: b.build_sig_chunk([
+      b.sig_elem("SV_POSITION", 0_u32, cont.SV_POSITION, cont.COMP_FLOAT32, 0_u32, 0x0F_u32),
+      b.sig_elem("COLOR", 0_u32, cont.SV_UNDEFINED, cont.COMP_FLOAT32, 1_u32, 0x0F_u32)
+    ])),
+    b.ChunkSpec.new(fourcc: cont.FOURCC_SHEX, data: b.build_shader_chunk(abi.STAGE_GS, 5_u32, 0_u32, w3b))
+  ])
+  _ = validate_spv!(SUITE_C_DIR, "c03b_gs_point_to_triangle_sv_pos", dxbc3b)
+
   # C04: Hull Shader (Unified TCS with OpControlBarrier between control_point & fork phases)
   w4 = Array[UInt32].new
   b.push_w!(mut w4, [b.inst_tok(dec.D3D_OP_HS_DECLS, 1_u32)])

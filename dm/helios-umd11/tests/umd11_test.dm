@@ -35,6 +35,7 @@ import helios_client_core.wddm_abi as cc_abi
 import helios_client_core.win_heap as cc_heap
 import helios_client_core.win_shm_transport as cc_tr
 import helios_client_core.vk_gpu_wire as cc_gw
+import helios_client_core.vk_wire_client as cc_wk
 
 static mut TEST_LAST_ERR_HR: Int32 = 0_i32
 static mut TEST_MOCK_SHM_BASE: UInt64 = 0_u64
@@ -207,6 +208,11 @@ def test_cross_abi_and_client_core_parity!
 
   assert(u_ccbridge.verify_client_core_contract_parity?(320_u32))
   assert(u_ccbridge.verify_client_core_runtime_parity?)
+  # Regression: verify Vulkan 1.3 spec enum values for 16-bit packed + P010 formats
+  assert(u_fmts.dxgi_format_to_vk(u_fmts.DXGI_FORMAT_B4G4R4A4_UNORM) == 3_u32)
+  assert(u_fmts.dxgi_format_to_vk(u_fmts.DXGI_FORMAT_B5G6R5_UNORM) == 4_u32)
+  assert(u_fmts.dxgi_format_to_vk(u_fmts.DXGI_FORMAT_B5G5R5A1_UNORM) == 8_u32)
+  assert(u_fmts.dxgi_format_to_vk(u_fmts.DXGI_FORMAT_P010) == 1000156013_u32)
   assert(u_main.verify_umd11_abi_and_sync_invariants?(325_u32, u_hcmd.OP_VK_SYNC_SHARED_SURFACE))
   assert(u_main.verify_umd11_format_and_subresource_invariants?(2_u32, 4_u32, 1920_u64, 1080_u64))
   assert(u_main.verify_umd11_pipeline_and_ring_invariants?(u_sm.STAGE_PS, 16_u32, 32_u32, 0_u32, 3_u32))
@@ -532,14 +538,14 @@ trusted def test_shader_hook_input_layout_and_map_unmap!
   # ret (op=62, len=1)
   vs_code[25] = (1_u32 << 24_u32) | 62_u32
 
-  mut vs_in_sig: FixedArray[u_ddi.D3d10DdiArgSignatureEntry, 2] = FixedArray.filled(
-    u_ddi.D3d10DdiArgSignatureEntry.new(SystemValue: 0_u32, Register: 0_u32, Mask: 0x0F_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8)
+  mut vs_in_sig: FixedArray[u_ddi.D3d11_1DdiArgSignatureEntry2, 2] = FixedArray.filled(
+    u_ddi.D3d11_1DdiArgSignatureEntry2.new(SystemValue: 0_u32, Register: 0_u32, Mask: 0x0F_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8, RegisterComponentType: 3_u32, MinPrecision: 0_u32)
   )
-  vs_in_sig[1] = u_ddi.D3d10DdiArgSignatureEntry.new(SystemValue: 0_u32, Register: 1_u32, Mask: 0x0F_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8)
-  mut vs_out_sig: FixedArray[u_ddi.D3d10DdiArgSignatureEntry, 2] = FixedArray.filled(
-    u_ddi.D3d10DdiArgSignatureEntry.new(SystemValue: 1_u32, Register: 0_u32, Mask: 0x0F_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8)
+  vs_in_sig[1] = u_ddi.D3d11_1DdiArgSignatureEntry2.new(SystemValue: 0_u32, Register: 1_u32, Mask: 0x0F_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8, RegisterComponentType: 3_u32, MinPrecision: 0_u32)
+  mut vs_out_sig: FixedArray[u_ddi.D3d11_1DdiArgSignatureEntry2, 2] = FixedArray.filled(
+    u_ddi.D3d11_1DdiArgSignatureEntry2.new(SystemValue: 1_u32, Register: 0_u32, Mask: 0x0F_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8, RegisterComponentType: 3_u32, MinPrecision: 0_u32)
   )
-  vs_out_sig[1] = u_ddi.D3d10DdiArgSignatureEntry.new(SystemValue: 0_u32, Register: 1_u32, Mask: 0x0F_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8)
+  vs_out_sig[1] = u_ddi.D3d11_1DdiArgSignatureEntry2.new(SystemValue: 0_u32, Register: 1_u32, Mask: 0x0F_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8, RegisterComponentType: 3_u32, MinPrecision: 0_u32)
   mut vs_sigs = u_ddi.D3d10DdiArgStageIoSignatures.new(
     pInputSignature: Mem.addr_of(vs_in_sig), NumInputSignatureEntries: 2_u32,
     pOutputSignature: Mem.addr_of(vs_out_sig), NumOutputSignatureEntries: 2_u32
@@ -562,11 +568,11 @@ trusted def test_shader_hook_input_layout_and_map_unmap!
   # ret (op=62, len=1)
   ps_code[13] = (1_u32 << 24_u32) | 62_u32
 
-  mut ps_in_sig: FixedArray[u_ddi.D3d10DdiArgSignatureEntry, 1] = FixedArray.filled(
-    u_ddi.D3d10DdiArgSignatureEntry.new(SystemValue: 0_u32, Register: 1_u32, Mask: 0x0F_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8)
+  mut ps_in_sig: FixedArray[u_ddi.D3d11_1DdiArgSignatureEntry2, 1] = FixedArray.filled(
+    u_ddi.D3d11_1DdiArgSignatureEntry2.new(SystemValue: 0_u32, Register: 1_u32, Mask: 0x0F_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8, RegisterComponentType: 3_u32, MinPrecision: 0_u32)
   )
-  mut ps_out_sig: FixedArray[u_ddi.D3d10DdiArgSignatureEntry, 1] = FixedArray.filled(
-    u_ddi.D3d10DdiArgSignatureEntry.new(SystemValue: 64_u32, Register: 0_u32, Mask: 0x0F_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8)
+  mut ps_out_sig: FixedArray[u_ddi.D3d11_1DdiArgSignatureEntry2, 1] = FixedArray.filled(
+    u_ddi.D3d11_1DdiArgSignatureEntry2.new(SystemValue: 64_u32, Register: 0_u32, Mask: 0x0F_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8, RegisterComponentType: 3_u32, MinPrecision: 0_u32)
   )
   mut ps_sigs = u_ddi.D3d10DdiArgStageIoSignatures.new(
     pInputSignature: Mem.addr_of(ps_in_sig), NumInputSignatureEntries: 1_u32,
@@ -696,7 +702,7 @@ trusted def test_live_kmd_escape_and_shm_cmdring!
   u_hcmd.write_u64_at!(r_ok_p, 12_u64, 16_u64)
   u_hcmd.write_u32_at!(r_ok_p, 20_u64, 3_u32)
   mut sq: UInt64 = 3_u64
-  while sq <= 48_u64
+  while sq <= 96_u64
     push_mock_comp_pkt!(shm_ptr, q0_off, 0x20000_u64, mut comp_pos, cc_gw.OP_VK_CREATE_PIPELINE_LAYOUT, sq, r_ok_p, 24_u64)
     sq += 1_u64
   end
@@ -790,6 +796,25 @@ trusted def test_live_kmd_escape_and_shm_cmdring!
   assert(cli_live.tr.rpc_lock_addr == exp_lock_addr)
   assert(u_hcmd.read_u32_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :rpc_lock]()) == 0_u32)
   assert(u_hcmd.read_u32_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :hcmd_lock]()) == 0_u32)
+
+  # Bug H2 regression: 8-slot descriptor ring rotates without GPU stall & resolve returns rotated ds_ps!
+  ds_ps_0 = u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_ds_ps]())
+  ds_ps_1 = u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_ds_ps_ring]() + 8_u64)
+  assert(ds_ps_0 != 0_u64 && ds_ps_1 != 0_u64 && ds_ps_0 != ds_ps_1)
+  # Mark 1 pending draw cmd + dirty PS binding cache so sync_one_stage_descriptors! rotates to slot 1
+  mut rec_rot = u_sm.device_load_hcmd_rec(h_dev)
+  rec_rot.cmd_count = 1_u32
+  u_sm.device_store_hcmd_rec!(h_dev, rec_rot)
+  u_hcmd.write_u64_at!(h_dev, Mem.offset_of[u_sm.Umd11Device, :ds_ps_handles](), 0xDEAD_BEEF_u64)
+  assert(u_sm.device_sync_stage_descriptors!(h_dev, 0_u32, 0_u32, 0_u64, 0_u64))
+  mut rot_pl: UInt64 = 0_u64
+  mut rot_ds_ps: UInt64 = 0_u64
+  mut rot_ds_vs: UInt64 = 0_u64
+  assert(u_sm.device_resolve_desc_layout_and_sets!(h_dev, 0_u32, 0_u32, mut rot_pl, mut rot_ds_ps, mut rot_ds_vs))
+  assert(rot_ds_ps == ds_ps_1 && rot_ds_ps != ds_ps_0)
+  assert(u_hcmd.read_u32_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :ds_ps_ring_used]()) == 1_u32)
+  rec_rot.cmd_count = 0_u32
+  u_sm.device_store_hcmd_rec!(h_dev, rec_rot)
 
   # DestroyDevice must cleanly destroy Vulkan session, free HCMD buffer, and invoke ESC_UNMAP + ESC_RELEASE!
   u_t0.ddi_destroy_device(h_dev)
@@ -1054,7 +1079,7 @@ trusted def test_wddm_kmd_alloc_open_context_and_dxgi_present_cb!
   u_t0.ddi_destroy_view(h_dev, rtv_rot.as_ptr)
 
   # 4f. Premultiplied alpha D3D11_1_DDI_BLEND_DESC parsing (DWM SrcBlend=ONE(2), DestBlend=INV_SRC_ALPHA(6))!
-  mut bs_desc = Array[UInt8].filled(64_u64, 0_u8)
+  mut bs_desc = Array[UInt8].filled(328_u64, 0_u8)
   u_hcmd.write_u32_at!(bs_desc.as_ptr, 8_u64, 1_u32)   # BlendEnable = TRUE
   u_hcmd.write_u32_at!(bs_desc.as_ptr, 16_u64, 2_u32)  # SrcBlend = D3D10_DDI_BLEND_ONE -> VK_BLEND_FACTOR_ONE (1)
   u_hcmd.write_u32_at!(bs_desc.as_ptr, 20_u64, 6_u32)  # DestBlend = D3D10_DDI_BLEND_INV_SRC_ALPHA -> 7
@@ -1245,6 +1270,964 @@ trusted def test_wddm_kmd_alloc_open_context_and_dxgi_present_cb!
   assert(cr_oob.valid == 0_u32)
 end
 
+# ============================================================================
+# 7. Bug C1-C4 Regressions: MSAA Resolve, ClearView p_rects, Depth/Stencil & Views
+# ============================================================================
+
+trusted def hcmd_count_op(buf_ptr: RawPtr, used_len: UInt64, target_op: UInt16) -> UInt32
+  return 0_u32 if Ffi.null?(buf_ptr) || used_len <= cc_wk.HCMD_HEADER_SIZE
+  mut off: UInt64 = cc_wk.HCMD_HEADER_SIZE
+  mut cnt: UInt32 = 0_u32
+  while off + cc_wk.HCMD_RECORD_HEADER_SIZE <= used_len
+    op = (u_hcmd.read_u32_at(buf_ptr, off) & 0xFFFF_u32).to_u16
+    plen = u_hcmd.read_u32_at(buf_ptr, off + 4_u64).to_u64
+    if op == target_op then cnt += 1_u32 end
+    stride = cc_wk.hcmd_record_stride(if plen <= 16777200_u64 then plen else 0_u64 end)
+    break if stride == 0_u64 || off + stride > used_len
+    off += stride
+  end
+  cnt
+end
+
+trusted def hcmd_find_op_payload(buf_ptr: RawPtr, used_len: UInt64, target_op: UInt16, nth: UInt32) -> RawPtr
+  return Ffi.null if Ffi.null?(buf_ptr) || used_len <= cc_wk.HCMD_HEADER_SIZE
+  mut off: UInt64 = cc_wk.HCMD_HEADER_SIZE
+  mut seen: UInt32 = 0_u32
+  while off + cc_wk.HCMD_RECORD_HEADER_SIZE <= used_len
+    op = (u_hcmd.read_u32_at(buf_ptr, off) & 0xFFFF_u32).to_u16
+    plen = u_hcmd.read_u32_at(buf_ptr, off + 4_u64).to_u64
+    if op == target_op
+      if seen == nth
+        return Ffi.ptr_add(buf_ptr, off + cc_wk.HCMD_RECORD_HEADER_SIZE)
+      end
+      seen += 1_u32
+    end
+    stride = cc_wk.hcmd_record_stride(if plen <= 16777200_u64 then plen else 0_u64 end)
+    break if stride == 0_u64 || off + stride > used_len
+    off += stride
+  end
+  Ffi.null
+end
+
+trusted def test_d3d11_msaa_resolve_clearview_stencil_and_views!
+  # Pure mapping helpers (Bug C3)
+  assert(u_sm.d3d11_comparison_func_to_vk(1_u32) == 0_i32) # NEVER
+  assert(u_sm.d3d11_comparison_func_to_vk(2_u32) == 1_i32) # LESS
+  assert(u_sm.d3d11_comparison_func_to_vk(3_u32) == 2_i32) # EQUAL
+  assert(u_sm.d3d11_comparison_func_to_vk(4_u32) == 3_i32) # LESS_EQUAL
+  assert(u_sm.d3d11_comparison_func_to_vk(5_u32) == 4_i32) # GREATER
+  assert(u_sm.d3d11_comparison_func_to_vk(6_u32) == 5_i32) # NOT_EQUAL
+  assert(u_sm.d3d11_comparison_func_to_vk(7_u32) == 6_i32) # GREATER_EQUAL
+  assert(u_sm.d3d11_comparison_func_to_vk(8_u32) == 7_i32) # ALWAYS
+  assert(u_sm.d3d11_stencil_op_to_vk(1_u32) == 0_u32)      # KEEP
+  assert(u_sm.d3d11_stencil_op_to_vk(2_u32) == 1_u32)      # ZERO
+  assert(u_sm.d3d11_stencil_op_to_vk(3_u32) == 2_u32)      # REPLACE
+  assert(u_sm.d3d11_stencil_op_to_vk(4_u32) == 3_u32)      # INCR_SAT
+  assert(u_sm.d3d11_stencil_op_to_vk(5_u32) == 4_u32)      # DECR_SAT
+  assert(u_sm.d3d11_stencil_op_to_vk(6_u32) == 5_u32)      # INVERT
+  assert(u_sm.d3d11_stencil_op_to_vk(7_u32) == 6_u32)      # INCR
+  assert(u_sm.d3d11_stencil_op_to_vk(8_u32) == 7_u32)      # DECR
+  assert(u_sm.dxgi_format_has_stencil?(u_fmts.DXGI_FORMAT_D24_UNORM_S8_UINT))
+  assert(u_sm.dxgi_format_has_stencil?(u_fmts.DXGI_FORMAT_D32_FLOAT_S8X24_UINT))
+  assert(!u_sm.dxgi_format_has_stencil?(u_fmts.DXGI_FORMAT_D32_FLOAT))
+  assert(u_sm.vk_format_has_stencil?(u_fmts.VK_FORMAT_D24_UNORM_S8_UINT))
+  assert(!u_sm.vk_format_has_stencil?(u_fmts.VK_FORMAT_D32_SFLOAT))
+
+  # Spin up live SHM-backed gpu_ready device with generous pre-staged host replies
+  shm_len: UInt64 = 1048576_u64
+  mut shm_buf = Array[UInt8].filled(shm_len, 0_u8)
+  shm_ptr = shm_buf.as_ptr
+  u_hcmd.write_u32_at!(shm_ptr, cc_tr.SB_OFF_MAGIC, cc_tr.HELIOS_SHM_MAGIC_U32)
+  u_hcmd.write_u32_at!(shm_ptr, cc_tr.SB_OFF_QUEUE_COUNT, 4_u32)
+  u_hcmd.write_u64_at!(shm_ptr, cc_tr.SB_OFF_STATUS_BLOCK_OFFSET, 0x1000_u64)
+  u_hcmd.write_u64_at!(shm_ptr, cc_tr.SB_OFF_QUEUE_TABLE_OFFSET, 0x2000_u64)
+  u_hcmd.write_u32_at!(shm_ptr, cc_tr.SB_OFF_MAX_INLINE_PACKET_BYTES, 4096_u32)
+  u_hcmd.write_u64_at!(shm_ptr, cc_tr.SB_OFF_COHERENT_HEAP_OFFSET, 0x80000_u64)
+  u_hcmd.write_u64_at!(shm_ptr, cc_tr.SB_OFF_COHERENT_HEAP_SIZE, 0x40000_u64)
+  q0_off: UInt64 = 0x2000_u64
+  u_hcmd.write_u64_at!(shm_ptr, q0_off + cc_tr.QPC_OFF_CMD_RING_OFFSET, 0x10000_u64)
+  u_hcmd.write_u64_at!(shm_ptr, q0_off + cc_tr.QPC_OFF_CMD_RING_CAPACITY, 131072_u64)
+  u_hcmd.write_u64_at!(shm_ptr, q0_off + cc_tr.QPC_OFF_COMP_RING_OFFSET, 0x40000_u64)
+  u_hcmd.write_u64_at!(shm_ptr, q0_off + cc_tr.QPC_OFF_COMP_RING_CAPACITY, 131072_u64)
+
+  mut comp_pos: UInt64 = 0_u64
+  mut r_ctx: FixedArray[UInt64, 1] = FixedArray.filled(9_u64)
+  push_mock_comp_pkt!(shm_ptr, q0_off, 0x40000_u64, mut comp_pos, cc_gw.OP_CTRL_CREATE_CONTEXT, 1_u64, Mem.addr_of(r_ctx), 8_u64)
+  mut r_dev: FixedArray[UInt8, 24] = FixedArray.filled(0_u8)
+  push_mock_comp_pkt!(shm_ptr, q0_off, 0x40000_u64, mut comp_pos, cc_gw.OP_VK_CREATE_DEVICE, 2_u64, Mem.addr_of(r_dev), 18_u64)
+  mut r_ok: FixedArray[UInt8, 24] = FixedArray.filled(0_u8)
+  r_ok_p = Mem.addr_of(r_ok)
+  u_hcmd.write_u32_at!(r_ok_p, 0_u64, 0_u32)
+  u_hcmd.write_u64_at!(r_ok_p, 4_u64, 65536_u64)
+  u_hcmd.write_u64_at!(r_ok_p, 12_u64, 256_u64)
+  u_hcmd.write_u32_at!(r_ok_p, 20_u64, 3_u32)
+  mut sq: UInt64 = 3_u64
+  while sq <= 160_u64
+    push_mock_comp_pkt!(shm_ptr, q0_off, 0x40000_u64, mut comp_pos, cc_gw.OP_VK_CREATE_PIPELINE_LAYOUT, sq, r_ok_p, 24_u64)
+    sq += 1_u64
+  end
+
+  trusted(reason: "install synthetic SHM buffer for Bug C1-C4 wire recording test") do
+    TEST_MOCK_SHM_BASE = cc_heap.fs_ptr_to_u64(shm_ptr)
+    TEST_MOCK_SHM_LEN = shm_len
+  end
+  u_adp.register_adapter_hooks!(
+    Ffi.fn_addr(u_t12.fill_d3d11_1_device_funcs!),
+    Ffi.fn_addr(u_dxgi.fill_dxgi1_5_base_funcs!),
+    Ffi.null
+  )
+  mut adp_obj = u_sm.Umd11Adapter.new(
+    magic: u_sm.UMD11_ADAPTER_MAGIC, iface_version: u_ddi.D3DWDDM2_0_DDI_INTERFACE_VERSION,
+    build_version: u_ddi.D3DWDDM2_0_DDI_BUILD_VERSION, flags: 0_u32,
+    h_rt_adapter: Ffi.null, p_adapter_callbacks: Ffi.null,
+    shm_total_size: shm_len, next_context_id: 1_u32, active_devices: 0_u32
+  )
+  mut kt_tbl: FixedArray[RawPtr, 48] = FixedArray.filled(Ffi.null)
+  kt_tbl[u_hcmd.KTCB_ESCAPE.to_u64] = Ffi.fn_addr(test_mock_kmd_escape_cb)
+  mut dev_mem = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Device](), 0_u8)
+  mut dev_funcs = u_ddi.D3d11_1DdiDeviceFuncs.new(slots: FixedArray.filled(Ffi.null))
+  mut dxgi_funcs = u_ddi.Dxgi1_5DdiBaseFunctions.new(slots: FixedArray.filled(Ffi.null))
+  dxgi_base = u_ddi.DxgiDdiBaseArgs.new(pDXGIBaseCallbacks: Ffi.null, pDXGIDDIBaseFunctions: Mem.addr_of(dxgi_funcs))
+  mut cd = u_ddi.D3d10DdiArgCreateDeviceWdk.new(
+    hRTDevice: Ffi.null, Interface: u_ddi.D3DWDDM2_0_DDI_INTERFACE_VERSION, Version: u_ddi.D3DWDDM2_0_DDI_BUILD_VERSION,
+    pKTCallbacks: Mem.addr_of(kt_tbl), pWddm2_0DeviceFuncs: Mem.addr_of(dev_funcs), hDrvDevice: dev_mem.as_ptr,
+    DXGIBaseDDI: dxgi_base, hRTCoreLayer: Ffi.null, pUMCallbacks: Ffi.null,
+    Flags: 0_u32, ppfnRetrieveSubObject: Ffi.null
+  )
+  assert(u_adp.umd11_create_device(Mem.addr_of(adp_obj), Mem.addr_of(cd)) == u_ddi.S_OK)
+  h_dev = dev_mem.as_ptr
+  assert(u_sm.device_gpu_ready?(h_dev))
+
+  # 1. Bug C1: 4x MSAA -> 1x ResolveSubresource MUST record CMD_OP_RESOLVE_IMAGE2 (0x0035)!
+  mut mip256 = u_ddi.D3d10DdiMipInfo.new(TexelWidth: 256_u32, TexelHeight: 256_u32, TexelDepth: 1_u32, PhysicalWidth: 256_u32, PhysicalHeight: 256_u32, PhysicalDepth: 1_u32)
+  mut cr_msaa = u_ddi.D3d11DdiArgCreateResource.new(
+    pMipInfoList: Mem.addr_of(mip256), pInitialDataUP: Ffi.null,
+    ResourceDimension: u_ddi.D3D10DDIRESOURCE_TEXTURE2D, Usage: u_ddi.D3D10_DDI_USAGE_DEFAULT,
+    BindFlags: u_ddi.D3D10_DDI_BIND_RENDER_TARGET, MapFlags: 0_u32, MiscFlags: 0_u32,
+    Format: u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: u_ddi.DxgiSampleDesc.new(Count: 4_u32, Quality: 0_u32),
+    MipLevels: 1_u32, ArraySize: 1_u32, pPrimaryDesc: Ffi.null, ByteStride: 0_u32, DecoderBufferType: 0_u32, TextureLayout: 0_u32
+  )
+  mut cr_1x = u_ddi.D3d11DdiArgCreateResource.new(
+    pMipInfoList: Mem.addr_of(mip256), pInitialDataUP: Ffi.null,
+    ResourceDimension: u_ddi.D3D10DDIRESOURCE_TEXTURE2D, Usage: u_ddi.D3D10_DDI_USAGE_DEFAULT,
+    BindFlags: u_ddi.D3D10_DDI_BIND_RENDER_TARGET | u_ddi.D3D10_DDI_BIND_SHADER_RESOURCE, MapFlags: 0_u32, MiscFlags: 0_u32,
+    Format: u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: u_ddi.DxgiSampleDesc.new(Count: 1_u32, Quality: 0_u32),
+    MipLevels: 1_u32, ArraySize: 1_u32, pPrimaryDesc: Ffi.null, ByteStride: 0_u32, DecoderBufferType: 0_u32, TextureLayout: 0_u32
+  )
+  mut res_msaa = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Resource](), 0_u8)
+  mut res_1x = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Resource](), 0_u8)
+  u_t0.ddi_create_resource(h_dev, Mem.addr_of(cr_msaa), res_msaa.as_ptr, Ffi.null)
+  u_t0.ddi_create_resource(h_dev, Mem.addr_of(cr_1x), res_1x.as_ptr, Ffi.null)
+  u_t0.ddi_resource_resolve_subresource(h_dev, res_1x.as_ptr, 0_u32, res_msaa.as_ptr, 0_u32, u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM)
+  rec1 = u_sm.device_load_hcmd_rec(h_dev)
+  test.eq!(hcmd_count_op(rec1.buf_ptr, rec1.len, cc_wk.CMD_OP_RESOLVE_IMAGE2), 1_u32)
+  test.eq!(hcmd_count_op(rec1.buf_ptr, rec1.len, cc_wk.CMD_OP_COPY_IMAGE2), 0_u32)
+
+  # 2. Bug C2: ClearView with 2 sub-rects MUST emit 2 scoped BEGIN_RENDERING LOAD_OP_CLEAR passes (0 full CLEAR_COLOR_IMAGE!)
+  mut rec_reset = u_sm.device_load_hcmd_rec(h_dev)
+  _ = rec_reset.begin!
+  u_sm.device_store_hcmd_rec!(h_dev, rec_reset)
+
+  mut rtv_desc = Array[UInt8].filled(32_u64, 0_u8)
+  u_hcmd.write_vtable_slot!(rtv_desc.as_ptr, 0_u32, res_1x.as_ptr)
+  u_hcmd.write_u32_at!(rtv_desc.as_ptr, Mem.size_of[RawPtr](), u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM)
+  u_hcmd.write_u32_at!(rtv_desc.as_ptr, Mem.size_of[RawPtr]() + 4_u64, u_ddi.D3D10DDIRESOURCE_TEXTURE2D)
+  mut rtv_1x = Array[UInt8].filled(Mem.size_of[u_sm.Umd11View](), 0_u8)
+  u_t0.ddi_create_rtv(h_dev, rtv_desc.as_ptr, rtv_1x.as_ptr, Ffi.null)
+  mut clr_rgba: FixedArray[Float32, 4] = FixedArray.filled(0.0_f32)
+  clr_rgba[0] = 1.0_f32; clr_rgba[3] = 1.0_f32
+  mut rects: FixedArray[UInt32, 8] = FixedArray.filled(0_u32)
+  # Rect 0: [10, 20, 50, 60] -> (x=10, y=20, w=40, h=40)
+  rects[0] = 10_u32; rects[1] = 20_u32; rects[2] = 50_u32; rects[3] = 60_u32
+  # Rect 1: [100, 10, 180, 90] -> (x=100, y=10, w=80, h=80)
+  rects[4] = 100_u32; rects[5] = 10_u32; rects[6] = 180_u32; rects[7] = 90_u32
+  # Pass view_type=2 (non-1 D3D11DDI_HANDLETYPE) to prove view_kind==1 is used!
+  u_t0.ddi_clear_view(h_dev, 2_u32, rtv_1x.as_ptr, Mem.addr_of(clr_rgba), Mem.addr_of(rects), 2_u32)
+  rec2 = u_sm.device_load_hcmd_rec(h_dev)
+  test.eq!(hcmd_count_op(rec2.buf_ptr, rec2.len, cc_wk.CMD_OP_CLEAR_COLOR_IMAGE), 0_u32)
+  test.eq!(hcmd_count_op(rec2.buf_ptr, rec2.len, cc_wk.CMD_OP_BEGIN_RENDERING), 2_u32)
+  test.eq!(hcmd_count_op(rec2.buf_ptr, rec2.len, cc_wk.CMD_OP_END_RENDERING), 2_u32)
+  br0 = hcmd_find_op_payload(rec2.buf_ptr, rec2.len, cc_wk.CMD_OP_BEGIN_RENDERING, 0_u32)
+  br1 = hcmd_find_op_payload(rec2.buf_ptr, rec2.len, cc_wk.CMD_OP_BEGIN_RENDERING, 1_u32)
+  assert(!Ffi.null?(br0) && !Ffi.null?(br1))
+  assert(u_hcmd.read_u32_at(br0, 16_u64) == 10_u32 && u_hcmd.read_u32_at(br0, 20_u64) == 20_u32)
+  assert(u_hcmd.read_u32_at(br0, 24_u64) == 40_u32 && u_hcmd.read_u32_at(br0, 28_u64) == 40_u32)
+  assert(u_hcmd.read_u32_at(br1, 16_u64) == 100_u32 && u_hcmd.read_u32_at(br1, 20_u64) == 10_u32)
+  assert(u_hcmd.read_u32_at(br1, 24_u64) == 80_u32 && u_hcmd.read_u32_at(br1, 28_u64) == 80_u32)
+
+  # 3. Bug C3: Full 60B D3D10_DDI_DEPTH_STENCIL_DESC parsing + ClearDSV stencil-only + Stencil-only Draw!
+  mut ds_desc = Array[UInt8].filled(64_u64, 0_u8)
+  u_hcmd.write_u32_at!(ds_desc.as_ptr, 0_u64, 1_u32)   # DepthEnable
+  u_hcmd.write_u32_at!(ds_desc.as_ptr, 4_u64, 1_u32)   # DepthWriteMask
+  u_hcmd.write_u32_at!(ds_desc.as_ptr, 8_u64, 4_u32)   # DepthFunc = LESS_EQUAL
+  u_hcmd.write_u32_at!(ds_desc.as_ptr, 12_u64, 1_u32)  # StencilEnable
+  u_hcmd.write_u32_at!(ds_desc.as_ptr, 16_u64, 1_u32)  # FrontEnable
+  u_hcmd.write_u32_at!(ds_desc.as_ptr, 20_u64, 1_u32)  # BackEnable
+  ds_desc[24] = 0x7F_u8                                # StencilReadMask
+  ds_desc[25] = 0x3F_u8                                # StencilWriteMask
+  u_hcmd.write_u32_at!(ds_desc.as_ptr, 28_u64, 1_u32)  # Front.Fail = KEEP
+  u_hcmd.write_u32_at!(ds_desc.as_ptr, 32_u64, 4_u32)  # Front.DepthFail = INCR_SAT
+  u_hcmd.write_u32_at!(ds_desc.as_ptr, 36_u64, 3_u32)  # Front.Pass = REPLACE
+  u_hcmd.write_u32_at!(ds_desc.as_ptr, 40_u64, 3_u32)  # Front.Func = EQUAL
+  u_hcmd.write_u32_at!(ds_desc.as_ptr, 44_u64, 2_u32)  # Back.Fail = ZERO
+  u_hcmd.write_u32_at!(ds_desc.as_ptr, 48_u64, 5_u32)  # Back.DepthFail = DECR_SAT
+  u_hcmd.write_u32_at!(ds_desc.as_ptr, 52_u64, 6_u32)  # Back.Pass = INVERT
+  u_hcmd.write_u32_at!(ds_desc.as_ptr, 56_u64, 6_u32)  # Back.Func = NOT_EQUAL
+  mut ds_obj = Array[UInt8].filled(Mem.size_of[u_sm.Umd11DepthStencilState](), 0_u8)
+  u_t0.ddi_create_ds_state(h_dev, ds_desc.as_ptr, ds_obj.as_ptr, Ffi.null)
+  assert(u_hcmd.read_u32_at(ds_obj.as_ptr, Mem.offset_of[u_sm.Umd11DepthStencilState, :depth_func]()) == 4_u32)
+  assert(u_hcmd.read_u32_at(ds_obj.as_ptr, Mem.offset_of[u_sm.Umd11DepthStencilState, :stencil_enable]()) == 1_u32)
+  assert(u_hcmd.read_u32_at(ds_obj.as_ptr, Mem.offset_of[u_sm.Umd11DepthStencilState, :front_enable]()) == 1_u32)
+  assert(u_hcmd.read_u32_at(ds_obj.as_ptr, Mem.offset_of[u_sm.Umd11DepthStencilState, :back_enable]()) == 1_u32)
+  assert(u_hcmd.read_u32_at(ds_obj.as_ptr, Mem.offset_of[u_sm.Umd11DepthStencilState, :stencil_read_mask]()) == 0x7F_u32)
+  assert(u_hcmd.read_u32_at(ds_obj.as_ptr, Mem.offset_of[u_sm.Umd11DepthStencilState, :stencil_write_mask]()) == 0x3F_u32)
+  assert(u_hcmd.read_u32_at(ds_obj.as_ptr, Mem.offset_of[u_sm.Umd11DepthStencilState, :front_pass_op]()) == 3_u32)
+  assert(u_hcmd.read_u32_at(ds_obj.as_ptr, Mem.offset_of[u_sm.Umd11DepthStencilState, :front_func]()) == 3_u32)
+  assert(u_hcmd.read_u32_at(ds_obj.as_ptr, Mem.offset_of[u_sm.Umd11DepthStencilState, :back_pass_op]()) == 6_u32)
+  assert(u_hcmd.read_u32_at(ds_obj.as_ptr, Mem.offset_of[u_sm.Umd11DepthStencilState, :back_func]()) == 6_u32)
+  assert(u_hcmd.read_u32_at(ds_obj.as_ptr, Mem.offset_of[u_sm.Umd11DepthStencilState, :state_hash]()) != 0_u32)
+
+  # Create D24_UNORM_S8_UINT DSV and test stencil-only ClearDSV + depth/stencil-only Draw (rtv_cnt==0)
+  mut cr_dsv = u_ddi.D3d11DdiArgCreateResource.new(
+    pMipInfoList: Mem.addr_of(mip256), pInitialDataUP: Ffi.null,
+    ResourceDimension: u_ddi.D3D10DDIRESOURCE_TEXTURE2D, Usage: u_ddi.D3D10_DDI_USAGE_DEFAULT,
+    BindFlags: u_ddi.D3D10_DDI_BIND_DEPTH_STENCIL, MapFlags: 0_u32, MiscFlags: 0_u32,
+    Format: u_fmts.DXGI_FORMAT_D24_UNORM_S8_UINT, SampleDesc: u_ddi.DxgiSampleDesc.new(Count: 1_u32, Quality: 0_u32),
+    MipLevels: 1_u32, ArraySize: 1_u32, pPrimaryDesc: Ffi.null, ByteStride: 0_u32, DecoderBufferType: 0_u32, TextureLayout: 0_u32
+  )
+  mut res_dsv = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Resource](), 0_u8)
+  u_t0.ddi_create_resource(h_dev, Mem.addr_of(cr_dsv), res_dsv.as_ptr, Ffi.null)
+  mut dsv_desc = Array[UInt8].filled(32_u64, 0_u8)
+  u_hcmd.write_vtable_slot!(dsv_desc.as_ptr, 0_u32, res_dsv.as_ptr)
+  u_hcmd.write_u32_at!(dsv_desc.as_ptr, Mem.size_of[RawPtr](), u_fmts.DXGI_FORMAT_D24_UNORM_S8_UINT)
+  u_hcmd.write_u32_at!(dsv_desc.as_ptr, Mem.size_of[RawPtr]() + 4_u64, u_ddi.D3D10DDIRESOURCE_TEXTURE2D)
+  mut dsv_obj = Array[UInt8].filled(Mem.size_of[u_sm.Umd11View](), 0_u8)
+  u_t0.ddi_create_dsv(h_dev, dsv_desc.as_ptr, dsv_obj.as_ptr, Ffi.null)
+
+  mut rec_reset2 = u_sm.device_load_hcmd_rec(h_dev)
+  _ = rec_reset2.begin!
+  u_sm.device_store_hcmd_rec!(h_dev, rec_reset2)
+  u_t0.ddi_clear_depth_stencil_view(h_dev, dsv_obj.as_ptr, 2_u32, 1.0_f32, 0x5A_u8)
+  rec3 = u_sm.device_load_hcmd_rec(h_dev)
+  test.eq!(hcmd_count_op(rec3.buf_ptr, rec3.len, cc_wk.CMD_OP_CLEAR_DEPTH_STENCIL_IMAGE), 1_u32)
+  cds_p = hcmd_find_op_payload(rec3.buf_ptr, rec3.len, cc_wk.CMD_OP_CLEAR_DEPTH_STENCIL_IMAGE, 0_u32)
+  assert(!Ffi.null?(cds_p))
+  # Payload: image(8), layout(4), depth(4), stencil(4), pad(4), count(4), pad(4), aspectMask(4)
+  test.eq!(u_hcmd.read_u32_at(cds_p, 16_u64), 0x5A_u32)
+  test.eq!(u_hcmd.read_u32_at(cds_p, 32_u64), cc_gw.VK_IMAGE_ASPECT_STENCIL)
+
+  # Stencil-only Draw: OMSetRenderTargets(0, NULL, dsv) + DS state + VS (no PS!) -> MUST emit BEGIN_RENDERING(has_stencil=1) + SET_STENCIL_REF(0x2A) + DRAW!
+  mut fake_vs = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Shader](), 0_u8)
+  u_hcmd.write_u32_at!(fake_vs.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :magic](), u_sm.UMD11_SHADER_MAGIC)
+  u_hcmd.write_u64_at!(fake_vs.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :host_module_handle](), 0x5500_0001_u64)
+  u_t0.ddi_vs_set_shader(h_dev, fake_vs.as_ptr)
+  u_t0.ddi_ps_set_shader(h_dev, Ffi.null)
+  u_t0.ddi_set_depth_stencil_state(h_dev, ds_obj.as_ptr, 0x2A_u32)
+  u_t0.ddi_set_render_targets(h_dev, Ffi.null, 0_u32, 0_u32, dsv_obj.as_ptr, Ffi.null, Ffi.null, 0_u32, 0_u32, 0_u32, 0_u32)
+  u_t0.ddi_draw(h_dev, 6_u32, 0_u32)
+  rec4 = u_sm.device_load_hcmd_rec(h_dev)
+  test.eq!(hcmd_count_op(rec4.buf_ptr, rec4.len, cc_wk.CMD_OP_BEGIN_RENDERING), 1_u32)
+  test.eq!(hcmd_count_op(rec4.buf_ptr, rec4.len, cc_wk.CMD_OP_SET_STENCIL_MASK_REF), 1_u32)
+  test.eq!(hcmd_count_op(rec4.buf_ptr, rec4.len, cc_wk.CMD_OP_DRAW), 1_u32)
+  br_ds = hcmd_find_op_payload(rec4.buf_ptr, rec4.len, cc_wk.CMD_OP_BEGIN_RENDERING, 0_u32)
+  sr_p = hcmd_find_op_payload(rec4.buf_ptr, rec4.len, cc_wk.CMD_OP_SET_STENCIL_MASK_REF, 0_u32)
+  assert(!Ffi.null?(br_ds) && !Ffi.null?(sr_p))
+  # ds_flags at +12 == (1 | 256) = 257 (has_depth=1, has_stencil=1); color_count at +32 == 0
+  test.eq!(u_hcmd.read_u32_at(br_ds, 12_u64), 257_u32)
+  test.eq!(u_hcmd.read_u32_at(br_ds, 32_u64), 0_u32)
+  # SET_STENCIL_MASK_REF payload: face_mask=3 (FRONT_AND_BACK), value=0x2A, kind=2 (REF)
+  test.eq!(u_hcmd.read_u32_at(sr_p, 0_u64), 3_u32)
+  test.eq!(u_hcmd.read_u32_at(sr_p, 4_u64), 0x2A_u32)
+  test.eq!(u_hcmd.read_u32_at(sr_p, 8_u64), 2_u32)
+
+  # 4. Bug C4: View mip/array slice parsing + RTV format override on _TYPELESS resource!
+  mut cr_typeless = u_ddi.D3d11DdiArgCreateResource.new(
+    pMipInfoList: Mem.addr_of(mip256), pInitialDataUP: Ffi.null,
+    ResourceDimension: u_ddi.D3D10DDIRESOURCE_TEXTURE2D, Usage: u_ddi.D3D10_DDI_USAGE_DEFAULT,
+    BindFlags: u_ddi.D3D10_DDI_BIND_RENDER_TARGET | u_ddi.D3D10_DDI_BIND_SHADER_RESOURCE, MapFlags: 0_u32, MiscFlags: 0_u32,
+    Format: u_fmts.DXGI_FORMAT_B8G8R8A8_TYPELESS, SampleDesc: u_ddi.DxgiSampleDesc.new(Count: 1_u32, Quality: 0_u32),
+    MipLevels: 4_u32, ArraySize: 6_u32, pPrimaryDesc: Ffi.null, ByteStride: 0_u32, DecoderBufferType: 0_u32, TextureLayout: 0_u32
+  )
+  mut res_tl = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Resource](), 0_u8)
+  u_t0.ddi_create_resource(h_dev, Mem.addr_of(cr_typeless), res_tl.as_ptr, Ffi.null)
+  mut rtv_srgb_desc = Array[UInt8].filled(32_u64, 0_u8)
+  u_hcmd.write_vtable_slot!(rtv_srgb_desc.as_ptr, 0_u32, res_tl.as_ptr)
+  u_hcmd.write_u32_at!(rtv_srgb_desc.as_ptr, Mem.size_of[RawPtr](), u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+  u_hcmd.write_u32_at!(rtv_srgb_desc.as_ptr, Mem.size_of[RawPtr]() + 4_u64, 7_u32) # TEX2D_ARRAY
+  u_hcmd.write_u32_at!(rtv_srgb_desc.as_ptr, Mem.size_of[RawPtr]() + 8_u64, 1_u32) # MipSlice = 1
+  u_hcmd.write_u32_at!(rtv_srgb_desc.as_ptr, Mem.size_of[RawPtr]() + 12_u64, 2_u32) # FirstArraySlice = 2
+  u_hcmd.write_u32_at!(rtv_srgb_desc.as_ptr, Mem.size_of[RawPtr]() + 16_u64, 3_u32) # ArraySize = 3
+  mut rtv_srgb = Array[UInt8].filled(Mem.size_of[u_sm.Umd11View](), 0_u8)
+  u_t0.ddi_create_rtv(h_dev, rtv_srgb_desc.as_ptr, rtv_srgb.as_ptr, Ffi.null)
+  assert(u_hcmd.read_u32_at(res_tl.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :vk_format]()) == u_fmts.VK_FORMAT_B8G8R8A8_UNORM)
+  assert(u_hcmd.read_u32_at(rtv_srgb.as_ptr, Mem.offset_of[u_sm.Umd11View, :vk_format]()) == u_fmts.VK_FORMAT_B8G8R8A8_SRGB)
+  assert(u_hcmd.read_u32_at(rtv_srgb.as_ptr, Mem.offset_of[u_sm.Umd11View, :first_mip]()) == 1_u32)
+  assert(u_hcmd.read_u32_at(rtv_srgb.as_ptr, Mem.offset_of[u_sm.Umd11View, :first_slice]()) == 2_u32)
+  assert(u_hcmd.read_u32_at(rtv_srgb.as_ptr, Mem.offset_of[u_sm.Umd11View, :slice_count]()) == 3_u32)
+
+  mut srv_arr_desc = Array[UInt8].filled(40_u64, 0_u8)
+  u_hcmd.write_vtable_slot!(srv_arr_desc.as_ptr, 0_u32, res_tl.as_ptr)
+  u_hcmd.write_u32_at!(srv_arr_desc.as_ptr, Mem.size_of[RawPtr](), u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM)
+  u_hcmd.write_u32_at!(srv_arr_desc.as_ptr, Mem.size_of[RawPtr]() + 4_u64, 7_u32) # TEX2D_ARRAY
+  u_hcmd.write_u32_at!(srv_arr_desc.as_ptr, Mem.size_of[RawPtr]() + 8_u64, 2_u32) # MostDetailedMip = 2
+  u_hcmd.write_u32_at!(srv_arr_desc.as_ptr, Mem.size_of[RawPtr]() + 12_u64, 1_u32) # FirstArraySlice = 1
+  u_hcmd.write_u32_at!(srv_arr_desc.as_ptr, Mem.size_of[RawPtr]() + 16_u64, 2_u32) # MipLevels = 2
+  u_hcmd.write_u32_at!(srv_arr_desc.as_ptr, Mem.size_of[RawPtr]() + 20_u64, 4_u32) # ArraySize = 4
+  mut srv_arr = Array[UInt8].filled(Mem.size_of[u_sm.Umd11View](), 0_u8)
+  u_t0.ddi_create_srv(h_dev, srv_arr_desc.as_ptr, srv_arr.as_ptr, Ffi.null)
+  assert(u_hcmd.read_u32_at(srv_arr.as_ptr, Mem.offset_of[u_sm.Umd11View, :first_mip]()) == 2_u32)
+  assert(u_hcmd.read_u32_at(srv_arr.as_ptr, Mem.offset_of[u_sm.Umd11View, :mip_count]()) == 2_u32)
+  assert(u_hcmd.read_u32_at(srv_arr.as_ptr, Mem.offset_of[u_sm.Umd11View, :first_slice]()) == 1_u32)
+  assert(u_hcmd.read_u32_at(srv_arr.as_ptr, Mem.offset_of[u_sm.Umd11View, :slice_count]()) == 4_u32)
+
+  # Clean teardown
+  u_t0.ddi_destroy_view(h_dev, rtv_1x.as_ptr)
+  u_t0.ddi_destroy_view(h_dev, dsv_obj.as_ptr)
+  u_t0.ddi_destroy_view(h_dev, rtv_srgb.as_ptr)
+  u_t0.ddi_destroy_view(h_dev, srv_arr.as_ptr)
+  u_t0.ddi_destroy_resource(h_dev, res_msaa.as_ptr)
+  u_t0.ddi_destroy_resource(h_dev, res_1x.as_ptr)
+  u_t0.ddi_destroy_resource(h_dev, res_dsv.as_ptr)
+  u_t0.ddi_destroy_resource(h_dev, res_tl.as_ptr)
+  u_t0.ddi_destroy_device(h_dev)
+end
+
+trusted def spirv_has_opcode(spv_ptr: RawPtr, spv_len: UInt32, want_op: UInt32) -> Bool
+  return false if Ffi.null?(spv_ptr) || spv_len < 20_u32
+  n_words = spv_len / 4_u32
+  mut wi: UInt32 = 5_u32
+  while wi < n_words
+    w0 = u_hcmd.read_u32_at(spv_ptr, wi.to_u64 * 4_u64)
+    op = w0 & 0xFFFF_u32
+    wc = w0 >> 16_u32
+    return false if wc == 0_u32 || wi + wc > n_words
+    return true if op == want_op
+    wi += wc
+  end
+  false
+end
+
+trusted def spirv_has_sint32_input_var(spv_ptr: RawPtr, spv_len: UInt32) -> Bool
+  return false if Ffi.null?(spv_ptr) || spv_len < 20_u32
+  n_words = spv_len / 4_u32
+  mut wi: UInt32 = 5_u32
+  while wi < n_words
+    w0 = u_hcmd.read_u32_at(spv_ptr, wi.to_u64 * 4_u64)
+    op = w0 & 0xFFFF_u32
+    wc = w0 >> 16_u32
+    return false if wc == 0_u32 || wi + wc > n_words
+    # OpTypeInt (op=21, wc=4): result_id, width=32, signedness=1
+    if op == 21_u32 && wc == 4_u32
+      w_bits = u_hcmd.read_u32_at(spv_ptr, (wi + 2_u32).to_u64 * 4_u64)
+      w_sign = u_hcmd.read_u32_at(spv_ptr, (wi + 3_u32).to_u64 * 4_u64)
+      return true if w_bits == 32_u32 && w_sign == 1_u32
+    end
+    wi += wc
+  end
+  false
+end
+
+trusted def test_d3d11_int_vertex_inputs_and_dynamic_tex_readback!
+  # Bug D1 Part 1: Verified vertex format component type classification + InputLayout mask extraction
+  test.eq!(u_fmts.vk_format_vertex_comp_type(u_fmts.VK_FORMAT_R16G16_SINT), 2_u32)
+  test.eq!(u_fmts.vk_format_vertex_comp_type(u_fmts.VK_FORMAT_R32G32_SINT), 2_u32)
+  test.eq!(u_fmts.vk_format_vertex_comp_type(u_fmts.VK_FORMAT_R16G16_UINT), 1_u32)
+  test.eq!(u_fmts.vk_format_vertex_comp_type(u_fmts.VK_FORMAT_R32G32_UINT), 1_u32)
+  test.eq!(u_fmts.vk_format_vertex_comp_type(u_fmts.VK_FORMAT_R32G32_SFLOAT), 3_u32)
+  test.eq!(u_fmts.vk_format_vertex_comp_type(u_fmts.VK_FORMAT_R8G8B8A8_UNORM), 3_u32)
+
+  # Build synthetic SHM backing for mock gpu_ready device
+  shm_len: UInt64 = 1048576_u64
+  mut shm_buf = Array[UInt8].filled(shm_len, 0_u8)
+  shm_ptr = shm_buf.as_ptr
+  u_hcmd.write_u32_at!(shm_ptr, cc_tr.SB_OFF_MAGIC, cc_tr.HELIOS_SHM_MAGIC_U32)
+  u_hcmd.write_u32_at!(shm_ptr, cc_tr.SB_OFF_QUEUE_COUNT, 4_u32)
+  u_hcmd.write_u64_at!(shm_ptr, cc_tr.SB_OFF_STATUS_BLOCK_OFFSET, 0x1000_u64)
+  u_hcmd.write_u64_at!(shm_ptr, cc_tr.SB_OFF_QUEUE_TABLE_OFFSET, 0x2000_u64)
+  u_hcmd.write_u32_at!(shm_ptr, cc_tr.SB_OFF_MAX_INLINE_PACKET_BYTES, 4096_u32)
+  u_hcmd.write_u64_at!(shm_ptr, cc_tr.SB_OFF_COHERENT_HEAP_OFFSET, 0x80000_u64)
+  u_hcmd.write_u64_at!(shm_ptr, cc_tr.SB_OFF_COHERENT_HEAP_SIZE, 0x40000_u64)
+  q0_off: UInt64 = 0x2000_u64
+  u_hcmd.write_u64_at!(shm_ptr, q0_off + cc_tr.QPC_OFF_CMD_RING_OFFSET, 0x10000_u64)
+  u_hcmd.write_u64_at!(shm_ptr, q0_off + cc_tr.QPC_OFF_CMD_RING_CAPACITY, 131072_u64)
+  u_hcmd.write_u64_at!(shm_ptr, q0_off + cc_tr.QPC_OFF_COMP_RING_OFFSET, 0x40000_u64)
+  u_hcmd.write_u64_at!(shm_ptr, q0_off + cc_tr.QPC_OFF_COMP_RING_CAPACITY, 131072_u64)
+
+  mut comp_pos: UInt64 = 0_u64
+  mut r_ctx: FixedArray[UInt64, 1] = FixedArray.filled(9_u64)
+  push_mock_comp_pkt!(shm_ptr, q0_off, 0x40000_u64, mut comp_pos, cc_gw.OP_CTRL_CREATE_CONTEXT, 1_u64, Mem.addr_of(r_ctx), 8_u64)
+  mut r_dev: FixedArray[UInt8, 24] = FixedArray.filled(0_u8)
+  push_mock_comp_pkt!(shm_ptr, q0_off, 0x40000_u64, mut comp_pos, cc_gw.OP_VK_CREATE_DEVICE, 2_u64, Mem.addr_of(r_dev), 18_u64)
+  mut r_ok: FixedArray[UInt8, 24] = FixedArray.filled(0_u8)
+  r_ok_p = Mem.addr_of(r_ok)
+  u_hcmd.write_u32_at!(r_ok_p, 0_u64, 0_u32)
+  u_hcmd.write_u64_at!(r_ok_p, 4_u64, 65536_u64)
+  u_hcmd.write_u64_at!(r_ok_p, 12_u64, 256_u64)
+  u_hcmd.write_u32_at!(r_ok_p, 20_u64, 3_u32)
+  mut sq: UInt64 = 3_u64
+  while sq <= 200_u64
+    push_mock_comp_pkt!(shm_ptr, q0_off, 0x40000_u64, mut comp_pos, cc_gw.OP_VK_CREATE_PIPELINE_LAYOUT, sq, r_ok_p, 24_u64)
+    sq += 1_u64
+  end
+
+  trusted(reason: "install synthetic SHM buffer for Bug D1/D2 regression test") do
+    TEST_MOCK_SHM_BASE = cc_heap.fs_ptr_to_u64(shm_ptr)
+    TEST_MOCK_SHM_LEN = shm_len
+  end
+  u_sm.register_shader_compiler_hook!(Ffi.fn_addr(u_sb.umd11_compile_sm4_to_spirv_cb))
+  u_sm.register_shader_compiler_typed_hook!(Ffi.fn_addr(u_sb.umd11_compile_sm4_to_spirv_typed_cb))
+  u_adp.register_adapter_hooks!(
+    Ffi.fn_addr(u_t12.fill_d3d11_1_device_funcs!),
+    Ffi.fn_addr(u_dxgi.fill_dxgi1_5_base_funcs!),
+    Ffi.null
+  )
+  mut adp_obj = u_sm.Umd11Adapter.new(
+    magic: u_sm.UMD11_ADAPTER_MAGIC, iface_version: u_ddi.D3DWDDM2_0_DDI_INTERFACE_VERSION,
+    build_version: u_ddi.D3DWDDM2_0_DDI_BUILD_VERSION, flags: 0_u32,
+    h_rt_adapter: Ffi.null, p_adapter_callbacks: Ffi.null,
+    shm_total_size: shm_len, next_context_id: 1_u32, active_devices: 0_u32
+  )
+  mut kt_tbl: FixedArray[RawPtr, 48] = FixedArray.filled(Ffi.null)
+  kt_tbl[u_hcmd.KTCB_ESCAPE.to_u64] = Ffi.fn_addr(test_mock_kmd_escape_cb)
+  mut dev_mem = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Device](), 0_u8)
+  mut dev_funcs = u_ddi.D3d11_1DdiDeviceFuncs.new(slots: FixedArray.filled(Ffi.null))
+  mut dxgi_funcs = u_ddi.Dxgi1_5DdiBaseFunctions.new(slots: FixedArray.filled(Ffi.null))
+  dxgi_base = u_ddi.DxgiDdiBaseArgs.new(pDXGIBaseCallbacks: Ffi.null, pDXGIDDIBaseFunctions: Mem.addr_of(dxgi_funcs))
+  mut cd = u_ddi.D3d10DdiArgCreateDeviceWdk.new(
+    hRTDevice: Ffi.null, Interface: u_ddi.D3DWDDM2_0_DDI_INTERFACE_VERSION, Version: u_ddi.D3DWDDM2_0_DDI_BUILD_VERSION,
+    pKTCallbacks: Mem.addr_of(kt_tbl), pWddm2_0DeviceFuncs: Mem.addr_of(dev_funcs), hDrvDevice: dev_mem.as_ptr,
+    DXGIBaseDDI: dxgi_base, hRTCoreLayer: Ffi.null, pUMCallbacks: Ffi.null,
+    Flags: 0_u32, ppfnRetrieveSubObject: Ffi.null
+  )
+  assert(u_adp.umd11_create_device(Mem.addr_of(adp_obj), Mem.addr_of(cd)) == u_ddi.S_OK)
+  h_dev = dev_mem.as_ptr
+  assert(u_sm.device_gpu_ready?(h_dev))
+
+  # Construct real SM4 VS (`vs_4_0`: o0 = v0, o1 = v1) matching Direct2D glyph VS signature structure
+  mut vs_code: FixedArray[UInt32, 26] = FixedArray.filled(0_u32)
+  vs_code[0] = 0x0001_0040_u32
+  vs_code[1] = 26_u32
+  vs_code[2] = (3_u32 << 24_u32) | 95_u32; vs_code[3] = 0x0010_10F2_u32; vs_code[4] = 0_u32
+  vs_code[5] = (3_u32 << 24_u32) | 95_u32; vs_code[6] = 0x0010_10F2_u32; vs_code[7] = 1_u32
+  vs_code[8] = (4_u32 << 24_u32) | 103_u32; vs_code[9] = 0x0010_20F2_u32; vs_code[10] = 0_u32; vs_code[11] = 1_u32
+  vs_code[12] = (3_u32 << 24_u32) | 101_u32; vs_code[13] = 0x0010_20F2_u32; vs_code[14] = 1_u32
+  vs_code[15] = (5_u32 << 24_u32) | 54_u32; vs_code[16] = 0x0010_20F2_u32; vs_code[17] = 0_u32; vs_code[18] = 0x0010_1E46_u32; vs_code[19] = 0_u32
+  vs_code[20] = (5_u32 << 24_u32) | 54_u32; vs_code[21] = 0x0010_20F2_u32; vs_code[22] = 1_u32; vs_code[23] = 0x0010_1E46_u32; vs_code[24] = 1_u32
+  vs_code[25] = (1_u32 << 24_u32) | 62_u32
+  mut vs_in_sig: FixedArray[u_ddi.D3d11_1DdiArgSignatureEntry2, 2] = FixedArray.filled(
+    u_ddi.D3d11_1DdiArgSignatureEntry2.new(SystemValue: 0_u32, Register: 0_u32, Mask: 0x03_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8, RegisterComponentType: 3_u32, MinPrecision: 0_u32)
+  )
+  vs_in_sig[1] = u_ddi.D3d11_1DdiArgSignatureEntry2.new(SystemValue: 0_u32, Register: 1_u32, Mask: 0x03_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8, RegisterComponentType: 3_u32, MinPrecision: 0_u32)
+  mut vs_out_sig: FixedArray[u_ddi.D3d11_1DdiArgSignatureEntry2, 2] = FixedArray.filled(
+    u_ddi.D3d11_1DdiArgSignatureEntry2.new(SystemValue: 1_u32, Register: 0_u32, Mask: 0x0F_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8, RegisterComponentType: 3_u32, MinPrecision: 0_u32)
+  )
+  vs_out_sig[1] = u_ddi.D3d11_1DdiArgSignatureEntry2.new(SystemValue: 0_u32, Register: 1_u32, Mask: 0x0F_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8, RegisterComponentType: 3_u32, MinPrecision: 0_u32)
+  mut vs_sigs = u_ddi.D3d10DdiArgStageIoSignatures.new(
+    pInputSignature: Mem.addr_of(vs_in_sig), NumInputSignatureEntries: 2_u32,
+    pOutputSignature: Mem.addr_of(vs_out_sig), NumOutputSignatureEntries: 2_u32
+  )
+
+  # Bug D1 Part 2: Direct typed compilation emits OpTypeInt 32 1 + OpBitcast (124) and distinct CAS hash!
+  mut spv_f_ptr: RawPtr = Ffi.null
+  mut spv_f_len: UInt32 = 0_u32
+  mut hash_f: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  assert(u_sm.invoke_shader_compiler_typed_hook(
+    Mem.addr_of(vs_code), Mem.addr_of(vs_sigs), u_sm.STAGE_VS, 0_u32, 0_u32,
+    Mem.addr_of(spv_f_ptr), Mem.addr_of(spv_f_len), Mem.addr_of(hash_f)
+  ) == 1_i32)
+  assert(!Ffi.null?(spv_f_ptr) && spv_f_len >= 20_u32)
+
+  mut spv_i_ptr: RawPtr = Ffi.null
+  mut spv_i_len: UInt32 = 0_u32
+  mut hash_i: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  assert(u_sm.invoke_shader_compiler_typed_hook(
+    Mem.addr_of(vs_code), Mem.addr_of(vs_sigs), u_sm.STAGE_VS, 1_u32, 2_u32,
+    Mem.addr_of(spv_i_ptr), Mem.addr_of(spv_i_len), Mem.addr_of(hash_i)
+  ) == 1_i32)
+  assert(!Ffi.null?(spv_i_ptr) && spv_i_len >= 20_u32)
+  assert(spirv_has_sint32_input_var(spv_i_ptr, spv_i_len))
+  assert(spirv_has_opcode(spv_i_ptr, spv_i_len, 124_u32)) # OpBitcast
+  mut hash_diff = false
+  mut hi: UInt64 = 0_u64
+  while hi < 32_u64
+    if hash_f[hi] != hash_i[hi] then hash_diff = true end
+    hi += 1_u64
+  end
+  assert(hash_diff)
+  cc_heap.win_heap_free(spv_f_ptr, spv_f_len.to_u64, 16_u64)
+  cc_heap.win_heap_free(spv_i_ptr, spv_i_len.to_u64, 16_u64)
+
+  # Bug D1 Part 3: Live Umd11Shader + integer InputLayout lazily compiles & caches alt_module_handle
+  mut vs_mem = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Shader](), 0_u8)
+  u_t0.ddi_create_vertex_shader(h_dev, Mem.addr_of(vs_code), vs_mem.as_ptr, Ffi.null, Mem.addr_of(vs_sigs))
+  base_vs_h = u_hcmd.read_u64_at(vs_mem.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :host_module_handle]())
+  assert(base_vs_h != 0_u64)
+  assert(!Ffi.null?(u_hcmd.read_ptr_at(vs_mem.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :raw_code_ptr]())))
+
+  # Float-only InputLayout -> O(1) base handle, no alt compile
+  mut flt_el = u_ddi.D3d10DdiArgInputElementDesc.new(
+    InputSlot: 0_u32, AlignedByteOffset: 0_u32, Format: u_fmts.DXGI_FORMAT_R32G32_FLOAT,
+    InputSlotClass: 0_u32, InstanceDataStepRate: 0_u32, InputRegister: 0_u32
+  )
+  mut flt_il_desc = u_ddi.D3d10DdiArgCreateElementLayout.new(pVertexElements: Mem.addr_of(flt_el), NumElements: 1_u32)
+  mut flt_il = Array[UInt8].filled(Mem.size_of[u_sm.Umd11InputLayout](), 0_u8)
+  u_t0.ddi_create_elem_layout(h_dev, Mem.addr_of(flt_il_desc), flt_il.as_ptr, Ffi.null)
+  test.eq!(u_sm.device_resolve_vs_module!(h_dev, vs_mem.as_ptr, flt_il.as_ptr), base_vs_h)
+  test.eq!(u_hcmd.read_u64_at(vs_mem.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :alt_module_handle]()), 0_u64)
+
+  # Direct2D/DirectWrite integer InputLayout (v0 = R16G16_SINT, v1 = R32G32_UINT) -> distinct alt_module_handle!
+  mut int_els: FixedArray[u_ddi.D3d10DdiArgInputElementDesc, 2] = FixedArray.filled(
+    u_ddi.D3d10DdiArgInputElementDesc.new(
+      InputSlot: 0_u32, AlignedByteOffset: 0_u32, Format: u_fmts.DXGI_FORMAT_R16G16_SINT,
+      InputSlotClass: 0_u32, InstanceDataStepRate: 0_u32, InputRegister: 0_u32
+    )
+  )
+  int_els[1] = u_ddi.D3d10DdiArgInputElementDesc.new(
+    InputSlot: 0_u32, AlignedByteOffset: 4_u32, Format: u_fmts.DXGI_FORMAT_R32G32_UINT,
+    InputSlotClass: 0_u32, InstanceDataStepRate: 0_u32, InputRegister: 1_u32
+  )
+  mut int_il_desc = u_ddi.D3d10DdiArgCreateElementLayout.new(pVertexElements: Mem.addr_of(int_els), NumElements: 2_u32)
+  mut int_il = Array[UInt8].filled(Mem.size_of[u_sm.Umd11InputLayout](), 0_u8)
+  u_t0.ddi_create_elem_layout(h_dev, Mem.addr_of(int_il_desc), int_il.as_ptr, Ffi.null)
+  mut smask: UInt32 = 0_u32
+  mut umask: UInt32 = 0_u32
+  u_sm.input_layout_int_masks(int_il.as_ptr, mut smask, mut umask)
+  test.eq!(smask, 1_u32)
+  test.eq!(umask, 2_u32)
+  alt_vs_h = u_sm.device_resolve_vs_module!(h_dev, vs_mem.as_ptr, int_il.as_ptr)
+  assert(alt_vs_h != 0_u64 && alt_vs_h != base_vs_h)
+  # Second resolve hits cache without recompiling
+  test.eq!(u_sm.device_resolve_vs_module!(h_dev, vs_mem.as_ptr, int_il.as_ptr), alt_vs_h)
+  test.eq!(u_hcmd.read_u32_at(vs_mem.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :alt_sint_mask]()), 1_u32)
+  test.eq!(u_hcmd.read_u32_at(vs_mem.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :alt_uint_mask]()), 2_u32)
+
+  # Destroy shader MUST free cloned bytecode & destroy both host + alt modules cleanly
+  u_t0.ddi_destroy_shader(h_dev, vs_mem.as_ptr)
+  assert(Ffi.null?(u_hcmd.read_ptr_at(vs_mem.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :raw_code_ptr]())))
+  test.eq!(u_hcmd.read_u64_at(vs_mem.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :alt_module_handle]()), 0_u64)
+  test.eq!(u_hcmd.read_u64_at(vs_mem.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :host_module_handle]()), 0_u64)
+
+  # Bug D2: Dynamic A8_UNORM Texture2D MAP_WRITE_NOOVERWRITE must read back GPU image when initialized,
+  # skip readback when UNDEFINED, and skip readback on MAP_WRITE_DISCARD!
+  mut mip64 = u_ddi.D3d10DdiMipInfo.new(TexelWidth: 64_u32, TexelHeight: 64_u32, TexelDepth: 1_u32, PhysicalWidth: 64_u32, PhysicalHeight: 64_u32, PhysicalDepth: 1_u32)
+  mut cr_a8 = u_ddi.D3d11DdiArgCreateResource.new(
+    pMipInfoList: Mem.addr_of(mip64), pInitialDataUP: Ffi.null,
+    ResourceDimension: u_ddi.D3D10DDIRESOURCE_TEXTURE2D, Usage: u_ddi.D3D10_DDI_USAGE_DYNAMIC,
+    BindFlags: u_ddi.D3D10_DDI_BIND_SHADER_RESOURCE, MapFlags: u_ddi.D3D10_DDI_MAP_WRITE, MiscFlags: 0_u32,
+    Format: u_fmts.DXGI_FORMAT_A8_UNORM, SampleDesc: u_ddi.DxgiSampleDesc.new(Count: 1_u32, Quality: 0_u32),
+    MipLevels: 1_u32, ArraySize: 1_u32, pPrimaryDesc: Ffi.null, ByteStride: 0_u32, DecoderBufferType: 0_u32, TextureLayout: 0_u32
+  )
+  mut res_a8 = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Resource](), 0_u8)
+  u_t0.ddi_create_resource(h_dev, Mem.addr_of(cr_a8), res_a8.as_ptr, Ffi.null)
+  test.eq!(u_hcmd.read_u32_at(res_a8.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :is_buffer]()), 0_u32)
+  test.eq!(u_hcmd.read_u32_at(res_a8.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :vk_layout]()), cc_gw.VK_IMAGE_LAYOUT_UNDEFINED)
+
+  mut mapped = u_ddi.D3d10DdiMappedSubresource.new(pData: Ffi.null, RowPitch: 0_u32, DepthPitch: 0_u32)
+  # UNDEFINED texture: MAP_WRITE_NOOVERWRITE must NOT submit GPU readback (epoch unchanged)
+  ep0 = u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_fence_epoch]())
+  u_t0.ddi_resource_map(h_dev, res_a8.as_ptr, 0_u32, u_ddi.D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0_u32, Mem.addr_of(mapped))
+  test.eq!(u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_fence_epoch]()), ep0)
+  assert(!Ffi.null?(mapped.pData))
+  u_t0.ddi_resource_unmap(h_dev, res_a8.as_ptr, 0_u32)
+  # Unmap uploaded the image -> layout is now GENERAL!
+  test.eq!(u_hcmd.read_u32_at(res_a8.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :vk_layout]()), cc_gw.VK_IMAGE_LAYOUT_GENERAL)
+
+  # Fase 2.3: MAP_WRITE_NOOVERWRITE with valid persistent CPU shadow MUST perform 0 GPU readbacks (epoch unchanged)!
+  ep1 = u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_fence_epoch]())
+  u_t0.ddi_resource_map(h_dev, res_a8.as_ptr, 0_u32, u_ddi.D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0_u32, Mem.addr_of(mapped))
+  ep2 = u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_fence_epoch]())
+  test.eq!(ep2, ep1)
+  u_t0.ddi_resource_unmap(h_dev, res_a8.as_ptr, 0_u32)
+
+  # Bug D2 + Fase 2.3 invalidation: once GPU writes invalidate dyn_shadow_valid, MAP_WRITE_NOOVERWRITE reads back GPU!
+  u_sm.invalidate_resource_dyn_shadow!(res_a8.as_ptr)
+  ep3 = u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_fence_epoch]())
+  u_t0.ddi_resource_map(h_dev, res_a8.as_ptr, 0_u32, u_ddi.D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0_u32, Mem.addr_of(mapped))
+  ep4 = u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_fence_epoch]())
+  assert(ep4 > ep3)
+  test.eq!(u_hcmd.read_u32_at(res_a8.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :vk_layout]()), cc_gw.VK_IMAGE_LAYOUT_GENERAL)
+  u_t0.ddi_resource_unmap(h_dev, res_a8.as_ptr, 0_u32)
+
+  # MAP_WRITE_DISCARD on GENERAL texture MUST skip readback (epoch unchanged!)
+  ep3 = u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_fence_epoch]())
+  u_t0.ddi_resource_map(h_dev, res_a8.as_ptr, 0_u32, u_ddi.D3D10_DDI_MAP_WRITE_DISCARD, 0_u32, Mem.addr_of(mapped))
+  test.eq!(u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_fence_epoch]()), ep3)
+  u_t0.ddi_resource_unmap(h_dev, res_a8.as_ptr, 0_u32)
+
+  u_t0.ddi_destroy_resource(h_dev, res_a8.as_ptr)
+  u_t0.ddi_destroy_device(h_dev)
+end
+
+trusted def spirv_count_decorate_u32(spv_ptr: RawPtr, spv_len: UInt32, want_dec: UInt32, want_lit: UInt32) -> UInt32
+  return 0_u32 if Ffi.null?(spv_ptr) || spv_len < 20_u32
+  n_words = spv_len / 4_u32
+  mut count: UInt32 = 0_u32
+  mut wi: UInt32 = 5_u32
+  while wi < n_words
+    w0 = u_hcmd.read_u32_at(spv_ptr, wi.to_u64 * 4_u64)
+    op = w0 & 0xFFFF_u32
+    wc = w0 >> 16_u32
+    break if wc == 0_u32 || wi + wc > n_words
+    # OpDecorate = 71: target(1), decoration(2), literal(3)
+    if op == 71_u32 && wc >= 4_u32
+      dec = u_hcmd.read_u32_at(spv_ptr, (wi + 2_u32).to_u64 * 4_u64)
+      lit = u_hcmd.read_u32_at(spv_ptr, (wi + 3_u32).to_u64 * 4_u64)
+      if dec == want_dec && lit == want_lit
+        count += 1_u32
+      end
+    end
+    wi += wc
+  end
+  count
+end
+
+trusted def test_d3d11_bug_e1_texel_buffer_srv_and_bug_e2_signature_entry2!
+  # Bug E2 Part 1: Exact 20-byte D3D11_1DDIARG_SIGNATURE_ENTRY2 ABI size & offsets
+  test.eq!(Mem.size_of[u_ddi.D3d11_1DdiArgSignatureEntry2](), 20_u64)
+  test.eq!(Mem.offset_of[u_ddi.D3d11_1DdiArgSignatureEntry2, :SystemValue](), 0_u64)
+  test.eq!(Mem.offset_of[u_ddi.D3d11_1DdiArgSignatureEntry2, :Register](), 4_u64)
+  test.eq!(Mem.offset_of[u_ddi.D3d11_1DdiArgSignatureEntry2, :Mask](), 8_u64)
+  test.eq!(Mem.offset_of[u_ddi.D3d11_1DdiArgSignatureEntry2, :RegisterComponentType](), 12_u64)
+  test.eq!(Mem.offset_of[u_ddi.D3d11_1DdiArgSignatureEntry2, :MinPrecision](), 16_u64)
+
+  # Bug E2 Part 2: Split-component DirectWrite VS signature (o0=SV_Position, o1.x/y/z SINT32)
+  # Previously stride=12 misread Entry 1's (Register=1, Mask=0x01, CompType=3) at offset 24 as a
+  # bogus SV_POSITION for o1.x/o1.y, emitting 3 BuiltIn Position outputs and breaking all Win11 text!
+  mut vs3_code: FixedArray[UInt32, 30] = FixedArray.filled(0_u32)
+  vs3_code[0] = 0x0001_0040_u32 # vs_4_0
+  vs3_code[1] = 30_u32
+  # dcl_input v0.xyzw
+  vs3_code[2] = (3_u32 << 24_u32) | 95_u32; vs3_code[3] = 0x0010_10F2_u32; vs3_code[4] = 0_u32
+  # dcl_output_siv o0.xyzw, position
+  vs3_code[5] = (4_u32 << 24_u32) | 103_u32; vs3_code[6] = 0x0010_20F2_u32; vs3_code[7] = 0_u32; vs3_code[8] = 1_u32
+  # dcl_output o1.x (mask=0x1), o1.y (mask=0x2), o1.z (mask=0x4)
+  vs3_code[9] = (3_u32 << 24_u32) | 101_u32; vs3_code[10] = 0x0010_2012_u32; vs3_code[11] = 1_u32
+  vs3_code[12] = (3_u32 << 24_u32) | 101_u32; vs3_code[13] = 0x0010_2022_u32; vs3_code[14] = 1_u32
+  vs3_code[15] = (3_u32 << 24_u32) | 101_u32; vs3_code[16] = 0x0010_2042_u32; vs3_code[17] = 1_u32
+  # mov o0.xyzw, v0.xyzw
+  vs3_code[18] = (5_u32 << 24_u32) | 54_u32; vs3_code[19] = 0x0010_20F2_u32; vs3_code[20] = 0_u32; vs3_code[21] = 0x0010_1E46_u32; vs3_code[22] = 0_u32
+  # mov o1.xyz, v0.xyz
+  vs3_code[23] = (5_u32 << 24_u32) | 54_u32; vs3_code[24] = 0x0010_2072_u32; vs3_code[25] = 1_u32; vs3_code[26] = 0x0010_1E46_u32; vs3_code[27] = 0_u32
+  # ret
+  vs3_code[28] = (1_u32 << 24_u32) | 62_u32
+  vs3_code[29] = (1_u32 << 24_u32) | 58_u32 # nop padding
+
+  mut in_s: FixedArray[u_ddi.D3d11_1DdiArgSignatureEntry2, 1] = FixedArray.filled(
+    u_ddi.D3d11_1DdiArgSignatureEntry2.new(SystemValue: 0_u32, Register: 0_u32, Mask: 0x0F_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8, RegisterComponentType: 3_u32, MinPrecision: 0_u32)
+  )
+  mut out_s: FixedArray[u_ddi.D3d11_1DdiArgSignatureEntry2, 4] = FixedArray.filled(
+    u_ddi.D3d11_1DdiArgSignatureEntry2.new(SystemValue: 1_u32, Register: 0_u32, Mask: 0x0F_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8, RegisterComponentType: 3_u32, MinPrecision: 0_u32)
+  )
+  out_s[1] = u_ddi.D3d11_1DdiArgSignatureEntry2.new(SystemValue: 0_u32, Register: 1_u32, Mask: 0x01_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8, RegisterComponentType: 2_u32, MinPrecision: 0_u32)
+  out_s[2] = u_ddi.D3d11_1DdiArgSignatureEntry2.new(SystemValue: 0_u32, Register: 1_u32, Mask: 0x02_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8, RegisterComponentType: 2_u32, MinPrecision: 0_u32)
+  out_s[3] = u_ddi.D3d11_1DdiArgSignatureEntry2.new(SystemValue: 0_u32, Register: 1_u32, Mask: 0x04_u8, _pad0: 0_u8, _pad1: 0_u8, _pad2: 0_u8, RegisterComponentType: 2_u32, MinPrecision: 0_u32)
+  mut sigs3 = u_ddi.D3d10DdiArgStageIoSignatures.new(
+    pInputSignature: Mem.addr_of(in_s), NumInputSignatureEntries: 1_u32,
+    pOutputSignature: Mem.addr_of(out_s), NumOutputSignatureEntries: 4_u32
+  )
+  u_sm.register_shader_compiler_hook!(Ffi.fn_addr(u_sb.umd11_compile_sm4_to_spirv_cb))
+  u_sm.register_shader_compiler_typed_hook!(Ffi.fn_addr(u_sb.umd11_compile_sm4_to_spirv_typed_cb))
+  mut spv3_ptr: RawPtr = Ffi.null
+  mut spv3_len: UInt32 = 0_u32
+  mut h3: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  assert(u_sm.invoke_shader_compiler_hook(Mem.addr_of(vs3_code), Mem.addr_of(sigs3), u_sm.STAGE_VS, Mem.addr_of(spv3_ptr), Mem.addr_of(spv3_len), Mem.addr_of(h3)) == 1_i32)
+  assert(!Ffi.null?(spv3_ptr) && spv3_len >= 20_u32)
+  # MUST have exactly 1 BuiltIn Position (DEC_BUILT_IN=11, BI_POSITION=0), NOT 3!
+  test.eq!(spirv_count_decorate_u32(spv3_ptr, spv3_len, 11_u32, 0_u32), 1_u32)
+  # MUST have Component 1 (DEC_COMPONENT=31, val=1) and Component 2 (val=2) + 3 vars at Location 1 (DEC_LOCATION=30, val=1)
+  test.eq!(spirv_count_decorate_u32(spv3_ptr, spv3_len, 31_u32, 1_u32), 1_u32)
+  test.eq!(spirv_count_decorate_u32(spv3_ptr, spv3_len, 31_u32, 2_u32), 1_u32)
+  test.eq!(spirv_count_decorate_u32(spv3_ptr, spv3_len, 30_u32, 1_u32), 3_u32)
+  # MUST honor RegisterComponentType=SINT32 (2) directly from D3D11_1DDIARG_SIGNATURE_ENTRY2!
+  assert(spirv_has_sint32_input_var(spv3_ptr, spv3_len))
+  cc_heap.win_heap_free(spv3_ptr, spv3_len.to_u64, 16_u64)
+
+  # Bug E1 Part 1: scan_sm4_texel_buf_srv_mask detects dcl_resource_buffer t0 (dim=1) vs texture2d t1 (dim=3)
+  mut ps_tbuf: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
+  ps_tbuf[0] = 0x0000_0040_u32 # ps_4_0
+  ps_tbuf[1] = 16_u32
+  # dcl_resource_buffer (uint) t0: op=88, dim=1<<11, len=4; operand OPER_RESOURCE(7)<<12 | idim(1)<<20 = 0x0010_7000; slot=0; ret=0x4444
+  ps_tbuf[2] = (4_u32 << 24_u32) | (1_u32 << 11_u32) | 88_u32; ps_tbuf[3] = 0x0010_7000_u32; ps_tbuf[4] = 0_u32; ps_tbuf[5] = 0x0000_4444_u32
+  # dcl_resource_texture2d (float) t1: op=88, dim=3<<11, len=4; slot=1; ret=0x5555
+  ps_tbuf[6] = (4_u32 << 24_u32) | (3_u32 << 11_u32) | 88_u32; ps_tbuf[7] = 0x0010_7000_u32; ps_tbuf[8] = 1_u32; ps_tbuf[9] = 0x0000_5555_u32
+  # dcl_resource_buffer (float) t3: op=88, dim=1<<11, len=4; slot=3
+  ps_tbuf[10] = (4_u32 << 24_u32) | (1_u32 << 11_u32) | 88_u32; ps_tbuf[11] = 0x0010_7000_u32; ps_tbuf[12] = 3_u32; ps_tbuf[13] = 0x0000_5555_u32
+  # dcl_output o0.xyzw + ret
+  ps_tbuf[14] = (1_u32 << 24_u32) | 62_u32
+  ps_tbuf[15] = (1_u32 << 24_u32) | 58_u32
+  test.eq!(u_t0.scan_sm4_texel_buf_srv_mask(Mem.addr_of(ps_tbuf)), 0x0009_u32) # bits 0 and 3 (t0 and t3), NOT t1!
+  test.eq!(u_sm.stage_desc_binding_type_masked(30_u32, 0x0009_u32), u_sm.VK_DESC_TYPE_UNIFORM_TEXEL_BUFFER)
+  test.eq!(u_sm.stage_desc_binding_type_masked(31_u32, 0x0009_u32), u_sm.VK_DESC_TYPE_SAMPLED_IMAGE)
+  test.eq!(u_sm.stage_desc_binding_type_masked(33_u32, 0x0009_u32), u_sm.VK_DESC_TYPE_UNIFORM_TEXEL_BUFFER)
+
+  # Bug E1 Part 2: Live mock GPU Buffer SRV (DXGI_FORMAT_R8_UINT) -> VkBufferView + tbuf descriptor variant & pipeline layout!
+  shm_len: UInt64 = 1048576_u64
+  mut shm_buf = Array[UInt8].filled(shm_len, 0_u8)
+  shm_ptr = shm_buf.as_ptr
+  u_hcmd.write_u32_at!(shm_ptr, cc_tr.SB_OFF_MAGIC, cc_tr.HELIOS_SHM_MAGIC_U32)
+  u_hcmd.write_u32_at!(shm_ptr, cc_tr.SB_OFF_QUEUE_COUNT, 4_u32)
+  u_hcmd.write_u64_at!(shm_ptr, cc_tr.SB_OFF_STATUS_BLOCK_OFFSET, 0x1000_u64)
+  u_hcmd.write_u64_at!(shm_ptr, cc_tr.SB_OFF_QUEUE_TABLE_OFFSET, 0x2000_u64)
+  u_hcmd.write_u32_at!(shm_ptr, cc_tr.SB_OFF_MAX_INLINE_PACKET_BYTES, 4096_u32)
+  u_hcmd.write_u64_at!(shm_ptr, cc_tr.SB_OFF_COHERENT_HEAP_OFFSET, 0x80000_u64)
+  u_hcmd.write_u64_at!(shm_ptr, cc_tr.SB_OFF_COHERENT_HEAP_SIZE, 0x40000_u64)
+  q0_off: UInt64 = 0x2000_u64
+  u_hcmd.write_u64_at!(shm_ptr, q0_off + cc_tr.QPC_OFF_CMD_RING_OFFSET, 0x10000_u64)
+  u_hcmd.write_u64_at!(shm_ptr, q0_off + cc_tr.QPC_OFF_CMD_RING_CAPACITY, 131072_u64)
+  u_hcmd.write_u64_at!(shm_ptr, q0_off + cc_tr.QPC_OFF_COMP_RING_OFFSET, 0x40000_u64)
+  u_hcmd.write_u64_at!(shm_ptr, q0_off + cc_tr.QPC_OFF_COMP_RING_CAPACITY, 131072_u64)
+  mut comp_pos: UInt64 = 0_u64
+  mut r_ctx: FixedArray[UInt64, 1] = FixedArray.filled(11_u64)
+  push_mock_comp_pkt!(shm_ptr, q0_off, 0x40000_u64, mut comp_pos, cc_gw.OP_CTRL_CREATE_CONTEXT, 1_u64, Mem.addr_of(r_ctx), 8_u64)
+  mut r_dev: FixedArray[UInt8, 24] = FixedArray.filled(0_u8)
+  push_mock_comp_pkt!(shm_ptr, q0_off, 0x40000_u64, mut comp_pos, cc_gw.OP_VK_CREATE_DEVICE, 2_u64, Mem.addr_of(r_dev), 18_u64)
+  mut r_ok: FixedArray[UInt8, 24] = FixedArray.filled(0_u8)
+  r_ok_p = Mem.addr_of(r_ok)
+  u_hcmd.write_u32_at!(r_ok_p, 0_u64, 0_u32)
+  u_hcmd.write_u64_at!(r_ok_p, 4_u64, 524288_u64)
+  u_hcmd.write_u64_at!(r_ok_p, 12_u64, 256_u64)
+  u_hcmd.write_u32_at!(r_ok_p, 20_u64, 3_u32)
+  mut sq: UInt64 = 3_u64
+  while sq <= 200_u64
+    push_mock_comp_pkt!(shm_ptr, q0_off, 0x40000_u64, mut comp_pos, cc_gw.OP_VK_CREATE_BUFFER_VIEW, sq, r_ok_p, 24_u64)
+    sq += 1_u64
+  end
+  trusted(reason: "install synthetic SHM buffer for Bug E1/E2 regression test") do
+    TEST_MOCK_SHM_BASE = cc_heap.fs_ptr_to_u64(shm_ptr)
+    TEST_MOCK_SHM_LEN = shm_len
+  end
+  u_adp.register_adapter_hooks!(Ffi.fn_addr(u_t12.fill_d3d11_1_device_funcs!), Ffi.fn_addr(u_dxgi.fill_dxgi1_5_base_funcs!), Ffi.null)
+  mut adp_obj = u_sm.Umd11Adapter.new(
+    magic: u_sm.UMD11_ADAPTER_MAGIC, iface_version: u_ddi.D3DWDDM2_0_DDI_INTERFACE_VERSION,
+    build_version: u_ddi.D3DWDDM2_0_DDI_BUILD_VERSION, flags: 0_u32,
+    h_rt_adapter: Ffi.null, p_adapter_callbacks: Ffi.null,
+    shm_total_size: shm_len, next_context_id: 1_u32, active_devices: 0_u32
+  )
+  mut kt_tbl: FixedArray[RawPtr, 48] = FixedArray.filled(Ffi.null)
+  kt_tbl[u_hcmd.KTCB_ESCAPE.to_u64] = Ffi.fn_addr(test_mock_kmd_escape_cb)
+  mut dev_mem = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Device](), 0_u8)
+  mut dev_funcs = u_ddi.D3d11_1DdiDeviceFuncs.new(slots: FixedArray.filled(Ffi.null))
+  mut dxgi_funcs = u_ddi.Dxgi1_5DdiBaseFunctions.new(slots: FixedArray.filled(Ffi.null))
+  dxgi_base = u_ddi.DxgiDdiBaseArgs.new(pDXGIBaseCallbacks: Ffi.null, pDXGIDDIBaseFunctions: Mem.addr_of(dxgi_funcs))
+  mut cd = u_ddi.D3d10DdiArgCreateDeviceWdk.new(
+    hRTDevice: Ffi.null, Interface: u_ddi.D3DWDDM2_0_DDI_INTERFACE_VERSION, Version: u_ddi.D3DWDDM2_0_DDI_BUILD_VERSION,
+    pKTCallbacks: Mem.addr_of(kt_tbl), pWddm2_0DeviceFuncs: Mem.addr_of(dev_funcs), hDrvDevice: dev_mem.as_ptr,
+    DXGIBaseDDI: dxgi_base, hRTCoreLayer: Ffi.null, pUMCallbacks: Ffi.null,
+    Flags: 0_u32, ppfnRetrieveSubObject: Ffi.null
+  )
+  assert(u_adp.umd11_create_device(Mem.addr_of(adp_obj), Mem.addr_of(cd)) == u_ddi.S_OK)
+  h_dev = dev_mem.as_ptr
+  assert(u_sm.device_gpu_ready?(h_dev))
+  assert(u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_dummy_bv]()) != 0_u64)
+
+  # Create 512 KiB Dynamic Buffer (exact DirectWrite glyph atlas) + DXGI_FORMAT_R8_UINT Buffer SRV
+  mut mip_buf = u_ddi.D3d10DdiMipInfo.new(TexelWidth: 524288_u32, TexelHeight: 1_u32, TexelDepth: 1_u32, PhysicalWidth: 524288_u32, PhysicalHeight: 1_u32, PhysicalDepth: 1_u32)
+  mut cr_buf = u_ddi.D3d11DdiArgCreateResource.new(
+    pMipInfoList: Mem.addr_of(mip_buf), pInitialDataUP: Ffi.null,
+    ResourceDimension: u_ddi.D3D10DDIRESOURCE_BUFFER, Usage: u_ddi.D3D10_DDI_USAGE_DYNAMIC,
+    BindFlags: u_ddi.D3D10_DDI_BIND_SHADER_RESOURCE, MapFlags: u_ddi.D3D10_DDI_MAP_WRITE, MiscFlags: 0_u32,
+    Format: 0_u32, SampleDesc: u_ddi.DxgiSampleDesc.new(Count: 1_u32, Quality: 0_u32),
+    MipLevels: 1_u32, ArraySize: 1_u32, pPrimaryDesc: Ffi.null, ByteStride: 0_u32, DecoderBufferType: 0_u32, TextureLayout: 0_u32
+  )
+  mut res_buf = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Resource](), 0_u8)
+  u_t0.ddi_create_resource(h_dev, Mem.addr_of(cr_buf), res_buf.as_ptr, Ffi.null)
+  assert(u_hcmd.read_u32_at(res_buf.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :is_buffer]()) == 1_u32)
+  assert(u_hcmd.read_u64_at(res_buf.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :vk_buf_h]()) != 0_u64)
+
+  mut srv_desc = Array[UInt8].filled(32_u64, 0_u8)
+  ptr_sz = Mem.size_of[RawPtr]()
+  u_hcmd.write_ptr_at!(srv_desc.as_ptr, 0_u64, res_buf.as_ptr)
+  u_hcmd.write_u32_at!(srv_desc.as_ptr, ptr_sz, u_fmts.DXGI_FORMAT_R8_UINT)
+  u_hcmd.write_u32_at!(srv_desc.as_ptr, ptr_sz + 4_u64, u_ddi.D3D10DDIRESOURCE_BUFFER)
+  u_hcmd.write_u32_at!(srv_desc.as_ptr, ptr_sz + 8_u64, 0_u32)        # FirstElement
+  u_hcmd.write_u32_at!(srv_desc.as_ptr, ptr_sz + 12_u64, 524288_u32)  # NumElements
+  mut srv_bv = Array[UInt8].filled(Mem.size_of[u_sm.Umd11View](), 0_u8)
+  u_t0.ddi_create_srv(h_dev, srv_desc.as_ptr, srv_bv.as_ptr, Ffi.null)
+  bv_h = u_hcmd.read_u64_at(srv_bv.as_ptr, Mem.offset_of[u_sm.Umd11View, :host_view_handle]())
+  assert(bv_h != 0_u64)
+  assert((u_hcmd.read_u32_at(srv_bv.as_ptr, Mem.offset_of[u_sm.Umd11View, :uav_flags]()) & u_sm.VIEW_FLAG_BUFFER_VIEW) != 0_u32)
+
+  # Resolve per-tbuf_mask PipelineLayout & DescriptorSet for ps_tbuf_mask=0x1 (DirectWrite PS t0!)
+  mut pl_tbuf: UInt64 = 0_u64
+  mut ds_ps_tbuf: UInt64 = 0_u64
+  mut ds_vs_tbuf: UInt64 = 0_u64
+  assert(u_sm.device_resolve_desc_layout_and_sets!(h_dev, 1_u32, 0_u32, mut pl_tbuf, mut ds_ps_tbuf, mut ds_vs_tbuf))
+  assert(pl_tbuf != 0_u64 && pl_tbuf != u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_pipe_layout]()))
+  assert(ds_ps_tbuf != 0_u64 && ds_ps_tbuf != u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_ds_ps]()))
+  test.eq!(ds_vs_tbuf, u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_ds_vs]()))
+
+  # Bind Buffer SRV at PS slot 0 and sync descriptors cleanly -> cached slot 30 holds bv_h!
+  mut srv_arr_ptrs: FixedArray[RawPtr, 1] = FixedArray.filled(srv_bv.as_ptr)
+  u_t12.ddi_ps_set_srvs(h_dev, 0_u32, 1_u32, Mem.addr_of(srv_arr_ptrs))
+  assert(u_sm.device_sync_stage_descriptors!(h_dev, 1_u32, 0_u32, 0_u64, 0_u64))
+  vbase = Ffi.ptr_add(h_dev, Mem.offset_of[u_sm.Umd11Device, :tbuf_variants]())
+  vps_ch = Ffi.ptr_add(vbase, Mem.offset_of[u_sm.TbufDescVariant, :ds_ps_handles]())
+  test.eq!(u_hcmd.read_u64_at(vps_ch, 30_u64 * 8_u64), bv_h)
+
+  # Destroying the Buffer SRV MUST reset cached slot 30 back to vk_dummy_bv before destroy_buffer_view!
+  dummy_bv = u_hcmd.read_u64_at(h_dev, Mem.offset_of[u_sm.Umd11Device, :vk_dummy_bv]())
+  u_t0.ddi_destroy_view(h_dev, srv_bv.as_ptr)
+  test.eq!(u_hcmd.read_u64_at(vps_ch, 30_u64 * 8_u64), dummy_bv)
+  u_t0.ddi_destroy_resource(h_dev, res_buf.as_ptr)
+  u_t0.ddi_destroy_device(h_dev)
+end
+
+# Bug F Regression: DXGI_FORMAT_A8_UNORM RTV emulation on VK_FORMAT_R8_UNORM (Win11 XAML / Direct2D
+# Light-Theme glyph atlases: PS .a->.r splat, ClearRTV/ClearView alpha splat, blend factor/mask remap).
+trusted def test_d3d11_bug_f_a8_unorm_rtv_emulation!
+  # 1. Verify formal A8 blend factor & write mask helpers
+  test.eq!(u_fmts.a8_rt_blend_factor_to_r8(8_u32), 4_u32)   # DST_ALPHA -> DST_COLOR
+  test.eq!(u_fmts.a8_rt_blend_factor_to_r8(9_u32), 5_u32)   # ONE_MINUS_DST_ALPHA -> ONE_MINUS_DST_COLOR
+  test.eq!(u_fmts.a8_rt_blend_factor_to_r8(14_u32), 1_u32)  # SRC_ALPHA_SATURATE -> ONE
+  test.eq!(u_fmts.a8_rt_blend_factor_to_r8(6_u32), 6_u32)   # SRC_ALPHA unchanged
+  test.eq!(u_fmts.a8_rt_write_mask_to_r8(0x8_u32), 0xF_u32) # ALPHA-only write mask enables R8 write
+  test.eq!(u_fmts.a8_rt_write_mask_to_r8(0xF_u32), 0xF_u32)
+  test.eq!(u_fmts.a8_rt_write_mask_to_r8(0x7_u32), 0_u32)   # RGB-only write mask disables R8 write
+  test.eq!(u_fmts.a8_rt_write_mask_to_r8(0_u32), 0_u32)
+
+  # 2. Verify shader_bridge compiles distinct normal vs A8-splat SPIR-V for a PS writing (0,0,0,1)
+  u_sm.register_shader_compiler_hook!(Ffi.fn_addr(u_sb.umd11_compile_sm4_to_spirv_cb))
+  u_sm.register_shader_compiler_typed_hook!(Ffi.fn_addr(u_sb.umd11_compile_sm4_to_spirv_typed_cb))
+  mut ps_code: FixedArray[UInt32, 14] = FixedArray.filled(0_u32)
+  ps_code[0] = 0x0000_0040_u32 # ps_4_0
+  ps_code[1] = 14_u32
+  ps_code[2] = (3_u32 << 24_u32) | 101_u32 # dcl_output o0.xyzw
+  ps_code[3] = 0x0010_20F2_u32
+  ps_code[4] = 0_u32
+  ps_code[5] = (8_u32 << 24_u32) | 54_u32  # mov o0.xyzw, l(0, 0, 0, 1)
+  ps_code[6] = 0x0010_20F2_u32
+  ps_code[7] = 0_u32
+  ps_code[8] = 0x0000_4002_u32 # imm32 vec4
+  ps_code[9] = 0x0000_0000_u32
+  ps_code[10] = 0x0000_0000_u32
+  ps_code[11] = 0x0000_0000_u32
+  ps_code[12] = 0x3F80_0000_u32
+  ps_code[13] = (1_u32 << 24_u32) | 62_u32 # ret
+  mut out_sig = u_ddi.D3d11_1DdiArgSignatureEntry2.new(
+    SystemValue: 0_u32, Register: 0_u32, Mask: 0x0F_u8, _pad0: 0_u8, _pad1: 0_u16,
+    RegisterComponentType: 3_u32, MinPrecision: 0_u32
+  )
+  mut sigs = u_ddi.D3d10DdiArgStageIoSignatures.new(
+    pInputSignature: Ffi.null, NumInputSignatureEntries: 0_u32,
+    pOutputSignature: Mem.addr_of(out_sig), NumOutputSignatureEntries: 1_u32
+  )
+  spv_norm = match u_sb.compile_raw_sm4_for_umd11_typed!(Mem.addr_of(ps_code), Mem.addr_of(sigs), u_hcmd.STAGE_PS, 0_u32, 0_u32)
+    when Some(r) then r
+    when None    then assert(false); return
+  end
+  spv_a8 = match u_sb.compile_raw_sm4_for_umd11_typed!(Mem.addr_of(ps_code), Mem.addr_of(sigs), u_hcmd.STAGE_PS, 1_u32, 0_u32)
+    when Some(r) then r
+    when None    then assert(false); return
+  end
+  assert(spv_a8.spirv_bytes.size > spv_norm.spirv_bytes.size)
+
+  # 3. Synthetic SHM GPU session: create A8_UNORM RT, ClearRTV(0,0,0,1) -> R must equal 1.0f (0x3F800000),
+  #    and Draw with A8_UNORM RTV + PS -> lazily resolves alt_module_handle & splats BlendFactor.a!
+  shm_len: UInt64 = 1048576_u64
+  mut shm_buf = Array[UInt8].filled(shm_len, 0_u8)
+  shm_ptr = shm_buf.as_ptr
+  u_hcmd.write_u32_at!(shm_ptr, cc_tr.SB_OFF_MAGIC, cc_tr.HELIOS_SHM_MAGIC_U32)
+  u_hcmd.write_u32_at!(shm_ptr, cc_tr.SB_OFF_QUEUE_COUNT, 4_u32)
+  u_hcmd.write_u64_at!(shm_ptr, cc_tr.SB_OFF_STATUS_BLOCK_OFFSET, 0x1000_u64)
+  u_hcmd.write_u64_at!(shm_ptr, cc_tr.SB_OFF_QUEUE_TABLE_OFFSET, 0x2000_u64)
+  u_hcmd.write_u32_at!(shm_ptr, cc_tr.SB_OFF_MAX_INLINE_PACKET_BYTES, 4096_u32)
+  u_hcmd.write_u64_at!(shm_ptr, cc_tr.SB_OFF_COHERENT_HEAP_OFFSET, 0x80000_u64)
+  u_hcmd.write_u64_at!(shm_ptr, cc_tr.SB_OFF_COHERENT_HEAP_SIZE, 0x40000_u64)
+  q0_off: UInt64 = 0x2000_u64
+  u_hcmd.write_u64_at!(shm_ptr, q0_off + cc_tr.QPC_OFF_CMD_RING_OFFSET, 0x10000_u64)
+  u_hcmd.write_u64_at!(shm_ptr, q0_off + cc_tr.QPC_OFF_CMD_RING_CAPACITY, 131072_u64)
+  u_hcmd.write_u64_at!(shm_ptr, q0_off + cc_tr.QPC_OFF_COMP_RING_OFFSET, 0x40000_u64)
+  u_hcmd.write_u64_at!(shm_ptr, q0_off + cc_tr.QPC_OFF_COMP_RING_CAPACITY, 131072_u64)
+  mut comp_pos: UInt64 = 0_u64
+  mut r_ctx: FixedArray[UInt64, 1] = FixedArray.filled(13_u64)
+  push_mock_comp_pkt!(shm_ptr, q0_off, 0x40000_u64, mut comp_pos, cc_gw.OP_CTRL_CREATE_CONTEXT, 1_u64, Mem.addr_of(r_ctx), 8_u64)
+  mut r_dev: FixedArray[UInt8, 24] = FixedArray.filled(0_u8)
+  push_mock_comp_pkt!(shm_ptr, q0_off, 0x40000_u64, mut comp_pos, cc_gw.OP_VK_CREATE_DEVICE, 2_u64, Mem.addr_of(r_dev), 18_u64)
+  mut r_ok: FixedArray[UInt8, 24] = FixedArray.filled(0_u8)
+  r_ok_p = Mem.addr_of(r_ok)
+  u_hcmd.write_u32_at!(r_ok_p, 0_u64, 0_u32)
+  u_hcmd.write_u64_at!(r_ok_p, 4_u64, 65536_u64)
+  u_hcmd.write_u64_at!(r_ok_p, 12_u64, 256_u64)
+  u_hcmd.write_u32_at!(r_ok_p, 20_u64, 3_u32)
+  mut sq: UInt64 = 3_u64
+  while sq <= 200_u64
+    push_mock_comp_pkt!(shm_ptr, q0_off, 0x40000_u64, mut comp_pos, cc_gw.OP_VK_CREATE_IMAGE, sq, r_ok_p, 24_u64)
+    sq += 1_u64
+  end
+  trusted(reason: "install synthetic SHM buffer for Bug F A8_UNORM RTV regression test") do
+    TEST_MOCK_SHM_BASE = cc_heap.fs_ptr_to_u64(shm_ptr)
+    TEST_MOCK_SHM_LEN = shm_len
+  end
+  u_adp.register_adapter_hooks!(Ffi.fn_addr(u_t12.fill_d3d11_1_device_funcs!), Ffi.fn_addr(u_dxgi.fill_dxgi1_5_base_funcs!), Ffi.null)
+  mut adp_obj = u_sm.Umd11Adapter.new(
+    magic: u_sm.UMD11_ADAPTER_MAGIC, iface_version: u_ddi.D3DWDDM2_0_DDI_INTERFACE_VERSION,
+    build_version: u_ddi.D3DWDDM2_0_DDI_BUILD_VERSION, flags: 0_u32,
+    h_rt_adapter: Ffi.null, p_adapter_callbacks: Ffi.null,
+    shm_total_size: shm_len, next_context_id: 1_u32, active_devices: 0_u32
+  )
+  mut kt_tbl: FixedArray[RawPtr, 48] = FixedArray.filled(Ffi.null)
+  kt_tbl[u_hcmd.KTCB_ESCAPE.to_u64] = Ffi.fn_addr(test_mock_kmd_escape_cb)
+  mut dev_mem = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Device](), 0_u8)
+  mut dev_funcs = u_ddi.D3d11_1DdiDeviceFuncs.new(slots: FixedArray.filled(Ffi.null))
+  mut dxgi_funcs = u_ddi.Dxgi1_5DdiBaseFunctions.new(slots: FixedArray.filled(Ffi.null))
+  dxgi_base = u_ddi.DxgiDdiBaseArgs.new(pDXGIBaseCallbacks: Ffi.null, pDXGIDDIBaseFunctions: Mem.addr_of(dxgi_funcs))
+  mut cd = u_ddi.D3d10DdiArgCreateDeviceWdk.new(
+    hRTDevice: Ffi.null, Interface: u_ddi.D3DWDDM2_0_DDI_INTERFACE_VERSION, Version: u_ddi.D3DWDDM2_0_DDI_BUILD_VERSION,
+    pKTCallbacks: Mem.addr_of(kt_tbl), pWddm2_0DeviceFuncs: Mem.addr_of(dev_funcs), hDrvDevice: dev_mem.as_ptr,
+    DXGIBaseDDI: dxgi_base, hRTCoreLayer: Ffi.null, pUMCallbacks: Ffi.null,
+    Flags: 0_u32, ppfnRetrieveSubObject: Ffi.null
+  )
+  assert(u_adp.umd11_create_device(Mem.addr_of(adp_obj), Mem.addr_of(cd)) == u_ddi.S_OK)
+  h_dev = dev_mem.as_ptr
+  assert(u_sm.device_gpu_ready?(h_dev))
+
+  mut mip64 = u_ddi.D3d10DdiMipInfo.new(TexelWidth: 64_u32, TexelHeight: 64_u32, TexelDepth: 1_u32, PhysicalWidth: 64_u32, PhysicalHeight: 64_u32, PhysicalDepth: 1_u32)
+  mut cr_a8 = u_ddi.D3d11DdiArgCreateResource.new(
+    pMipInfoList: Mem.addr_of(mip64), pInitialDataUP: Ffi.null,
+    ResourceDimension: u_ddi.D3D10DDIRESOURCE_TEXTURE2D, Usage: u_ddi.D3D10_DDI_USAGE_DEFAULT,
+    BindFlags: u_ddi.D3D10_DDI_BIND_RENDER_TARGET | u_ddi.D3D10_DDI_BIND_SHADER_RESOURCE, MapFlags: 0_u32, MiscFlags: 0_u32,
+    Format: u_fmts.DXGI_FORMAT_A8_UNORM, SampleDesc: u_ddi.DxgiSampleDesc.new(Count: 1_u32, Quality: 0_u32),
+    MipLevels: 1_u32, ArraySize: 1_u32, pPrimaryDesc: Ffi.null, ByteStride: 0_u32, DecoderBufferType: 0_u32, TextureLayout: 0_u32
+  )
+  mut res_a8 = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Resource](), 0_u8)
+  u_t0.ddi_create_resource(h_dev, Mem.addr_of(cr_a8), res_a8.as_ptr, Ffi.null)
+  mut rtv_d = Array[UInt8].filled(32_u64, 0_u8)
+  u_hcmd.write_vtable_slot!(rtv_d.as_ptr, 0_u32, res_a8.as_ptr)
+  u_hcmd.write_u32_at!(rtv_d.as_ptr, Mem.size_of[RawPtr](), u_fmts.DXGI_FORMAT_A8_UNORM)
+  u_hcmd.write_u32_at!(rtv_d.as_ptr, Mem.size_of[RawPtr]() + 4_u64, u_ddi.D3D10DDIRESOURCE_TEXTURE2D)
+  mut rtv_a8 = Array[UInt8].filled(Mem.size_of[u_sm.Umd11View](), 0_u8)
+  u_t0.ddi_create_rtv(h_dev, rtv_d.as_ptr, rtv_a8.as_ptr, Ffi.null)
+
+  # Clear A8_UNORM RTV with (0.0, 0.0, 0.0, 0.75) -> CLEAR_COLOR_IMAGE R channel MUST be 0x3F400000!
+  mut rec0 = u_sm.device_load_hcmd_rec(h_dev)
+  _ = rec0.begin!
+  u_sm.device_store_hcmd_rec!(h_dev, rec0)
+  mut clr_a8: FixedArray[Float32, 4] = FixedArray.filled(0.0_f32)
+  clr_a8[3] = 0.75_f32
+  u_t0.ddi_clear_render_target_view(h_dev, rtv_a8.as_ptr, Mem.addr_of(clr_a8))
+  rec1 = u_sm.device_load_hcmd_rec(h_dev)
+  cc_p = hcmd_find_op_payload(rec1.buf_ptr, rec1.len, cc_wk.CMD_OP_CLEAR_COLOR_IMAGE, 0_u32)
+  assert(!Ffi.null?(cc_p))
+  # Payload: image(8), layout(4), pad(4), r(4), g(4), b(4), a(4)
+  test.eq!(u_hcmd.read_u32_at(cc_p, 16_u64), 0x3F40_0000_u32)
+
+  # Create PS -> retains raw_code_ptr; resolve for normal RT returns base, for A8 RT lazily compiles alt_module_handle!
+  mut ps_obj = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Shader](), 0_u8)
+  u_t0.ddi_create_pixel_shader(h_dev, Mem.addr_of(ps_code), ps_obj.as_ptr, Ffi.null, Mem.addr_of(sigs))
+  ps_base = u_hcmd.read_u64_at(ps_obj.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :host_module_handle]())
+  assert(ps_base != 0_u64)
+  assert(!Ffi.null?(u_hcmd.read_ptr_at(ps_obj.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :raw_code_ptr]())))
+  test.eq!(u_sm.device_resolve_ps_module!(h_dev, ps_obj.as_ptr, false), ps_base)
+  ps_a8_h = u_sm.device_resolve_ps_module!(h_dev, ps_obj.as_ptr, true)
+  assert(ps_a8_h != 0_u64 && ps_a8_h != ps_base)
+  test.eq!(u_sm.device_resolve_ps_module!(h_dev, ps_obj.as_ptr, true), ps_a8_h)
+
+  u_t0.ddi_destroy_shader(h_dev, ps_obj.as_ptr)
+  u_t0.ddi_destroy_view(h_dev, rtv_a8.as_ptr)
+  u_t0.ddi_destroy_resource(h_dev, res_a8.as_ptr)
+  u_t0.ddi_destroy_device(h_dev)
+end
+
 def main -> Int32
   test.describe("Helios UMD11 (D3D11.1 + DXGI 1.5 WDDM 2.x)") do |mut s|
     s.it!("cross-ABI layouts and helios-client-core contract parity") do
@@ -1274,6 +2257,513 @@ def main -> Int32
     s.it!("WDDM 2.x pfnCreateContextVirtualCb, pfnAllocateCb/DeallocateCb, OpenResource & pfnPresentCb") do
       trusted(reason: "exercise live WDDM 2.x KMD allocation, context, OpenResource & DXGI PresentCb wiring") do
         test_wddm_kmd_alloc_open_context_and_dxgi_present_cb!
+      end
+    end
+    s.it!("Bug C1-C4 regressions: MSAA ResolveSubresource, ClearView p_rects, Depth/Stencil & View slices") do
+      trusted(reason: "exercise MSAA resolve, ClearView sub-rects, stencil-only draw & view slice parsing") do
+        test_d3d11_msaa_resolve_clearview_stencil_and_views!
+      end
+    end
+    s.it!("Bug D1-D2 regressions: Direct2D integer VS input typing & Dynamic Texture2D GPU readback") do
+      trusted(reason: "exercise integer VS ISGN typing (R16G16_SINT/R32G32_UINT) and Dynamic Texture2D GPU readback") do
+        test_d3d11_int_vertex_inputs_and_dynamic_tex_readback!
+      end
+    end
+    s.it!("Bug E1-E2 regressions: DirectWrite Buffer<uint> VkBufferView SRV & 20B D3D11_1DDIARG_SIGNATURE_ENTRY2") do
+      trusted(reason: "exercise Buffer<uint> R8_UINT VkBufferView SRV + tbuf descriptor variant and 20B SignatureEntry2 split components") do
+        test_d3d11_bug_e1_texel_buffer_srv_and_bug_e2_signature_entry2!
+      end
+    end
+    s.it!("Bug F regression: DXGI_FORMAT_A8_UNORM RTV alpha-to-R8 PS splat, clear & blend remap") do
+      trusted(reason: "exercise A8_UNORM RTV alpha-to-R8 PS swizzle, ClearRTV splat & blend factor/mask remap") do
+        test_d3d11_bug_f_a8_unorm_rtv_emulation!
+      end
+    end
+    s.it!("Bug H1-H2 regressions: Dynamic buffer NOOVERWRITE zero-readback/zero-stall & 8-slot descriptor ring") do
+      # Bug H1: Dynamic buffer MAP_WRITE_DISCARD / MAP_WRITE_NOOVERWRITE never stalls/reads back GPU
+      assert(!u_sm.dynamic_map_needs_gpu_readback?(true, false, u_ddi.D3D10_DDI_MAP_WRITE_DISCARD))
+      assert(!u_sm.dynamic_map_needs_gpu_readback?(true, true, u_ddi.D3D10_DDI_MAP_WRITE_NOOVERWRITE))
+      assert(u_sm.dynamic_map_needs_gpu_readback?(true, false, u_ddi.D3D10_DDI_MAP_WRITE_NOOVERWRITE))
+      assert(u_sm.dynamic_map_needs_gpu_readback?(false, true, u_ddi.D3D10_DDI_MAP_READ))
+      assert(!u_sm.dynamic_unmap_needs_gpu_stall?(true, u_ddi.D3D10_DDI_MAP_WRITE_NOOVERWRITE))
+      assert(u_sm.dynamic_unmap_needs_gpu_stall?(true, u_ddi.D3D10_DDI_MAP_WRITE_DISCARD))
+      assert(!u_sm.dynamic_unmap_needs_gpu_stall?(false, u_ddi.D3D10_DDI_MAP_READ))
+      # Bug H2: 8-slot descriptor ring rotates 7 times before requiring a GPU flush/wait
+      assert(u_sm.desc_ring_can_rotate?(0_u32, 8_u32))
+      assert(u_sm.desc_ring_can_rotate?(6_u32, 8_u32))
+      assert(!u_sm.desc_ring_can_rotate?(7_u32, 8_u32))
+      assert(u_sm.desc_ring_next_slot(0_u32, 8_u32) == 1_u32)
+      assert(u_sm.desc_ring_next_slot(7_u32, 8_u32) == 0_u32)
+    end
+    s.it!("Fase 2.1: Multiple Render Targets (up to 8 RTVs) & Independent Blend state parsing") do
+      # Verified pure helpers
+      assert(u_sm.mrt_clamp_rt_count(0_u32) == 0_u32)
+      assert(u_sm.mrt_clamp_rt_count(2_u32) == 2_u32)
+      assert(u_sm.mrt_clamp_rt_count(8_u32) == 8_u32)
+      assert(u_sm.mrt_clamp_rt_count(12_u32) == 8_u32)
+      assert(u_sm.mrt_effective_blend_slot(0_u32, 0_u32) == 0_u32)
+      assert(u_sm.mrt_effective_blend_slot(3_u32, 0_u32) == 0_u32)
+      assert(u_sm.mrt_effective_blend_slot(3_u32, 1_u32) == 3_u32)
+      assert(u_sm.mrt_effective_blend_slot(7_u32, 1_u32) == 7_u32)
+      assert(u_sm.ddi_blend_rt_desc_offset(0_u32) == 8_u64)
+      assert(u_sm.ddi_blend_rt_desc_offset(1_u32) == 48_u64)
+      assert(u_sm.ddi_blend_rt_desc_offset(7_u32) == 288_u64)
+
+      # img_in_rt_list? SRV-RTV aliasing check across all bound RTVs
+      mut rt_list: FixedArray[UInt64, 8] = FixedArray.filled(0_u64)
+      rt_list[0] = 0x1001_u64
+      rt_list[1] = 0x2002_u64
+      rt_list[3] = 0x4004_u64
+      assert(!u_sm.img_in_rt_list?(0_u64, rt_list, 4_u32))
+      assert(u_sm.img_in_rt_list?(0x1001_u64, rt_list, 4_u32))
+      assert(u_sm.img_in_rt_list?(0x2002_u64, rt_list, 4_u32))
+      assert(u_sm.img_in_rt_list?(0x4004_u64, rt_list, 4_u32))
+      assert(!u_sm.img_in_rt_list?(0x4004_u64, rt_list, 2_u32))
+      assert(!u_sm.img_in_rt_list?(0x9999_u64, rt_list, 4_u32))
+
+      # D3D11_1_DDI_BLEND_DESC with IndependentBlendEnable = 1 across 8 RTs
+      trusted(reason: "verify ddi_create_blend_state parses all 8 RenderTarget blend entries") do
+        mut bs_desc = Array[UInt8].filled(328_u64, 0_u8)
+        u_hcmd.write_u32_at!(bs_desc.as_ptr, 4_u64, 1_u32) # IndependentBlendEnable = TRUE
+        # RT0: BlendEnable=1, Src=SRC_ALPHA(5)->6, Dst=INV_SRC_ALPHA(6)->7, Op=ADD(1)->0, WriteMask=0xF
+        b0 = u_sm.ddi_blend_rt_desc_offset(0_u32)
+        u_hcmd.write_u32_at!(bs_desc.as_ptr, b0, 1_u32)
+        u_hcmd.write_u32_at!(bs_desc.as_ptr, b0 + 8_u64, 5_u32)
+        u_hcmd.write_u32_at!(bs_desc.as_ptr, b0 + 12_u64, 6_u32)
+        u_hcmd.write_u32_at!(bs_desc.as_ptr, b0 + 16_u64, 1_u32)
+        u_hcmd.write_u32_at!(bs_desc.as_ptr, b0 + 20_u64, 2_u32)
+        u_hcmd.write_u32_at!(bs_desc.as_ptr, b0 + 24_u64, 1_u32)
+        u_hcmd.write_u32_at!(bs_desc.as_ptr, b0 + 28_u64, 1_u32)
+        bs_desc[(b0 + 36_u64).to_i64] = 0x0F_u8
+        # RT1: BlendEnable=0, WriteMask=0x5 (R|B)
+        b1 = u_sm.ddi_blend_rt_desc_offset(1_u32)
+        u_hcmd.write_u32_at!(bs_desc.as_ptr, b1, 0_u32)
+        u_hcmd.write_u32_at!(bs_desc.as_ptr, b1 + 8_u64, 2_u32)
+        u_hcmd.write_u32_at!(bs_desc.as_ptr, b1 + 12_u64, 1_u32)
+        u_hcmd.write_u32_at!(bs_desc.as_ptr, b1 + 16_u64, 1_u32)
+        bs_desc[(b1 + 36_u64).to_i64] = 0x05_u8
+        # RT7: BlendEnable=1, Src=ONE(2)->1, Dst=ONE(2)->1, Op=MAX(5)->4, WriteMask=0x3 (R|G)
+        b7 = u_sm.ddi_blend_rt_desc_offset(7_u32)
+        u_hcmd.write_u32_at!(bs_desc.as_ptr, b7, 1_u32)
+        u_hcmd.write_u32_at!(bs_desc.as_ptr, b7 + 8_u64, 2_u32)
+        u_hcmd.write_u32_at!(bs_desc.as_ptr, b7 + 12_u64, 2_u32)
+        u_hcmd.write_u32_at!(bs_desc.as_ptr, b7 + 16_u64, 5_u32)
+        bs_desc[(b7 + 36_u64).to_i64] = 0x03_u8
+
+        mut bs_obj = Array[UInt8].filled(Mem.size_of[u_sm.Umd11BlendState](), 0_u8)
+        u_t0.ddi_create_blend_state(Ffi.null, bs_desc.as_ptr, bs_obj.as_ptr, Ffi.null)
+        assert(u_hcmd.read_u32_at(bs_obj.as_ptr, Mem.offset_of[u_sm.Umd11BlendState, :independent_blend]()) == 1_u32)
+        rts_p = Ffi.ptr_add(bs_obj.as_ptr, Mem.offset_of[u_sm.Umd11BlendState, :rts]())
+        rsz = Mem.size_of[u_sm.Umd11RtBlendDesc]()
+        p0 = Ffi.ptr_add(rts_p, 0_u64)
+        p1 = Ffi.ptr_add(rts_p, rsz)
+        p7 = Ffi.ptr_add(rts_p, 7_u64 * rsz)
+        assert(u_hcmd.read_u32_at(p0, Mem.offset_of[u_sm.Umd11RtBlendDesc, :blend_enable]()) == 1_u32)
+        assert(u_hcmd.read_u32_at(p0, Mem.offset_of[u_sm.Umd11RtBlendDesc, :src_color]()) == 6_u32)
+        assert(u_hcmd.read_u32_at(p0, Mem.offset_of[u_sm.Umd11RtBlendDesc, :dst_color]()) == 7_u32)
+        assert(u_hcmd.read_u32_at(p0, Mem.offset_of[u_sm.Umd11RtBlendDesc, :write_mask]()) == 0x0F_u32)
+        assert(u_hcmd.read_u32_at(p1, Mem.offset_of[u_sm.Umd11RtBlendDesc, :blend_enable]()) == 0_u32)
+        assert(u_hcmd.read_u32_at(p1, Mem.offset_of[u_sm.Umd11RtBlendDesc, :write_mask]()) == 0x05_u32)
+        assert(u_hcmd.read_u32_at(p7, Mem.offset_of[u_sm.Umd11RtBlendDesc, :blend_enable]()) == 1_u32)
+        assert(u_hcmd.read_u32_at(p7, Mem.offset_of[u_sm.Umd11RtBlendDesc, :color_op]()) == 4_u32)
+        assert(u_hcmd.read_u32_at(p7, Mem.offset_of[u_sm.Umd11RtBlendDesc, :write_mask]()) == 0x03_u32)
+
+        # With IndependentBlendEnable = 0, RT0 is replicated to RT1..RT7!
+        u_hcmd.write_u32_at!(bs_desc.as_ptr, 4_u64, 0_u32)
+        u_t0.ddi_create_blend_state(Ffi.null, bs_desc.as_ptr, bs_obj.as_ptr, Ffi.null)
+        assert(u_hcmd.read_u32_at(p1, Mem.offset_of[u_sm.Umd11RtBlendDesc, :blend_enable]()) == 1_u32)
+        assert(u_hcmd.read_u32_at(p1, Mem.offset_of[u_sm.Umd11RtBlendDesc, :write_mask]()) == 0x0F_u32)
+        assert(u_hcmd.read_u32_at(p7, Mem.offset_of[u_sm.Umd11RtBlendDesc, :src_color]()) == 6_u32)
+      end
+    end
+
+    test "Fase 2.2 CS/UAV/GenerateMips verified kernels, SM5 CS mask scanner & DDI wiring" do
+      # 1. Formally verified cs_dispatch_groups_valid?
+      assert(!u_sm.cs_dispatch_groups_valid?(0_u32, 1_u32, 1_u32))
+      assert(!u_sm.cs_dispatch_groups_valid?(1_u32, 0_u32, 1_u32))
+      assert(!u_sm.cs_dispatch_groups_valid?(1_u32, 1_u32, 0_u32))
+      assert(!u_sm.cs_dispatch_groups_valid?(65536_u32, 1_u32, 1_u32))
+      assert(u_sm.cs_dispatch_groups_valid?(1_u32, 1_u32, 1_u32))
+      assert(u_sm.cs_dispatch_groups_valid?(4_u32, 1_u32, 1_u32))
+      assert(u_sm.cs_dispatch_groups_valid?(65535_u32, 65535_u32, 65535_u32))
+
+      # 2. Formally verified gen_mips_level_dim
+      assert(u_sm.gen_mips_level_dim(64_u32, 0_u32) == 64_u32)
+      assert(u_sm.gen_mips_level_dim(64_u32, 1_u32) == 32_u32)
+      assert(u_sm.gen_mips_level_dim(64_u32, 2_u32) == 16_u32)
+      assert(u_sm.gen_mips_level_dim(64_u32, 3_u32) == 8_u32)
+      assert(u_sm.gen_mips_level_dim(64_u32, 6_u32) == 1_u32)
+      assert(u_sm.gen_mips_level_dim(64_u32, 10_u32) == 1_u32)
+      assert(u_sm.gen_mips_level_dim(100_u32, 1_u32) == 50_u32)
+      assert(u_sm.gen_mips_level_dim(5_u32, 2_u32) == 1_u32)
+
+      # 3. Formally verified ABI_DXBC_CS binding slot mapping (matches binding_abi.dm!)
+      assert(u_sm.uav_binding_slot(0_u32) == 158_u32)
+      assert(u_sm.uav_binding_slot(7_u32) == 165_u32)
+      assert(u_sm.uav_counter_binding_slot(0_u32) == 222_u32)
+      assert(u_sm.uav_counter_binding_slot(7_u32) == 229_u32)
+      assert(u_sm.cs_desc_slot_binding(0_u32) == 0_u32)
+      assert(u_sm.cs_desc_slot_binding(45_u32) == 45_u32)
+      assert(u_sm.cs_desc_slot_binding(46_u32) == 158_u32)
+      assert(u_sm.cs_desc_slot_binding(53_u32) == 165_u32)
+      assert(u_sm.cs_desc_slot_binding(54_u32) == 222_u32)
+      assert(u_sm.cs_desc_slot_binding(61_u32) == 229_u32)
+      # Regression guard: 62 CS writes in 1 batch overflows 4064B SHM inline limit; 30 + 32 split fits!
+      assert(!u_sm.desc_update_batch_fits_shm?(62_u32))
+      assert(!u_sm.desc_update_batch_fits_shm?(60_u32))
+      assert(u_sm.desc_update_batch_fits_shm?(59_u32))
+      assert(u_sm.desc_update_batch_fits_shm?(30_u32))
+      assert(u_sm.desc_update_batch_fits_shm?(32_u32))
+
+      # 4. CS descriptor binding types per (tbuf_mask, ssbo_srv_mask, uav_img_mask)
+      assert(u_sm.cs_desc_binding_type(0_u32, 0_u32, 0_u32, 0_u32) == u_sm.VK_DESC_TYPE_UNIFORM_BUFFER)
+      assert(u_sm.cs_desc_binding_type(14_u32, 0_u32, 0_u32, 0_u32) == u_sm.VK_DESC_TYPE_SAMPLER)
+      assert(u_sm.cs_desc_binding_type(30_u32, 0_u32, 0_u32, 0_u32) == u_sm.VK_DESC_TYPE_SAMPLED_IMAGE)
+      assert(u_sm.cs_desc_binding_type(30_u32, 1_u32, 0_u32, 0_u32) == u_sm.VK_DESC_TYPE_UNIFORM_TEXEL_BUFFER)
+      assert(u_sm.cs_desc_binding_type(31_u32, 0_u32, 2_u32, 0_u32) == u_sm.VK_DESC_TYPE_STORAGE_BUFFER)
+      assert(u_sm.cs_desc_binding_type(46_u32, 0_u32, 0_u32, 0_u32) == u_sm.VK_DESC_TYPE_STORAGE_BUFFER)
+      assert(u_sm.cs_desc_binding_type(46_u32, 0_u32, 0_u32, 1_u32) == u_sm.VK_DESC_TYPE_STORAGE_IMAGE)
+      assert(u_sm.cs_desc_binding_type(54_u32, 0_u32, 0_u32, 1_u32) == u_sm.VK_DESC_TYPE_STORAGE_BUFFER)
+
+      # 5. SM5 CS bytecode mask scanner (dcl_uav_typed u0, dcl_uav_raw u1, dcl_resource_raw t1, dcl_resource_structured t2)
+      trusted(reason: "verify scan_sm4_cs_masks extracts exact SSBO SRV and typed UAV image bitmasks") do
+        mut code = Array[UInt32].filled(18_u64, 0_u32)
+        code[0] = 0x0005_0050_u32 # cs_5_0
+        code[1] = 18_u32          # total dwords
+        # dcl_uav_typed u0 (op=156, ilen=4)
+        code[2] = 156_u32 | (4_u32 << 24_u32)
+        code[3] = (30_u32 << 12_u32) | (1_u32 << 20_u32) # OPER_UAV, 1D imm index
+        code[4] = 0_u32 # u0
+        code[5] = 0x5555_u32
+        # dcl_uav_raw u1 (op=157, ilen=3) -> NOT an image UAV
+        code[6] = 157_u32 | (3_u32 << 24_u32)
+        code[7] = (30_u32 << 12_u32) | (1_u32 << 20_u32)
+        code[8] = 1_u32 # u1
+        # dcl_resource_raw t1 (op=161, ilen=3)
+        code[9] = 161_u32 | (3_u32 << 24_u32)
+        code[10] = (7_u32 << 12_u32) | (1_u32 << 20_u32)
+        code[11] = 1_u32 # t1
+        # dcl_resource_structured t2, 16 (op=162, ilen=4)
+        code[12] = 162_u32 | (4_u32 << 24_u32)
+        code[13] = (7_u32 << 12_u32) | (1_u32 << 20_u32)
+        code[14] = 2_u32 # t2
+        code[15] = 16_u32
+        # ret (op=62, ilen=1) + nop
+        code[16] = 62_u32 | (1_u32 << 24_u32)
+        code[17] = 56_u32 | (1_u32 << 24_u32)
+
+        mut ssbo_m: UInt32 = 0_u32
+        mut uav_img_m: UInt32 = 0_u32
+        u_t0.scan_sm4_cs_masks(code.as_ptr, mut ssbo_m, mut uav_img_m)
+        assert(ssbo_m == 6_u32)    # bits 1 and 2 (t1, t2)
+        assert(uav_img_m == 1_u32) # bit 0 (u0 only; u1 is raw buffer)
+      end
+
+      # 6. Offline DDI wiring: ddi_create_uav (Buffer & Texture2D), ddi_dispatch, ddi_dispatch_indirect, ddi_clear_uav_*, ddi_gen_mips
+      trusted(reason: "verify CS/UAV/GenerateMips DDI callbacks populate state cleanly") do
+        mut dev_mem = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Device](), 0_u8)
+        u_sm.init_device_in_place!(
+          dev_mem.as_ptr, Ffi.null, Ffi.null, Ffi.null, Ffi.null, Ffi.null, Ffi.null,
+          u_ddi.D3D11_1_DDI_INTERFACE_VERSION, 0_u32, 0_u32, 7_u32
+        )
+        # Create a buffer resource with ByteStride=16 and BIND_UNORDERED_ACCESS
+        mut mip_info = Array[UInt32].filled(4_u64, 0_u32)
+        mip_info[0] = 256_u32; mip_info[1] = 1_u32; mip_info[2] = 1_u32
+        mut cr = u_ddi.D3d11DdiArgCreateResource.new(
+          pMipInfoList: mip_info.as_ptr, pInitialDataUP: Ffi.null,
+          ResourceDimension: u_ddi.D3D10DDIRESOURCE_BUFFER,
+          Usage: u_ddi.D3D10_DDI_USAGE_DEFAULT,
+          BindFlags: u_ddi.D3D11_DDI_BIND_UNORDERED_ACCESS,
+          MapFlags: 0_u32, MiscFlags: 0_u32, Format: u_fmts.DXGI_FORMAT_R32_TYPELESS,
+          SampleDesc: u_ddi.DxgiSampleDesc.new(Count: 1_u32, Quality: 0_u32),
+          MipLevels: 1_u32, ArraySize: 1_u32, pPrimaryDesc: Ffi.null,
+          ByteStride: 16_u32, DecoderBufferType: 0_u32, TextureLayout: 0_u32
+        )
+        mut buf_res = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Resource](), 0_u8)
+        u_t0.ddi_create_resource(dev_mem.as_ptr, Mem.addr_of(cr), buf_res.as_ptr, Ffi.null)
+        assert(u_hcmd.read_u32_at(buf_res.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :byte_stride]()) == 16_u32)
+
+        # Create Buffer UAV (FirstElement=2, NumElements=8, Flags=RAW(1))
+        ptr_sz = Mem.size_of[RawPtr]()
+        mut uav_desc = Array[UInt8].filled(ptr_sz + 24_u64, 0_u8)
+        u_hcmd.write_ptr_at!(uav_desc.as_ptr, 0_u64, buf_res.as_ptr)
+        u_hcmd.write_u32_at!(uav_desc.as_ptr, ptr_sz, u_fmts.DXGI_FORMAT_R32_UINT)
+        u_hcmd.write_u32_at!(uav_desc.as_ptr, ptr_sz + 4_u64, u_ddi.D3D10DDIRESOURCE_BUFFER)
+        u_hcmd.write_u32_at!(uav_desc.as_ptr, ptr_sz + 8_u64, 2_u32)
+        u_hcmd.write_u32_at!(uav_desc.as_ptr, ptr_sz + 12_u64, 8_u32)
+        u_hcmd.write_u32_at!(uav_desc.as_ptr, ptr_sz + 16_u64, 1_u32)
+        mut uav_obj = Array[UInt8].filled(Mem.size_of[u_sm.Umd11View](), 0_u8)
+        u_t12.ddi_create_uav(dev_mem.as_ptr, uav_desc.as_ptr, uav_obj.as_ptr, Ffi.null)
+        assert(u_hcmd.read_u32_at(uav_obj.as_ptr, Mem.offset_of[u_sm.Umd11View, :view_kind]()) == 4_u32)
+        assert(u_hcmd.read_u32_at(uav_obj.as_ptr, Mem.offset_of[u_sm.Umd11View, :first_mip]()) == 2_u32)
+        assert(u_hcmd.read_u32_at(uav_obj.as_ptr, Mem.offset_of[u_sm.Umd11View, :mip_count]()) == 8_u32)
+        assert((u_hcmd.read_u32_at(uav_obj.as_ptr, Mem.offset_of[u_sm.Umd11View, :uav_flags]()) & u_sm.VIEW_FLAG_UAV_BUFFER) != 0_u32)
+
+        # Dispatch, DispatchIndirect, ClearUAV, GenMips record without crash
+        mut clr_u = Array[UInt32].filled(4_u64, 0x1234_5678_u32)
+        u_t12.ddi_clear_uav_uint(dev_mem.as_ptr, uav_obj.as_ptr, clr_u.as_ptr)
+        u_t12.ddi_clear_uav_float(dev_mem.as_ptr, uav_obj.as_ptr, clr_u.as_ptr)
+        u_t12.ddi_dispatch(dev_mem.as_ptr, 4_u32, 1_u32, 1_u32)
+        u_t12.ddi_dispatch_indirect(dev_mem.as_ptr, buf_res.as_ptr, 0_u32)
+        u_t12.ddi_gen_mips(dev_mem.as_ptr, uav_obj.as_ptr)
+        assert(u_hcmd.read_u64_at(dev_mem.as_ptr, Mem.offset_of[u_sm.Umd11Device, :dispatch_count]()) == 2_u64)
+
+        # 7. Real cs_5_0 compilation via shader_bridge -> helios-shader-compiler (imul + xor + ishl + store_raw with vThreadID.x!)
+        u_sm.register_shader_compiler_hook!(Ffi.fn_addr(u_sb.umd11_compile_sm4_to_spirv_cb))
+        mut cs_dw = Array[UInt32].with_capacity(48_u64)
+        cs_dw.push!(0x0005_0050_u32) # cs_5_0
+        cs_dw.push!(0_u32)           # total dwords (patched below)
+        # dcl_globalFlags refactoringAllowed (op=106, ilen=1, controls=1)
+        cs_dw.push!(106_u32 | (1_u32 << 11_u32) | (1_u32 << 24_u32))
+        # dcl_uav_raw u0 (op=157, ilen=3)
+        cs_dw.push!(157_u32 | (3_u32 << 24_u32))
+        cs_dw.push!((30_u32 << 12_u32) | (1_u32 << 20_u32))
+        cs_dw.push!(0_u32)
+        # dcl_input vThreadID.x (op=95, ilen=2)
+        cs_dw.push!(95_u32 | (2_u32 << 24_u32))
+        cs_dw.push!(2_u32 | (1_u32 << 4_u32) | (32_u32 << 12_u32))
+        # dcl_temps 1 (op=104, ilen=2)
+        cs_dw.push!(104_u32 | (2_u32 << 24_u32))
+        cs_dw.push!(1_u32)
+        # dcl_thread_group 8, 1, 1 (op=155, ilen=4)
+        cs_dw.push!(155_u32 | (4_u32 << 24_u32))
+        cs_dw.push!(8_u32); cs_dw.push!(1_u32); cs_dw.push!(1_u32)
+        # imul null, r0.x, vThreadID.x, l(16843009) (op=38, ilen=7)
+        cs_dw.push!(38_u32 | (7_u32 << 24_u32))
+        cs_dw.push!(13_u32 << 12_u32)                                       # null
+        cs_dw.push!(2_u32 | (1_u32 << 4_u32) | (1_u32 << 20_u32)); cs_dw.push!(0_u32) # r0.x
+        cs_dw.push!(2_u32 | (2_u32 << 2_u32) | (32_u32 << 12_u32))          # vThreadID.x
+        cs_dw.push!(1_u32 | (4_u32 << 12_u32)); cs_dw.push!(16843009_u32)   # l(16843009)
+        # xor r0.x, r0.x, l(2774143540) (op=87, ilen=7)
+        cs_dw.push!(87_u32 | (7_u32 << 24_u32))
+        cs_dw.push!(2_u32 | (1_u32 << 4_u32) | (1_u32 << 20_u32)); cs_dw.push!(0_u32) # r0.x
+        cs_dw.push!(2_u32 | (2_u32 << 2_u32) | (1_u32 << 20_u32)); cs_dw.push!(0_u32) # r0.x
+        cs_dw.push!(1_u32 | (4_u32 << 12_u32)); cs_dw.push!(2774143540_u32)
+        # ishl r0.y, vThreadID.x, l(2) (op=41, ilen=6)
+        cs_dw.push!(41_u32 | (6_u32 << 24_u32))
+        cs_dw.push!(2_u32 | (2_u32 << 4_u32) | (1_u32 << 20_u32)); cs_dw.push!(0_u32) # r0.y
+        cs_dw.push!(2_u32 | (2_u32 << 2_u32) | (32_u32 << 12_u32))          # vThreadID.x
+        cs_dw.push!(1_u32 | (4_u32 << 12_u32)); cs_dw.push!(2_u32)
+        # store_raw u0.x, r0.y, r0.x (op=166, ilen=7)
+        cs_dw.push!(166_u32 | (7_u32 << 24_u32))
+        cs_dw.push!(2_u32 | (1_u32 << 4_u32) | (30_u32 << 12_u32) | (1_u32 << 20_u32)); cs_dw.push!(0_u32) # u0.x
+        cs_dw.push!(2_u32 | (2_u32 << 2_u32) | (1_u32 << 4_u32) | (1_u32 << 20_u32)); cs_dw.push!(0_u32)   # r0.y
+        cs_dw.push!(2_u32 | (2_u32 << 2_u32) | (1_u32 << 20_u32)); cs_dw.push!(0_u32)                      # r0.x
+        # ret (op=62, ilen=1)
+        cs_dw.push!(62_u32 | (1_u32 << 24_u32))
+        cs_dw[1] = cs_dw.size.to_u32
+
+        mut cs_obj = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Shader](), 0_u8)
+        u_t12.ddi_create_compute_shader(dev_mem.as_ptr, cs_dw.as_ptr, cs_obj.as_ptr, Ffi.null)
+        assert(u_hcmd.read_u32_at(cs_obj.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :stage]()) == u_sm.STAGE_CS)
+        assert(u_hcmd.read_u32_at(cs_obj.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :spirv_len]()) >= 20_u32)
+        assert(u_hcmd.read_u32_at(cs_obj.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :uav_img_mask]()) == 0_u32)
+        u_t12.ddi_cs_set_shader(dev_mem.as_ptr, cs_obj.as_ptr)
+        mut uav_arr = Array[RawPtr].filled(1_u64, uav_obj.as_ptr)
+        u_t12.ddi_cs_set_uavs(dev_mem.as_ptr, 0_u32, 1_u32, uav_arr.as_ptr, Ffi.null)
+        u_t12.ddi_dispatch(dev_mem.as_ptr, 4_u32, 1_u32, 1_u32)
+        assert(u_hcmd.read_u64_at(dev_mem.as_ptr, Mem.offset_of[u_sm.Umd11Device, :dispatch_count]()) == 3_u64)
+        u_sm.register_shader_compiler_hook!(Ffi.null)
+
+        # 8. Fase 2.3: dynamic_tex2d_shadow_eligible? verified policy + Texture2D shadow lifecycle
+        assert(u_sm.dynamic_tex2d_shadow_eligible?(false, 2_u32, 1_u32, 1_u32, false, 16384_u64))
+        assert(u_sm.dynamic_tex2d_shadow_eligible?(false, 2_u32, 1_u32, 1_u32, false, 8388608_u64))
+        assert(!u_sm.dynamic_tex2d_shadow_eligible?(true, 2_u32, 1_u32, 1_u32, false, 16384_u64))
+        assert(!u_sm.dynamic_tex2d_shadow_eligible?(false, 0_u32, 1_u32, 1_u32, false, 16384_u64))
+        assert(!u_sm.dynamic_tex2d_shadow_eligible?(false, 3_u32, 1_u32, 1_u32, false, 16384_u64))
+        assert(!u_sm.dynamic_tex2d_shadow_eligible?(false, 2_u32, 2_u32, 1_u32, false, 16384_u64))
+        assert(!u_sm.dynamic_tex2d_shadow_eligible?(false, 2_u32, 1_u32, 2_u32, false, 16384_u64))
+        assert(!u_sm.dynamic_tex2d_shadow_eligible?(false, 2_u32, 1_u32, 1_u32, true, 16384_u64))
+        assert(!u_sm.dynamic_tex2d_shadow_eligible?(false, 2_u32, 1_u32, 1_u32, false, 0_u64))
+        assert(!u_sm.dynamic_tex2d_shadow_eligible?(false, 2_u32, 1_u32, 1_u32, false, 8388609_u64))
+
+        mut tex_mip = Array[UInt32].filled(6_u64, 0_u32)
+        tex_mip[0] = 64_u32; tex_mip[1] = 64_u32; tex_mip[2] = 1_u32
+        tex_mip[3] = 64_u32; tex_mip[4] = 64_u32; tex_mip[5] = 1_u32
+        mut cr_tex = u_ddi.D3d11DdiArgCreateResource.new(
+          pMipInfoList: tex_mip.as_ptr, pInitialDataUP: Ffi.null,
+          ResourceDimension: u_ddi.D3D10DDIRESOURCE_TEXTURE2D,
+          Usage: u_ddi.D3D10_DDI_USAGE_DYNAMIC,
+          BindFlags: u_ddi.D3D10_DDI_BIND_SHADER_RESOURCE,
+          MapFlags: 0x10000_u32, MiscFlags: 0_u32, Format: u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM,
+          SampleDesc: u_ddi.DxgiSampleDesc.new(Count: 1_u32, Quality: 0_u32),
+          MipLevels: 1_u32, ArraySize: 1_u32, pPrimaryDesc: Ffi.null,
+          ByteStride: 0_u32, DecoderBufferType: 0_u32, TextureLayout: 0_u32
+        )
+        mut dyn_tex = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Resource](), 0_u8)
+        u_t0.ddi_create_resource(dev_mem.as_ptr, Mem.addr_of(cr_tex), dyn_tex.as_ptr, Ffi.null)
+        mut mapped_sub = u_ddi.D3d10DdiMappedSubresource.new(pData: Ffi.null, RowPitch: 0_u32, DepthPitch: 0_u32)
+        u_t0.ddi_resource_map(dev_mem.as_ptr, dyn_tex.as_ptr, 0_u32, u_ddi.D3D10_DDI_MAP_WRITE_DISCARD, 0_u32, Mem.addr_of(mapped_sub))
+        dsh1 = u_hcmd.read_ptr_at(dyn_tex.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :dyn_shadow_ptr]())
+        dcl1 = u_hcmd.read_ptr_at(dyn_tex.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :dyn_clean_ptr]())
+        assert(!Ffi.null?(dsh1) && !Ffi.null?(dcl1) && mapped_sub.pData == dsh1)
+        u_t0.ddi_resource_unmap(dev_mem.as_ptr, dyn_tex.as_ptr, 0_u32)
+        u_hcmd.write_u32_at!(dyn_tex.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :dyn_shadow_valid](), 1_u32)
+        u_t0.ddi_resource_map(dev_mem.as_ptr, dyn_tex.as_ptr, 0_u32, u_ddi.D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0_u32, Mem.addr_of(mapped_sub))
+        assert(mapped_sub.pData == dsh1)
+        u_t0.ddi_resource_unmap(dev_mem.as_ptr, dyn_tex.as_ptr, 0_u32)
+        u_sm.invalidate_resource_dyn_shadow!(dyn_tex.as_ptr)
+        assert(u_hcmd.read_u32_at(dyn_tex.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :dyn_shadow_valid]()) == 0_u32)
+        u_t0.ddi_destroy_resource(dev_mem.as_ptr, dyn_tex.as_ptr)
+        assert(Ffi.null?(u_hcmd.read_ptr_at(dyn_tex.as_ptr, Mem.offset_of[u_sm.Umd11Resource, :dyn_shadow_ptr]())))
+
+        # 9. Fase 2.4: EVENT / TIMESTAMP_DISJOINT / TIMESTAMP / OCCLUSION / OCCLUSION_PREDICATE + Threading caps
+        assert(u_adp.build_d3d11_options_data().DriverCommandLists == 0_u32)
+        mut q_ev = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Query](), 0_u8)
+        mut q_arg: UInt32 = u_ddi.D3D10DDI_QUERY_EVENT
+        u_t12.ddi_create_query(dev_mem.as_ptr, Mem.addr_of(q_arg), q_ev.as_ptr, Ffi.null)
+        u_t12.ddi_query_end(dev_mem.as_ptr, q_ev.as_ptr)
+        mut ev_val: UInt32 = 0xDEAD_BEEF_u32
+        u_t12.ddi_query_get_data(dev_mem.as_ptr, q_ev.as_ptr, Mem.addr_of(ev_val), 4_u32, 0_u32)
+        assert(ev_val == 1_u32)
+
+        mut q_dis = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Query](), 0_u8)
+        q_arg = u_ddi.D3D10DDI_QUERY_TIMESTAMPDISJOINT
+        u_t12.ddi_create_query(dev_mem.as_ptr, Mem.addr_of(q_arg), q_dis.as_ptr, Ffi.null)
+        u_t12.ddi_query_begin(dev_mem.as_ptr, q_dis.as_ptr)
+        u_t12.ddi_query_end(dev_mem.as_ptr, q_dis.as_ptr)
+        mut dis_buf = Array[UInt8].filled(16_u64, 0xFF_u8)
+        u_t12.ddi_query_get_data(dev_mem.as_ptr, q_dis.as_ptr, dis_buf.as_ptr, 16_u32, 0_u32)
+        assert(u_hcmd.read_u64_at(dis_buf.as_ptr, 0_u64) == 1_000_000_000_u64)
+        assert(u_hcmd.read_u32_at(dis_buf.as_ptr, 8_u64) == 0_u32)
+        assert(u_hcmd.read_u32_at(dis_buf.as_ptr, 12_u64) == 0_u32)
+
+        mut q_ts = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Query](), 0_u8)
+        q_arg = u_ddi.D3D10DDI_QUERY_TIMESTAMP
+        u_t12.ddi_create_query(dev_mem.as_ptr, Mem.addr_of(q_arg), q_ts.as_ptr, Ffi.null)
+        u_t12.ddi_query_end(dev_mem.as_ptr, q_ts.as_ptr)
+        mut ts1: UInt64 = 0_u64
+        u_t12.ddi_query_get_data(dev_mem.as_ptr, q_ts.as_ptr, Mem.addr_of(ts1), 8_u32, 0_u32)
+        u_t12.ddi_query_end(dev_mem.as_ptr, q_ts.as_ptr)
+        mut ts2: UInt64 = 0_u64
+        u_t12.ddi_query_get_data(dev_mem.as_ptr, q_ts.as_ptr, Mem.addr_of(ts2), 8_u32, 0_u32)
+        assert(ts1 > 0_u64 && ts2 >= ts1)
+
+        mut q_occ = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Query](), 0_u8)
+        q_arg = u_ddi.D3D10DDI_QUERY_OCCLUSION
+        u_t12.ddi_create_query(dev_mem.as_ptr, Mem.addr_of(q_arg), q_occ.as_ptr, Ffi.null)
+        u_t12.ddi_query_begin(dev_mem.as_ptr, q_occ.as_ptr)
+        u_t12.ddi_query_end(dev_mem.as_ptr, q_occ.as_ptr)
+        mut occ0: UInt64 = 99_u64
+        u_t12.ddi_query_get_data(dev_mem.as_ptr, q_occ.as_ptr, Mem.addr_of(occ0), 8_u32, 0_u32)
+        assert(occ0 == 0_u64)
+        u_t12.ddi_query_begin(dev_mem.as_ptr, q_occ.as_ptr)
+        u_t0.ddi_draw(dev_mem.as_ptr, 3_u32, 0_u32)
+        u_t12.ddi_query_end(dev_mem.as_ptr, q_occ.as_ptr)
+        mut occ1: UInt64 = 0_u64
+        u_t12.ddi_query_get_data(dev_mem.as_ptr, q_occ.as_ptr, Mem.addr_of(occ1), 8_u32, 0_u32)
+        assert(occ1 >= 1_u64)
+
+        mut q_pred = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Query](), 0_u8)
+        q_arg = u_ddi.D3D10DDI_QUERY_OCCLUSIONPREDICATE
+        u_t12.ddi_create_query(dev_mem.as_ptr, Mem.addr_of(q_arg), q_pred.as_ptr, Ffi.null)
+        u_t12.ddi_query_begin(dev_mem.as_ptr, q_pred.as_ptr)
+        u_t12.ddi_query_end(dev_mem.as_ptr, q_pred.as_ptr)
+        mut pred0: UInt32 = 99_u32
+        u_t12.ddi_query_get_data(dev_mem.as_ptr, q_pred.as_ptr, Mem.addr_of(pred0), 4_u32, 0_u32)
+        assert(pred0 == 0_u32)
+        u_t12.ddi_query_begin(dev_mem.as_ptr, q_pred.as_ptr)
+        u_t0.ddi_draw(dev_mem.as_ptr, 3_u32, 0_u32)
+        u_t12.ddi_query_end(dev_mem.as_ptr, q_pred.as_ptr)
+        mut pred1: UInt32 = 0_u32
+        u_t12.ddi_query_get_data(dev_mem.as_ptr, q_pred.as_ptr, Mem.addr_of(pred1), 4_u32, 0_u32)
+        assert(pred1 == 1_u32)
+
+        # 10. Fase 2.5: DrawInstancedIndirect / DrawIndexedInstancedIndirect & GS/HS/DS Pipeline Wiring
+        assert(u_sm.indirect_draw_offset_aligned?(0_u32))
+        assert(u_sm.indirect_draw_offset_aligned?(4_u32))
+        assert(u_sm.indirect_draw_offset_aligned?(16_u32))
+        assert(u_sm.indirect_draw_offset_aligned?(20_u32))
+        assert(!u_sm.indirect_draw_offset_aligned?(1_u32))
+        assert(!u_sm.indirect_draw_offset_aligned?(2_u32))
+        assert(!u_sm.indirect_draw_offset_aligned?(3_u32))
+        assert(!u_sm.indirect_draw_offset_aligned?(18_u32))
+
+        assert(u_sm.d3d11_topology_patch_control_points(u_sm.TOPO_TRIANGLELIST) == 0_u32)
+        assert(u_sm.d3d11_topology_patch_control_points(33_u32) == 1_u32)
+        assert(u_sm.d3d11_topology_patch_control_points(35_u32) == 3_u32)
+        assert(u_sm.d3d11_topology_patch_control_points(64_u32) == 32_u32)
+        assert(u_sm.d3d11_topology_patch_control_points(65_u32) == 0_u32)
+
+        buf_u = u_sm.umd11_buffer_usage_flags(true, 0_u32)
+        assert((buf_u & cc_gw.VK_BUFFER_USAGE_INDIRECT_BUFFER) != 0_u32)
+        stg_ind_u = u_sm.umd11_buffer_usage_flags(false, u_ddi.D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS)
+        assert((stg_ind_u & cc_gw.VK_BUFFER_USAGE_INDIRECT_BUFFER) != 0_u32)
+        stg_ind10_u = u_sm.umd11_buffer_usage_flags(false, 0x0010_u32)
+        assert((stg_ind10_u & cc_gw.VK_BUFFER_USAGE_INDIRECT_BUFFER) != 0_u32)
+        stg_plain_u = u_sm.umd11_buffer_usage_flags(false, 0_u32)
+        assert((stg_plain_u & cc_gw.VK_BUFFER_USAGE_INDIRECT_BUFFER) == 0_u32)
+
+        # Verify HcmdRecorder.cmd_draw_indirect! & cmd_draw_indexed_indirect! exact 24B DXVK wire encoding
+        mut hcmd_ind_buf = Array[UInt8].filled(256_u64, 0_u8)
+        mut hrec = cc_wk.HcmdRecorder.create(hcmd_ind_buf.as_mut_ptr, 256_u64, false)
+        assert(hrec.begin!)
+        assert(hrec.cmd_draw_indirect!(0x1122_3344_5566_7788_u64, 16_u64, 1_u32, 16_u32))
+        assert(hrec.cmd_draw_indexed_indirect!(0x8877_6655_4433_2211_u64, 32_u64, 1_u32, 20_u32))
+        assert(hrec.cmd_count == 2_u32)
+        # First record starts at offset 32 (HCMD header): op=0x0003, payload_len=24
+        assert((u_hcmd.read_u32_at(hcmd_ind_buf.as_ptr, 32_u64) & 0xFFFF_u32) == cc_wk.CMD_OP_DRAW_INDIRECT.to_u32)
+        assert(u_hcmd.read_u32_at(hcmd_ind_buf.as_ptr, 36_u64) == 24_u32)
+        assert(u_hcmd.read_u64_at(hcmd_ind_buf.as_ptr, 40_u64) == 0x1122_3344_5566_7788_u64)
+        assert(u_hcmd.read_u64_at(hcmd_ind_buf.as_ptr, 48_u64) == 16_u64)
+        assert(u_hcmd.read_u32_at(hcmd_ind_buf.as_ptr, 56_u64) == 1_u32)
+        assert(u_hcmd.read_u32_at(hcmd_ind_buf.as_ptr, 60_u64) == 16_u32)
+        # Second record starts at offset 64: op=0x0004, payload_len=24
+        assert((u_hcmd.read_u32_at(hcmd_ind_buf.as_ptr, 64_u64) & 0xFFFF_u32) == cc_wk.CMD_OP_DRAW_INDEXED_INDIRECT.to_u32)
+        assert(u_hcmd.read_u32_at(hcmd_ind_buf.as_ptr, 68_u64) == 24_u32)
+        assert(u_hcmd.read_u64_at(hcmd_ind_buf.as_ptr, 72_u64) == 0x8877_6655_4433_2211_u64)
+        assert(u_hcmd.read_u64_at(hcmd_ind_buf.as_ptr, 80_u64) == 32_u64)
+        assert(u_hcmd.read_u32_at(hcmd_ind_buf.as_ptr, 88_u64) == 1_u32)
+        assert(u_hcmd.read_u32_at(hcmd_ind_buf.as_ptr, 92_u64) == 20_u32)
+
+        # Verify VkGfxPipelineDynSpec encodes GS + HS + DS stages cleanly
+        mut gs_spec = cc_gw.VkGfxPipelineDynSpec.create(0x101_u64, 0x102_u64, 0x200_u64, 44_i32)
+        gs_spec.gs_shader = 0x103_u64
+        mut wire_arr = Array[UInt8].filled(1024_u64, 0_u8)
+        mut wbuf = cc_gw.WireBuf.create(wire_arr.as_mut_ptr, 1024_u64)
+        cc_gw.encode_create_gfx_pipeline_dyn!(mut wbuf, 0x300_u64, gs_spec)
+        assert(!wbuf.overflow && wbuf.len > 0_u64)
+        # Stage count at offset 8(cache)+4(cnt)+8(pipe_h)+4(flags) = 24 must be 3 (VS + GS + FS)
+        assert(u_hcmd.read_u32_at(wire_arr.as_ptr, 24_u64) == 3_u32)
+
+        # Verify GS shader creation + real gs_5_0 SM5 -> SPIR-V compilation + binding in UMD11 device context
+        mut gs_obj = Array[UInt8].filled(Mem.size_of[u_sm.Umd11Shader](), 0_u8)
+        # Real gs_5_0 SM5 token stream: point -> tristrip, maxvertexcount(3), dcl_output_siv o0.xyzw position, mov, emit, cut, ret
+        mut gs_toks: FixedArray[UInt32, 21] = FixedArray.filled(0_u32)
+        gs_toks[0] = (2_u32 << 16_u32) | (5_u32 << 4_u32) # gs_5_0
+        gs_toks[1] = 21_u32                               # total dwords
+        gs_toks[2] = 93_u32 | (1_u32 << 11_u32) | (1_u32 << 24_u32)  # dcl_inputprimitive point
+        gs_toks[3] = 92_u32 | (5_u32 << 11_u32) | (1_u32 << 24_u32)  # dcl_outputtopology trianglestrip
+        gs_toks[4] = 94_u32 | (2_u32 << 24_u32)                      # dcl_maxout 3
+        gs_toks[5] = 3_u32
+        gs_toks[6] = 103_u32 | (4_u32 << 24_u32)                     # dcl_output_siv o0.xyzw, position
+        gs_toks[7] = 2_u32 | (0x0F_u32 << 4_u32) | (2_u32 << 12_u32) | (1_u32 << 20_u32)
+        gs_toks[8] = 0_u32
+        gs_toks[9] = 1_u32
+        gs_toks[10] = 54_u32 | (8_u32 << 24_u32)                     # mov o0.xyzw, l(0,0,0,1)
+        gs_toks[11] = 2_u32 | (0x0F_u32 << 4_u32) | (2_u32 << 12_u32) | (1_u32 << 20_u32)
+        gs_toks[12] = 0_u32
+        gs_toks[13] = 2_u32 | (4_u32 << 12_u32)                      # imm32 vec4
+        gs_toks[14] = 0_u32; gs_toks[15] = 0_u32; gs_toks[16] = 0_u32; gs_toks[17] = 0x3F80_0000_u32
+        gs_toks[18] = 19_u32 | (1_u32 << 24_u32) # emit
+        gs_toks[19] = 13_u32 | (1_u32 << 24_u32) # cut
+        gs_toks[20] = 62_u32 | (1_u32 << 24_u32) # ret
+        mut gs_out_sig = u_ddi.D3d11_1DdiArgSignatureEntry2.new(
+          SystemValue: 1_u32, Register: 0_u32, Mask: 0x0F_u8, RegisterComponentType: 3_u32, MinPrecision: 0_u32
+        )
+        mut gs_sigs = u_ddi.D3d10DdiArgStageIoSignatures.new(
+          pInputSignature: Ffi.null, NumInputSignatureEntries: 0_u32,
+          pOutputSignature: Mem.addr_of(gs_out_sig), NumOutputSignatureEntries: 1_u32
+        )
+        u_t12.ddi_create_geometry_shader(dev_mem.as_ptr, Mem.addr_of(gs_toks), gs_obj.as_ptr, Ffi.null, Mem.addr_of(gs_sigs))
+        assert(u_hcmd.read_u32_at(gs_obj.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :magic]()) == u_sm.UMD11_SHADER_MAGIC)
+        assert(u_hcmd.read_u32_at(gs_obj.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :stage]()) == u_sm.STAGE_GS)
+        assert(u_hcmd.read_u32_at(gs_obj.as_ptr, Mem.offset_of[u_sm.Umd11Shader, :spirv_len]()) >= 20_u32)
+        u_t12.ddi_gs_set_shader(dev_mem.as_ptr, gs_obj.as_ptr)
+        gs_bind_p = Ffi.ptr_add(Ffi.ptr_add(dev_mem.as_ptr, Mem.offset_of[u_sm.Umd11Device, :ctx]()), Mem.offset_of[u_sm.Umd11ContextState, :gs]())
+        assert(u_hcmd.read_ptr_at(gs_bind_p, Mem.offset_of[u_sm.StageBindings, :shader]()) == gs_obj.as_ptr)
+        u_t12.ddi_gs_set_shader(dev_mem.as_ptr, Ffi.null)
+        assert(Ffi.null?(u_hcmd.read_ptr_at(gs_bind_p, Mem.offset_of[u_sm.StageBindings, :shader]())))
       end
     end
   end

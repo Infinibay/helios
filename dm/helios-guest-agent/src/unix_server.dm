@@ -213,10 +213,6 @@ pub def recv_lease_reply(stream_fd: Int32) -> Result[RecvLeaseResult, String]
     return Err("recvmsg failed: #{sys.strerror(err)}")
   end
 
-  if n.to_u64 != proto.BROKER_LEASE_REPLY_SIZE
-    return Err("short recvmsg lease reply: #{n}")
-  end
-
   got_fd: Option[Int32] = None
   clen = msg.msg_controllen
   base_u64 = ffi.ptr_to_u64(ctrl_ptr)
@@ -227,14 +223,29 @@ pub def recv_lease_reply(stream_fd: Int32) -> Result[RecvLeaseResult, String]
     lvl = Mem.volatile_read_u32(base_u64 + off + CMSG_OFF_LEVEL).to_i32
     typ = Mem.volatile_read_u32(base_u64 + off + CMSG_OFF_TYPE).to_i32
     if lvl == POSIX_SOL_SOCKET && typ == POSIX_SCM_RIGHTS && hdr_len >= 20_u64
-      raw_fd = Mem.volatile_read_u32(base_u64 + off + CMSG_OFF_DATA).to_i32
-      if raw_fd >= 0_i32
-        got_fd = Some(raw_fd)
+      fd_off = CMSG_OFF_DATA
+      while fd_off + 4_u64 <= hdr_len && off + fd_off + 4_u64 <= 64_u64
+        raw_fd = Mem.volatile_read_u32(base_u64 + off + fd_off).to_i32
+        if raw_fd >= 0_i32
+          if n.to_u64 == proto.BROKER_LEASE_REPLY_SIZE && got_fd.none?
+            got_fd = Some(raw_fd)
+          else
+            close_raw_fd(raw_fd)
+          end
+        end
+        fd_off += 4_u64
       end
     end
     step = cmsg_align_64(if hdr_len <= 64_u64 then hdr_len else 64_u64 end)
     break if step == 0_u64
     off += step
+  end
+
+  if n.to_u64 != proto.BROKER_LEASE_REPLY_SIZE
+    if fd_v = got_fd
+      close_raw_fd(fd_v)
+    end
+    return Err("short recvmsg lease reply: #{n}")
   end
 
   Ok(RecvLeaseResult.new(reply: proto.BrokerLeaseReply.from_le_bytes(buf), fd: got_fd))
@@ -253,6 +264,7 @@ pub def read_exact_16(fd: Int32, mut buf: FixedArray[UInt8, 16]) -> Int32
   return 0_i32 if fd < 0_i32
   base_u64 = ffi.ptr_to_u64(Mem.addr_of(mut buf))
   got: Size = 0_u64
+  mut partial_eagain: UInt32 = 0_u32
   while got < 16_u64
     rem = 16_u64 - got
     n = trusted(reason: "POSIX read into bounded 16-byte stack FixedArray at valid offset got < 16") do
@@ -261,6 +273,7 @@ pub def read_exact_16(fd: Int32, mut buf: FixedArray[UInt8, 16]) -> Int32
     end
     if n > 0
       got += n.to_size
+      partial_eagain = 0_u32
     elsif n == 0
       return 0_i32
     else
@@ -271,6 +284,8 @@ pub def read_exact_16(fd: Int32, mut buf: FixedArray[UInt8, 16]) -> Int32
         if got == 0_u64
           return -1_i32
         end
+        partial_eagain += 1_u32
+        return 0_i32 if partial_eagain > 4_u32
         next
       else
         return 0_i32
@@ -466,13 +481,27 @@ pub def parse_mtrr_uncachable_reg(line: StrView, bar2_addr: UInt64) -> Option[UI
   size_pos = find_substr(line, "size=")
   return None if size_pos < 0
   s_start = size_pos + 5
-  mb_pos = find_substr(line.slice(s_start, line.size), "MB")
-  return None if mb_pos <= 0
-  size_mb = match parse_dec_u64(line.slice(s_start, s_start + mb_pos))
+  tail = line.slice(s_start, line.size)
+  gb_pos = find_substr(tail, "GB")
+  mb_pos = find_substr(tail, "MB")
+  kb_pos = find_substr(tail, "KB")
+  mut unit_pos: Int64 = -1
+  mut unit_mult: UInt64 = 0_u64
+  if gb_pos > 0 && (unit_pos < 0 || gb_pos < unit_pos)
+    unit_pos = gb_pos; unit_mult = 1073741824_u64
+  end
+  if mb_pos > 0 && (unit_pos < 0 || mb_pos < unit_pos)
+    unit_pos = mb_pos; unit_mult = 1048576_u64
+  end
+  if kb_pos > 0 && (unit_pos < 0 || kb_pos < unit_pos)
+    unit_pos = kb_pos; unit_mult = 1024_u64
+  end
+  return None if unit_pos <= 0
+  size_val = match parse_dec_u64(line.slice(s_start, s_start + unit_pos))
     when Some(v) then v
     when None    then return None
   end
-  bytes = if size_mb > UInt64::MAX / 1048576_u64 then UInt64::MAX else size_mb * 1048576_u64 end
+  bytes = if size_val > UInt64::MAX / unit_mult then UInt64::MAX else size_val * unit_mult end
   end_addr = if base > UInt64::MAX - bytes then UInt64::MAX else base + bytes end
   if bar2_addr >= base && bar2_addr < end_addr && reg_num <= 4294967295_u64
     Some(reg_num.to_u32)
@@ -606,8 +635,11 @@ pub def maybe_reattach_on_host_restart!(
 
   req_feats = shm_c.FEAT_COHERENT_SHM |
               shm_c.FEAT_BULK_ARENA |
+              shm_c.FEAT_DOORBELL_EVENTFD |
+              shm_c.FEAT_ZERO_COPY_PRESENT |
               shm_c.FEAT_MULTI_QUEUE |
               shm_c.FEAT_TIMELINE_SLOTS |
+              shm_c.FEAT_CUDA_PROXY |
               shm_c.FEAT_VRAM_PRESSURE
   reg_c = region.clone_region
   sess_res = if state == shm_c.HOST_STATE_READY
@@ -626,6 +658,7 @@ pub def maybe_reattach_on_host_restart!(
       total_slabs_out = ss.slab_count
       new_gen: UInt64 = 1_u64
       mgr.lock! do |mut m|
+        m.set_shm_len!(region.len)
         new_gen = m.reset_geometry!(new_queues, ss.slab_count, eff_slab_sz)
       end
       Atomic.store_u64_release(broker_gen_addr, new_gen)
@@ -859,8 +892,11 @@ pub def run_unix_broker(socket_path: StrView, explicit_shm: Option[StrView]) -> 
 
   req_feats = shm_c.FEAT_COHERENT_SHM |
               shm_c.FEAT_BULK_ARENA |
+              shm_c.FEAT_DOORBELL_EVENTFD |
+              shm_c.FEAT_ZERO_COPY_PRESENT |
               shm_c.FEAT_MULTI_QUEUE |
               shm_c.FEAT_TIMELINE_SLOTS |
+              shm_c.FEAT_CUDA_PROXY |
               shm_c.FEAT_VRAM_PRESSURE
   r1 = region.clone_region
   sess = match shm_reg.ShmGuestSession.attach_existing(take r1)

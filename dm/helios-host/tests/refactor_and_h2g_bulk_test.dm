@@ -13,7 +13,9 @@ import std.sync.thread as sthread
 import std.core.endian as endian
 import helios_proto.opcodes as op
 import helios_proto.events as events
+import helios_proto.codec as codec
 import helios_shm.constants as shm_c
+import helios_shm.geometry as shm_geom
 import helios_shm.layout as shm_layout
 import helios_shm.region as shm_region
 import control_api as api
@@ -336,10 +338,164 @@ def test_submodules_direct_coverage
   cli.close!
 end
 
+# ============================================================================
+# 1b. Regression: Oversized 4 MiB+8B H2G Reply Returns FLAG_ERROR Without Quarantine
+# ============================================================================
+
+def test_oversized_4mib_plus_8b_h2g_reply_does_not_quarantine_queue
+  # Verify Lean-proved `shm_reply_fits_bulk?` on the exact live failing sizes:
+  # 4,194,312 B (4 MiB + 8 B header) vs 1 MiB / 4 MiB max_slice_len.
+  assert(!sp.shm_reply_fits_bulk?(0_u64, 1_048_576_u64))
+  assert(sp.shm_reply_fits_bulk?(1_048_576_u64, 1_048_576_u64))
+  assert(!sp.shm_reply_fits_bulk?(4_194_312_u64, 1_048_576_u64))
+  assert(!sp.shm_reply_fits_bulk?(4_194_312_u64, 4_194_304_u64))
+  assert(sp.shm_reply_fits_bulk?(262_152_u64, 1_048_576_u64))
+
+  shm_path = "/tmp/helios-host-test-h2g-oversize-#{Clock.monotonic_ns}.shm"
+  _ = shm_region.unlink_file(shm_path)
+
+  # 16 MiB SHM, 2 queues, bulk_per_q = 4 MiB -> h2g_cap = 2 MiB -> max_slice_len = 1 MiB (same as Win11-Verified!)
+  layout_cfg = shm_geom.ShmLayoutConfig.new(
+    total_shm_size: 16_777_216_u64,
+    queue_count: 2_u32,
+    cmd_ring_capacity: 2_097_152_u64,
+    comp_ring_capacity: 262_144_u64,
+    bulk_per_queue_bytes: 4_194_304_u64,
+    coherent_heap_align: 4096_u32,
+    host_features: shm_c.FEAT_COHERENT_SHM | shm_c.FEAT_MULTI_QUEUE | shm_c.FEAT_BULK_ARENA,
+    doorbell_mode: shm_c.DOORBELL_MODE_SPIN_POLL,
+    spin_budget_ns: 100_000_u64,
+    session_epoch: 0x0040_0008_CAFE_BABE_u64
+  )
+  h_reg = match shm_region.ShmRegion.create_file(shm_path, layout_cfg.total_shm_size)
+    when Ok(r)  then r
+    when Err(_) then assert(false); return ()
+  end
+  mut host_shm = match shm_region.ShmHostSession.init(take h_reg, layout_cfg)
+    when Ok(s)  then s
+    when Err(_) then assert(false); return ()
+  end
+  g_reg = match shm_region.ShmRegion.open_file(shm_path)
+    when Ok(r)  then r
+    when Err(_) then assert(false); return ()
+  end
+
+  mut g_sess_opt: Option[shm_region.ShmGuestSession] = None
+  mut h_accepted = false
+  task_scope do |scope|
+    g_task = scope.spawn do
+      shm_region.ShmGuestSession.attach(take g_reg, layout_cfg.host_features, 2_u32, 3_000_000_000_u64)
+    end
+    for _w in 0...500
+      if host_shm.poll_guest_handshake.some?
+        h_accepted = true
+        break
+      end
+      sthread.sleep_ns(1_000_000)
+    end
+    match g_task.join
+      when Ok(gs) then g_sess_opt = Some(take gs)
+      when Err(_) then ()
+    end
+  end
+  assert(h_accepted)
+  mut guest_shm = match take g_sess_opt
+    when Some(gs) then gs
+    when None     then assert(false); return ()
+  end
+
+  mut hch = match host_shm.take_queue_channel!(0_u32)
+    when Ok(c)  then c
+    when Err(_) then assert(false); return ()
+  end
+  mut gch = match guest_shm.take_queue_channel!(0_u32)
+    when Ok(c)  then c
+    when Err(_) then assert(false); return ()
+  end
+
+  mut vm_sess = sess.VmSession.create("vm-h2g-oversize", false, true, false)
+  vm_sess.set_shm_hypervisor_bound!(true)
+  mut auth_mgr = sa.AuthManager.create("")
+  mut vram = ledger.HeliosVramLedger.create(4_294_967_296_u64, 268_435_456_u64)
+  mut drr = sched.DrrScheduler.create
+  mut cas = cache.SpirvCas.create(1_048_576_u64)
+
+  # 1. Create an ICD context + device + 4 MiB host-visible memory allocation
+  mut ci_w = codec.BinWriter.create
+  _ = ci_w.write_str!("oversize-test")
+  ci_w.write_u32!(gpu.VK_API_VERSION_1_3)
+  ci_w.write_u32!(0_u32)
+  ci_w.write_u32!(0_u32)
+  _ = shm_region.ring_try_push_bytes!(mut gch.cmd_tx, op.OP_VK_CREATE_INSTANCE, op.FLAG_SYNC_REPLY, 1_u64, 100_u64, ci_w.as_bytes)
+  _ = sp.pump_shm_queue_burst!(mut hch, host_shm.region, 2_u32, 8_u64, 1000_u64, 1_000_000_u64, mut vm_sess, mut auth_mgr, mut vram, mut drr, mut cas)
+  mut pop_buf = Array[UInt8].new
+  _ = shm_region.ring_try_pop_array!(mut gch.comp_rx, mut pop_buf)
+
+  mut cd_w = codec.BinWriter.create
+  cd_w.write_u32!(0_u32); cd_w.write_u32!(0_u32); cd_w.write_u32!(0_u32); cd_w.write_u32!(0_u32); cd_w.write_u64!(0_u64)
+  _ = shm_region.ring_try_push_bytes!(mut gch.cmd_tx, op.OP_VK_CREATE_DEVICE, op.FLAG_SYNC_REPLY, 2_u64, 100_u64, cd_w.as_bytes)
+  _ = sp.pump_shm_queue_burst!(mut hch, host_shm.region, 2_u32, 8_u64, 1000_u64, 1_000_000_u64, mut vm_sess, mut auth_mgr, mut vram, mut drr, mut cas)
+  _ = shm_region.ring_try_pop_array!(mut gch.comp_rx, mut pop_buf)
+
+  # Allocate 4 MiB host-visible ICD memory (handle 0x060e0001_0000000a)
+  mem_h = 0x060e0001_0000000a_u64
+  mut am_w = codec.BinWriter.create
+  am_w.write_u64!(mem_h); am_w.write_u64!(4_194_304_u64); am_w.write_u32!(1_u32); am_w.write_u32!(0_u32); am_w.write_u64!(0_u64); am_w.write_u64!(0_u64)
+  _ = shm_region.ring_try_push_bytes!(mut gch.cmd_tx, op.OP_VK_ALLOCATE_MEMORY, op.FLAG_SYNC_REPLY, 3_u64, 100_u64, am_w.as_bytes)
+  _ = sp.pump_shm_queue_burst!(mut hch, host_shm.region, 2_u32, 8_u64, 1000_u64, 1_000_000_u64, mut vm_sess, mut auth_mgr, mut vram, mut drr, mut cas)
+  _ = shm_region.ring_try_pop_array!(mut gch.comp_rx, mut pop_buf)
+
+  # 2. Send the EXACT live failing request: OP_VK_READ_MEMORY_RANGE(4 MiB) -> 4,194,312 B ICD reply (> 1 MiB max_slice_len)!
+  mut rm_w = codec.BinWriter.create
+  rm_w.write_u64!(mem_h); rm_w.write_u64!(0_u64); rm_w.write_u64!(4_194_304_u64)
+  _ = shm_region.ring_try_push_bytes!(mut gch.cmd_tx, op.OP_VK_READ_MEMORY_RANGE, op.FLAG_SYNC_REPLY, 4_u64, 100_u64, rm_w.as_bytes)
+  st_over = match sp.pump_shm_queue_burst!(mut hch, host_shm.region, 2_u32, 8_u64, 1000_u64, 1_000_000_u64, mut vm_sess, mut auth_mgr, mut vram, mut drr, mut cas)
+    when Ok(st) then st
+    when Err(_) then assert(false); return () # MUST NOT return Err (no queue quarantine!)
+  end
+  t.eq!(st_over.packets_processed, 1_u64)
+  t.eq!(st_over.replies_sent, 1_u64)
+
+  # Guest MUST receive an inline FLAG_ERROR reply for seq=4 instead of hanging forever
+  err_pkt = match shm_region.ring_try_pop_array!(mut gch.comp_rx, mut pop_buf)
+    when Ok(opt)
+      match opt
+        when Some(p) then p
+        when None    then assert(false); return ()
+      end
+    when Err(_) then assert(false); return ()
+  end
+  t.eq!(err_pkt.opcode, op.OP_VK_READ_MEMORY_RANGE)
+  t.eq!(err_pkt.seq_id, 4_u64)
+  assert((err_pkt.flags & op.FLAG_ERROR) != 0_u16)
+
+  # 3. Subsequent normal PING on the SAME queue MUST still succeed (proving queue is healthy & unquarantined!)
+  _ = shm_region.ring_try_push_bytes!(mut gch.cmd_tx, op.OP_CTRL_PING, op.FLAG_SYNC_REPLY, 5_u64, 0_u64, "alive".as_bytes)
+  st_next = match sp.pump_shm_queue_burst!(mut hch, host_shm.region, 2_u32, 8_u64, 1000_u64, 1_000_000_u64, mut vm_sess, mut auth_mgr, mut vram, mut drr, mut cas)
+    when Ok(st) then st
+    when Err(_) then assert(false); return ()
+  end
+  t.eq!(st_next.replies_sent, 1_u64)
+  ok_pkt = match shm_region.ring_try_pop_array!(mut gch.comp_rx, mut pop_buf)
+    when Ok(opt)
+      match opt
+        when Some(p) then p
+        when None    then assert(false); return ()
+      end
+    when Err(_) then assert(false); return ()
+  end
+  t.eq!(ok_pkt.opcode, op.OP_CTRL_PING)
+  t.eq!(ok_pkt.seq_id, 5_u64)
+  t.eq!(ok_pkt.flags & op.FLAG_ERROR, 0_u16)
+
+  _ = shm_region.unlink_file(shm_path)
+end
+
 def main -> Int32
   test_shm_h2g_bulk_arena_reply_gt_64kib
+  test_oversized_4mib_plus_8b_h2g_reply_does_not_quarantine_queue
   test_vk_abi_builders_and_helpers
   test_submodules_direct_coverage
-  puts "H2G BulkArena (>= 64 KiB CompRing spill) + Wave 1 submodule coverage PASS"
+  puts "H2G BulkArena (>= 64 KiB CompRing spill) + 4MiB+8B non-quarantine + Wave 1 submodule coverage PASS"
   0_i32
 end

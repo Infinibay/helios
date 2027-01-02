@@ -299,9 +299,20 @@ pub def collect_decls(container: cont.DxbcContainer, prog: dec.DxbcProgram) -> D
         end
         coh = ((inst.controls >> 5_u32) & 1_u32) != 0_u32
         has_cnt = ((inst.controls >> 6_u32) & 1_u32) != 0_u32
+        space: UInt32 = if is_sm51
+          if op == dec.D3D_OP_DCL_UAV_RAW && inst.raw_extras.size >= 1
+            inst.raw_extras[0]
+          elsif inst.raw_extras.size >= 2
+            inst.raw_extras[1]
+          else
+            0_u32
+          end
+        else
+          0_u32
+        end
         uavs.push!(UavDecl.new(
           slot: o.idx0, dim: dim, ret_type: ret_ty, stride: stride,
-          globally_coherent: coh, has_counter: has_cnt, space: 0_u32
+          globally_coherent: coh, has_counter: has_cnt, space: space
         ))
       end
     elsif op == dec.D3D_OP_DCL_TGSM_RAW
@@ -322,7 +333,8 @@ pub def collect_decls(container: cont.DxbcContainer, prog: dec.DxbcProgram) -> D
           INTERP_UNDEFINED
         end
         sv_decl: UInt32 = if inst.raw_extras.size >= 1 then inst.raw_extras[0] & 0xFFFF_u32 else cont.SV_UNDEFINED end
-        sig_opt = find_sig_for_reg(container.isgn, o.idx0, o.write_mask)
+        in_reg: UInt32 = if o.index_dim >= 2_u32 then o.idx1 else o.idx0 end
+        sig_opt = find_sig_for_reg(container.isgn, in_reg, o.write_mask)
         sem_name = ""
         sem_idx: UInt32 = 0_u32
         comp_ty = cont.COMP_FLOAT32
@@ -336,7 +348,7 @@ pub def collect_decls(container: cont.DxbcContainer, prog: dec.DxbcProgram) -> D
           when None then ()
         end
         inputs.push!(IoDecl.new(
-          reg_idx: o.idx0,
+          reg_idx: in_reg,
           mask: o.write_mask,
           first_comp: dec.dxbc_mask_first_comp(o.write_mask),
           comp_count: dec.dxbc_mask_comp_count(o.write_mask),

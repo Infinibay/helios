@@ -233,25 +233,43 @@ trusted def ensure_fbo_on_session!(mut s: OglShmSession, w: UInt32, h: UInt32) -
   destroy_fbo_gpu_objects!(mut s)
   mut tmp_h: UInt64 = 0_u64
   usage = vgw.VK_IMAGE_USAGE_COLOR_ATTACHMENT | vgw.VK_IMAGE_USAGE_TRANSFER_SRC | vgw.VK_IMAGE_USAGE_TRANSFER_DST
-  return false if s.vk.create_image!(0_u32, 1_i32, VK_FORMAT_R8G8B8A8_UNORM, w, h, 1_u32, 1_u32, 1_u32, 1_u32, 0_i32, usage, 0_i32, mut tmp_h) != vgw.VK_SUCCESS
+  if s.vk.create_image!(0_u32, 1_i32, VK_FORMAT_R8G8B8A8_UNORM, w, h, 1_u32, 1_u32, 1_u32, 1_u32, 0_i32, usage, 0_i32, mut tmp_h) != vgw.VK_SUCCESS
+    destroy_fbo_gpu_objects!(mut s); return false
+  end
   s.fbo_img_h = tmp_h
   mut ireqs = vgw.VkMemReqs.empty
-  return false if s.vk.get_image_mem_reqs!(s.fbo_img_h, mut ireqs) != vgw.VK_SUCCESS
+  if s.vk.get_image_mem_reqs!(s.fbo_img_h, mut ireqs) != vgw.VK_SUCCESS
+    destroy_fbo_gpu_objects!(mut s); return false
+  end
   imt = s.vk.find_device_local_mt(ireqs.memory_type_bits)
-  return false if s.vk.allocate_memory!(ireqs.size, imt, 0_u32, s.fbo_img_h, 0_u64, mut tmp_h) != vgw.VK_SUCCESS
+  if s.vk.allocate_memory!(ireqs.size, imt, 0_u32, s.fbo_img_h, 0_u64, mut tmp_h) != vgw.VK_SUCCESS
+    destroy_fbo_gpu_objects!(mut s); return false
+  end
   s.fbo_mem_h = tmp_h
-  return false if s.vk.bind_image_memory2!(s.fbo_img_h, s.fbo_mem_h, 0_u64) != vgw.VK_SUCCESS
-  return false if s.vk.create_image_view!(s.fbo_img_h, 1_i32, VK_FORMAT_R8G8B8A8_UNORM, vgw.VK_IMAGE_ASPECT_COLOR, 0_u32, 1_u32, 0_u32, 1_u32, mut tmp_h) != vgw.VK_SUCCESS
+  if s.vk.bind_image_memory2!(s.fbo_img_h, s.fbo_mem_h, 0_u64) != vgw.VK_SUCCESS
+    destroy_fbo_gpu_objects!(mut s); return false
+  end
+  if s.vk.create_image_view!(s.fbo_img_h, 1_i32, VK_FORMAT_R8G8B8A8_UNORM, vgw.VK_IMAGE_ASPECT_COLOR, 0_u32, 1_u32, 0_u32, 1_u32, mut tmp_h) != vgw.VK_SUCCESS
+    destroy_fbo_gpu_objects!(mut s); return false
+  end
   s.fbo_iv_h = tmp_h
   rb_sz = w.to_u64 * h.to_u64 * 4_u64
-  return false if s.vk.create_buffer!(rb_sz, vgw.VK_BUFFER_USAGE_TRANSFER_DST, 0_u32, mut tmp_h) != vgw.VK_SUCCESS
+  if s.vk.create_buffer!(rb_sz, vgw.VK_BUFFER_USAGE_TRANSFER_DST, 0_u32, mut tmp_h) != vgw.VK_SUCCESS
+    destroy_fbo_gpu_objects!(mut s); return false
+  end
   s.rb_buf_h = tmp_h
   mut breqs = vgw.VkMemReqs.empty
-  return false if s.vk.get_buffer_mem_reqs!(s.rb_buf_h, mut breqs) != vgw.VK_SUCCESS
+  if s.vk.get_buffer_mem_reqs!(s.rb_buf_h, mut breqs) != vgw.VK_SUCCESS
+    destroy_fbo_gpu_objects!(mut s); return false
+  end
   bmt = s.vk.find_host_visible_mt(breqs.memory_type_bits)
-  return false if s.vk.allocate_memory!(breqs.size, bmt, 0_u32, 0_u64, s.rb_buf_h, mut tmp_h) != vgw.VK_SUCCESS
+  if s.vk.allocate_memory!(breqs.size, bmt, 0_u32, 0_u64, s.rb_buf_h, mut tmp_h) != vgw.VK_SUCCESS
+    destroy_fbo_gpu_objects!(mut s); return false
+  end
   s.rb_mem_h = tmp_h
-  return false if s.vk.bind_buffer_memory2!(s.rb_buf_h, s.rb_mem_h, 0_u64) != vgw.VK_SUCCESS
+  if s.vk.bind_buffer_memory2!(s.rb_buf_h, s.rb_mem_h, 0_u64) != vgw.VK_SUCCESS
+    destroy_fbo_gpu_objects!(mut s); return false
+  end
   s.fbo_w = w; s.fbo_h = h; s.fbo_layout = vgw.VK_IMAGE_LAYOUT_UNDEFINED; s.rb_bytes = rb_sz
   true
 end
@@ -272,27 +290,13 @@ trusted def submit_and_wait_session!(mut s: OglShmSession) -> Bool
 end
 
 trusted def vk_read_mem_safe!(mut s: OglShmSession, mem_h: UInt64, off: UInt64, dst: RawPtr, len: UInt64) -> Int32
-  return s.vk.read_memory_range!(mem_h, off, dst, len) if s.vk.tr.h2g_cap > 0_u64 || len <= 3072_u64
-  mut pos: UInt64 = 0_u64
-  while pos < len
-    chunk = if len - pos > 3072_u64 then 3072_u64 else len - pos end
-    rc = s.vk.read_memory_range!(mem_h, off + pos, Ffi.ptr_add(dst, pos.to_i64), chunk)
-    return rc if rc != vgw.VK_SUCCESS
-    pos += chunk
-  end
-  vgw.VK_SUCCESS
+  # `VkGpuClient.read_memory_range!` enforces `safe_shm_io_chunk_bytes(h2g_cap, 8)` chunking.
+  s.vk.read_memory_range!(mem_h, off, dst, len)
 end
 
 trusted def vk_write_mem_safe!(mut s: OglShmSession, mem_h: UInt64, off: UInt64, src: RawPtr, len: UInt64) -> Int32
-  return s.vk.write_memory_range!(mem_h, off, src, len) if s.vk.tr.g2h_cap > 0_u64 || len <= 3072_u64
-  mut pos: UInt64 = 0_u64
-  while pos < len
-    chunk = if len - pos > 3072_u64 then 3072_u64 else len - pos end
-    rc = s.vk.write_memory_range!(mem_h, off + pos, Ffi.ptr_add(src, pos.to_i64), chunk)
-    return rc if rc != vgw.VK_SUCCESS
-    pos += chunk
-  end
-  vgw.VK_SUCCESS
+  # `VkGpuClient.write_memory_range!` enforces `safe_shm_io_chunk_bytes(g2h_cap, 20)` chunking.
+  s.vk.write_memory_range!(mem_h, off, src, len)
 end
 
 trusted def load_session(sess_ptr: RawPtr) -> OglShmSession
@@ -364,6 +368,15 @@ pub trusted def attach_ogl_shm_session!(
     wheap.win_heap_free(hcmd_buf, OGL_HCMD_SCRATCH_BYTES, 16_u64) if !Ffi.null?(hcmd_buf)
     wheap.win_heap_free(sess_ptr, Mem.size_of[OglShmSession](), 8_u64) if !Ffi.null?(sess_ptr)
     wheap.win_heap_free(rpc_lock_ptr, 64_u64, 64_u64) if !Ffi.null?(rpc_lock_ptr)
+    if sync_slot != wabi.DMA_SYNC_SLOT_NONE
+      mut fslot_oom = wabi.HeliosKmdEscapeSyncSlot.create_free(sync_slot)
+      _ = kmt_escape_raw!(pfn_kmt_escape, h_adapter, 0_u32, Mem.addr_of(fslot_oom), wabi.WDDM_ABI_ESC_SYNC_SLOT_SIZE.to_u32)
+    end
+    mut unm_oom = wabi.HeliosKmdEscapeMapShm.create_unmap(map_req.mapped_user_va)
+    _ = kmt_escape_raw!(pfn_kmt_escape, h_adapter, 0_u32, Mem.addr_of(unm_oom), wabi.WDDM_ABI_ESC_MAP_SHM_SIZE.to_u32)
+    mut rel_oom = wabi.HeliosKmdEscapeLeaseQueue.create_release(lease.queue_id)
+    _ = kmt_escape_raw!(pfn_kmt_escape, h_adapter, 0_u32, Mem.addr_of(rel_oom), wabi.WDDM_ABI_ESC_LEASE_QUEUE_SIZE.to_u32)
+    close_kmt_adapter!(pfn_close_adapter, h_adapter)
     return Ffi.null
   end
   transport.set_rpc_lock_addr!(wheap.fs_ptr_to_u64(rpc_lock_ptr))
@@ -409,7 +422,12 @@ end
 pub trusted def ogl_gpu_clear_color!(sess_ptr: RawPtr, w: UInt32, h: UInt32, r_bits: UInt32, g_bits: UInt32, b_bits: UInt32, a_bits: UInt32) -> Bool
   return false if Ffi.null?(sess_ptr)
   mut s = load_session(sess_ptr)
-  return false if !ensure_fbo_on_session!(mut s, w, h)
+  if !ensure_fbo_on_session!(mut s, w, h)
+    store_session!(sess_ptr, s); return false
+  end
+  if s.has_pending_cmds && s.hcmd_rec.byte_len + 512_u64 > OGL_HCMD_SCRATCH_BYTES
+    _ = submit_and_wait_session!(mut s)
+  end
   barrier_fbo_to!(mut s, STAGE_TRANSFER, ACCESS_TRANSFER_WRITE, vgw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
   _ = s.hcmd_rec.cmd_clear_color_image!(
     s.fbo_img_h, vgw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -427,7 +445,9 @@ pub trusted def ogl_gpu_draw_ffp!(
 ) -> Bool
   return false if Ffi.null?(sess_ptr) || Ffi.null?(vtx_ptr) || vtx_bytes == 0_u64 || vtx_bytes > OGL_FFP_VB_BYTES || vtx_count == 0_u32
   mut s = load_session(sess_ptr)
-  return false if !ensure_fbo_on_session!(mut s, fbo_w, fbo_h) || s.ffp_pipe_h == 0_u64 || s.ffp_vb_mem_h == 0_u64
+  if !ensure_fbo_on_session!(mut s, fbo_w, fbo_h) || s.ffp_pipe_h == 0_u64 || s.ffp_vb_mem_h == 0_u64
+    store_session!(sess_ptr, s); return false
+  end
   if s.has_pending_cmds then _ = submit_and_wait_session!(mut s) end
   vb_mem = s.ffp_vb_mem_h
   if vk_write_mem_safe!(mut s, vb_mem, 0_u64, vtx_ptr, vtx_bytes) != vgw.VK_SUCCESS
@@ -459,13 +479,17 @@ pub trusted def ogl_gpu_create_shader!(sess_ptr: RawPtr, spv_ptr: RawPtr, spv_le
   return 0_u64 if !s.vk.alive?
   mut h: UInt64 = 0_u64
   rc = s.vk.create_shader_module_cached!(spv_ptr, spv_len, mut h)
+  store_session!(sess_ptr, s)
   if rc == vgw.VK_SUCCESS then h else 0_u64 end
 end
 
 pub trusted def ogl_gpu_destroy_shader!(sess_ptr: RawPtr, sh_h: UInt64)
   return if Ffi.null?(sess_ptr) || sh_h == 0_u64
   mut s = load_session(sess_ptr)
-  if s.vk.alive? then _ = s.vk.destroy_shader_module!(sh_h) end
+  if s.vk.alive?
+    _ = s.vk.destroy_shader_module!(sh_h)
+    store_session!(sess_ptr, s)
+  end
 end
 
 pub trusted def ogl_gpu_create_program_pipeline!(sess_ptr: RawPtr, vs_h: UInt64, fs_h: UInt64) -> UInt64
@@ -476,13 +500,17 @@ pub trusted def ogl_gpu_create_program_pipeline!(sess_ptr: RawPtr, vs_h: UInt64,
   spec.depth_clip_neg_one_to_one = true
   mut pipe_h: UInt64 = 0_u64
   rc = s.vk.create_graphics_pipeline_dyn!(spec, mut pipe_h)
+  store_session!(sess_ptr, s)
   if rc == vgw.VK_SUCCESS then pipe_h else 0_u64 end
 end
 
 pub trusted def ogl_gpu_destroy_pipeline!(sess_ptr: RawPtr, pipe_h: UInt64)
   return if Ffi.null?(sess_ptr) || pipe_h == 0_u64
   mut s = load_session(sess_ptr)
-  if s.vk.alive? then _ = s.vk.destroy_pipeline!(pipe_h) end
+  if s.vk.alive?
+    _ = s.vk.destroy_pipeline!(pipe_h)
+    store_session!(sess_ptr, s)
+  end
 end
 
 pub trusted def ogl_gpu_draw_arrays!(
@@ -493,7 +521,12 @@ pub trusted def ogl_gpu_draw_arrays!(
   return false if Ffi.null?(sess_ptr) || count == 0_u32
   mut s = load_session(sess_ptr)
   eff_pipe = if pipe_h != 0_u64 then pipe_h else s.ffp_pipe_h end
-  return false if !ensure_fbo_on_session!(mut s, fbo_w, fbo_h) || eff_pipe == 0_u64
+  if !ensure_fbo_on_session!(mut s, fbo_w, fbo_h) || eff_pipe == 0_u64
+    store_session!(sess_ptr, s); return false
+  end
+  if s.has_pending_cmds && s.hcmd_rec.byte_len + 512_u64 > OGL_HCMD_SCRATCH_BYTES
+    _ = submit_and_wait_session!(mut s)
+  end
   barrier_fbo_to!(mut s, STAGE_COLOR_ATT_OUT, ACCESS_COLOR_ATT_RW, vgw.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
   _ = s.hcmd_rec.cmd_begin_rendering_1rt!(
     0_i32, 0_i32, s.fbo_w, s.fbo_h, s.fbo_iv_h, 0_u32, 0_u32,
@@ -527,7 +560,12 @@ pub trusted def ogl_gpu_read_pixels!(
 ) -> Bool
   return false if Ffi.null?(sess_ptr) || Ffi.null?(out_data) || w <= 0_i32 || h <= 0_i32
   mut s = load_session(sess_ptr)
-  return false if !ensure_fbo_on_session!(mut s, fbo_w, fbo_h)
+  if !ensure_fbo_on_session!(mut s, fbo_w, fbo_h)
+    store_session!(sess_ptr, s); return false
+  end
+  if s.has_pending_cmds && s.hcmd_rec.byte_len + 512_u64 > OGL_HCMD_SCRATCH_BYTES
+    _ = submit_and_wait_session!(mut s)
+  end
   barrier_fbo_to!(mut s, STAGE_TRANSFER, ACCESS_TRANSFER_READ, vgw.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
   _ = s.hcmd_rec.cmd_copy_image_to_buffer2!(
     s.fbo_img_h, vgw.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.rb_buf_h,

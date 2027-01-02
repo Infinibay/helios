@@ -201,7 +201,21 @@ pub def dispatch_dxvk_sync_op!(
     _ = contexts[ctx_idx].dxvk.sem_sync_slots.remove_val!(h)
     _ = contexts[ctx_idx].dxvk.sem_is_timeline.remove_val!(h)
     contexts[ctx_idx].dxvk.scrub_pending_semaphore!(old)
-    if vk_dev.alive? && old != 0_u64 then vk_dev.destroy_semaphore!(old) end
+    mut is_shared_sem = false
+    mut keep_sh = Array[UInt64].new
+    for smi in 0_u64...contexts[ctx_idx].dxvk.imported_shared_sem_handles.size.to_u64
+      sh_i = contexts[ctx_idx].dxvk.imported_shared_sem_handles[smi]
+      if sh_i == h
+        is_shared_sem = true
+      else
+        keep_sh.push!(sh_i)
+      end
+    end
+    if is_shared_sem
+      contexts[ctx_idx].dxvk.imported_shared_sem_handles = take keep_sh
+    elsif vk_dev.alive? && old != 0_u64
+      vk_dev.destroy_semaphore!(old)
+    end
     Some(vk_res_reply(gpu.VK_SUCCESS))
   elsif opcode == op.OP_VK_SIGNAL_SEMAPHORE
     mut r = codec.BinReader.from_bytes(payload)
@@ -498,10 +512,19 @@ def present_dxvk_swapchain!(
   if want_direct && direct_exp && present_ipc.connected? && exp_buf != 0_u64 && vk_dev.alive? && vk_img != 0_u64
     _ = vk_dev.copy_image_to_buffer_with_waits!(vk_img, exp_buf, w_px, h_px, dffi.VK_IMAGE_LAYOUT_GENERAL, wait_sems)
     wait_sems = Array[abi.VkSemSubmitEntry].new
-    slot_msg = present.present_slot_new(0_u16, contexts[ctx_idx].context_id, surface_id, req.image_index, 0_u64, pid, pid, 0_u64)
+    slot_msg = present.present_slot_new(0_u16, contexts[ctx_idx].context_id, surface_id, 0_u32, 0_u64, pid, pid, 0_u64)
     match present_ipc.send_present_slot!(slot_msg)
-      when Ok(Some(ack)) then if ack.status == present.PRESENT_ACK_STATUS_OK then direct_acked = true end
-      when _ then ()
+      when Ok(opt)
+        match opt
+          when Some(ack)
+            if ack.status == present.PRESENT_ACK_STATUS_OK
+              direct_acked = true
+            elsif ack.status == present.PRESENT_ACK_STATUS_SURFACE_NOT_FOUND
+              contexts[ctx_idx].dxvk.swapchains[si].direct_exported = false
+            end
+          when None then ()
+        end
+      when Err(_) then if !present_ipc.connected? then contexts[ctx_idx].dxvk.swapchains[si].direct_exported = false end
     end
   end
   mut pixels = Array[UInt8].new; mut shm_len: UInt32 = 0_u32
@@ -561,7 +584,7 @@ def acquire_dxvk_sync!(
       return vk_res_reply(rc_sig)
     end
     if vk_fence != 0_u64
-      if vk_dev.wait_for_fence!(vk_fence, 1_000_000_000_u64) == gpu.VK_SUCCESS
+      if vk_dev.wait_for_fence!(vk_fence, vk_exec.vk_clamp_wait_slice_ns(25_000_000_u64)) == gpu.VK_SUCCESS
         dxstate.sb_write_slot!(sb, fence_slot, req.fence_epoch)
       elsif fence_slot < 480_u16
         contexts[ctx_idx].dxvk.pending_retires.push!(dxstate.DxvkPendingSyncRetire.new(

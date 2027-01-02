@@ -496,6 +496,18 @@ pub def dispatch_shared_vk_op!(
         when Ok(s)   then vk_s = s; owns = true
         when Err(rc) then return Some(vk_res_u64(rc, 0_u64))
       end
+    elsif vk_s != 0_u64
+      mut already_shared = false
+      for smi in 0_u64...contexts[ctx_idx].dxvk.imported_shared_sem_handles.size.to_u64
+        if contexts[ctx_idx].dxvk.imported_shared_sem_handles[smi] == sh
+          already_shared = true
+          break
+        end
+      end
+      if !already_shared
+        owns = true
+        contexts[ctx_idx].dxvk.imported_shared_sem_handles.push!(sh)
+      end
     end
     gid = shared_syncs.export_timeline!(vk_s, init_v, owns)
     Some(vk_res_u64(gpu.VK_SUCCESS, gid))

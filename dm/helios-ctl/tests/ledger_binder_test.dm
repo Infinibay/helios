@@ -167,8 +167,40 @@ def test_real_fs_bind_backup_status_rebind_unbind_and_vdf!
   _ = fs.remove_file("#{hdir}/vkd3d/x64/d3d12core.dll")
 end
 
+def test_json_special_chars_and_path_separator_regressions!
+  # Paths containing ']', '{', '}', '\t' MUST survive JSON round-trip without truncating "files" array
+  mut l = led.BindingsLedger.create
+  mut fs_list = Array[led.BoundFile].new
+  fs_list.push!(led.BoundFile.new(
+    dll_name: "dxgi.dll".to_string,
+    source_path: "C:\\Helios\\dxvk\\x64\\dxgi.dll".to_string,
+    dest_path: "C:\\Games\\[Mod]{v1}\\bin\t1\\dxgi.dll".to_string,
+    backup_path: Some("C:\\Games\\[Mod]{v1}\\bin\t1\\dxgi.dll.helios-bak".to_string),
+    mode: pol.LINK_COPY
+  ))
+  l.upsert!(led.DirBinding.new(
+    target_dir: "C:\\Games\\[Mod]{v1}\\bin\t1".to_string,
+    arch: pol.ARCH_X64,
+    api_profile: pol.API_DX,
+    with_d3d9: false,
+    skip_d3d9_ui: true,
+    files: fs_list
+  ))
+  json = l.to_json
+  dec = led.BindingsLedger.from_json(json) or do assert(false); return end
+  test.eq!(dec.bindings.size, 1_u64)
+  test.eq!(dec.bindings[0].target_dir, "C:\\Games\\[Mod]{v1}\\bin\t1")
+  test.eq!(dec.bindings[0].files.size, 1_u64)
+  test.eq!(dec.bindings[0].files[0].dest_path, "C:\\Games\\[Mod]{v1}\\bin\t1\\dxgi.dll")
+
+  # Mixed '/' and '\' separators compare equal and subpath-match cleanly
+  assert(led.paths_equal?("C:/Games/App/", "C:\\Games\\App"))
+  assert(led.is_same_or_subpath?("C:/Games/App/bin", "C:\\Games\\App"))
+end
+
 def main -> Int32
   test_ledger_helpers_and_json_roundtrip!
   test_real_fs_bind_backup_status_rebind_unbind_and_vdf!
+  test_json_special_chars_and_path_separator_regressions!
   0_i32
 end

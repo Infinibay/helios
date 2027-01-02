@@ -127,6 +127,9 @@ pub trusted def attach_umd12_shm_session!(
     wheap.win_heap_free(hcmd_buf, UMD12_HCMD_SCRATCH_BYTES, 16_u64) if !Ffi.null?(hcmd_buf)
     wheap.win_heap_free(sess_ptr, Mem.size_of[Umd12ShmSession](), 8_u64) if !Ffi.null?(sess_ptr)
     wheap.win_heap_free(rpc_lock_ptr, 64_u64, 64_u64) if !Ffi.null?(rpc_lock_ptr)
+    if sync_slot != wabi.DMA_SYNC_SLOT_NONE
+      _ = tr.escape_free_sync_slot!(pfn_escape_cb, h_rt_adapter, h_rt_device, Ffi.null, sync_slot)
+    end
     transport.detach_via_escape!(pfn_escape_cb, h_rt_adapter, h_rt_device, Ffi.null)
     return Ffi.null
   end
@@ -162,30 +165,31 @@ pub trusted def umd12_gpu_create_texture2d!(
   sess_ptr: RawPtr, w: UInt32, h: UInt32, vk_fmt: Int32,
   out_img: RawPtr, out_mem: RawPtr, out_iv: RawPtr
 ) -> Bool
-  return false if Ffi.null?(sess_ptr) || w == 0_u32 || h == 0_u32
+  return false if Ffi.null?(sess_ptr) || Ffi.null?(out_img) || Ffi.null?(out_mem) || Ffi.null?(out_iv) || w == 0_u32 || h == 0_u32
   mut s = load_session(sess_ptr)
   return false if !s.vk.alive?
   eff_fmt = if vk_fmt == 0_i32 then 37_i32 else vk_fmt end
   usage = vgw.VK_IMAGE_USAGE_COLOR_ATTACHMENT | vgw.VK_IMAGE_USAGE_TRANSFER_SRC | vgw.VK_IMAGE_USAGE_TRANSFER_DST | vgw.VK_IMAGE_USAGE_SAMPLED
   mut img_h: UInt64 = 0_u64
   if s.vk.create_image!(0_u32, 1_i32, eff_fmt, w, h, 1_u32, 1_u32, 1_u32, 1_u32, 0_i32, usage, 0_i32, mut img_h) != vgw.VK_SUCCESS
-    return false
+    store_session!(sess_ptr, s); return false
   end
   mut ireqs = vgw.VkMemReqs.empty
   if s.vk.get_image_mem_reqs!(img_h, mut ireqs) != vgw.VK_SUCCESS
-    _ = s.vk.destroy_image!(img_h); return false
+    _ = s.vk.destroy_image!(img_h); store_session!(sess_ptr, s); return false
   end
   imt = s.vk.find_device_local_mt(ireqs.memory_type_bits)
   mut mem_h: UInt64 = 0_u64
   if s.vk.allocate_memory!(ireqs.size, imt, 0_u32, img_h, 0_u64, mut mem_h) != vgw.VK_SUCCESS ||
      s.vk.bind_image_memory2!(img_h, mem_h, 0_u64) != vgw.VK_SUCCESS
     _ = s.vk.free_memory!(mem_h) if mem_h != 0_u64
-    _ = s.vk.destroy_image!(img_h); return false
+    _ = s.vk.destroy_image!(img_h); store_session!(sess_ptr, s); return false
   end
   mut iv_h: UInt64 = 0_u64
   if s.vk.create_image_view!(img_h, 1_i32, eff_fmt, vgw.VK_IMAGE_ASPECT_COLOR, 0_u32, 1_u32, 0_u32, 1_u32, mut iv_h) != vgw.VK_SUCCESS
-    _ = s.vk.free_memory!(mem_h); _ = s.vk.destroy_image!(img_h); return false
+    _ = s.vk.free_memory!(mem_h); _ = s.vk.destroy_image!(img_h); store_session!(sess_ptr, s); return false
   end
+  store_session!(sess_ptr, s)
   Mem.volatile_write_u64(out_img, img_h)
   Mem.volatile_write_u64(out_mem, mem_h)
   Mem.volatile_write_u64(out_iv, iv_h)
@@ -199,32 +203,34 @@ pub trusted def umd12_gpu_destroy_texture2d!(sess_ptr: RawPtr, img_h: UInt64, me
     if iv_h != 0_u64 then _ = s.vk.destroy_image_view!(iv_h) end
     if img_h != 0_u64 then _ = s.vk.destroy_image!(img_h) end
     if mem_h != 0_u64 then _ = s.vk.free_memory!(mem_h) end
+    store_session!(sess_ptr, s)
   end
 end
 
 pub trusted def umd12_gpu_create_buffer!(
   sess_ptr: RawPtr, byte_size: UInt64, out_buf: RawPtr, out_mem: RawPtr
 ) -> Bool
-  return false if Ffi.null?(sess_ptr) || byte_size == 0_u64
+  return false if Ffi.null?(sess_ptr) || Ffi.null?(out_buf) || Ffi.null?(out_mem) || byte_size == 0_u64
   mut s = load_session(sess_ptr)
   return false if !s.vk.alive?
   usage = vgw.VK_BUFFER_USAGE_TRANSFER_SRC | vgw.VK_BUFFER_USAGE_TRANSFER_DST |
           vgw.VK_BUFFER_USAGE_VERTEX_BUFFER | vgw.VK_BUFFER_USAGE_INDEX_BUFFER | vgw.VK_BUFFER_USAGE_UNIFORM_BUFFER
   mut buf_h: UInt64 = 0_u64
   if s.vk.create_buffer!(byte_size, usage, 0_u32, mut buf_h) != vgw.VK_SUCCESS
-    return false
+    store_session!(sess_ptr, s); return false
   end
   mut breqs = vgw.VkMemReqs.empty
   if s.vk.get_buffer_mem_reqs!(buf_h, mut breqs) != vgw.VK_SUCCESS
-    _ = s.vk.destroy_buffer!(buf_h); return false
+    _ = s.vk.destroy_buffer!(buf_h); store_session!(sess_ptr, s); return false
   end
   bmt = s.vk.find_host_visible_mt(breqs.memory_type_bits)
   mut mem_h: UInt64 = 0_u64
   if s.vk.allocate_memory!(breqs.size, bmt, 0_u32, 0_u64, buf_h, mut mem_h) != vgw.VK_SUCCESS ||
      s.vk.bind_buffer_memory2!(buf_h, mem_h, 0_u64) != vgw.VK_SUCCESS
     _ = s.vk.free_memory!(mem_h) if mem_h != 0_u64
-    _ = s.vk.destroy_buffer!(buf_h); return false
+    _ = s.vk.destroy_buffer!(buf_h); store_session!(sess_ptr, s); return false
   end
+  store_session!(sess_ptr, s)
   Mem.volatile_write_u64(out_buf, buf_h)
   Mem.volatile_write_u64(out_mem, mem_h)
   true
@@ -236,6 +242,7 @@ pub trusted def umd12_gpu_destroy_buffer!(sess_ptr: RawPtr, buf_h: UInt64, mem_h
   if s.vk.alive?
     if buf_h != 0_u64 then _ = s.vk.destroy_buffer!(buf_h) end
     if mem_h != 0_u64 then _ = s.vk.free_memory!(mem_h) end
+    store_session!(sess_ptr, s)
   end
 end
 
@@ -243,18 +250,10 @@ pub trusted def umd12_gpu_read_mem!(sess_ptr: RawPtr, mem_h: UInt64, offset: UIn
   return false if Ffi.null?(sess_ptr) || mem_h == 0_u64 || Ffi.null?(dst_ptr) || byte_len == 0_u64
   mut s = load_session(sess_ptr)
   return false if !s.vk.alive?
-  mut rc = vgw.VK_SUCCESS
-  if s.vk.tr.h2g_cap > 0_u64 || byte_len <= 3072_u64
-    rc = s.vk.read_memory_range!(mem_h, offset, dst_ptr, byte_len)
-  else
-    mut pos: UInt64 = 0_u64
-    while pos < byte_len
-      chunk = if byte_len - pos > 3072_u64 then 3072_u64 else byte_len - pos end
-      rc = s.vk.read_memory_range!(mem_h, offset + pos, Ffi.ptr_add(dst_ptr, pos.to_i64), chunk)
-      break if rc != vgw.VK_SUCCESS
-      pos += chunk
-    end
-  end
+  # `VkGpuClient.read_memory_range!` chunks to `safe_shm_io_chunk_bytes(h2g_cap, 8)` so
+  # `8 + chunk <= h2g_cap / 2` (prevents 4 MiB+8B H2G BulkArena spill overflow on MapHeap).
+  rc = s.vk.read_memory_range!(mem_h, offset, dst_ptr, byte_len)
+  store_session!(sess_ptr, s)
   rc == vgw.VK_SUCCESS
 end
 
@@ -262,18 +261,10 @@ pub trusted def umd12_gpu_write_mem!(sess_ptr: RawPtr, mem_h: UInt64, offset: UI
   return false if Ffi.null?(sess_ptr) || mem_h == 0_u64 || Ffi.null?(src_ptr) || byte_len == 0_u64
   mut s = load_session(sess_ptr)
   return false if !s.vk.alive?
-  mut rc = vgw.VK_SUCCESS
-  if s.vk.tr.g2h_cap > 0_u64 || byte_len <= 3072_u64
-    rc = s.vk.write_memory_range!(mem_h, offset, src_ptr, byte_len)
-  else
-    mut pos: UInt64 = 0_u64
-    while pos < byte_len
-      chunk = if byte_len - pos > 3072_u64 then 3072_u64 else byte_len - pos end
-      rc = s.vk.write_memory_range!(mem_h, offset + pos, Ffi.ptr_add(src_ptr, pos.to_i64), chunk)
-      break if rc != vgw.VK_SUCCESS
-      pos += chunk
-    end
-  end
+  # `VkGpuClient.write_memory_range!` chunks to `safe_shm_io_chunk_bytes(g2h_cap, 20)` so
+  # `20 + chunk <= g2h_cap / 2`.
+  rc = s.vk.write_memory_range!(mem_h, offset, src_ptr, byte_len)
+  store_session!(sess_ptr, s)
   rc == vgw.VK_SUCCESS
 end
 
@@ -283,13 +274,17 @@ pub trusted def umd12_gpu_create_shader!(sess_ptr: RawPtr, spv_ptr: RawPtr, spv_
   return 0_u64 if !s.vk.alive?
   mut h: UInt64 = 0_u64
   rc = s.vk.create_shader_module_cached!(spv_ptr, spv_len, mut h)
+  store_session!(sess_ptr, s)
   if rc == vgw.VK_SUCCESS then h else 0_u64 end
 end
 
 pub trusted def umd12_gpu_destroy_shader!(sess_ptr: RawPtr, sh_h: UInt64)
   return if Ffi.null?(sess_ptr) || sh_h == 0_u64
   mut s = load_session(sess_ptr)
-  if s.vk.alive? then _ = s.vk.destroy_shader_module!(sh_h) end
+  if s.vk.alive?
+    _ = s.vk.destroy_shader_module!(sh_h)
+    store_session!(sess_ptr, s)
+  end
 end
 
 pub trusted def umd12_gpu_create_gfx_pso!(sess_ptr: RawPtr, vs_h: UInt64, ps_h: UInt64, rtv_vk_fmt: Int32) -> UInt64
@@ -300,13 +295,17 @@ pub trusted def umd12_gpu_create_gfx_pso!(sess_ptr: RawPtr, vs_h: UInt64, ps_h: 
   spec = vgw.VkGfxPipelineDynSpec.create(vs_h, ps_h, s.empty_layout_h, eff_fmt)
   mut pipe_h: UInt64 = 0_u64
   rc = s.vk.create_graphics_pipeline_dyn!(spec, mut pipe_h)
+  store_session!(sess_ptr, s)
   if rc == vgw.VK_SUCCESS then pipe_h else 0_u64 end
 end
 
 pub trusted def umd12_gpu_destroy_pso!(sess_ptr: RawPtr, pipe_h: UInt64)
   return if Ffi.null?(sess_ptr) || pipe_h == 0_u64
   mut s = load_session(sess_ptr)
-  if s.vk.alive? then _ = s.vk.destroy_pipeline!(pipe_h) end
+  if s.vk.alive?
+    _ = s.vk.destroy_pipeline!(pipe_h)
+    store_session!(sess_ptr, s)
+  end
 end
 
 # ============================================================================
@@ -320,6 +319,9 @@ pub trusted def umd12_gpu_clear_rtv!(
   return old_lay if Ffi.null?(sess_ptr) || img_h == 0_u64
   mut s = load_session(sess_ptr)
   return old_lay if !s.vk.alive?
+  if s.has_pending_cmds && s.hcmd_rec.byte_len + 512_u64 > UMD12_HCMD_SCRATCH_BYTES
+    _ = submit_and_wait_session!(mut s)
+  end
   src_st = if old_lay == vgw.VK_IMAGE_LAYOUT_UNDEFINED then STAGE_TOP_OF_PIPE else STAGE_COLOR_ATT_OUT | STAGE_TRANSFER end
   src_ac = if old_lay == vgw.VK_IMAGE_LAYOUT_UNDEFINED then 0_u64 else ACCESS_COLOR_ATT_RW | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE end
   _ = s.hcmd_rec.cmd_pipeline_barrier2_image64!(
@@ -346,6 +348,9 @@ pub trusted def umd12_gpu_draw_instanced!(
   return old_lay if Ffi.null?(sess_ptr) || pipe_h == 0_u64 || img_h == 0_u64 || iv_h == 0_u64
   mut s = load_session(sess_ptr)
   return old_lay if !s.vk.alive?
+  if s.has_pending_cmds && s.hcmd_rec.byte_len + 512_u64 > UMD12_HCMD_SCRATCH_BYTES
+    _ = submit_and_wait_session!(mut s)
+  end
   src_st = if old_lay == vgw.VK_IMAGE_LAYOUT_UNDEFINED then STAGE_TOP_OF_PIPE else STAGE_COLOR_ATT_OUT | STAGE_TRANSFER end
   src_ac = if old_lay == vgw.VK_IMAGE_LAYOUT_UNDEFINED then 0_u64 else ACCESS_COLOR_ATT_RW | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE end
   _ = s.hcmd_rec.cmd_pipeline_barrier2_image64!(
@@ -364,9 +369,12 @@ pub trusted def umd12_gpu_draw_instanced!(
   vk_y = f32_to_bits(vy + vh)
   vk_h = f32_to_bits(0.0_f32 - vh)
   _ = s.hcmd_rec.cmd_set_viewport!(0_u16, vp_x_b, vk_y, vp_w_b, vk_h, min_d_b, max_d_b)
-  sw: UInt32 = if sc_r > sc_l then (sc_r - sc_l).to_u32 else rt_w end
-  sh: UInt32 = if sc_b > sc_t then (sc_b - sc_t).to_u32 else rt_h end
-  _ = s.hcmd_rec.cmd_set_scissor!(0_u16, sc_l, sc_t, sw, sh)
+  # Vulkan VUID-00595 requires VkRect2D.offset.{x,y} >= 0
+  sx: Int32 = if sc_l < 0_i32 then 0_i32 else sc_l end
+  sy: Int32 = if sc_t < 0_i32 then 0_i32 else sc_t end
+  sw: UInt32 = if sc_r > sx then (sc_r - sx).to_u32 else rt_w end
+  sh: UInt32 = if sc_b > sy then (sc_b - sy).to_u32 else rt_h end
+  _ = s.hcmd_rec.cmd_set_scissor!(0_u16, sx, sy, sw, sh)
   _ = s.hcmd_rec.cmd_draw!(vtx_cnt, inst_cnt, start_vtx, start_inst)
   _ = s.hcmd_rec.cmd_end_rendering!
   s.has_pending_cmds = true
@@ -381,6 +389,9 @@ pub trusted def umd12_gpu_copy_img_to_buf!(
   return src_lay if Ffi.null?(sess_ptr) || src_img == 0_u64 || dst_buf == 0_u64 || w == 0_u32 || h == 0_u32
   mut s = load_session(sess_ptr)
   return src_lay if !s.vk.alive?
+  if s.has_pending_cmds && s.hcmd_rec.byte_len + 512_u64 > UMD12_HCMD_SCRATCH_BYTES
+    _ = submit_and_wait_session!(mut s)
+  end
   src_st = if src_lay == vgw.VK_IMAGE_LAYOUT_UNDEFINED then STAGE_TOP_OF_PIPE else STAGE_COLOR_ATT_OUT | STAGE_TRANSFER end
   src_ac = if src_lay == vgw.VK_IMAGE_LAYOUT_UNDEFINED then 0_u64 else ACCESS_COLOR_ATT_RW | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE end
   _ = s.hcmd_rec.cmd_pipeline_barrier2_image64!(
@@ -406,6 +417,9 @@ pub trusted def umd12_gpu_copy_buf_to_img!(
   return dst_lay if Ffi.null?(sess_ptr) || src_buf == 0_u64 || dst_img == 0_u64 || w == 0_u32 || h == 0_u32
   mut s = load_session(sess_ptr)
   return dst_lay if !s.vk.alive?
+  if s.has_pending_cmds && s.hcmd_rec.byte_len + 512_u64 > UMD12_HCMD_SCRATCH_BYTES
+    _ = submit_and_wait_session!(mut s)
+  end
   src_st = if dst_lay == vgw.VK_IMAGE_LAYOUT_UNDEFINED then STAGE_TOP_OF_PIPE else STAGE_COLOR_ATT_OUT | STAGE_TRANSFER end
   src_ac = if dst_lay == vgw.VK_IMAGE_LAYOUT_UNDEFINED then 0_u64 else ACCESS_COLOR_ATT_RW | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE end
   _ = s.hcmd_rec.cmd_pipeline_barrier2_image64!(
@@ -430,12 +444,19 @@ pub trusted def umd12_gpu_copy_img!(
   return false if Ffi.null?(sess_ptr) || src_img == 0_u64 || dst_img == 0_u64 || w == 0_u32 || h == 0_u32
   mut s = load_session(sess_ptr)
   return false if !s.vk.alive?
+  if s.has_pending_cmds && s.hcmd_rec.byte_len + 512_u64 > UMD12_HCMD_SCRATCH_BYTES
+    _ = submit_and_wait_session!(mut s)
+  end
+  s_src_st = if src_lay == vgw.VK_IMAGE_LAYOUT_UNDEFINED then STAGE_TOP_OF_PIPE else STAGE_COLOR_ATT_OUT | STAGE_TRANSFER end
+  s_src_ac = if src_lay == vgw.VK_IMAGE_LAYOUT_UNDEFINED then 0_u64 else ACCESS_COLOR_ATT_RW | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE end
+  d_src_st = if dst_lay == vgw.VK_IMAGE_LAYOUT_UNDEFINED then STAGE_TOP_OF_PIPE else STAGE_COLOR_ATT_OUT | STAGE_TRANSFER end
+  d_src_ac = if dst_lay == vgw.VK_IMAGE_LAYOUT_UNDEFINED then 0_u64 else ACCESS_COLOR_ATT_RW | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE end
   _ = s.hcmd_rec.cmd_pipeline_barrier2_image64!(
-    STAGE_COLOR_ATT_OUT | STAGE_TRANSFER, ACCESS_COLOR_ATT_RW | ACCESS_TRANSFER_WRITE, STAGE_TRANSFER, ACCESS_TRANSFER_READ,
+    s_src_st, s_src_ac, STAGE_TRANSFER, ACCESS_TRANSFER_READ,
     src_img, src_lay, vgw.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vgw.VK_IMAGE_ASPECT_COLOR, 0_u32, 1_u32, 0_u32, 1_u32
   )
   _ = s.hcmd_rec.cmd_pipeline_barrier2_image64!(
-    STAGE_TOP_OF_PIPE, 0_u64, STAGE_TRANSFER, ACCESS_TRANSFER_WRITE,
+    d_src_st, d_src_ac, STAGE_TRANSFER, ACCESS_TRANSFER_WRITE,
     dst_img, dst_lay, vgw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vgw.VK_IMAGE_ASPECT_COLOR, 0_u32, 1_u32, 0_u32, 1_u32
   )
   _ = s.hcmd_rec.cmd_copy_image2!(
@@ -454,6 +475,10 @@ pub trusted def umd12_gpu_copy_buf!(
   return false if Ffi.null?(sess_ptr) || src_buf == 0_u64 || dst_buf == 0_u64 || size == 0_u64
   mut s = load_session(sess_ptr)
   return false if !s.vk.alive?
+  if s.has_pending_cmds && s.hcmd_rec.byte_len + 512_u64 > UMD12_HCMD_SCRATCH_BYTES
+    _ = submit_and_wait_session!(mut s)
+  end
+  _ = s.hcmd_rec.cmd_pipeline_barrier2_global64!(STAGE_TRANSFER, ACCESS_TRANSFER_WRITE, STAGE_TRANSFER, ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE)
   _ = s.hcmd_rec.cmd_copy_buffer2_one!(src_buf, dst_buf, src_off, dst_off, size)
   _ = s.hcmd_rec.cmd_pipeline_barrier2_global64!(STAGE_TRANSFER, ACCESS_TRANSFER_WRITE, STAGE_HOST, ACCESS_HOST_READ)
   s.has_pending_cmds = true
@@ -497,13 +522,17 @@ pub trusted def umd12_import_shared_surface!(sess_ptr: RawPtr, _guest_img_h: UIn
   return tr.SHM_TR_OK if Ffi.null?(sess_ptr) || global_surf_id == 0_u64
   mut s = load_session(sess_ptr)
   return tr.SHM_TR_OK if !s.attached
+  mut out_rc = tr.SHM_TR_OK
   if s.vk.alive?
     mut img_h: UInt64 = 0_u64
     mut info = vkw.SharedSurfaceImportInfo.new(vk_result: 0_i32, width: 0_u32, height: 0_u32, vk_format: 0_i32, usage: 0_u32)
-    _ = s.vk.import_shared_surface!(global_surf_id, mut img_h, mut info)
+    vk_rc = s.vk.import_shared_surface!(global_surf_id, mut img_h, mut info)
+    if vk_rc != vgw.VK_SUCCESS
+      out_rc = tr.SHM_TR_ERR_HOST_ERROR
+    end
   end
   store_session!(sess_ptr, s)
-  tr.SHM_TR_OK
+  out_rc
 end
 
 # O(1) lock-free read of host-completed monitored fence value from BAR4 HostStatusBlock sync_slot / CL3.

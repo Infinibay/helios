@@ -112,6 +112,33 @@ for arch in x64 x86; do
 done
 echo "  [PASS] Verified ptr sret(...) lowering for 16B D3D12DDI_RESOURCE_ALLOCATION_INFO & 20B D3D12DDI_HEAP_PROPERTIES (x64 + x86)"
 
+# Regression gate: verify exact x86 __stdcall parameter arity for all 8 D3D12DDI_ADAPTERFUNCS
+# (specifically PFND3D12DDI_DESTROYDEVICE(D3D12DDI_HDEVICE) = 1 ptr arg / ret $4, NOT 2 args / ret $8).
+python3 - "${BUILD_DIR}/helios_umd12_x86.ll" <<'PY'
+import re, sys
+from pathlib import Path
+
+ll = Path(sys.argv[1]).read_text(encoding="utf-8")
+expected_arities = {
+    "dm_fn_umd12_calc_private_device_size": 2,
+    "dm_fn_umd12_create_device": 2,
+    "dm_fn_umd12_close_adapter": 1,
+    "dm_fn_umd12_get_supported_versions": 3,
+    "dm_fn_umd12_get_caps": 2,
+    "dm_fn_umd12_get_optional_ddi_tables": 3,
+    "dm_fn_umd12_fill_ddi_table": 6,
+    "dm_fn_umd12_destroy_device": 1,
+}
+for fn, exp in expected_arities.items():
+    m = re.search(rf"define\s+x86_stdcallcc\b[^\n]*@{fn}\((.*)\)\s*(?:#\d+\s*)?\{{", ll)
+    if not m:
+        raise SystemExit(f"ERROR: [x86] missing x86_stdcallcc definition for @{fn}")
+    actual = len(re.findall(r"%arg_[A-Za-z0-9_]+", m.group(1)))
+    if actual != exp:
+        raise SystemExit(f"ERROR: [x86] @{fn} has {actual} stdcall args, expected {exp}!")
+print("  [PASS] Verified exact x86 __stdcall arity for all 8 D3D12DDI_ADAPTERFUNCS (DestroyDevice = 1 arg / ret $4)")
+PY
+
 "${CC64}" -shared -nostdlib -Wl,--entry,DllMain \
   -Wl,--dynamicbase,--nxcompat,--high-entropy-va \
   "${FS_DEFSYM_X64[@]}" \

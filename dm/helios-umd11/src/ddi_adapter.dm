@@ -81,7 +81,7 @@ pub def build_d3d11_options_data -> D3d11_1DdiOptionsData
   D3d11_1DdiOptionsData.new(
     OutputMergerLogicOp: 1_u32,
     AssignDebugBinarySupport: 1_u32,
-    DriverCommandLists: 1_u32,
+    DriverCommandLists: 0_u32,
     DriverConcurrentCreates: 1_u32,
     DiscardAPIsSeenByDriver: 1_u32,
     FlagsForUpdateAndCopySeenByDriver: 1_u32,
@@ -158,6 +158,17 @@ pub trusted def umd11_create_device(h_adapter: RawPtr, p_create_data: RawPtr) ->
     h_drv_dev, h_adapter, h_rt_dev, h_rt_cl, p_kt, p_um, dxgi_cb,
     iface, ver, flags, ctx_id
   )
+
+  # Never return S_OK for a zombie device that attached to live KMD BAR4 SHM yet failed host GPU init
+  # (e.g. host context cap exceeded or unresponsive host). Cleanly release the leased queue and return
+  # E_OUTOFMEMORY so D3D11 / DWM can recover cleanly instead of presenting all-black frames silently.
+  if u_hcmd.read_u32_at(h_drv_dev, Mem.offset_of[u_sm.Umd11Device, :shm_attached]()) != 0_u32 && !u_sm.device_gpu_ready?(h_drv_dev)
+    u_sm.device_detach_shm!(h_drv_dev)
+    u_hcmd.write_u32_at!(h_drv_dev, Mem.offset_of[u_sm.Umd11Device, :magic](), 0_u32)
+    cur_act = u_hcmd.read_u32_at(h_adapter, act_off)
+    if cur_act > 0_u32 then u_hcmd.write_u32_at!(h_adapter, act_off, cur_act - 1_u32) end
+    return u_ddi.E_OUTOFMEMORY
+  end
 
   trusted(reason: "populate all 168 D3DWDDM2_0DDI_DEVICEFUNCS and 21 DXGI1_4_DDI_BASE_FUNCTIONS") do
     f_dev = G_FILL_DEVICE_FUNCS

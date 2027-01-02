@@ -885,9 +885,16 @@ def test_bug_b_4mib_buffer_compute_pipelines_and_helpers!
 end
 
 def test_wave2_five_vk_fixes_and_coverage!
-  # 1. Verified chunk math (Bug #2: 4 MiB H2G BulkArena never overflows!)
+  # 1. Verified chunk math (Bug #2 + Fase 1.1: 4 MiB+8B H2G BulkArena never overflows!)
   test.eq!(vko.vk_shm_safe_chunk_bytes(2097152_u64, 2097152_u64), 1048320_u64)
   test.eq!(vko.vk_shm_safe_chunk_bytes(8192_u64, 8192_u64), 4096_u64)
+  # Formally verified `vk_shm_bounded_chunk_bytes` proves `res + header <= min(g2h, h2g)/2` even at 8 KiB & 8 MiB
+  test.eq!(vko.vk_shm_bounded_chunk_bytes(8192_u64, 8192_u64, 8_u64), 3840_u64)
+  assert(vko.vk_shm_bounded_chunk_bytes(8192_u64, 8192_u64, 8_u64) + 8_u64 <= 4096_u64)
+  test.eq!(vko.vk_shm_bounded_chunk_bytes(2097152_u64, 2097152_u64, 8_u64), 1048320_u64)
+  test.eq!(vko.vk_shm_bounded_chunk_bytes(8388608_u64, 8388608_u64, 8_u64), 4194048_u64)
+  assert(vko.vk_shm_bounded_chunk_bytes(8388608_u64, 8388608_u64, 8_u64) + 8_u64 <= 4194304_u64)
+  test.eq!(vko.vk_shm_bounded_chunk_bytes(16777216_u64, 16777216_u64, 8_u64), 4194048_u64)
   dummy_raw = tr.ShmRawTransport.new(
     broker_fd: -1_i32, shm_fd: -1_i32, shm_base: 0_u64, shm_len: 0_u64,
     queue_id: 0_u32, max_inline: 65536_u32, qt_off: 0_u64, cmd_off: 0_u64, cmd_cap: 65536_u64,
@@ -897,6 +904,15 @@ def test_wave2_five_vk_fixes_and_coverage!
     active_features: 0_u64
   )
   test.eq!(tr.vk_shm_max_chunk_bytes(dummy_raw), 1048320_u64)
+  small_raw = tr.ShmRawTransport.new(
+    broker_fd: -1_i32, shm_fd: -1_i32, shm_base: 0_u64, shm_len: 0_u64,
+    queue_id: 0_u32, max_inline: 65536_u32, qt_off: 0_u64, cmd_off: 0_u64, cmd_cap: 65536_u64,
+    comp_off: 0_u64, comp_cap: 65536_u64, ba_off: 0_u64, ba_sz: 16384_u64,
+    g2h_off: 0_u64, g2h_cap: 8192_u64, h2g_off: 0_u64, h2g_cap: 8192_u64,
+    coh_heap_off: 0_u64, coh_heap_sz: 0_u64, slab_size: 0_u64, slab_count: 0_u32,
+    active_features: 0_u64
+  )
+  test.eq!(tr.vk_shm_max_chunk_bytes(small_raw), 3840_u64)
   empty_b = Array[UInt8].new
   assert(tr.raw_shm_read_vk_memory_chunk_into_ptr!(dummy_raw, 1_u64, 1_u64, empty_b.as_bytes, Ffi.null, 0_u64, 0_u64, 0_u64).err?)
 

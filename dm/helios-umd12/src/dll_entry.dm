@@ -286,7 +286,8 @@ trusted def umd12_create_device(hadapter: RawPtr, p_create_args: RawPtr) -> Int3
     h_rt_adp = rt.read_ptr_at(Ffi.ptr_add(hadapter, Mem.offset_of[Umd12Adapter, :h_rt_adapter]().to_i64))
   end
 
-  G_ACTIVE_DEVICES = G_ACTIVE_DEVICES + 1_u32
+  cur_devs = Mem.volatile_read_u32(Mem.addr_of(G_ACTIVE_DEVICES))
+  Mem.volatile_write_u32(Mem.addr_of(G_ACTIVE_DEVICES), cur_devs + 1_u32)
   if Ffi.null?(G_SHM_SESSION_PTR) && !Ffi.null?(p_kt)
     pfn_esc = rt.read_ptr_at(Ffi.ptr_add(p_kt, shmb.D3DDDI_KT_SLOT_ESCAPE_CB * ps))
     if !Ffi.null?(pfn_esc)
@@ -445,8 +446,10 @@ trusted def umd12_fill_ddi_table(
 
   case table_type
   when uabi.D3D12DDI_TABLE_TYPE_DEVICE_CORE
+    return uabi.E_INVALIDARG if ver64 != uabi.D3D12DDI_VERSION_0002
     fill_device_core_0002_table(p_table)
   when uabi.D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D
+    return uabi.E_INVALIDARG if ver64 != uabi.D3D12DDI_VERSION_0002
     rt.set_cmd_list_3d_hrt_table!(h_rt_table)
     fill_cmd_list_3d_0002_table(p_table)
   when uabi.D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D
@@ -459,12 +462,17 @@ trusted def umd12_fill_ddi_table(
   uabi.S_OK
 end
 
+# PFND3D12DDI_DESTROYDEVICE takes ONLY 1 argument: VOID (APIENTRY *)(D3D12DDI_HDEVICE hDrvDevice)
+# (x86 __stdcall ret $4 — a 2-arg signature reads caller stack garbage as hdev and corrupts ESP!).
 #[extern_c(no_unwind, system)]
-trusted def umd12_destroy_device(_hadapter: RawPtr, _hdev: RawPtr)
-  if G_ACTIVE_DEVICES > 0_u32
-    G_ACTIVE_DEVICES = G_ACTIVE_DEVICES - 1_u32
+trusted def umd12_destroy_device(hdev: RawPtr)
+  if !Ffi.null?(hdev)
+    rt.write_ptr_at(Ffi.ptr_add(hdev, Mem.offset_of[rt.Umd12Device, :shm_session]().to_i64), Ffi.null)
   end
-  if G_ACTIVE_DEVICES == 0_u32 && !Ffi.null?(G_SHM_SESSION_PTR)
+  cur_devs = Mem.volatile_read_u32(Mem.addr_of(G_ACTIVE_DEVICES))
+  next_devs = if cur_devs > 0_u32 then cur_devs - 1_u32 else 0_u32 end
+  Mem.volatile_write_u32(Mem.addr_of(G_ACTIVE_DEVICES), next_devs)
+  if next_devs == 0_u32 && !Ffi.null?(G_SHM_SESSION_PTR)
     shmb.detach_umd12_shm_session!(G_SHM_SESSION_PTR)
     G_SHM_SESSION_PTR = Ffi.null
   end
@@ -475,9 +483,15 @@ end
 # ============================================================================
 
 #[export("DllMain", cc: "system")]
-pub trusted def dll_main(hinst: RawPtr, reason: UInt32, _reserved: RawPtr) -> Int32
+pub trusted def dll_main(hinst: RawPtr, reason: UInt32, reserved: RawPtr) -> Int32
   if reason == 1_u32
     _ = kernel32.disable_thread_library_calls(hinst)
+  elsif reason == 0_u32
+    if Ffi.null?(reserved) && !Ffi.null?(G_SHM_SESSION_PTR)
+      shmb.detach_umd12_shm_session!(G_SHM_SESSION_PTR)
+      G_SHM_SESSION_PTR = Ffi.null
+      Mem.volatile_write_u32(Mem.addr_of(G_ACTIVE_DEVICES), 0_u32)
+    end
   end
   1_i32
 end

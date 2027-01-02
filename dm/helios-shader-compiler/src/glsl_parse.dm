@@ -468,6 +468,11 @@ impl Parser
   end
 
   def parse_block! -> Result[Int64, GlslParseError]
+    @depth += 1
+    if @depth > 64
+      @depth -= 1
+      return Err(GlslParseError::TooDeep(peek.line))
+    end
     _ = try expect!(lex.TOK_LBRACE)
     list = Array[Int64].new
     while peek.kind != lex.TOK_RBRACE && peek.kind != lex.TOK_EOF
@@ -475,12 +480,24 @@ impl Parser
       list.push!(st)
     end
     _ = try expect!(lex.TOK_RBRACE)
+    @depth -= 1
     node = empty_stmt(STMT_BLOCK)
     node.stmts = take list
     Ok(push_stmt!(take node))
   end
 
   def parse_stmt! -> Result[Int64, GlslParseError]
+    @depth += 1
+    if @depth > 64
+      @depth -= 1
+      return Err(GlslParseError::TooDeep(peek.line))
+    end
+    res = parse_stmt_inner!
+    @depth -= 1
+    res
+  end
+
+  def parse_stmt_inner! -> Result[Int64, GlslParseError]
     k = peek.kind
     if k == lex.TOK_LBRACE
       return parse_block!
@@ -589,7 +606,11 @@ impl Parser
   end
 end
 
-pub def parse_glsl(tokens: Array[lex.GlslToken]) -> Result[GlslAst, GlslParseError]
+pub def parse_glsl(tokens_in: Array[lex.GlslToken]) -> Result[GlslAst, GlslParseError]
+  tokens = take tokens_in
+  if tokens.empty?
+    tokens.push!(lex.GlslToken.new(kind: lex.TOK_EOF, text: "", int_val: 0, f32_bits: 0_u32, line: 1_u32))
+  end
   p = Parser.new(
     toks: take tokens,
     pos: 0,

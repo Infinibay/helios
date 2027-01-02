@@ -263,7 +263,7 @@ def eval_pp_expr(raw_expr: StrView, macros: Array[GlslMacro]) -> Int64
     end
   end
   exp = expand_macros_line(s, macros, 0)
-  (val, _) = eval_or(exp, 0)
+  (val, _) = eval_or(exp, 0, 0)
   val
 end
 
@@ -275,79 +275,80 @@ def skip_ws_idx(s: StrView, idx: Int64) -> Int64
   i
 end
 
-def eval_or(s: StrView, idx: Int64) -> (Int64, Int64)
-  (lhs, i) = eval_and(s, idx)
+def eval_or(s: StrView, idx: Int64, depth: Int64) -> (Int64, Int64)
+  return (0, idx) if depth > 64
+  (lhs, i) = eval_and(s, idx, depth + 1)
   cur = lhs
   pos = skip_ws_idx(s, i)
   while pos + 1 < s.byte_len && s[pos] == 124_u8 && s[pos + 1] == 124_u8 # ||
-    (rhs, np) = eval_and(s, pos + 2)
+    (rhs, np) = eval_and(s, pos + 2, depth + 1)
     cur = if cur != 0 || rhs != 0 then 1 else 0 end
     pos = skip_ws_idx(s, np)
   end
   (cur, pos)
 end
 
-def eval_and(s: StrView, idx: Int64) -> (Int64, Int64)
-  (lhs, i) = eval_cmp(s, idx)
+def eval_and(s: StrView, idx: Int64, depth: Int64) -> (Int64, Int64)
+  (lhs, i) = eval_cmp(s, idx, depth + 1)
   cur = lhs
   pos = skip_ws_idx(s, i)
   while pos + 1 < s.byte_len && s[pos] == 38_u8 && s[pos + 1] == 38_u8 # &&
-    (rhs, np) = eval_cmp(s, pos + 2)
+    (rhs, np) = eval_cmp(s, pos + 2, depth + 1)
     cur = if cur != 0 && rhs != 0 then 1 else 0 end
     pos = skip_ws_idx(s, np)
   end
   (cur, pos)
 end
 
-def eval_cmp(s: StrView, idx: Int64) -> (Int64, Int64)
-  (lhs, i) = eval_add(s, idx)
+def eval_cmp(s: StrView, idx: Int64, depth: Int64) -> (Int64, Int64)
+  (lhs, i) = eval_add(s, idx, depth + 1)
   pos = skip_ws_idx(s, i)
   if pos + 1 < s.byte_len
     c0 = s[pos]; c1 = s[pos + 1]
     if c0 == 61_u8 && c1 == 61_u8 # ==
-      (rhs, np) = eval_add(s, pos + 2)
+      (rhs, np) = eval_add(s, pos + 2, depth + 1)
       return (if lhs == rhs then 1 else 0 end, np)
     elsif c0 == 33_u8 && c1 == 61_u8 # !=
-      (rhs, np) = eval_add(s, pos + 2)
+      (rhs, np) = eval_add(s, pos + 2, depth + 1)
       return (if lhs != rhs then 1 else 0 end, np)
     elsif c0 == 60_u8 && c1 == 61_u8 # <=
-      (rhs, np) = eval_add(s, pos + 2)
+      (rhs, np) = eval_add(s, pos + 2, depth + 1)
       return (if lhs <= rhs then 1 else 0 end, np)
     elsif c0 == 62_u8 && c1 == 61_u8 # >=
-      (rhs, np) = eval_add(s, pos + 2)
+      (rhs, np) = eval_add(s, pos + 2, depth + 1)
       return (if lhs >= rhs then 1 else 0 end, np)
     end
   end
   if pos < s.byte_len && s[pos] == 60_u8 # <
-    (rhs, np) = eval_add(s, pos + 1)
+    (rhs, np) = eval_add(s, pos + 1, depth + 1)
     return (if lhs < rhs then 1 else 0 end, np)
   elsif pos < s.byte_len && s[pos] == 62_u8 # >
-    (rhs, np) = eval_add(s, pos + 1)
+    (rhs, np) = eval_add(s, pos + 1, depth + 1)
     return (if lhs > rhs then 1 else 0 end, np)
   end
   (lhs, pos)
 end
 
-def eval_add(s: StrView, idx: Int64) -> (Int64, Int64)
-  (lhs, i) = eval_mul(s, idx)
+def eval_add(s: StrView, idx: Int64, depth: Int64) -> (Int64, Int64)
+  (lhs, i) = eval_mul(s, idx, depth + 1)
   cur = lhs
   pos = skip_ws_idx(s, i)
   while pos < s.byte_len && (s[pos] == 43_u8 || s[pos] == 45_u8)
     op = s[pos]
-    (rhs, np) = eval_mul(s, pos + 1)
+    (rhs, np) = eval_mul(s, pos + 1, depth + 1)
     cur = if op == 43_u8 then cur + rhs else cur - rhs end
     pos = skip_ws_idx(s, np)
   end
   (cur, pos)
 end
 
-def eval_mul(s: StrView, idx: Int64) -> (Int64, Int64)
-  (lhs, i) = eval_unary(s, idx)
+def eval_mul(s: StrView, idx: Int64, depth: Int64) -> (Int64, Int64)
+  (lhs, i) = eval_unary(s, idx, depth + 1)
   cur = lhs
   pos = skip_ws_idx(s, i)
   while pos < s.byte_len && (s[pos] == 42_u8 || s[pos] == 47_u8 || s[pos] == 37_u8)
     op = s[pos]
-    (rhs, np) = eval_unary(s, pos + 1)
+    (rhs, np) = eval_unary(s, pos + 1, depth + 1)
     if op == 42_u8
       cur = cur * rhs
     elsif op == 47_u8 && rhs != 0
@@ -360,19 +361,19 @@ def eval_mul(s: StrView, idx: Int64) -> (Int64, Int64)
   (cur, pos)
 end
 
-def eval_unary(s: StrView, idx: Int64) -> (Int64, Int64)
+def eval_unary(s: StrView, idx: Int64, depth: Int64) -> (Int64, Int64)
   pos = skip_ws_idx(s, idx)
-  return (0, pos) if pos >= s.byte_len
+  return (0, pos) if pos >= s.byte_len || depth > 64
   if s[pos] == 33_u8 # !
-    (v, np) = eval_unary(s, pos + 1)
+    (v, np) = eval_unary(s, pos + 1, depth + 1)
     return (if v == 0 then 1 else 0 end, np)
   elsif s[pos] == 45_u8 # unary -
-    (v, np) = eval_unary(s, pos + 1)
+    (v, np) = eval_unary(s, pos + 1, depth + 1)
     return (-v, np)
   elsif s[pos] == 43_u8 # unary +
-    return eval_unary(s, pos + 1)
+    return eval_unary(s, pos + 1, depth + 1)
   elsif s[pos] == 40_u8 # (
-    (v, np) = eval_or(s, pos + 1)
+    (v, np) = eval_or(s, pos + 1, depth + 1)
     np2 = skip_ws_idx(s, np)
     if np2 < s.byte_len && s[np2] == 41_u8 then np2 += 1 end
     return (v, np2)
@@ -399,6 +400,7 @@ pub def preprocess_glsl(raw_src: StrView) -> Result[PreprocResult, PreprocError]
 
   # Conditional stack: 0=inactive_parent, 1=active, 2=skip_waiting_else, 3=done_branch
   cond_stack = Array[UInt32].new
+  else_seen = Array[Bool].new
 
   n = clean.byte_len
   pos: Int64 = 0
@@ -438,8 +440,9 @@ pub def preprocess_glsl(raw_src: StrView) -> Result[PreprocResult, PreprocError]
           end
           cond_stack.push!(if cond_ok then 1_u32 else 2_u32 end)
         end
+        else_seen.push!(false)
       elsif dir == "elif"
-        return Err(PreprocError::UnexpectedElseOrEndif) if cond_stack.empty?
+        return Err(PreprocError::UnexpectedElseOrEndif) if cond_stack.empty? || else_seen[else_seen.size - 1]
         top = cond_stack[cond_stack.size - 1]
         if top == 1_u32
           cond_stack[cond_stack.size - 1] = 3_u32
@@ -447,7 +450,8 @@ pub def preprocess_glsl(raw_src: StrView) -> Result[PreprocResult, PreprocError]
           cond_stack[cond_stack.size - 1] = if eval_pp_expr(arg, macros) != 0 then 1_u32 else 2_u32 end
         end
       elsif dir == "else"
-        return Err(PreprocError::UnexpectedElseOrEndif) if cond_stack.empty?
+        return Err(PreprocError::UnexpectedElseOrEndif) if cond_stack.empty? || else_seen[else_seen.size - 1]
+        else_seen[else_seen.size - 1] = true
         top = cond_stack[cond_stack.size - 1]
         if top == 1_u32
           cond_stack[cond_stack.size - 1] = 3_u32
@@ -457,6 +461,7 @@ pub def preprocess_glsl(raw_src: StrView) -> Result[PreprocResult, PreprocError]
       elsif dir == "endif"
         return Err(PreprocError::UnexpectedElseOrEndif) if cond_stack.empty?
         _ = cond_stack.pop!
+        _ = else_seen.pop!
       elsif active
         if dir == "version"
           version = parse_u32_str(arg)
@@ -498,6 +503,9 @@ pub def preprocess_glsl(raw_src: StrView) -> Result[PreprocResult, PreprocError]
                 end
                 if bi > ps
                   params.push!(arg[ps...bi].to_string)
+                elsif bi < arg.byte_len && arg[bi] != 41_u8
+                  # Skip unexpected non-ident char (e.g. `...` or malformed token) to guarantee termination
+                  bi += 1
                 end
               end
               if bi < arg.byte_len && arg[bi] == 41_u8 then bi += 1 end

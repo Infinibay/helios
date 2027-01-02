@@ -9,6 +9,8 @@ import session as sess
 import vram_ledger as ledger
 import scheduler as sched
 import cache as cache
+import vk_replay as vkr
+import vk_dxvk_ffi as dffi
 import helios_proto.opcodes as op
 import helios_proto.handle as handle
 import helios_proto.codec as codec
@@ -309,8 +311,86 @@ def test_auth_manager_and_session_dispatch
   t.eq!(svc_ping.reply_payload.size, 6_u64)
 end
 
+def test_audit_regression_fixes!
+  # 1. VkHandleMap backward-shift deletion prevents tombstone leaks and preserves colliding probe chains
+  mut hm = vkr.VkHandleMap.create
+  for i in 1_u64...512_u64
+    hm.put!(i, i * 10_u64)
+  end
+  for i in 1_u64...512_u64
+    t.eq!(hm.get(i), i * 10_u64)
+  end
+  for i in 1_u64...256_u64
+    t.eq!(hm.remove_val!(i), i * 10_u64)
+  end
+  for i in 256_u64...512_u64
+    t.eq!(hm.get(i), i * 10_u64)
+  end
+  for i in 256_u64...512_u64
+    t.eq!(hm.remove_val!(i), i * 10_u64)
+  end
+  t.eq!(hm.count, 0_u64)
+
+  # 2. Khronos sType constant for VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT
+  t.eq!(dffi.STYPE_PIPELINE_RAST_STATE_STREAM_EXT, 1000028002_u32)
+
+  # 3. SPIR-V OpCapability PhysicalStorageBufferAddresses (5347) detection & multi-tenant !bda_allowed rejection
+  mut bda_spv_w = codec.BinWriter.create
+  bda_spv_w.write_u32!(cache.SPIRV_MAGIC)
+  bda_spv_w.write_u32!(0x0001_0500_u32)
+  bda_spv_w.write_u32!(0_u32)
+  bda_spv_w.write_u32!(4_u32)
+  bda_spv_w.write_u32!(0_u32)
+  bda_spv_w.write_u32!((2_u32 << 16_u32) | 17_u32) # OpCapability (2 words)
+  bda_spv_w.write_u32!(5347_u32)                    # PhysicalStorageBufferAddresses
+  bda_spv_bytes = bda_spv_w.to_array
+  mut bda_words = Array[UInt32].new
+  bda_words.push!(cache.SPIRV_MAGIC); bda_words.push!(0x0001_0500_u32); bda_words.push!(0_u32); bda_words.push!(4_u32); bda_words.push!(0_u32)
+  bda_words.push!((2_u32 << 16_u32) | 17_u32); bda_words.push!(5347_u32)
+  mut ok_words = Array[UInt32].new
+  ok_words.push!(cache.SPIRV_MAGIC); ok_words.push!(0x0001_0500_u32); ok_words.push!(0_u32); ok_words.push!(2_u32); ok_words.push!(0_u32)
+  ok_words.push!(0x0001_0000_u32)
+  assert(cache.spirv_uses_physical_storage_buffer?(bda_words))
+  assert(!cache.spirv_uses_physical_storage_buffer?(ok_words))
+
+  mut auth_mgr = sess.AuthManager.create("tok-reg")
+  mut vram = ledger.HeliosVramLedger.create(1024_u64 * 1024_u64, 16_u64)
+  mut drr = sched.DrrScheduler.create
+  mut cas = cache.SpirvCas.create(8_u64)
+  # Multi-tenant session with bda_allowed = false
+  mut s = sess.VmSession.create("vm-bda-deny", false, true, false)
+  s.set_shm_hypervisor_bound!(true)
+  mut ccw = codec.BinWriter.create
+  auth.CreateContextReq.new(app_name: "test", api_version: gpu.VK_API_VERSION_1_3).encode(mut ccw)
+  cc_out = s.dispatch_packet!(op.OP_CTRL_CREATE_CONTEXT, 0_u64, 2_u64, true, ccw.as_bytes, 1000_u64, 1_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
+  mut ccr = codec.BinReader.from_bytes(cc_out.reply_payload.as_bytes)
+  cid = match ccr.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+  assert(cid > 0_u64)
+
+  mut shw = codec.BinWriter.create
+  shw.write_u64!(0x1234_u64) # shader handle
+  shw.write_u32!(bda_spv_bytes.size.to_u32)
+  shw.write_bytes!(bda_spv_bytes.as_bytes)
+  sh_out = s.dispatch_packet!(op.OP_VK_CREATE_SHADER_MODULE, cid, 2_u64, true, shw.as_bytes, 1000_u64, 2_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
+  assert((sh_out.reply_flags & op.FLAG_ERROR) != 0_u16)
+
+  # 4. KMD Q0 OP_WSI_SET_CURSOR (context_id == 0, 20-byte [surf_id:u64, x:u32, y:u32, flags:u32]) succeeds cleanly
+  mut kmd_cur = codec.BinWriter.create
+  kmd_cur.write_u64!(present.WDDM_DESKTOP_SURFACE_ID)
+  kmd_cur.write_u32!(640_u32)
+  kmd_cur.write_u32!(360_u32)
+  kmd_cur.write_u32!(1_u32)
+  kc_out = s.dispatch_packet!(op.OP_WSI_SET_CURSOR, 0_u64, 1_u64, true, kmd_cur.as_bytes, 1000_u64, 3_u64, mut auth_mgr, mut vram, mut drr, mut cas, None)
+  t.eq!(kc_out.reply_flags, 0_u16)
+  mut kcr = codec.BinReader.from_bytes(kc_out.reply_payload.as_bytes)
+  t.eq!(match kcr.read_i32! when Ok(v) then v when Err(_) then -1_i32 end, gpu.VK_SUCCESS)
+
+  s.teardown!(mut vram, None)
+end
+
 def main -> Int32
   test_gpu_backend_invariants_and_live_probe
   test_auth_manager_and_session_dispatch
+  test_audit_regression_fixes!
   0_i32
 end

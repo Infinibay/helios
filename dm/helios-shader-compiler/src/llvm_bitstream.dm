@@ -358,10 +358,11 @@ def parse_block!(
       if sub_alen < 2_u32 || sub_alen > 32_u32 || sub_end > r.total_bits
         return Err(BitstreamError::TruncatedStream)
       end
+      saved_total = r.total_bits
+      r.total_bits = sub_end
       sub_idx = try parse_block!(mut r, mut tree, mut blockinfo, sub_id, sub_alen, depth + 1_u32)
-      if r.bit_pos < sub_end
-        r.bit_pos = sub_end
-      end
+      r.total_bits = saved_total
+      r.bit_pos = sub_end
       if sub_id != BLOCK_BLOCKINFO
         subs.push!(sub_idx)
       end
@@ -467,10 +468,11 @@ pub def parse_llvm_bitcode(raw: Bytes) -> Result[BitcodeTree, BitstreamError]
       if sub_alen < 2_u32 || sub_alen > 32_u32 || sub_end > r.total_bits
         return Err(BitstreamError::TruncatedStream)
       end
+      saved_total = r.total_bits
+      r.total_bits = sub_end
       b_idx = try parse_block!(mut r, mut tree, mut blockinfo, sub_id, sub_alen, 0_u32)
-      if r.bit_pos < sub_end
-        r.bit_pos = sub_end
-      end
+      r.total_bits = saved_total
+      r.bit_pos = sub_end
       tree.root_blocks.push!(b_idx)
     elsif aid == ABBREV_END_BLOCK
       break

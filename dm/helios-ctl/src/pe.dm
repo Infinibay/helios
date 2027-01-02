@@ -307,7 +307,7 @@ def detect_d3d12_agility_export(
     num_names = endian.read_le_u32(data, exp_off + EXPORT_OFF_NUM_NAMES).to_u64
     names_rva = endian.read_le_u32(data, exp_off + EXPORT_OFF_NAMES_RVA)
     if names_off = rva_to_file_offset(sections, names_rva, file_len)
-      limit_names = if num_names < 512_u64 then num_names else 512_u64 end
+      limit_names = if num_names < 65536_u64 then num_names else 65536_u64 end
       e_i: UInt64 = 0_u64
       while e_i < limit_names && names_off + e_i * 4_u64 + 4_u64 <= file_len
         n_rva = endian.read_le_u32(data, names_off + e_i * 4_u64)

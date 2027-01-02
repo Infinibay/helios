@@ -85,6 +85,22 @@ pub def iid_id3d12_pipeline_state -> WinGuid
   guid_new(0x765A_30F3_u32, 0xF624_u16, 0x4C6F_u16, 0xA8_u8, 0x28_u8, 0xAC_u8, 0xE9_u8, 0x48_u8, 0x62_u8, 0x24_u8, 0x45_u8)
 end
 
+pub def iid_idxgi_surface -> WinGuid
+  guid_new(0xCAFC_B56C_u32, 0x6AC3_u16, 0x4889_u16, 0xBF_u8, 0x47_u8, 0x9E_u8, 0x23_u8, 0xBB_u8, 0xD2_u8, 0x60_u8, 0xEC_u8)
+end
+
+pub def iid_id2d1_factory -> WinGuid
+  guid_new(0x0615_2247_u32, 0x6F50_u16, 0x465A_u16, 0x92_u8, 0x45_u8, 0x11_u8, 0x8B_u8, 0xFD_u8, 0x3B_u8, 0x60_u8, 0x07_u8)
+end
+
+pub def iid_id2d1_factory1 -> WinGuid
+  guid_new(0xBB12_D362_u32, 0xDAEE_u16, 0x4B9A_u16, 0xAA_u8, 0x1D_u8, 0x14_u8, 0xBA_u8, 0x40_u8, 0x1C_u8, 0xFA_u8, 0x1F_u8)
+end
+
+pub def iid_idwrite_factory -> WinGuid
+  guid_new(0xB859_EE5A_u32, 0xD838_u16, 0x4B5B_u16, 0xA2_u8, 0xE8_u8, 0x1A_u8, 0xDC_u8, 0x7D_u8, 0x93_u8, 0xDB_u8, 0x48_u8)
+end
+
 # ============================================================================
 # 2. Win32 Window, PixelFormat & Process Structs
 # ============================================================================
@@ -300,6 +316,189 @@ pub struct D3d11Viewport
   max_depth: Float32
 end
 
+# D3D11_SHADER_RESOURCE_VIEW_DESC: 24B on BOTH x64 & x86
+#[repr(C)]
+pub struct D3d11SrvDesc
+  format: UInt32
+  view_dimension: UInt32
+  u0: UInt32
+  u1: UInt32
+  u2: UInt32
+  u3: UInt32
+end
+
+# D3D11_SAMPLER_DESC: 52B on BOTH x64 & x86
+#[repr(C)]
+pub struct D3d11SamplerDesc
+  filter: UInt32
+  addr_u: UInt32
+  addr_v: UInt32
+  addr_w: UInt32
+  mip_lod_bias: Float32
+  max_anisotropy: UInt32
+  comparison_func: UInt32
+  border_r: Float32
+  border_g: Float32
+  border_b: Float32
+  border_a: Float32
+  min_lod: Float32
+  max_lod: Float32
+end
+
+# D3D11_DEPTH_STENCILOP_DESC: 16B on BOTH x64 & x86
+#[repr(C)]
+pub struct D3d11DepthStencilOpDesc
+  fail_op: UInt32
+  depth_fail_op: UInt32
+  pass_op: UInt32
+  func: UInt32
+end
+
+# D3D11_DEPTH_STENCIL_DESC: 52B on BOTH x64 & x86
+#[repr(C)]
+pub struct D3d11DepthStencilDesc
+  depth_enable: Int32
+  depth_write_mask: UInt32
+  depth_func: UInt32
+  stencil_enable: Int32
+  stencil_read_mask: UInt8
+  stencil_write_mask: UInt8
+  _p0: UInt8
+  _p1: UInt8
+  front_face: D3d11DepthStencilOpDesc
+  back_face: D3d11DepthStencilOpDesc
+end
+
+# D3D11_RASTERIZER_DESC: 40B on BOTH x64 & x86
+#[repr(C)]
+pub struct D3d11RasterizerDesc
+  fill_mode: UInt32
+  cull_mode: UInt32
+  front_ccw: Int32
+  depth_bias: Int32
+  depth_bias_clamp: Float32
+  slope_scaled_depth_bias: Float32
+  depth_clip_enable: Int32
+  scissor_enable: Int32
+  multisample_enable: Int32
+  antialiased_line_enable: Int32
+end
+
+# D3D11_RECT (RECT): 16B on BOTH x64 & x86
+#[repr(C)]
+pub struct D3d11Rect
+  left: Int32
+  top: Int32
+  right: Int32
+  bottom: Int32
+end
+
+# D2D1_GRADIENT_STOP: 20B on BOTH x64 & x86
+#[repr(C)]
+pub struct D2d1GradientStop
+  position: Float32
+  r: Float32
+  g: Float32
+  b: Float32
+  a: Float32
+end
+
+# D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES: 16B on BOTH x64 & x86
+#[repr(C)]
+pub struct D2d1LinearGradientBrushProps
+  start_x: Float32
+  start_y: Float32
+  end_x: Float32
+  end_y: Float32
+end
+
+# D2D1_ROUNDED_RECT: 24B on BOTH x64 & x86
+#[repr(C)]
+pub struct D2d1RoundedRect
+  left: Float32
+  top: Float32
+  right: Float32
+  bottom: Float32
+  rx: Float32
+  ry: Float32
+end
+
+# D3D11_RENDER_TARGET_BLEND_DESC: 32B on BOTH x64 & x86
+#[repr(C)]
+pub struct D3d11RtBlendDesc
+  blend_enable: Int32
+  src_blend: UInt32
+  dest_blend: UInt32
+  blend_op: UInt32
+  src_blend_alpha: UInt32
+  dest_blend_alpha: UInt32
+  blend_op_alpha: UInt32
+  render_target_write_mask: UInt8
+  _p0: UInt8
+  _p1: UInt8
+  _p2: UInt8
+end
+
+# D3D11_BLEND_DESC: 264B on BOTH x64 & x86
+#[repr(C)]
+pub struct D3d11BlendDesc
+  alpha_to_coverage_enable: Int32
+  independent_blend_enable: Int32
+  render_target: FixedArray[D3d11RtBlendDesc, 8]
+end
+
+# D2D1_RENDER_TARGET_PROPERTIES: 28B on BOTH x64 & x86
+#[repr(C)]
+pub struct D2d1RenderTargetProps
+  rt_type: UInt32
+  dxgi_format: UInt32
+  alpha_mode: UInt32
+  dpi_x: Float32
+  dpi_y: Float32
+  usage: UInt32
+  min_level: UInt32
+end
+
+# D2D1_BITMAP_PROPERTIES: 16B on BOTH x64 & x86
+#[repr(C)]
+pub struct D2d1BitmapProps
+  dxgi_format: UInt32
+  alpha_mode: UInt32
+  dpi_x: Float32
+  dpi_y: Float32
+end
+
+# D2D1_BITMAP_PROPERTIES1: 32B on x64, 24B on x86
+#[repr(C)]
+pub struct D2d1BitmapProps1
+  dxgi_format: UInt32
+  alpha_mode: UInt32
+  dpi_x: Float32
+  dpi_y: Float32
+  bitmap_options: UInt32
+  color_context: RawPtr
+end
+
+# D3D11_BOX: 24B on BOTH x64 & x86
+#[repr(C)]
+pub struct D3d11Box
+  left: UInt32
+  top: UInt32
+  front: UInt32
+  right: UInt32
+  bottom: UInt32
+  back: UInt32
+end
+
+# D2D1_COLOR_F / D2D1_RECT_F / D2D1_ELLIPSE: 16B on BOTH x64 & x86
+#[repr(C)]
+pub struct D2d1Vec4F
+  a: Float32
+  b: Float32
+  c: Float32
+  d: Float32
+end
+
 # ============================================================================
 # 4. D3D12 Structs
 # ============================================================================
@@ -471,6 +670,14 @@ pub def verify_win_abi_layouts -> Bool
     Mem.size_of[D3d11Texture2dDesc]() == 44_u64 &&
     Mem.size_of[D3d11BufferDesc]() == 24_u64 &&
     Mem.size_of[D3d11Viewport]() == 24_u64 &&
+    Mem.size_of[D3d11SrvDesc]() == 24_u64 &&
+    Mem.size_of[D3d11SamplerDesc]() == 52_u64 &&
+    Mem.size_of[D3d11RtBlendDesc]() == 32_u64 &&
+    Mem.size_of[D3d11BlendDesc]() == 264_u64 &&
+    Mem.size_of[D2d1RenderTargetProps]() == 28_u64 &&
+    Mem.size_of[D2d1BitmapProps]() == 16_u64 &&
+    Mem.size_of[D3d11Box]() == 24_u64 &&
+    Mem.size_of[D2d1Vec4F]() == 16_u64 &&
     Mem.size_of[D3d12CommandQueueDesc]() == 16_u64 &&
     Mem.size_of[D3d12FeatureDataOptions]() == 60_u64 &&
     Mem.size_of[D3d12HeapProperties]() == 20_u64 &&
@@ -490,6 +697,7 @@ pub def verify_win_abi_layouts -> Bool
       Mem.size_of[DxgiAdapterDesc1]() == 312_u64 &&
       Mem.size_of[DxgiSwapChainDesc]() == 72_u64 &&
       Mem.size_of[D3d11MappedSubresource]() == 16_u64 &&
+      Mem.size_of[D2d1BitmapProps1]() == 32_u64 &&
       Mem.size_of[D3d11InputElementDesc]() == 32_u64 &&
       Mem.size_of[D3d12ResourceTransitionBarrier]() == 32_u64 &&
       Mem.size_of[D3d12TextureCopyLocationPlaced]() == 48_u64 &&
@@ -512,6 +720,7 @@ pub def verify_win_abi_layouts -> Bool
       Mem.size_of[DxgiAdapterDesc1]() == 296_u64 &&
       Mem.size_of[DxgiSwapChainDesc]() == 60_u64 &&
       Mem.size_of[D3d11MappedSubresource]() == 12_u64 &&
+      Mem.size_of[D2d1BitmapProps1]() == 24_u64 &&
       Mem.size_of[D3d11InputElementDesc]() == 28_u64 &&
       Mem.size_of[D3d12ResourceTransitionBarrier]() == 24_u64 &&
       Mem.size_of[D3d12TextureCopyLocationPlaced]() == 40_u64 &&

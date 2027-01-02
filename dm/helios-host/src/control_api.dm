@@ -158,6 +158,9 @@ pub struct ShmDiagRecord
   encoder_queue_depth: UInt32
   last_encode_us: UInt32
   faulted_queues_mask: UInt64
+  active_contexts: UInt64
+  max_contexts: UInt64
+  context_cap_rejections: UInt64
   queues: Array[QueueDiagRecord]
 end
 
@@ -188,6 +191,9 @@ impl Clone for ShmDiagRecord
       encoder_queue_depth: @encoder_queue_depth,
       last_encode_us: @last_encode_us,
       faulted_queues_mask: @faulted_queues_mask,
+      active_contexts: @active_contexts,
+      max_contexts: @max_contexts,
+      context_cap_rejections: @context_cap_rejections,
       queues: take q_copy
     )
   end
@@ -254,6 +260,9 @@ pub def read_shm_diag_from_views_with_faults(
     encoder_queue_depth: status_view.encoder_queue_depth,
     last_encode_us: status_view.last_encode_us,
     faulted_queues_mask: faulted_queues_mask,
+    active_contexts: 0_u64,
+    max_contexts: sess.MAX_VM_CONTEXTS,
+    context_cap_rejections: 0_u64,
     queues: take q_list
   )
 end
@@ -822,6 +831,9 @@ def render_vm_json(vm: RegisteredVm, reg: VmRegistry) -> String
   vb.kv_i64!("gpu_readbacks_executed", vm.gpu_counters.gpu_readbacks_executed.to_i64)
   vb.kv_i64!("queue_submits", vm.gpu_counters.queue_submits.to_i64)
   vb.kv_i64!("wddm_presents_executed", vm.gpu_counters.wddm_presents_executed.to_i64)
+  vb.kv_i64!("active_contexts", vm.gpu_counters.active_contexts.to_i64)
+  vb.kv_i64!("max_contexts", vm.gpu_counters.max_contexts.to_i64)
+  vb.kv_i64!("context_cap_rejections", vm.gpu_counters.context_cap_rejections.to_i64)
   fault_mask = match reg.get_shm_diag(vm.vm_id)
     when Some(sd) then sd.faulted_queues_mask
     when None     then 0_u64
@@ -880,6 +892,9 @@ def render_shm_diag_json(d: ShmDiagRecord) -> String
   root.kv_i64!("session_epoch", d.session_epoch.to_i64)
   root.kv_i64!("active_features", d.active_features.to_i64)
   root.kv_i64!("faulted_queues_mask", d.faulted_queues_mask.to_i64)
+  root.kv_i64!("active_contexts", d.active_contexts.to_i64)
+  root.kv_i64!("max_contexts", d.max_contexts.to_i64)
+  root.kv_i64!("context_cap_rejections", d.context_cap_rejections.to_i64)
   root.kv_raw!("status_block", sb.finish_object!)
   root.kv_raw!("queues", q_arr.finish!)
   root.finish_object!

@@ -96,20 +96,34 @@ pub def normalize_dir_key(raw: StrView) -> String
   raw.slice(0, hi).to_string
 end
 
+def normalize_path_cmp(raw: StrView) -> String
+  k = normalize_dir_key(raw)
+  mut out = String.with_capacity(k.size)
+  for i in 0...k.size
+    b = k.byte_at(i)
+    if b == 92_u8
+      out.push_byte!(47_u8)
+    else
+      out.push_byte!(b)
+    end
+  end
+  out
+end
+
 pub def paths_equal?(a: StrView, b: StrView) -> Bool
-  na = normalize_dir_key(a)
-  nb = normalize_dir_key(b)
+  na = normalize_path_cmp(a)
+  nb = normalize_path_cmp(b)
   na == nb
 end
 
 pub def is_same_or_subpath?(candidate: StrView, root: StrView) -> Bool
-  cand = normalize_dir_key(candidate)
-  base = normalize_dir_key(root)
+  cand = normalize_path_cmp(candidate)
+  base = normalize_path_cmp(root)
   return true if cand == base
   return false if cand.size <= base.size
   return false if !cand.starts_with?(base)
   sep = cand.byte_at(base.size)
-  sep == 47_u8 || sep == 92_u8
+  sep == 47_u8
 end
 
 #[cfg(windows)]
@@ -171,6 +185,10 @@ def parse_json_string_at(raw: StrView, start_quote: Int64) -> Option[String]
         out.push_byte!(92_u8)
       elsif nxt == 110_u8
         out.push_byte!(10_u8)
+      elsif nxt == 114_u8
+        out.push_byte!(13_u8)
+      elsif nxt == 116_u8
+        out.push_byte!(9_u8)
       else
         out.push_byte!(nxt)
       end
@@ -183,6 +201,31 @@ def parse_json_string_at(raw: StrView, start_quote: Int64) -> Option[String]
     i += 1
   end
   None
+end
+
+def find_json_delim_from(raw: StrView, target: UInt8, from: Int64) -> Int64
+  return -1 if from < 0
+  mut in_str = false
+  mut i = from
+  while i < raw.size
+    b = raw.byte_at(i)
+    if in_str
+      if b == 92_u8 && i + 1 < raw.size
+        i += 2
+        next
+      elsif b == 34_u8
+        in_str = false
+      end
+    else
+      if b == 34_u8
+        in_str = true
+      elsif b == target
+        return i
+      end
+    end
+    i += 1
+  end
+  -1
 end
 
 def find_substr_from(hay: StrView, needle: StrView, from: Int64) -> Int64
@@ -319,9 +362,9 @@ impl BindingsLedger
       # Find matching binding object end (`]}` closing `"files":[...]}`)
       files_key = find_substr_from(raw, "\"files\"", td_key)
       break if files_key < 0
-      files_arr_start = find_substr_from(raw, "[", files_key)
+      files_arr_start = find_json_delim_from(raw, 91_u8, files_key)
       break if files_arr_start < 0
-      files_arr_end = find_substr_from(raw, "]", files_arr_start)
+      files_arr_end = find_json_delim_from(raw, 93_u8, files_arr_start + 1)
       break if files_arr_end < 0
 
       hdr_slice = raw.slice(td_key, files_key)
@@ -351,9 +394,9 @@ impl BindingsLedger
       mut files = Array[BoundFile].new
       f_pos = files_arr_start + 1
       while f_pos < files_arr_end
-        f_start = find_substr_from(raw, "{", f_pos)
+        f_start = find_json_delim_from(raw, 123_u8, f_pos)
         break if f_start < 0 || f_start >= files_arr_end
-        f_end = find_substr_from(raw, "}", f_start)
+        f_end = find_json_delim_from(raw, 125_u8, f_start + 1)
         break if f_end < 0 || f_end > files_arr_end
         f_obj = raw.slice(f_start, f_end + 1)
         dn = match extract_field_str(f_obj, "dll_name")
@@ -423,12 +466,19 @@ impl BindingsLedger
       when Ok(_)  then
       when Err(_) then return Err("failed to write temp ledger: #{tmp_path}")
     end
-    if fs.exists?(ledger_path)
-      _ = fs.remove_file(ledger_path)
-    end
     match fs.rename(tmp_path, ledger_path)
       when Ok(_)  then Ok(Unit)
-      when Err(_) then Err("failed to commit ledger rename: #{ledger_path}")
+      when Err(_) then
+        # Fallback for platforms where rename does not atomically overwrite existing target
+        if fs.exists?(ledger_path)
+          _ = fs.remove_file(ledger_path)
+          match fs.rename(tmp_path, ledger_path)
+            when Ok(_)  then Ok(Unit)
+            when Err(_) then Err("failed to commit ledger rename: #{ledger_path}")
+          end
+        else
+          Err("failed to commit ledger rename: #{ledger_path}")
+        end
     end
   end
 end

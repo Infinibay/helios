@@ -208,6 +208,98 @@ pub verified total def next_monotonic_seq(shm_last: UInt64, local_next: UInt64) 
   end
 end
 
+# Bug G1: Adaptive QPC-bounded SHM wait backoff (prevents 15.625ms Win32 Sleep(1) stall on hot RPCs!).
+pub const SHM_WAIT_STAGE_SPIN: UInt8  = 0_u8
+pub const SHM_WAIT_STAGE_YIELD: UInt8 = 1_u8
+pub const SHM_WAIT_STAGE_SLEEP: UInt8 = 2_u8
+pub const SHM_FAST_SPIN_ITERS: UInt32 = 256_u32
+pub const SHM_WAIT_BUDGET_MS: UInt64  = 2_u64
+
+pub verified total def shm_qpc_budget_ticks(qpc_freq: UInt64, budget_ms: UInt64) -> res: UInt64
+  requires budget_ms <= 1000_u64
+  ensures (qpc_freq == 0_u64 || budget_ms == 0_u64 ==> res == 0_u64)
+
+  if qpc_freq == 0_u64 || budget_ms == 0_u64
+    0_u64
+  else
+    (qpc_freq / 1000_u64) * budget_ms
+  end
+end
+
+pub verified total def shm_wait_backoff_stage(
+  fast_iters: UInt32,
+  elapsed_qpc: UInt64,
+  budget_qpc: UInt64
+) -> res: UInt8
+  ensures res <= 2_u8
+  ensures (fast_iters < 256_u32 ==> res == 0_u8)
+  ensures (fast_iters >= 256_u32 && budget_qpc > 0_u64 && elapsed_qpc < budget_qpc ==> res == 1_u8)
+  ensures (fast_iters >= 256_u32 && budget_qpc > 0_u64 && elapsed_qpc >= budget_qpc ==> res == 2_u8)
+
+  if fast_iters < SHM_FAST_SPIN_ITERS
+    SHM_WAIT_STAGE_SPIN
+  else
+    if budget_qpc > 0_u64
+      if elapsed_qpc < budget_qpc
+        SHM_WAIT_STAGE_YIELD
+      else
+        SHM_WAIT_STAGE_SLEEP
+      end
+    else
+      if fast_iters < 512_u32
+        SHM_WAIT_STAGE_YIELD
+      else
+        SHM_WAIT_STAGE_SLEEP
+      end
+    end
+  end
+end
+
+def shm_wait_step!(
+  max_spins: UInt32,
+  mut fast_iters: UInt32,
+  mut sleep_spins: UInt32,
+  mut qpc_start: UInt64,
+  mut qpc_budget: UInt64
+)
+  if fast_iters < SHM_FAST_SPIN_ITERS
+    Cpu.spin_hint
+    fast_iters += 1_u32
+    if max_spins < SHM_FAST_SPIN_ITERS
+      sleep_spins += 1_u32
+    end
+    return
+  end
+  if qpc_start == 0_u64 && fast_iters == SHM_FAST_SPIN_ITERS
+    now0 = wheap.win_qpc_now
+    if now0 != 0_u64
+      qpc_start = now0
+      qpc_budget = shm_qpc_budget_ticks(wheap.win_qpc_freq, SHM_WAIT_BUDGET_MS)
+    end
+  end
+  elapsed = if qpc_start != 0_u64
+    now1 = wheap.win_qpc_now
+    if now1 >= qpc_start then now1 - qpc_start else qpc_budget end
+  else
+    0_u64
+  end
+  stage = shm_wait_backoff_stage(fast_iters, elapsed, qpc_budget)
+  if stage == SHM_WAIT_STAGE_YIELD
+    if (fast_iters & 31_u32) == 0_u32
+      wheap.win_thread_yield!
+    else
+      Cpu.spin_hint
+    end
+    if fast_iters < 0xFFFF_FFFE_u32 then fast_iters += 1_u32 end
+    if qpc_budget == 0_u64
+      sleep_spins += 1_u32
+    end
+  else
+    wheap.win_sleep_ms!(1_u32)
+    sleep_spins += 1_u32
+  end
+end
+
 # Proves BulkArena 64-byte aligned slice length and max slice invariant (`<= cap / 2 - 64`).
 pub verified total def bulk_slice_aligned_len(byte_len: UInt64) -> res: UInt64
   requires byte_len > 0_u64 && byte_len <= 67108864_u64
@@ -600,12 +692,18 @@ impl WinShmTransport
     mut lease = wabi.HeliosKmdEscapeLeaseQueue.create_lease(SHM_QUEUE_ROLE_GENERAL)
     return None if escape_lease_shm_queue!(pfn_escape_cb, h_adapter, h_device, h_context, SHM_QUEUE_ROLE_GENERAL, mut lease) < 0_i32
     aligned_total = info.total_shm_size - (info.total_shm_size % SHM_PAGE_SIZE)
-    map_len = if wow64_subrange_cap >= SHM_PAGE_SIZE && wow64_subrange_cap <= WOW64_MAX_VIEW_BYTES
-      wow64_clamped_view_len(aligned_total, wow64_subrange_cap)
+    req_wow64 = (wow64_subrange_cap >= SHM_PAGE_SIZE && wow64_subrange_cap <= WOW64_MAX_VIEW_BYTES) || Mem.size_of[RawPtr]() == 4_u64
+    eff_cap = if wow64_subrange_cap >= SHM_PAGE_SIZE && wow64_subrange_cap <= WOW64_MAX_VIEW_BYTES
+      wow64_subrange_cap
+    else
+      WOW64_MAX_VIEW_BYTES
+    end
+    map_len = if req_wow64
+      wow64_clamped_view_len(aligned_total, eff_cap)
     else
       aligned_total
     end
-    map_flags = if map_len < info.total_shm_size then wabi.MAP_SHM_FLAG_WOW64_SUBRANGE else 0_u32 end
+    map_flags = if req_wow64 || map_len < info.total_shm_size then wabi.MAP_SHM_FLAG_WOW64_SUBRANGE else 0_u32 end
     mut map_resp = wabi.HeliosKmdEscapeMapShm.create_map(0_u64, map_len, map_flags)
     if escape_map_shm_user!(pfn_escape_cb, h_adapter, h_device, h_context, 0_u64, map_len, map_flags, mut map_resp) < 0_i32
       _ = escape_release_shm_queue!(pfn_escape_cb, h_adapter, h_device, h_context, lease.queue_id)
@@ -639,17 +737,13 @@ impl WinShmTransport
   # Acquires optional per-device 32-bit atomic TTAS spinlock (free-threaded ID3D11/ID3D12 safety).
   pub def acquire_rpc_lock!
     return if @rpc_lock_addr == 0_u64
-    mut spins: UInt32 = 0_u32
+    mut fast_iters: UInt32 = 0_u32
+    mut sleep_spins: UInt32 = 0_u32
+    mut qpc_start: UInt64 = 0_u64
+    mut qpc_budget: UInt64 = 0_u64
     while !Atomic.cas_i32(@rpc_lock_addr, 0_i32, 1_i32)
       while Atomic.load_i32_relaxed(@rpc_lock_addr) != 0_i32
-        if spins < 256_u32
-          Cpu.spin_hint
-        elsif spins < 512_u32
-          wheap.win_thread_yield!
-        else
-          wheap.win_sleep_ms!(1_u32)
-        end
-        spins += 1_u32
+        shm_wait_step!(0xFFFF_FFFF_u32, mut fast_iters, mut sleep_spins, mut qpc_start, mut qpc_budget)
       end
     end
   end
@@ -770,18 +864,14 @@ impl WinShmTransport
     payload_len: UInt64,
     max_spins: UInt32
   ) -> Int32
-    mut spins: UInt32 = 0_u32
-    while spins <= max_spins
+    mut fast_iters: UInt32 = 0_u32
+    mut sleep_spins: UInt32 = 0_u32
+    mut qpc_start: UInt64 = 0_u64
+    mut qpc_budget: UInt64 = 0_u64
+    while sleep_spins <= max_spins
       rc = cmd_ring_try_push!(opcode, flags, seq_id, context_id, payload_ptr, payload_len)
       return rc if rc != SHM_TR_ERR_FULL
-      if spins < 256_u32
-        Cpu.spin_hint
-      elsif spins < 512_u32
-        wheap.win_thread_yield!
-      else
-        wheap.win_sleep_ms!(1_u32)
-      end
-      spins += 1_u32
+      shm_wait_step!(max_spins, mut fast_iters, mut sleep_spins, mut qpc_start, mut qpc_budget)
     end
     SHM_TR_ERR_TIMEOUT
   end
@@ -882,7 +972,7 @@ impl WinShmTransport
   # Consumes a host H2G BulkArena slice referenced by `bref`, copies into `dst_ptr`, and advances H2G tail.
   pub trusted def bulk_h2g_read_into!(bref: ShmBulkRef, dst_ptr: RawPtr, dst_cap: UInt64) -> Int32
     len = bref.byte_len.to_u64
-    return SHM_TR_ERR_INVALID if len == 0_u64 || @ba_sz == 0_u64 || @h2g_cap < SHM_BULK_MIN_SUB_ARENA_SIZE
+    return SHM_TR_ERR_INVALID if len == 0_u64 || len > 67108864_u64 || @ba_sz == 0_u64 || @h2g_cap < SHM_BULK_MIN_SUB_ARENA_SIZE
     return SHM_TR_ERR_INVALID if bref.arena_offset >= @h2g_cap || len > @h2g_cap - bref.arena_offset
     h2g_ctrl = @shm_base + @ba_off + BAH_OFF_QUEUES + @queue_id.to_u64 * BQC_STRIDE + BQC_OFF_H2G
     tail = atomic_load_shm_u64(h2g_ctrl + BSAC_OFF_TAIL)
@@ -973,8 +1063,11 @@ impl WinShmTransport
       cmd_ring_push_blocking!(opcode, SHM_FLAG_SYNC_REPLY | SHM_FLAG_BULK_REF, seq, ctx_id, Mem.addr_of(ref_buf), 16_u64, max_spins)
     end
     return push_rc if push_rc != SHM_TR_OK
-    mut spins: UInt32 = 0_u32
-    while spins <= max_spins
+    mut fast_iters: UInt32 = 0_u32
+    mut sleep_spins: UInt32 = 0_u32
+    mut qpc_start: UInt64 = 0_u64
+    mut qpc_budget: UInt64 = 0_u64
+    while sleep_spins <= max_spins
       match comp_ring_try_pop!(resp_buf_ptr, resp_buf_cap)
         when Some(hdr)
           if (hdr.flags & SHM_FLAG_ASYNC_EVENT) == 0_u16 && hdr.seq_id == seq
@@ -995,9 +1088,8 @@ impl WinShmTransport
             return SHM_TR_OK
           end
         when None
-          if spins < 256_u32 then Cpu.spin_hint elsif spins < 512_u32 then wheap.win_thread_yield! else wheap.win_sleep_ms!(1_u32) end
+          shm_wait_step!(max_spins, mut fast_iters, mut sleep_spins, mut qpc_start, mut qpc_budget)
       end
-      spins += 1_u32
     end
     SHM_TR_ERR_TIMEOUT
   end
@@ -1082,18 +1174,14 @@ impl WinShmTransport
     body_len: UInt64,
     max_spins: UInt32
   ) -> Int32
-    mut spins: UInt32 = 0_u32
-    while spins <= max_spins
+    mut fast_iters: UInt32 = 0_u32
+    mut sleep_spins: UInt32 = 0_u32
+    mut qpc_start: UInt64 = 0_u64
+    mut qpc_budget: UInt64 = 0_u64
+    while sleep_spins <= max_spins
       rc = cmd_ring_try_push_2part!(opcode, flags, seq_id, context_id, hdr_ptr, hdr_len, body_ptr, body_len)
       return rc if rc != SHM_TR_ERR_FULL
-      if spins < 256_u32
-        Cpu.spin_hint
-      elsif spins < 512_u32
-        wheap.win_thread_yield!
-      else
-        wheap.win_sleep_ms!(1_u32)
-      end
-      spins += 1_u32
+      shm_wait_step!(max_spins, mut fast_iters, mut sleep_spins, mut qpc_start, mut qpc_budget)
     end
     SHM_TR_ERR_TIMEOUT
   end
@@ -1134,8 +1222,11 @@ impl WinShmTransport
       cmd_ring_push_blocking!(opcode, SHM_FLAG_SYNC_REPLY | SHM_FLAG_BULK_REF, seq, ctx_id, Mem.addr_of(ref_buf), 16_u64, max_spins)
     end
     return push_rc if push_rc != SHM_TR_OK
-    mut spins: UInt32 = 0_u32
-    while spins <= max_spins
+    mut fast_iters: UInt32 = 0_u32
+    mut sleep_spins: UInt32 = 0_u32
+    mut qpc_start: UInt64 = 0_u64
+    mut qpc_budget: UInt64 = 0_u64
+    while sleep_spins <= max_spins
       match comp_ring_try_pop!(resp_buf_ptr, resp_buf_cap)
         when Some(hdr)
           if (hdr.flags & SHM_FLAG_ASYNC_EVENT) == 0_u16 && hdr.seq_id == seq
@@ -1156,9 +1247,8 @@ impl WinShmTransport
             return SHM_TR_OK
           end
         when None
-          if spins < 256_u32 then Cpu.spin_hint elsif spins < 512_u32 then wheap.win_thread_yield! else wheap.win_sleep_ms!(1_u32) end
+          shm_wait_step!(max_spins, mut fast_iters, mut sleep_spins, mut qpc_start, mut qpc_budget)
       end
-      spins += 1_u32
     end
     SHM_TR_ERR_TIMEOUT
   end
@@ -1201,12 +1291,14 @@ impl WinShmTransport
 
   pub def poll_sync_slot_until(slot: UInt16, target_val: UInt64, max_spins: UInt32) -> Int32
     return SHM_TR_ERR_INVALID if slot.to_u64 >= SHM_SYNC_SLOT_COUNT
-    mut spins: UInt32 = 0_u32
-    while spins <= max_spins
+    mut fast_iters: UInt32 = 0_u32
+    mut sleep_spins: UInt32 = 0_u32
+    mut qpc_start: UInt64 = 0_u64
+    mut qpc_budget: UInt64 = 0_u64
+    while sleep_spins <= max_spins
       return SHM_TR_ERR_DEVICE_LOST if read_device_lost
       return SHM_TR_OK if read_sync_slot(slot) >= target_val
-      if spins < 256_u32 then Cpu.spin_hint elsif spins < 512_u32 then wheap.win_thread_yield! else wheap.win_sleep_ms!(1_u32) end
-      spins += 1_u32
+      shm_wait_step!(max_spins, mut fast_iters, mut sleep_spins, mut qpc_start, mut qpc_budget)
     end
     SHM_TR_ERR_TIMEOUT
   end

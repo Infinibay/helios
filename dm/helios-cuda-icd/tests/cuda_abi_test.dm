@@ -151,6 +151,7 @@ def test_all_85_cuda_abi_exports!
   hptr2: UInt64 = 0_u64
   hptr3: UInt64 = 0_u64
   test.eq!(abi.cu_mem_alloc_host_v2(Mem.addr_of(mut hptr1), 64_u64), cc.CUDA_SUCCESS)
+  test.eq!(abi.cu_mem_alloc_host_v2(Mem.addr_of(mut hptr1), 8192_u64), cc.CUDA_ERROR_OUT_OF_MEMORY)
   test.eq!(abi.cu_mem_alloc_host(Mem.addr_of(mut hptr2), 64_u32), cc.CUDA_SUCCESS)
   test.eq!(abi.cu_mem_host_alloc(Mem.addr_of(mut hptr3), 64_u64, 0_u32), cc.CUDA_SUCCESS)
   assert(hptr1 != 0_u64 && hptr2 != 0_u64 && hptr3 != 0_u64)

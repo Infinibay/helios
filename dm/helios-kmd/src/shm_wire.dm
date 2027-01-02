@@ -32,7 +32,10 @@ pub const SB_OFF_GUEST_STATE: UInt64        = 0x00C0_u64
 pub const SB_OFF_GUEST_OS_KIND: UInt64      = 0x00D8_u64
 
 pub const GUEST_OS_WINDOWS: UInt32 = 2_u32
+pub const GUEST_STATE_NEGOTIATING: UInt32 = 1_u32
 pub const GUEST_STATE_ACTIVE: UInt32 = 2_u32
+pub const RECLAIM_QUEUE_CONTEXT_ID: UInt64 = 0xFFFF_FFFF_FFFF_FFFF_u64
+pub const RECLAIM_ALL_VM_QUEUES_ID: UInt64 = 0xFFFF_FFFF_FFFF_FFFF_u64
 
 # HostStatusBlock offsets (relative to SHM + 0x1000)
 pub const STATUS_BLOCK_BASE: UInt64                 = 0x1000_u64
@@ -73,10 +76,10 @@ pub const SYNC_SLOT_WSI_START: UInt16 = 384_u16
 pub const SYNC_SLOT_WSI_END: UInt16   = 480_u16
 pub const SYNC_SLOT_NONE: UInt16      = 0xFFFF_u16
 
-# HPRS Persistent Desktop Surface & Flags
+# HPRS Persistent Desktop Surface & Flags (matching RFC-0001/RFC-0002/helios-shm/helios-proto)
 pub const WDDM_DESKTOP_SURFACE_ID: UInt64          = 0xFFFF_0001_u64
+pub const HPRS_PRESENT_FLAG_DEMOTE_DESKTOP: UInt16     = 16_u16
 pub const HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP: UInt16 = 32_u16
-pub const HPRS_PRESENT_FLAG_DEMOTE_DESKTOP: UInt16     = 64_u16
 
 # Wire Opcodes (matching helios-proto/src/opcodes.dm & helios-host/src/wddm_dispatch.dm)
 pub const OP_NOP_PAD: UInt16                      = 0x0000_u16
@@ -327,6 +330,11 @@ pub def encode_destroy_context(context_id: UInt64) -> EncodedWddmPayload
   mut b: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
   put_le_u64!(mut b, 0, context_id)
   EncodedWddmPayload.new(bytes: b, len: 8_u32)
+end
+
+# Delegated Queue 0 (Q_KMD) reclamation payload: target_queue_id in [1..63] or RECLAIM_ALL_VM_QUEUES_ID.
+pub def encode_reclaim_queue(target_queue_id: UInt64) -> EncodedWddmPayload
+  encode_destroy_context(target_queue_id)
 end
 
 # ============================================================================

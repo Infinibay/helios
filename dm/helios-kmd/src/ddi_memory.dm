@@ -117,10 +117,14 @@ pub trusted def ddi_destroy_process(miniport_ctx: RawPtr, h_kmd_process: RawPtr)
   end
 
   # 2. Reclaim all leased SHM queues [1..63] owned by `ptag` (never touch Queue 0 = Q_KMD)
+  # Notify helios-host on Q_KMD to reclaim every context & VRAM allocation owned by each dying queue
+  # BEFORE returning the queue slot to the free pool!
   q_arr = adp_addr + Mem.offset_of[adp.HeliosKmdAdapter, :queue_owner_proc]()
   mut q: UInt64 = 1_u64
   while q < 64_u64
     if Mem.volatile_read_u32(q_arr + q * 4_u64) == ptag
+      pay_q = wire.encode_reclaim_queue(q)
+      _ = adp.adapter_send_wddm_cmd(adp_addr, wire.OP_CTRL_DESTROY_CONTEXT, 0_u16, wire.RECLAIM_QUEUE_CONTEXT_ID, pay_q, false)
       Mem.volatile_write_u32(q_arr + q * 4_u64, 0_u32)
     end
     q += 1_u64
@@ -290,14 +294,15 @@ pub trusted def ddi_build_paging_buffer(miniport_ctx: RawPtr, arg_ptr: RawPtr) -
   elsif op == abi.DXGK_OPERATION_SIGNAL_MONITORED_FENCE
     # DXGK_BUILDPAGINGBUFFER_SIGNALMONITOREDFENCE:
     #   MonitoredFenceGpuVa(+0), MonitoredFenceValue(+8)
+    # Write directly to the monitored fence's mapped CPU VA if known.
+    # NEVER advance HostStatusBlock CL3 kmd_fence_completed (Node 0 SubmissionFenceId
+    # namespace), which would clobber in-flight 3D submissions and trigger BugCheck 0x119.
     fence_gpu_va = Mem.volatile_read_u64(u_base + 0_u64)
     fence_val = Mem.volatile_read_u64(u_base + 8_u64)
     cva = shadow_pt_lookup_cpu_va(adp_addr, 0_u32, fence_gpu_va)
     if cva != 0_u64
       Atomic.store_u64_release(cva, fence_val)
     end
-    pay = wire.encode_signal_fence(0_u32, wire.SYNC_SLOT_NONE, fence_val)
-    _ = adp.adapter_send_wddm_cmd(adp_addr, wire.OP_WDDM_SIGNAL_FENCE, 0_u16, 0_u64, pay, false)
     abi.STATUS_SUCCESS
   elsif op == abi.DXGK_OPERATION_TRANSFER ||
         op == abi.DXGK_OPERATION_FILL ||

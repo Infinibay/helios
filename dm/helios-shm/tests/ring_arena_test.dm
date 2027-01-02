@@ -667,6 +667,51 @@ def test_bulk_arena_zero_copy_peek_commit_and_two_part_write!
   puts("  [ok] Zero-copy BulkArena peek_slice_ptr/commit_tail! & 2-part header+raw write")
 end
 
+def test_ring_unaligned_tail_and_bulk_ref_len_regressions!
+  region = reg.ShmRegion.create_memfd("helios-shm-dm-reg-fix", 4194304_u64) or do assert(false); return end
+  host_reg = region.clone_region
+  host = reg.ShmHostSession.init(take host_reg, geom.ShmLayoutConfig.compact_for_testing(1_u32)) or do assert(false); return end
+  guest_reg = region.clone_region
+  guest_res = task_scope do |scope|
+    gt = scope.spawn do
+      reg.ShmGuestSession.attach(take guest_reg, c.FEAT_BULK_ARENA, 1_u32, 2000000000_u64)
+    end
+    _ = host.wait_guest_handshake(2000000000_u64) or do assert(false); return end
+    gt.join
+  end
+  guest = guest_res or do assert(false); return end
+  hq = host.take_queue_channel!(0_u32) or do assert(false); return end
+  gq = guest.take_queue_channel!(0_u32) or do assert(false); return end
+
+  # 1. FLAG_BULK_REF with payload_len != 16 MUST be rejected on consumer pop (RFC-0002 §1.5)
+  bad_bref = Array[UInt8].filled(8, 0xAA_u8)
+  ok_push = reg.ring_try_push_bytes!(mut gq.cmd_tx, 0x0100_u16, c.FLAG_BULK_REF, 1_u64, 1_u64, bad_bref.as_bytes) or do assert(false); return end
+  assert(ok_push)
+  mut rx_buf = Array[UInt8].new
+  match reg.ring_try_pop_array!(mut hq.cmd_rx, mut rx_buf)
+    when Err(ring.ShmFault::MalformedPacket) then
+    when _ then assert(false)
+  end
+
+  # 2. Unaligned consumer tail in QueuePairControl MUST be rejected when producer refreshes @cached_tail
+  q0_ctrl = region.base_addr + host.geometry.queue_table_offset
+  Atomic.store_u64_release(q0_ctrl + c.QPC_OFF_CMD_TAIL, 3_u64)
+  fill_chunk = Array[UInt8].filled(4000, 0x55_u8)
+  mut saw_corrupt_tail = false
+  mut seq_n: UInt64 = 2_u64
+  while seq_n < 64_u64
+    match reg.ring_try_push_bytes!(mut gq.cmd_tx, 0x0003_u16, 0_u16, seq_n, 0_u64, fill_chunk.as_bytes)
+      when Ok(_) then seq_n += 1_u64
+      when Err(reg.ShmError::Fault(_))
+        saw_corrupt_tail = true
+        break
+      when Err(_) then assert(false); break
+    end
+  end
+  assert(saw_corrupt_tail)
+  puts("  [ok] Ring unaligned tail & invalid FLAG_BULK_REF length regressions")
+end
+
 def main
   puts("=== Helios SHM Ring & Bulk Arena Test Suite ===")
   test_handshake_and_spsc_wrap_around!
@@ -675,5 +720,6 @@ def main
   test_adversarial_corrupt_headers_resync_and_toctou_mutator!
   test_bulk_arena_wrap_underflow_epoch_and_resync!
   test_bulk_arena_zero_copy_peek_commit_and_two_part_write!
+  test_ring_unaligned_tail_and_bulk_ref_len_regressions!
   puts("OK all ring & bulk arena tests passed")
 end

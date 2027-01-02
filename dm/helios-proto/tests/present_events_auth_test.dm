@@ -306,7 +306,9 @@ def test_wsi_codecs_and_rle4!
   end
   assert(br.ensure_eof.ok?)
 
-  # WsiCreateSwapchainResp wire compatibility: false -> 12 B, true -> 13 B
+  # WsiCreateSwapchainResp canonical 13 B encoding (RFC-0002 §6.1) + legacy 12 B decode compatibility
+  test.eq!(present.PRESENT_FLAG_PERSISTENT_DESKTOP, 32_u16)
+  test.eq!(present.WDDM_DESKTOP_SURFACE_ID, 0xFFFF_0001_u64)
   bw.clear!
   present.WsiCreateSwapchainResp.new(
     vk_result: 0_i32,
@@ -315,9 +317,21 @@ def test_wsi_codecs_and_rle4!
     image_count: 3_u32,
     direct_present_capable: false
   ).encode(mut bw)
-  test.eq!(bw.len, 12_u64)
+  test.eq!(bw.len, 13_u64)
+  bw.write_u64!(0x1234_5678_9ABC_DEF0_u64) # trailing ICD swapchain handle must not collide with direct_present_capable
   mut br_f = codec.BinReader.from_bytes(bw.as_bytes)
   match present.WsiCreateSwapchainResp.decode(mut br_f)
+  when Ok(dec)
+    assert(!dec.direct_present_capable)
+    match br_f.read_u64!
+      when Ok(rh) then test.eq!(rh, 0x1234_5678_9ABC_DEF0_u64)
+      when Err(_) then assert(false)
+    end
+  when Err(_)  then assert(false)
+  end
+  # Legacy 12-byte payload without trailing direct_present_capable still decodes as false
+  mut br_legacy = codec.BinReader.from_bytes(bw.as_bytes.slice(0_u64, 12_u64))
+  match present.WsiCreateSwapchainResp.decode(mut br_legacy)
   when Ok(dec) then assert(!dec.direct_present_capable)
   when Err(_)  then assert(false)
   end

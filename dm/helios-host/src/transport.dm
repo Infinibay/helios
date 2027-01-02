@@ -189,18 +189,31 @@ pub def serve_tcp_stream_session!(
 
   while !vm_sess.shutdown_requested?
     max_len = stream_active_packet_limit(vm_sess.is_authenticated?)
-    frame = match try read_one_stream_frame!(mut stream, max_len)
+    frame_opt = match read_one_stream_frame!(mut stream, max_len)
+      when Ok(opt) then opt
+      when Err(e)
+        vm_sess.teardown!(mut vram, None)
+        return Err(e)
+    end
+    frame = match frame_opt
       when Some(f) then f
       when None    then break
     end
     decoded = match pstream.decode_stream_packet_view(frame.as_bytes, max_len, enable_crc)
       when Ok(v)  then v
-      when Err(_) then return Err("invalid Helios stream frame or CRC32C mismatch")
+      when Err(_)
+        vm_sess.teardown!(mut vram, None)
+        return Err("invalid Helios stream frame or CRC32C mismatch")
     end
     stats.packets_handled += 1_u64
     outcome = vm_sess.dispatch_packet!(decoded.opcode, decoded.context_id, 1_u64, false, decoded.payload, now_unix_s, now_mono_ns, mut auth_mgr, mut vram, mut drr, mut spirv_cas, None)
     stats.authenticated = vm_sess.is_authenticated?
-    try write_tcp_outcome!(mut stream, decoded.opcode, decoded.flags, decoded.seq_id, decoded.context_id, take outcome, enable_crc, mut stats)
+    match write_tcp_outcome!(mut stream, decoded.opcode, decoded.flags, decoded.seq_id, decoded.context_id, take outcome, enable_crc, mut stats)
+      when Ok(_)  then ()
+      when Err(e)
+        vm_sess.teardown!(mut vram, None)
+        return Err(e)
+    end
   end
 
   vm_sess.teardown!(mut vram, None)

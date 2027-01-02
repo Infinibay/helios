@@ -36,8 +36,16 @@ def sb_push_u32!(mut out: Array[UInt8], v: UInt32)
   out.push!(((v >> 24_u32) & 0xFF_u32).to_u8)
 end
 
-# Builds a canonical DXBC ISGN or OSGN chunk body from D3D10DDIARG_SIGNATURE_ENTRY[count].
-trusted def build_sig_chunk_bytes(p_entries: RawPtr, raw_count: UInt32, is_ps_output: Bool) -> Array[UInt8]
+# Builds a canonical DXBC ISGN or OSGN chunk body from D3D11_1DDIARG_SIGNATURE_ENTRY2[count] (20B/entry).
+# Honors RegisterComponentType (1=UINT32, 2=SINT32, 3=FLOAT32) directly from the Win11 WDDM 2.0 DDI,
+# with sint_in_mask / uint_in_mask overrides for VS InputLayout parity when needed.
+trusted def build_sig_chunk_bytes(
+  p_entries: RawPtr,
+  raw_count: UInt32,
+  is_ps_output: Bool,
+  sint_in_mask: UInt32,
+  uint_in_mask: UInt32
+) -> Array[UInt8]
   cnt = if Ffi.null?(p_entries) then 0_u32 elsif raw_count > 64_u32 then 64_u32 else raw_count end
   # Put compact null-terminated semantic names right after header (8B) + entries (cnt * 24B):
   #   +0:  "ATTR\0"        (5B)
@@ -50,18 +58,29 @@ trusted def build_sig_chunk_bytes(p_entries: RawPtr, raw_count: UInt32, is_ps_ou
   mut out = Array[UInt8].with_capacity((str_base + 28_u32).to_u64)
   sb_push_u32!(mut out, cnt)
   sb_push_u32!(mut out, 8_u32)
-  stride = Mem.size_of[u_ddi.D3d10DdiArgSignatureEntry]()
+  stride = Mem.size_of[u_ddi.D3d11_1DdiArgSignatureEntry2]()
   mut i: UInt32 = 0_u32
   while i < cnt
     ep = Ffi.ptr_add(p_entries, i.to_u64 * stride)
-    raw_sv = u_hcmd.read_u32_at(ep, Mem.offset_of[u_ddi.D3d10DdiArgSignatureEntry, :SystemValue]())
-    reg = u_hcmd.read_u32_at(ep, Mem.offset_of[u_ddi.D3d10DdiArgSignatureEntry, :Register]())
-    raw_mask = trusted(reason: "read D3D10DDIARG_SIGNATURE_ENTRY.Mask byte") do
-      Mem.volatile_read_u8(Ffi.ptr_add(ep, Mem.offset_of[u_ddi.D3d10DdiArgSignatureEntry, :Mask]())).to_u32
+    raw_sv = u_hcmd.read_u32_at(ep, Mem.offset_of[u_ddi.D3d11_1DdiArgSignatureEntry2, :SystemValue]())
+    reg = u_hcmd.read_u32_at(ep, Mem.offset_of[u_ddi.D3d11_1DdiArgSignatureEntry2, :Register]())
+    raw_mask = trusted(reason: "read D3D11_1DDIARG_SIGNATURE_ENTRY2.Mask byte") do
+      Mem.volatile_read_u8(Ffi.ptr_add(ep, Mem.offset_of[u_ddi.D3d11_1DdiArgSignatureEntry2, :Mask]())).to_u32
     end
+    raw_comp_ty = u_hcmd.read_u32_at(ep, Mem.offset_of[u_ddi.D3d11_1DdiArgSignatureEntry2, :RegisterComponentType]())
     eff_sv = if is_ps_output && raw_sv == 0_u32 then 64_u32 else raw_sv end
     name_off = if eff_sv == 1_u32 then off_pos elsif eff_sv == 64_u32 then off_tgt else off_attr end
-    comp_ty = if eff_sv == 6_u32 || eff_sv == 7_u32 || eff_sv == 8_u32 || eff_sv == 9_u32 || eff_sv == 10_u32 then 1_u32 else 3_u32 end
+    comp_ty = if eff_sv == 6_u32 || eff_sv == 7_u32 || eff_sv == 8_u32 || eff_sv == 9_u32 || eff_sv == 10_u32 || eff_sv == 66_u32
+      1_u32
+    elsif !is_ps_output && eff_sv == 0_u32 && reg < 32_u32 && (sint_in_mask & (1_u32 << reg)) != 0_u32
+      2_u32
+    elsif !is_ps_output && eff_sv == 0_u32 && reg < 32_u32 && (uint_in_mask & (1_u32 << reg)) != 0_u32
+      1_u32
+    elsif raw_comp_ty >= 1_u32 && raw_comp_ty <= 3_u32
+      raw_comp_ty
+    else
+      3_u32
+    end
     m4 = if (raw_mask & 0x0F_u32) != 0_u32 then (raw_mask & 0x0F_u32) else 0x0F_u32 end
     mask_word = m4 | (m4 << 8_u32)
     sb_push_u32!(mut out, name_off)
@@ -85,10 +104,12 @@ end
 
 # Wraps D3D11 UMD (pCode SM4/SM5 DWORD stream + pSignatures) into a canonical DXBC container
 # and compiles it to verified Logical SPIR-V 1.5 + 32-byte BLAKE3 CAS hash via helios-shader-compiler!
-pub trusted def compile_raw_sm4_for_umd11!(
+pub trusted def compile_raw_sm4_for_umd11_typed!(
   p_code: RawPtr,
   p_sigs: RawPtr,
-  stage: UInt32
+  stage: UInt32,
+  sint_in_mask: UInt32,
+  uint_in_mask: UInt32
 ) -> Option[RawCompiledSpirv]
   return None if Ffi.null?(p_code)
   ver_tok = u_hcmd.read_u32_at(p_code, 0_u64)
@@ -107,8 +128,10 @@ pub trusted def compile_raw_sm4_for_umd11!(
     n_out = u_hcmd.read_u32_at(p_sigs, Mem.offset_of[u_ddi.D3d10DdiArgStageIoSignatures, :NumOutputSignatureEntries]())
   end
 
-  isgn = build_sig_chunk_bytes(p_in, n_in, false)
-  osgn = build_sig_chunk_bytes(p_out, n_out, stage == u_hcmd.STAGE_PS)
+  eff_sint = if stage == u_hcmd.STAGE_VS then sint_in_mask else 0_u32 end
+  eff_uint = if stage == u_hcmd.STAGE_VS then uint_in_mask else 0_u32 end
+  isgn = build_sig_chunk_bytes(p_in, n_in, false, eff_sint, eff_uint)
+  osgn = build_sig_chunk_bytes(p_out, n_out, stage == u_hcmd.STAGE_PS, 0_u32, 0_u32)
 
   # 3 chunks: ISGN, OSGN, SHDR/SHEX
   hdr_sz: UInt32 = 32_u32 + 12_u32
@@ -150,7 +173,8 @@ pub trusted def compile_raw_sm4_for_umd11!(
     wi += 1_u32
   end
 
-  lowered = match sc_t2.compile_dxbc_full(dxbc.as_bytes, sc_ops.SPIRV_VERSION_1_5, stage == u_hcmd.STAGE_PS)
+  ps_a8_swiz = stage == u_hcmd.STAGE_PS && sint_in_mask != 0_u32
+  lowered = match sc_t2.compile_dxbc_full(dxbc.as_bytes, sc_ops.SPIRV_VERSION_1_5, stage == u_hcmd.STAGE_PS, ps_a8_swiz)
     when Ok(v)  then v
     when Err(_) then return None
   end
@@ -159,6 +183,39 @@ pub trusted def compile_raw_sm4_for_umd11!(
     spirv_bytes: take lowered.spirv_bytes,
     blake3_cas_hash: cas_hash
   ))
+end
+
+pub trusted def compile_raw_sm4_for_umd11!(
+  p_code: RawPtr,
+  p_sigs: RawPtr,
+  stage: UInt32
+) -> Option[RawCompiledSpirv]
+  compile_raw_sm4_for_umd11_typed!(p_code, p_sigs, stage, 0_u32, 0_u32)
+end
+
+trusted def write_compiled_spirv_out!(
+  res: RawCompiledSpirv,
+  p_out_spv_ptr: RawPtr,
+  p_out_spv_len: RawPtr,
+  p_out_hash32: RawPtr
+) -> Int32
+  spv_len = res.spirv_bytes.size.to_u64
+  return 0_i32 if spv_len < 20_u64 || (spv_len % 4_u64) != 0_u64
+  out_buf = cc_heap.win_heap_alloc(spv_len, 16_u64)
+  return 0_i32 if Ffi.null?(out_buf)
+  cc_heap.fs_copy_bytes!(out_buf, res.spirv_bytes.as_ptr, spv_len)
+  u_hcmd.write_ptr_at!(p_out_spv_ptr, 0_u64, out_buf)
+  u_hcmd.write_u32_at!(p_out_spv_len, 0_u64, spv_len.to_u32)
+  if !Ffi.null?(p_out_hash32)
+    mut hi: UInt64 = 0_u64
+    while hi < 32_u64
+      trusted(reason: "write BLAKE3 SPIR-V CAS hash byte into caller 32B buffer") do
+        Mem.volatile_write_u8(Ffi.ptr_add(p_out_hash32, hi), res.blake3_cas_hash[hi])
+      end
+      hi += 1_u64
+    end
+  end
+  1_i32
 end
 
 # C-ABI callback registered by win32_dll.dm & tests so no_alloc DDI modules invoke real
@@ -174,26 +231,28 @@ pub trusted def umd11_compile_sm4_to_spirv_cb(
   p_out_hash32: RawPtr
 ) -> Int32
   return 0_i32 if Ffi.null?(p_code) || Ffi.null?(p_out_spv_ptr) || Ffi.null?(p_out_spv_len)
-  match compile_raw_sm4_for_umd11!(p_code, p_sigs, stage)
+  match compile_raw_sm4_for_umd11_typed!(p_code, p_sigs, stage, 0_u32, 0_u32)
     when None then 0_i32
-    when Some(res)
-      spv_len = res.spirv_bytes.size.to_u64
-      return 0_i32 if spv_len < 20_u64 || (spv_len % 4_u64) != 0_u64
-      out_buf = cc_heap.win_heap_alloc(spv_len, 16_u64)
-      return 0_i32 if Ffi.null?(out_buf)
-      cc_heap.fs_copy_bytes!(out_buf, res.spirv_bytes.as_ptr, spv_len)
-      u_hcmd.write_ptr_at!(p_out_spv_ptr, 0_u64, out_buf)
-      u_hcmd.write_u32_at!(p_out_spv_len, 0_u64, spv_len.to_u32)
-      if !Ffi.null?(p_out_hash32)
-        mut hi: UInt64 = 0_u64
-        while hi < 32_u64
-          trusted(reason: "write BLAKE3 SPIR-V CAS hash byte into caller 32B buffer") do
-            Mem.volatile_write_u8(Ffi.ptr_add(p_out_hash32, hi), res.blake3_cas_hash[hi])
-          end
-          hi += 1_u64
-        end
-      end
-      1_i32
+    when Some(res) then write_compiled_spirv_out!(res, p_out_spv_ptr, p_out_spv_len, p_out_hash32)
+  end
+end
+
+# Typed C-ABI callback accepting a single ShaderCompileTypedReq pointer (x64 & x86-32 safe).
+#[extern_c(no_unwind, system)]
+pub trusted def umd11_compile_sm4_to_spirv_typed_cb(p_req: RawPtr) -> Int32
+  return 0_i32 if Ffi.null?(p_req)
+  p_code = u_hcmd.read_ptr_at(p_req, Mem.offset_of[u_hcmd.ShaderCompileTypedReq, :p_code]())
+  p_sigs = u_hcmd.read_ptr_at(p_req, Mem.offset_of[u_hcmd.ShaderCompileTypedReq, :p_sigs]())
+  stage = u_hcmd.read_u32_at(p_req, Mem.offset_of[u_hcmd.ShaderCompileTypedReq, :stage]())
+  sint_mask = u_hcmd.read_u32_at(p_req, Mem.offset_of[u_hcmd.ShaderCompileTypedReq, :sint_in_mask]())
+  uint_mask = u_hcmd.read_u32_at(p_req, Mem.offset_of[u_hcmd.ShaderCompileTypedReq, :uint_in_mask]())
+  p_out_ptr = u_hcmd.read_ptr_at(p_req, Mem.offset_of[u_hcmd.ShaderCompileTypedReq, :p_out_spv_ptr]())
+  p_out_len = u_hcmd.read_ptr_at(p_req, Mem.offset_of[u_hcmd.ShaderCompileTypedReq, :p_out_spv_len]())
+  p_out_h32 = u_hcmd.read_ptr_at(p_req, Mem.offset_of[u_hcmd.ShaderCompileTypedReq, :p_out_hash32]())
+  return 0_i32 if Ffi.null?(p_code) || Ffi.null?(p_out_ptr) || Ffi.null?(p_out_len)
+  match compile_raw_sm4_for_umd11_typed!(p_code, p_sigs, stage, sint_mask, uint_mask)
+    when None then 0_i32
+    when Some(res) then write_compiled_spirv_out!(res, p_out_ptr, p_out_len, p_out_h32)
   end
 end
 

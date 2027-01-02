@@ -167,6 +167,11 @@ def opcode_name_vk(opcode: UInt16) -> StrView
   elsif opcode == op.OP_VK_DESTROY_IMAGE_VIEW then "OP_VK_DESTROY_IMAGE_VIEW"
   elsif opcode == op.OP_VK_CREATE_SAMPLER then "OP_VK_CREATE_SAMPLER"
   elsif opcode == op.OP_VK_DESTROY_SAMPLER then "OP_VK_DESTROY_SAMPLER"
+  elsif opcode == op.OP_VK_EXPORT_SHARED_SURFACE then "OP_VK_EXPORT_SHARED_SURFACE"
+  elsif opcode == op.OP_VK_IMPORT_SHARED_SURFACE then "OP_VK_IMPORT_SHARED_SURFACE"
+  elsif opcode == op.OP_VK_SYNC_SHARED_SURFACE then "OP_VK_SYNC_SHARED_SURFACE"
+  elsif opcode == op.OP_VK_EXPORT_SHARED_SYNC then "OP_VK_EXPORT_SHARED_SYNC"
+  elsif opcode == op.OP_VK_IMPORT_SHARED_SYNC then "OP_VK_IMPORT_SHARED_SYNC"
   elsif opcode == op.OP_VK_CREATE_SHADER_MODULE then "OP_VK_CREATE_SHADER_MODULE"
   elsif opcode == op.OP_VK_CREATE_SHADER_MODULE_BY_HASH then "OP_VK_CREATE_SHADER_MODULE_BY_HASH"
   elsif opcode == op.OP_VK_DESTROY_SHADER_MODULE then "OP_VK_DESTROY_SHADER_MODULE"
@@ -285,6 +290,15 @@ pub def opcode_name(opcode: UInt16) -> StrView
   elsif opcode == op.OP_EVT_ASYNC_ERROR then "OP_EVT_ASYNC_ERROR"
   elsif opcode == op.OP_EVT_DEVICE_LOST then "OP_EVT_DEVICE_LOST"
   elsif opcode >= op.OP_CUDA_RANGE_START && opcode <= op.OP_CUDA_RANGE_END then opcode_name_cuda(opcode)
+  elsif opcode == op.OP_WDDM_CREATE_STANDARD_SURFACE then "OP_WDDM_CREATE_STANDARD_SURFACE"
+  elsif opcode == op.OP_WDDM_PIN_SHARED_SURFACE then "OP_WDDM_PIN_SHARED_SURFACE"
+  elsif opcode == op.OP_WDDM_RELEASE_SHARED_SURFACE then "OP_WDDM_RELEASE_SHARED_SURFACE"
+  elsif opcode == op.OP_WDDM_SET_SCANOUT_MODE then "OP_WDDM_SET_SCANOUT_MODE"
+  elsif opcode == op.OP_WDDM_PRESENT_PRIMARY then "OP_WDDM_PRESENT_PRIMARY"
+  elsif opcode == op.OP_WDDM_SUBMIT_DMA_BATCH then "OP_WDDM_SUBMIT_DMA_BATCH"
+  elsif opcode == op.OP_WDDM_SIGNAL_FENCE then "OP_WDDM_SIGNAL_FENCE"
+  elsif opcode == op.OP_WDDM_PREEMPT_ENGINE then "OP_WDDM_PREEMPT_ENGINE"
+  elsif opcode == op.OP_WDDM_RESET_ENGINE then "OP_WDDM_RESET_ENGINE"
   else "OP_UNKNOWN"
   end
 end

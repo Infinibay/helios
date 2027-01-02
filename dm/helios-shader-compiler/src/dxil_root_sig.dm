@@ -77,6 +77,25 @@ pub verified total def dxil_push_const_bytes_valid?(bytes: UInt32) -> res: Bool
   bytes <= abi.DXIL_MAX_PUSH_CONSTANT_BYTES && (bytes % 4_u32) == 0_u32
 end
 
+# Overflow-free range containment proof for DXIL Root Signature descriptor ranges.
+pub verified total def dxil_range_contains?(shader_reg: UInt32, base_reg: UInt32, count: UInt32) -> res: Bool
+  ensures (shader_reg < base_reg ==> res == false)
+  ensures (shader_reg >= base_reg && count == 0xFFFF_FFFF_u32 ==> res == true)
+  ensures (shader_reg >= base_reg && count != 0xFFFF_FFFF_u32 ==> res == ((shader_reg - base_reg) < count))
+
+  shader_reg >= base_reg && (count == 0xFFFF_FFFF_u32 || (shader_reg - base_reg) < count)
+end
+
+# Proves Set 1 Sampler Heap allocation never overflows or exceeds the 2048-sampler hardware cap.
+pub verified total def dxil_sampler_heap_can_add?(used: UInt64, add: UInt64) -> res: Bool
+  requires used <= 2048_u64
+  requires add <= 4294967295_u64
+  ensures  res == (add <= 2048_u64 - used)
+  ensures  (res ==> used + add <= 2048_u64)
+
+  add <= abi.DXIL_MAX_SAMPLER_HEAP.to_u64 - used
+end
+
 # ============================================================================
 # 2. Parsed Root Signature & Vulkan 4-Set Binding Table
 # ============================================================================
@@ -119,8 +138,7 @@ impl ParsedRootSignature
     while i < @mappings.size
       m = @mappings[i]
       if !m.is_push_constant && m.res_kind == res_kind && m.reg_space == reg_space &&
-         shader_reg >= m.shader_reg &&
-         (m.count == 0xFFFF_FFFF_u32 || shader_reg < m.shader_reg + m.count)
+         dxil_range_contains?(shader_reg, m.shader_reg, m.count)
         return (m.vk_set, m.vk_binding + (shader_reg - m.shader_reg))
       end
       i += 1
@@ -139,7 +157,7 @@ impl ParsedRootSignature
 end
 
 pub def parse_rts0(raw: Bytes, base_off: UInt64, size: UInt64) -> Result[ParsedRootSignature, RootSigError]
-  if size < 24_u64 || base_off + size > raw.size
+  if size < 24_u64 || base_off > raw.size || size > raw.size - base_off
     return Err(RootSigError::TruncatedRootSig)
   end
   ver = cache.read_le_u32_bytes(raw, base_off)
@@ -162,8 +180,8 @@ pub def parse_rts0(raw: Bytes, base_off: UInt64, size: UInt64) -> Result[ParsedR
   mappings = Array[RootDescriptorMapping].new
   total_dwords: UInt32 = 0_u32
   pc_off: UInt32 = 0_u32
-  next_set0_bind: UInt32 = 0_u32
-  next_set1_bind: UInt32 = 0_u32
+  next_set0_bind: UInt64 = 0_u64
+  next_set1_bind: UInt64 = 0_u64
   next_set2_bind: UInt32 = 0_u32
 
   i: UInt32 = 0_u32
@@ -184,14 +202,15 @@ pub def parse_rts0(raw: Bytes, base_off: UInt64, size: UInt64) -> Result[ParsedR
       n32 = cache.read_le_u32_bytes(raw, abs_d + 8_u64)
       if n32 > MAX_ROOT_SIG_DWORDS then return Err(RootSigError::BudgetExceeded(n32)) end
       total_dwords += dxil_root_param_dword_cost(ptype, n32)
-      if pc_off + n32 * 4_u32 <= abi.DXIL_MAX_PUSH_CONSTANT_BYTES
-        mappings.push!(RootDescriptorMapping.new(
-          res_kind: RANGE_CBV, shader_reg: sreg, reg_space: rspace, count: 1_u32,
-          vk_set: 0_u32, vk_binding: 0_u32,
-          is_push_constant: true, push_const_offset: pc_off, push_const_dwords: n32
-        ))
-        pc_off += n32 * 4_u32
+      if pc_off + n32 * 4_u32 > abi.DXIL_MAX_PUSH_CONSTANT_BYTES
+        return Err(RootSigError::BudgetExceeded(pc_off + n32 * 4_u32))
       end
+      mappings.push!(RootDescriptorMapping.new(
+        res_kind: RANGE_CBV, shader_reg: sreg, reg_space: rspace, count: 1_u32,
+        vk_set: 0_u32, vk_binding: 0_u32,
+        is_push_constant: true, push_const_offset: pc_off, push_const_dwords: n32
+      ))
+      pc_off += n32 * 4_u32
     elsif ptype == RP_CBV || ptype == RP_SRV || ptype == RP_UAV
       # Inline Root Descriptor -> Set 2 (VK_KHR_push_descriptor, ZERO BDA!)
       if data_off + 8_u64 > size then return Err(RootSigError::TruncatedRootSig) end
@@ -222,19 +241,27 @@ pub def parse_rts0(raw: Bytes, base_off: UInt64, size: UInt64) -> Result[ParsedR
         base_reg = cache.read_le_u32_bytes(raw, ro + 8_u64)
         rspace = cache.read_le_u32_bytes(raw, ro + 12_u64)
         if rtype == RANGE_SAMPLER
+          adv: UInt64 = if ndesc == 0xFFFF_FFFF_u32 then 1_u64 else ndesc.to_u64 end
+          if !dxil_sampler_heap_can_add?(next_set1_bind, adv)
+            return Err(RootSigError::BudgetExceeded(abi.DXIL_MAX_SAMPLER_HEAP))
+          end
           mappings.push!(RootDescriptorMapping.new(
             res_kind: RANGE_SAMPLER, shader_reg: base_reg, reg_space: rspace, count: ndesc,
-            vk_set: abi.DXIL_SET_SAMPLER_HEAP, vk_binding: next_set1_bind,
+            vk_set: abi.DXIL_SET_SAMPLER_HEAP, vk_binding: next_set1_bind.to_u32,
             is_push_constant: false, push_const_offset: 0_u32, push_const_dwords: 0_u32
           ))
-          next_set1_bind += if ndesc == 0xFFFF_FFFF_u32 then 1_u32 else ndesc end
+          next_set1_bind += adv
         else
+          adv: UInt64 = if ndesc == 0xFFFF_FFFF_u32 then 1_u64 else ndesc.to_u64 end
+          if next_set0_bind + adv > 0xFFFF_FFFF_u64
+            return Err(RootSigError::BudgetExceeded(0xFFFF_FFFF_u32))
+          end
           mappings.push!(RootDescriptorMapping.new(
             res_kind: rtype, shader_reg: base_reg, reg_space: rspace, count: ndesc,
-            vk_set: abi.DXIL_SET_BINDLESS_RES, vk_binding: next_set0_bind,
+            vk_set: abi.DXIL_SET_BINDLESS_RES, vk_binding: next_set0_bind.to_u32,
             is_push_constant: false, push_const_offset: 0_u32, push_const_dwords: 0_u32
           ))
-          next_set0_bind += if ndesc == 0xFFFF_FFFF_u32 then 1_u32 else ndesc end
+          next_set0_bind += adv
         end
         ri += 1_u32
       end
@@ -247,7 +274,10 @@ pub def parse_rts0(raw: Bytes, base_off: UInt64, size: UInt64) -> Result[ParsedR
   end
 
   # Static Samplers -> Set 3 (DXIL_SET_STATIC_SAMPLERS)
-  if num_static_samplers > 0_u32 && samplers_off + num_static_samplers.to_u64 * 52_u64 <= size
+  if num_static_samplers > 0_u32
+    if samplers_off + num_static_samplers.to_u64 * 52_u64 > size
+      return Err(RootSigError::OutOfBoundsOffset(samplers_off))
+    end
     si: UInt32 = 0_u32
     while si < num_static_samplers
       so = base_off + samplers_off + si.to_u64 * 52_u64

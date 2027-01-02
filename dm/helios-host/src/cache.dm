@@ -459,6 +459,25 @@ pub def validate_spirv_bytes(bytes: Bytes) -> Result[Array[UInt32], SpirvValidat
   Ok(words)
 end
 
+# RFC-0002 §4.5: Detects SPIR-V `OpCapability PhysicalStorageBufferAddresses` (opcode 17, cap 5347)
+# so multi-tenant in-process sessions (`!bda_allowed`) reject raw device-pointer shaders before driver ingestion.
+pub def spirv_uses_physical_storage_buffer?(words: Array[UInt32]) -> Bool
+  n = words.size.to_u64
+  return false if n < 5_u64 || words[0] != SPIRV_MAGIC
+  mut idx: UInt64 = 5_u64
+  while idx < n
+    w = words[idx]
+    wc = (w >> 16_u32).to_u64
+    opc = w & 0xFFFF_u32
+    break if wc == 0_u64 || (idx + wc) > n
+    if opc == 17_u32 && wc >= 2_u64 && words[idx + 1_u64] == 5347_u32
+      return true
+    end
+    idx += wc
+  end
+  false
+end
+
 pub struct ValidatedSpirv
   blake3_hash: FixedArray[UInt8, 32]
   words: Array[UInt32]

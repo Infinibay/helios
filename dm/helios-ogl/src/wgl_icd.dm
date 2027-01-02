@@ -142,18 +142,18 @@ impl WglIcdState
     no_error: Bool,
     share_ctx_id: UInt32
   ) -> UInt32
-    return 0_u32 if major > 4_u8 || (major == 4_u8 && minor > 6_u8)
+    return 0_u32 if major == 0_u8 || major > 4_u8 || (major == 4_u8 && minor > 6_u8)
     pf = get_dc_pixel_format(hdc_key)
-    share_id: UInt32 = if share_ctx_id >= 1_u32 && share_ctx_id <= MAX_WGL_CONTEXTS.to_u32
-      si = (share_ctx_id - 1_u32).to_i64
-      if @contexts[si].in_use then @contexts[si].core_state.share_group_id else 1_u32 end
-    else
-      1_u32
-    end
     i: Int64 = 0
     while i < MAX_WGL_CONTEXTS
       if !@contexts[i].in_use
         id = (i + 1).to_u32
+        share_id: UInt32 = if share_ctx_id >= 1_u32 && share_ctx_id <= MAX_WGL_CONTEXTS.to_u32
+          si = (share_ctx_id - 1_u32).to_i64
+          if @contexts[si].in_use then @contexts[si].core_state.share_group_id else id end
+        else
+          id
+        end
         mut cs = core.GlContextState.init(id, share_id, major, minor, compat)
         cs.robust_access = robust
         cs.no_error_mode = no_error
@@ -193,7 +193,7 @@ impl WglIcdState
   pub def make_current!(ctx_id: UInt32, draw_hdc: UInt64, read_hdc: UInt64) -> Bool
     return false if ctx_id == 0_u32 || ctx_id > MAX_WGL_CONTEXTS.to_u32
     idx = (ctx_id - 1_u32).to_i64
-    return false if !@contexts[idx].in_use
+    return false if !@contexts[idx].in_use || @contexts[idx].delete_pending
     @contexts[idx].is_current = true
     @contexts[idx].bound_hdc = draw_hdc
     @contexts[idx].read_hdc = read_hdc

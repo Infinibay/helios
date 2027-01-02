@@ -1,7 +1,7 @@
-# Helios Guest Agent — Security Policy & Peer Credential Validation (`no_alloc`)
-# Owns:    UID/PID authorization rules, socket permissions, lease quota caps
-# Flow:    unix_server / windows_server -> policy
-# Failure: denies unauthorized or quota-exceeding clients before leasing SHM resources
+# Helios Guest Agent — Process Overflow Policy (AF_VSOCK Routing)
+# Owns:    OverflowPolicy process matching (`HELIOS_BROKER_OVERFLOW_PROCS` / `shm-broker-overflow.txt`)
+# Flow:    windows_server / unix_server -> policy
+# Failure: routes configured low-priority UI processes to AF_VSOCK overflow to preserve SHM queues
 # Debug:   Verified by tests/policy_protocol_test.dm
 
 module HeliosGuestAgentPolicy

@@ -414,6 +414,9 @@ pub def decode_dxil_module(tree: bc.BitcodeTree, stage: UInt32) -> Result[DxilMo
     c = rec.code
     if c == FUNC_CODE_DECLAREBLOCKS && !rec.ops.empty?
       nbb = rec.ops[0].to_u32
+      if nbb > 65535_u32
+        return Err(DxilIrError::InvalidBlockIndex(nbb))
+      end
       bi: UInt32 = 0_u32
       while bi < nbb
         blocks.push!(DxilBasicBlock.new(bb_id: bi, insts: Array[DxilInst].new, succs: Array[UInt32].new))
@@ -484,7 +487,8 @@ pub def decode_dxil_module(tree: bc.BitcodeTree, stage: UInt32) -> Result[DxilMo
       pi: Int64 = 1
       while pi + 1 < rec.ops.size
         sv = bc.svbr_to_i64((rec.ops[pi] & 0xFFFF_FFFF_u64).to_i64)
-        vid = (next_val_id.to_i64 - sv).to_u32
+        raw_vid = next_val_id.to_i64 - sv
+        vid: UInt32 = if raw_vid >= 0 then raw_vid.to_u32 else 0_u32 end
         pred_bb = rec.ops[pi + 1].to_u32
         pargs.push!(vid)
         pargs.push!(pred_bb)

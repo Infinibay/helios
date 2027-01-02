@@ -14,6 +14,7 @@ import gl_compat_ffp as ffp
 import wgl_pfd as pfd
 import wgl_icd as wgl
 import dll_gl_raster as rast
+import dll_wgl_ext as dwgl
 import shader_bridge as shb
 import shm_bridge as shmb
 import helios_client_core.win_heap as wheap
@@ -419,6 +420,97 @@ describe "OGL-RASTER: Exact 336-Slot x86 __stdcall Table, FFP Triangulation & Re
       expect(Mem.volatile_read_u32(fs_spv.ptr)).to_eq(0x07230203_u32)
       shb.free_compiled_spirv!(vs_spv.ptr, vs_spv.byte_len)
       shb.free_compiled_spirv!(fs_spv.ptr, fs_spv.byte_len)
+    end
+  end
+
+  it "covers regressions: WGL context validation, sub-viewport preservation, strip triangulation, GL strings, pbuffers & DX interop locking" do
+    # 1. WGL context validation: major==0 rejected, unshared contexts get distinct share_group_id, delete_pending rejected by make_current!
+    mut st = wgl.WglIcdState.init
+    expect(st.create_context!(0x1000_u64, 0_i32, 0_u8, 0_u8, false, true, false, 0_u32)).to_eq(0_u32)
+    c1 = st.create_context!(0x1000_u64, 0_i32, 4_u8, 6_u8, false, true, false, 0_u32)
+    c2 = st.create_context!(0x1000_u64, 0_i32, 4_u8, 6_u8, false, true, false, 0_u32)
+    expect(c1).to_eq(1_u32)
+    expect(c2).to_eq(2_u32)
+    expect(st.contexts[0].core_state.share_group_id != st.contexts[1].core_state.share_group_id).to_eq(true)
+    expect(st.make_current!(c1, 0x1000_u64, 0x1000_u64)).to_eq(true)
+    expect(st.delete_context!(c1)).to_eq(true)
+    expect(st.make_current!(c1, 0x1000_u64, 0x1000_u64)).to_eq(false)
+    expect(st.release_context!(c1)).to_eq(true)
+
+    # 2. Sub-viewport must NOT shrink an existing larger surface; TRIANGLE_STRIP & QUAD_STRIP triangulation
+    trusted(reason: "verify sub-viewport preservation and strip triangulation") do
+      rast.destroy_gpu_state!
+      rast.gl_viewport_thunk(0_i32, 0_i32, 640_i32, 480_i32)
+      rast.gl_viewport_thunk(10_i32, 20_i32, 100_i32, 80_i32)
+      mut sw: UInt32 = 0_u32; mut sh: UInt32 = 0_u32
+      mut vx: UInt32 = 0_u32; mut vy: UInt32 = 0_u32; mut vw: UInt32 = 0_u32; mut vh: UInt32 = 0_u32
+      rast.read_viewport_dims(Mem.addr_of(sw), Mem.addr_of(sh), Mem.addr_of(vx), Mem.addr_of(vy), Mem.addr_of(vw), Mem.addr_of(vh))
+      expect(sw).to_eq(640_u32)
+      expect(sh).to_eq(480_u32)
+      expect(vx).to_eq(10_u32)
+      expect(vy).to_eq(20_u32)
+      expect(vw).to_eq(100_u32)
+      expect(vh).to_eq(80_u32)
+
+      # GL_TRIANGLE_STRIP with 4 verts -> 2 triangles (6 verts)
+      rast.gl_begin_thunk(gl.GL_TRIANGLE_STRIP)
+      rast.gl_vertex2f_thunk(-1.0_f32, -1.0_f32)
+      rast.gl_vertex2f_thunk(1.0_f32, -1.0_f32)
+      rast.gl_vertex2f_thunk(-1.0_f32, 1.0_f32)
+      rast.gl_vertex2f_thunk(1.0_f32, 1.0_f32)
+      expect(rast.finish_immediate_primitive!).to_eq(6_u32)
+
+      # GL_QUAD_STRIP with 6 verts -> 2 quads -> 4 triangles (12 verts)
+      rast.gl_begin_thunk(gl.GL_QUAD_STRIP)
+      rast.gl_vertex2f_thunk(-1.0_f32, -1.0_f32)
+      rast.gl_vertex2f_thunk(-1.0_f32, 1.0_f32)
+      rast.gl_vertex2f_thunk(0.0_f32, -1.0_f32)
+      rast.gl_vertex2f_thunk(0.0_f32, 1.0_f32)
+      rast.gl_vertex2f_thunk(1.0_f32, -1.0_f32)
+      rast.gl_vertex2f_thunk(1.0_f32, 1.0_f32)
+      expect(rast.finish_immediate_primitive!).to_eq(12_u32)
+      rast.destroy_gpu_state!
+    end
+
+    # 3. glGetString(GL_EXTENSIONS) returns GL_* (not WGL_*), invalid enum returns NULL
+    trusted(reason: "verify glGetString, pbuffer dimensions, and WGL_NV_DX_interop2 lock tracking") do
+      ext_p = dwgl.gl_get_string_thunk(gl.GL_EXTENSIONS)
+      expect(Ffi.null?(ext_p)).to_eq(false)
+      # Must start with "GL_" ('G'=0x47, 'L'=0x4C, '_'=0x5F), never "WGL_"
+      expect(Mem.volatile_read_u8(ext_p)).to_eq(0x47_u8)
+      expect(Mem.volatile_read_u8(Ffi.ptr_add(ext_p, 1))).to_eq(0x4C_u8)
+      expect(Mem.volatile_read_u8(Ffi.ptr_add(ext_p, 2))).to_eq(0x5F_u8)
+      expect(Ffi.null?(dwgl.gl_get_string_thunk(0xDEADBEEF_u32))).to_eq(true)
+
+      # Pbuffer real dimensions
+      pb = dwgl.wgl_create_pbuffer_arb(Ffi.ptr_add(Ffi.null, 1), 2_i32, 640_i32, 360_i32, Ffi.null)
+      expect(Ffi.null?(pb)).to_eq(false)
+      mut qv: UInt32 = 0_u32
+      expect(dwgl.wgl_query_pbuffer_arb(pb, gl.WGL_PBUFFER_WIDTH_ARB, Mem.addr_of(qv))).to_eq(1_i32)
+      expect(qv).to_eq(640_u32)
+      expect(dwgl.wgl_query_pbuffer_arb(pb, gl.WGL_PBUFFER_HEIGHT_ARB, Mem.addr_of(qv))).to_eq(1_i32)
+      expect(qv).to_eq(360_u32)
+      expect(dwgl.wgl_destroy_pbuffer_arb(pb)).to_eq(1_i32)
+      expect(dwgl.wgl_query_pbuffer_arb(pb, gl.WGL_PBUFFER_WIDTH_ARB, Mem.addr_of(qv))).to_eq(0_i32)
+
+      # WGL_NV_DX_interop2 lock/unlock state machine
+      dx_dev = dwgl.wgl_dx_open_device_nv(Ffi.ptr_add(Ffi.null, 0x100))
+      expect(Ffi.null?(dx_dev)).to_eq(false)
+      dx_obj = dwgl.wgl_dx_register_object_nv(dx_dev, Ffi.ptr_add(Ffi.null, 0x200), 7_u32, gl.GL_TEXTURE_2D, gl.WGL_ACCESS_READ_WRITE_NV)
+      expect(Ffi.null?(dx_obj)).to_eq(false)
+      mut objs_arr: FixedArray[RawPtr, 2] = FixedArray.filled(dx_obj)
+      # Unlock while unlocked rejected
+      expect(dwgl.wgl_dx_unlock_objects_nv(dx_dev, 1_i32, Mem.addr_of(objs_arr))).to_eq(0_i32)
+      # Duplicate handle in single lock call rejected
+      expect(dwgl.wgl_dx_lock_objects_nv(dx_dev, 2_i32, Mem.addr_of(objs_arr))).to_eq(0_i32)
+      # Lock succeeds, double-lock & unregister-while-locked rejected
+      expect(dwgl.wgl_dx_lock_objects_nv(dx_dev, 1_i32, Mem.addr_of(objs_arr))).to_eq(1_i32)
+      expect(dwgl.wgl_dx_lock_objects_nv(dx_dev, 1_i32, Mem.addr_of(objs_arr))).to_eq(0_i32)
+      expect(dwgl.wgl_dx_unregister_object_nv(dx_dev, dx_obj)).to_eq(0_i32)
+      # Unlock then unregister & close succeeds
+      expect(dwgl.wgl_dx_unlock_objects_nv(dx_dev, 1_i32, Mem.addr_of(objs_arr))).to_eq(1_i32)
+      expect(dwgl.wgl_dx_unregister_object_nv(dx_dev, dx_obj)).to_eq(1_i32)
+      expect(dwgl.wgl_dx_close_device_nv(dx_dev)).to_eq(1_i32)
     end
   end
 end

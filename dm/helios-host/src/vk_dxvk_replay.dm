@@ -71,6 +71,7 @@ def replay_push_descriptors!(dev_ptr: RawPtr, cb_ptr: RawPtr, p: Bytes, off: UIn
     dcnt = match r.read_u32! when Ok(v) then v when Err(_) then return end
     dty = match r.read_i32! when Ok(v) then v when Err(_) then return end
     icnt = match r.read_u32! when Ok(v) then v when Err(_) then return end
+    return if icnt > 4096_u32
     mut ib = Array[UInt8].filled(if icnt == 0_u32 then 24_u64 else icnt.to_u64 * 24_u64 end, 0_u8)
     for ii in 0_u32...icnt
       sh = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
@@ -81,6 +82,7 @@ def replay_push_descriptors!(dev_ptr: RawPtr, cb_ptr: RawPtr, p: Bytes, off: UIn
       abi.put_u32!(mut ib, ii.to_int * 24 + 16, ilay.to_u32)
     end
     bcnt = match r.read_u32! when Ok(v) then v when Err(_) then return end
+    return if bcnt > 4096_u32
     mut bb = Array[UInt8].filled(if bcnt == 0_u32 then 24_u64 else bcnt.to_u64 * 24_u64 end, 0_u8)
     for bi in 0_u32...bcnt
       bh = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
@@ -91,6 +93,7 @@ def replay_push_descriptors!(dev_ptr: RawPtr, cb_ptr: RawPtr, p: Bytes, off: UIn
       abi.put_u64!(mut bb, bi.to_int * 24 + 16, br)
     end
     tcnt = match r.read_u32! when Ok(v) then v when Err(_) then return end
+    return if tcnt > 4096_u32
     mut tb = Array[UInt8].filled(if tcnt == 0_u32 then 8_u64 else tcnt.to_u64 * 8_u64 end, 0_u8)
     for ti in 0_u32...tcnt
       bvh = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
@@ -98,6 +101,7 @@ def replay_push_descriptors!(dev_ptr: RawPtr, cb_ptr: RawPtr, p: Bytes, off: UIn
     end
     _iub = match r.read_bytes_capped!(65536_u64) when Ok(b) then b when Err(_) then return end
     ascnt = match r.read_u32! when Ok(v) then v when Err(_) then 0_u32 end
+    return if ascnt > 4096_u32
     for _ai in 0_u32...ascnt
       _ = r.read_u64!
     end
@@ -180,8 +184,11 @@ def replay_dxvk_draws!(cb_ptr: RawPtr, opc: UInt16, p: Bytes, table: replay.VkRe
     return if !scope.compute_pipe_bound
     match cur.take_pod!(12_u64)
       when Some(o)
-        trusted(reason: "vkCmdDispatch") do replay.vkcmd.cmd_dispatch(cb_ptr, endian.read_le_u32(p, o), endian.read_le_u32(p, o + 4_u64), endian.read_le_u32(p, o + 8_u64)) end
-        c.dispatches += 1_u64
+        gx = endian.read_le_u32(p, o); gy = endian.read_le_u32(p, o + 4_u64); gz = endian.read_le_u32(p, o + 8_u64)
+        if gx > 0_u32 && gy > 0_u32 && gz > 0_u32
+          trusted(reason: "vkCmdDispatch") do replay.vkcmd.cmd_dispatch(cb_ptr, gx, gy, gz) end
+          c.dispatches += 1_u64
+        end
       when None then ()
     end
   elsif opc == cmd_stream.CMD_OP_DISPATCH_INDIRECT
@@ -470,7 +477,10 @@ def replay_dxvk_begin_rendering!(cb_ptr: RawPtr, mut cur: CmdRecCursor, p: Bytes
           mut cols = Array[UInt8].filled(if ccnt == 0_u64 then 72_u64 else ccnt * 72_u64 end, 0_u8)
           mut all_cols_ok = true
           for i in 0_u64...ccnt
-            if pack_rendering_att!(p, co + i * 56_u64, table, mut cols, i.to_int * 72) == 0_u64 then all_cols_ok = false end
+            att_off = co + i * 56_u64
+            iv_g = endian.read_le_u64(p, att_off)
+            vk_iv = pack_rendering_att!(p, att_off, table, mut cols, i.to_int * 72)
+            if iv_g != 0_u64 && vk_iv == 0_u64 then all_cols_ok = false end
           end
           mut d_att = Array[UInt8].filled(72_u64, 0_u8); mut s_att = Array[UInt8].filled(72_u64, 0_u8)
           mut eff_d = false; mut eff_s = false
@@ -634,10 +644,14 @@ pub def record_dxvk_hcmd_into_cb!(
             end
         end
       when Err(_)
+        if scope.in_dyn_rendering then trusted(reason: "closing dangling dynamic rendering on err") do dffi.vkdxvk.cmd_end_rendering(cb_ptr) end end
+        if scope.in_render_pass then trusted(reason: "closing dangling render pass on err") do replay.vkcmd.cmd_end_render_pass(cb_ptr) end end
         _ = trusted(reason: "vkEndCommandBuffer(DXVK rec err)") do replay.vkcmd.end_cmd_buffer(cb_ptr) end
         return abi.HcmdReplayStats.new(vk_result: abi.VK_ERROR_UNKNOWN, records_replayed: recs, dispatches_executed: c.dispatches, draws_executed: c.draws, copies_executed: c.copies, clears_executed: c.clears)
     end
   end
+  if scope.in_dyn_rendering then trusted(reason: "closing dangling dynamic rendering") do dffi.vkdxvk.cmd_end_rendering(cb_ptr) end end
+  if scope.in_render_pass then trusted(reason: "closing dangling render pass") do replay.vkcmd.cmd_end_render_pass(cb_ptr) end end
   rc_e = trusted(reason: "vkEndCommandBuffer(DXVK)") do replay.vkcmd.end_cmd_buffer(cb_ptr) end
   abi.HcmdReplayStats.new(vk_result: rc_e, records_replayed: recs, dispatches_executed: c.dispatches, draws_executed: c.draws, copies_executed: c.copies, clears_executed: c.clears)
 end

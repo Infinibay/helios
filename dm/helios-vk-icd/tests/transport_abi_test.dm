@@ -188,8 +188,49 @@ def test_live_broker_scm_rights_shm_ring_and_chunk_rpc!
   end
 end
 
+def test_freestanding_abi_safety_regressions!
+  n_ci = make_cstr("vkCreateInstance")
+  p_ci = abi.vk_icd_get_instance_proc_addr(Ffi.null, n_ci.as_ptr)
+  mut inst: RawPtr = Ffi.null
+  test.eq!(trusted(reason: "create freestanding instance") do Ffi.call[Int32](p_ci, Ffi.null, Ffi.null, Mem.addr_of(inst)) end, 0_i32)
+
+  # 1. Freestanding vkMapMemory MUST reject offset/size exceeding 4096B scratch (.bss overflow guard)
+  n_mm = make_cstr("vkMapMemory")
+  p_mm = abi.vk_icd_get_instance_proc_addr(inst, n_mm.as_ptr)
+  assert(!Ffi.null?(p_mm))
+  mut out_ptr: RawPtr = Ffi.null
+  rc_ok = trusted(reason: "valid 4096B freestanding vkMapMemory") do
+    Ffi.call[Int32](p_mm, Ffi.null, 1_u64, 0_u64, 4096_u64, 0_u32, Mem.addr_of(out_ptr))
+  end
+  test.eq!(rc_ok, 0_i32)
+  assert(!Ffi.null?(out_ptr))
+  rc_oob = trusted(reason: "oversized 8192B freestanding vkMapMemory must fail") do
+    Ffi.call[Int32](p_mm, Ffi.null, 1_u64, 0_u64, 8192_u64, 0_u32, Mem.addr_of(out_ptr))
+  end
+  test.eq!(rc_oob, -5_i32)
+  rc_off_oob = trusted(reason: "out-of-range offset freestanding vkMapMemory must fail") do
+    Ffi.call[Int32](p_mm, Ffi.null, 1_u64, 4096_u64, 16_u64, 0_u32, Mem.addr_of(out_ptr))
+  end
+  test.eq!(rc_off_oob, -5_i32)
+
+  # 2. vkEnumeratePhysicalDeviceGroups MUST populate physicalDeviceCount == 1 and non-null physicalDevices[0]
+  n_eg = make_cstr("vkEnumeratePhysicalDeviceGroups")
+  p_eg = abi.vk_icd_get_instance_proc_addr(inst, n_eg.as_ptr)
+  assert(!Ffi.null?(p_eg))
+  mut grp_buf = Array[UInt8].filled(320, 0_u8)
+  mut gcnt: UInt32 = 1_u32
+  rc_eg = trusted(reason: "enumerate physical device groups") do
+    Ffi.call[Int32](p_eg, inst, Mem.addr_of(gcnt), grp_buf.as_mut_ptr)
+  end
+  test.eq!(rc_eg, 0_i32)
+  test.eq!(gcnt, 1_u32)
+  test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(grp_buf.as_ptr, 16)), 1_u32)
+  assert(Mem.volatile_read_u64(Ffi.ptr_add(grp_buf.as_ptr, 24)) != 0_u64)
+end
+
 def main -> Int32
   test_khronos_icd_abi_exports!
   test_live_broker_scm_rights_shm_ring_and_chunk_rpc!
+  test_freestanding_abi_safety_regressions!
   0_i32
 end

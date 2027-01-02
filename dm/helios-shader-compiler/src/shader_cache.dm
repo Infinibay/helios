@@ -531,8 +531,11 @@ pub def hlsc_decode(raw: Bytes, expected_key: FixedArray[UInt8, 32]) -> Result[H
 
   spirv_len = read_le_u64_bytes(raw, 72_u64)
   meta_len = read_le_u64_bytes(raw, 80_u64)
-  if spirv_len > ops.MAX_SPIRV_BYTES || meta_len > 1048576_u64
+  if spirv_len > ops.MAX_SPIRV_BYTES
     return Err(CacheError::PayloadTooLarge(spirv_len))
+  end
+  if meta_len > 1048576_u64
+    return Err(CacheError::PayloadTooLarge(meta_len))
   end
   if !verify.spirv_byte_len_valid?(spirv_len)
     return Err(CacheError::InvalidSpirvPayload)
@@ -655,7 +658,7 @@ impl MemoryShaderCache
       when None then ()
     end
 
-    while @used_bytes + cost > @max_bytes && !@slots.empty?
+    while cost > @max_bytes - @used_bytes && !@slots.empty?
       ev_cost = @slots[0].byte_cost
       @used_bytes = if ev_cost <= @used_bytes then @used_bytes - ev_cost else 0_u64 end
       n = @slots.size

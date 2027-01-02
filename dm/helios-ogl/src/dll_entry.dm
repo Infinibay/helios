@@ -254,7 +254,23 @@ end
 
 #[extern_c(no_unwind, system)]
 trusted def wgl_create_context_attribs_arb(hdc: RawPtr, h_share_ctx: RawPtr, attrib_list: RawPtr) -> RawPtr
-  _ = attrib_list
+  if !Ffi.null?(attrib_list)
+    mut major: Int32 = 1_i32
+    mut minor: Int32 = 0_i32
+    mut idx: Int64 = 0
+    while idx < 32
+      key = Mem.volatile_read_u32(Ffi.ptr_add(attrib_list, idx * 8)).to_i32
+      break if key == 0_i32
+      val = Mem.volatile_read_u32(Ffi.ptr_add(attrib_list, idx * 8 + 4)).to_i32
+      if key == gl.WGL_CONTEXT_MAJOR_VERSION_ARB
+        major = val
+      elsif key == gl.WGL_CONTEXT_MINOR_VERSION_ARB
+        minor = val
+      end
+      idx += 1
+    end
+    return Ffi.null if major <= 0_i32 || minor < 0_i32 || major > 4_i32 || (major == 4_i32 && minor > 6_i32)
+  end
   # Windows ICD convention: allocate public HGLRC via opengl32!wglCreateContext so opengl32!wglMakeCurrent recognizes it!
   mut mod_name: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
   ext.copy_sv_cstr(Mem.addr_of(mod_name), 16, "opengl32.dll")
@@ -444,6 +460,15 @@ pub trusted def drv_create_layer_context(hdc: RawPtr, i_layer_plane: Int32) -> R
   end
 end
 
+def decrement_active_ctx_count!
+  trusted(reason: "decrement active OpenGL context counter safely") do
+    cnt = Mem.volatile_read_u32(Mem.addr_of(G_ACTIVE_CTX_COUNT))
+    if cnt > 0_u32
+      Mem.volatile_write_u32(Mem.addr_of(G_ACTIVE_CTX_COUNT), cnt - 1_u32)
+    end
+  end
+end
+
 #[export("DrvDeleteContext", cc: "system")]
 pub trusted def drv_delete_context(dhglrc: RawPtr) -> Int32
   cid = rawptr_to_u32_id(dhglrc)
@@ -451,7 +476,12 @@ pub trusted def drv_delete_context(dhglrc: RawPtr) -> Int32
   idx = (cid - 1_u32).to_i64
   flags = ctx_flags_read(idx)
   return 0_i32 if (flags & 1_u32) == 0_u32
-  ctx_flags_write(idx, if (flags & 2_u32) != 0_u32 then flags | 4_u32 else 0_u32 end)
+  if (flags & 2_u32) != 0_u32
+    ctx_flags_write(idx, flags | 4_u32)
+  else
+    ctx_flags_write(idx, 0_u32)
+    decrement_active_ctx_count!
+  end
   1_i32
 end
 
@@ -462,7 +492,24 @@ pub trusted def drv_set_context(hdc: RawPtr, dhglrc: RawPtr, pfn_set_proc_table:
   return Ffi.null if cid == 0_u32 || cid > 64_u32
   idx = (cid - 1_u32).to_i64
   flags = ctx_flags_read(idx)
-  return Ffi.null if (flags & 1_u32) == 0_u32
+  return Ffi.null if (flags & 1_u32) == 0_u32 || (flags & 4_u32) != 0_u32
+  # Release any previously bound context on this thread before switching
+  trusted(reason: "release previously bound TLS context if switching") do
+    slot0 = Mem.volatile_read_u32(Mem.addr_of(G_TLS_CTX_SLOT))
+    if slot0 != TLS_OUT_OF_INDEXES
+      old_cid = rawptr_to_u32_id(kernel32.tls_get_value(slot0))
+      if old_cid >= 1_u32 && old_cid <= 64_u32 && old_cid != cid
+        oidx = (old_cid - 1_u32).to_i64
+        oflags = ctx_flags_read(oidx)
+        if (oflags & 4_u32) != 0_u32
+          ctx_flags_write(oidx, 0_u32)
+          decrement_active_ctx_count!
+        else
+          ctx_flags_write(oidx, oflags & (2_u32 ^ 0xFFFFFFFF_u32))
+        end
+      end
+    end
+  end
   ctx_flags_write(idx, flags | 2_u32)
   trusted(reason: "bind current context to Win32 TLS slot and query client rect") do
     slot = Mem.volatile_read_u32(Mem.addr_of(G_TLS_CTX_SLOT))
@@ -500,32 +547,41 @@ end
 
 #[export("DrvReleaseContext", cc: "system")]
 pub trusted def drv_release_context(dhglrc: RawPtr) -> Int32
-  cid = rawptr_to_u32_id(dhglrc)
+  mut cid = rawptr_to_u32_id(dhglrc)
   trusted(reason: "clear TLS slot and complete deferred delete") do
     slot = Mem.volatile_read_u32(Mem.addr_of(G_TLS_CTX_SLOT))
     if slot != TLS_OUT_OF_INDEXES
+      if cid == 0_u32
+        cid = rawptr_to_u32_id(kernel32.tls_get_value(slot))
+      end
       _ = kernel32.tls_set_value(slot, Ffi.null)
     end
   end
   if cid >= 1_u32 && cid <= 64_u32
     idx = (cid - 1_u32).to_i64
     flags = ctx_flags_read(idx)
-    ctx_flags_write(idx, if (flags & 4_u32) != 0_u32 then 0_u32 else flags & (2_u32 ^ 0xFFFFFFFF_u32) end)
+    if (flags & 4_u32) != 0_u32
+      ctx_flags_write(idx, 0_u32)
+      decrement_active_ctx_count!
+    else
+      ctx_flags_write(idx, flags & (2_u32 ^ 0xFFFFFFFF_u32))
+    end
   end
   1_i32
 end
 
 #[export("DrvCopyContext", cc: "system")]
 pub trusted def drv_copy_context(src: RawPtr, dst: RawPtr, mask: UInt32) -> Int32
-  _ = mask
   s = rawptr_to_u32_id(src)
   d = rawptr_to_u32_id(dst)
   return 0_i32 if s == 0_u32 || s > 64_u32 || d == 0_u32 || d > 64_u32
   si = (s - 1_u32).to_i64
   di = (d - 1_u32).to_i64
   return 0_i32 if (ctx_flags_read(si) & 1_u32) == 0_u32 || (ctx_flags_read(di) & 1_u32) == 0_u32
-  ctx_vp_w_write(di, ctx_vp_w_read(si))
-  ctx_vp_h_write(di, ctx_vp_h_read(si))
+  if (mask & 0x00000800_u32) != 0_u32
+    ctx_vp_w_write(di, ctx_vp_w_read(si))
+    ctx_vp_h_write(di, ctx_vp_h_read(si))
+  end
   1_i32
 end
 
@@ -563,8 +619,8 @@ pub trusted def drv_get_proc_address(lpsz_proc: RawPtr) -> RawPtr
   elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXCloseDeviceNV") then Ffi.fn_addr(ext.wgl_dx_close_device_nv)
   elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXRegisterObjectNV") then Ffi.fn_addr(ext.wgl_dx_register_object_nv)
   elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXUnregisterObjectNV") then Ffi.fn_addr(ext.wgl_dx_unregister_object_nv)
-  elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXLockObjectsNV") then Ffi.fn_addr(ext.wgl_dx_lock_unlock_objects_nv)
-  elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXUnlockObjectsNV") then Ffi.fn_addr(ext.wgl_dx_lock_unlock_objects_nv)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXLockObjectsNV") then Ffi.fn_addr(ext.wgl_dx_lock_objects_nv)
+  elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXUnlockObjectsNV") then Ffi.fn_addr(ext.wgl_dx_unlock_objects_nv)
   elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXSetResourceShareHandleNV") then Ffi.fn_addr(ext.wgl_dx_set_share_handle_nv)
   elsif ext.cstr_eq_sv?(lpsz_proc, "wglDXObjectAccessNV") then Ffi.fn_addr(ext.wgl_dx_object_access_nv)
   elsif ext.cstr_eq_sv?(lpsz_proc, "glCreateShader") then Ffi.fn_addr(glsl.gl_create_shader_thunk)
@@ -582,7 +638,6 @@ pub trusted def drv_get_proc_address(lpsz_proc: RawPtr) -> RawPtr
   elsif ext.cstr_eq_sv?(lpsz_proc, "glBindVertexArray") then Ffi.fn_addr(glsl.gl_bind_vertex_array_thunk)
   elsif ext.cstr_eq_sv?(lpsz_proc, "glDeleteVertexArrays") then Ffi.fn_addr(glsl.gl_delete_vertex_arrays_thunk)
   elsif ext.cstr_eq_sv?(lpsz_proc, "glDrawArrays") then Ffi.fn_addr(gl_draw_arrays_thunk)
-  elsif ext.cstr_starts_with_gl?(lpsz_proc) then Ffi.fn_addr(rast.gl_noop_0)
   else Ffi.null
   end
 end

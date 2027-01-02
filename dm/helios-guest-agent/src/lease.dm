@@ -896,6 +896,10 @@ impl LeaseManager
     end
   end
 
+  pub def set_shm_len!(shm_len: UInt64)
+    @shm_len = shm_len
+  end
+
   # Resets all queues, slabs, and active leases after a `helios-host` restart while bumping
   # `generation` and preserving strictly monotonic `next_lease_id`.
   pub def reset_geometry!(

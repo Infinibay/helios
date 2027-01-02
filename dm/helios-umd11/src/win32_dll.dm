@@ -214,6 +214,7 @@ pub trusted def open_adapter_10_2(p_open_data: RawPtr) -> Int32
 
   # Wire table populator & real helios-shader-compiler DXBC -> SPIR-V hooks
   u_sm.register_shader_compiler_hook!(Ffi.fn_addr(u_sb.umd11_compile_sm4_to_spirv_cb))
+  u_sm.register_shader_compiler_typed_hook!(Ffi.fn_addr(u_sb.umd11_compile_sm4_to_spirv_typed_cb))
   u_adp.register_adapter_hooks!(
     Ffi.fn_addr(u_t12.fill_d3d11_1_device_funcs!),
     Ffi.fn_addr(u_dxgi.fill_dxgi1_5_base_funcs!),

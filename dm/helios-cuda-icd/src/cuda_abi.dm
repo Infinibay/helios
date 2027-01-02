@@ -43,10 +43,10 @@ static mut G_CTX_LIMIT_MALLOC: UInt64 = 8388608_u64
 # Device/module/function/stream/event handle allocators + freestanding pinned host scratch
 static mut G_NEXT_DPTR: UInt64 = 0x0000_7000_0000_0000_u64
 static mut G_NEXT_HOST_OFF: UInt64 = 0_u64
-static mut G_HOST_SCRATCH_0: UInt64 = 0_u64
-static mut G_HOST_SCRATCH_1: UInt64 = 0_u64
-static mut G_HOST_SCRATCH_2: UInt64 = 0_u64
-static mut G_HOST_SCRATCH_3: UInt64 = 0_u64
+static mut G_HOST_SCRATCH_0: FixedArray[UInt8, 4096] = FixedArray.filled(0_u8)
+static mut G_HOST_SCRATCH_1: FixedArray[UInt8, 4096] = FixedArray.filled(0_u8)
+static mut G_HOST_SCRATCH_2: FixedArray[UInt8, 4096] = FixedArray.filled(0_u8)
+static mut G_HOST_SCRATCH_3: FixedArray[UInt8, 4096] = FixedArray.filled(0_u8)
 static mut G_NEXT_MODULE_ID: UInt64 = 1_u64
 static mut G_NEXT_FUNC_ID: UInt64 = 1_u64
 static mut G_NEXT_STREAM_ID: UInt64 = 1_u64
@@ -846,6 +846,7 @@ end
 pub def cu_mem_alloc_host_v2(pp: RawPtr, byte_size: Size) -> UInt32
   return cc.CUDA_ERROR_NOT_INITIALIZED if !shim_initialized?
   return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(pp) || !cc.cuda_mem_alloc_size_valid?(byte_size.to_u64)
+  return cc.CUDA_ERROR_OUT_OF_MEMORY if byte_size.to_u64 > 4096_u64
   return cc.CUDA_ERROR_INVALID_HANDLE if shim_active_ctx == 0_u64
   slot = trusted(reason: "select freestanding static host scratch slot") do
     off = Mem.volatile_read_u64(Mem.addr_of(G_NEXT_HOST_OFF))

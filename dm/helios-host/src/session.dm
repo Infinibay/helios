@@ -44,6 +44,8 @@ import cuda_abi as cabi
 
 pub const MAX_USED_JTI_ENTRIES: UInt64 = sa.MAX_USED_JTI_ENTRIES
 pub const RECLAIM_QUEUE_CONTEXT_ID: UInt64 = sa.RECLAIM_QUEUE_CONTEXT_ID
+pub const RECLAIM_ALL_VM_QUEUES_ID: UInt64 = sa.RECLAIM_ALL_VM_QUEUES_ID
+pub const SHM_KMD_OWNER_GROUP_ID: UInt64 = sa.SHM_KMD_OWNER_GROUP_ID
 pub const MAX_VM_CONTEXTS: UInt64 = sa.MAX_VM_CONTEXTS
 pub const MAX_SHADER_UPLOAD_BYTES: UInt64 = sa.MAX_SHADER_UPLOAD_BYTES
 pub const MAX_HCMD_RECORDS_PER_SUBMIT: UInt64 = sa.MAX_HCMD_RECORDS_PER_SUBMIT
@@ -73,6 +75,8 @@ pub def negotiated_features_mask(requested: UInt64, supported: UInt64) -> UInt64
 pub def shutdown_allowed_on_transport?(is_shm_queue: Bool, is_authenticated: Bool) -> Bool = sa.shutdown_allowed_on_transport?(is_shm_queue, is_authenticated)
 pub def context_slot_available?(active_contexts: UInt64) -> Bool = sa.context_slot_available?(active_contexts)
 pub def is_reclaim_context_sentinel?(context_id: UInt64) -> Bool = sa.is_reclaim_context_sentinel?(context_id)
+pub def shm_queue_to_owner_group(queue_id: UInt64) -> UInt64 = sa.shm_queue_to_owner_group(queue_id)
+pub def is_kmd_delegated_reclaim_allowed?(owner_group_id: UInt64, is_shm_queue: Bool) -> Bool = sa.is_kmd_delegated_reclaim_allowed?(owner_group_id, is_shm_queue)
 pub def encode_error_payload(vk_result: Int32, code: op.HeliosErrorCode, msg: StrView) -> Array[UInt8] = sa.encode_error_payload(vk_result, code, msg)
 
 # Zero-alloc H2G `BulkArena` fast-path reply descriptor (header + pinned/mapped raw payload pointer).
@@ -114,6 +118,7 @@ pub struct VmSession
   wddm_irq_sock_path: Option[String]
   last_pressure_ack_seq: UInt64
   total_packets: UInt64
+  boot_reset_occurred: Bool
   gpu_counters: sa.GpuExecCounters
 end
 
@@ -147,6 +152,7 @@ impl VmSession
       wddm_irq_sock_path: None,
       last_pressure_ack_seq: 0_u64,
       total_packets: 0_u64,
+      boot_reset_occurred: false,
       gpu_counters: sa.GpuExecCounters.zero
     )
   end
@@ -248,6 +254,15 @@ impl VmSession
   pub def wddm_irq_connected? -> Bool = @wddm_irq.connected?
   pub def poll_wddm_doorbells!(timeout_ms: Int32) -> Bool = @wddm_irq.poll_and_drain_doorbells!(timeout_ms)
 
+  pub def poll_dirql_present_flip!(sb: Option[shm_layout.StatusBlockView]) -> Bool
+    if wddm.poll_dirql_present_flip!(@vm_id, mut @vk_dev, mut @present_ipc, @shared_res, mut @wddm_scanout, resolve_sb(sb))
+      @gpu_counters.wddm_presents_executed += 1_u64
+      true
+    else
+      false
+    end
+  end
+
   pub def set_shm_hypervisor_bound!(bound: Bool)
     @shm_hypervisor_bound = bound
     if bound
@@ -267,6 +282,31 @@ impl VmSession
       if @contexts[i].alive then cnt += 1_u64 end
     end
     cnt
+  end
+
+  pub def context_table_len -> UInt64 = @contexts.size.to_u64
+
+  pub def take_boot_reset_occurred! -> Bool
+    was = @boot_reset_occurred
+    @boot_reset_occurred = false
+    was
+  end
+
+  def sync_context_counters!
+    @gpu_counters.active_contexts = context_count
+    @gpu_counters.max_contexts = sa.MAX_VM_CONTEXTS
+  end
+
+  def insert_context_entry!(take entry: res.VmContextEntry)
+    for i in 0_u64...@contexts.size.to_u64
+      if !@contexts[i].alive
+        @contexts[i] = take entry
+        sync_context_counters!
+        return
+      end
+    end
+    @contexts.push!(take entry)
+    sync_context_counters!
   end
 
   def find_context_idx(context_id: UInt64) -> Option[UInt64]
@@ -348,10 +388,58 @@ impl VmSession
       end
     end
     reclaimed += @cuda_engine.reclaim_owner_group!(@vm_id, owner_group_id, mut vram, sb)
+    sync_context_counters!
     match sb
       when Some(status_view) then _ = vram.mirror_to_status_block(@vm_id, status_view)
       when None              then ()
     end
+    reclaimed
+  end
+
+  # Full guest soft-reboot session reset: reclaims ALL prior-boot contexts, shared WDDM/DXGI surfaces,
+  # shared timeline semaphores, CUDA allocations, scanout surface, and VRAM quotas while keeping the
+  # live host Vulkan device, HPRS IPC link, HIRQ link, and pinned SHM mapping intact for the new boot.
+  pub def reset_guest_boot_session!(
+    mut vram: ledger.HeliosVramLedger,
+    sb: Option[shm_layout.StatusBlockView]
+  ) -> UInt64
+    if @vk_dev.alive?
+      _ = @vk_dev.device_wait_idle!
+    end
+    mut reclaimed: UInt64 = 0_u64
+    for i in 0_u64...@contexts.size.to_u64
+      if @contexts[i].alive
+        release_ctx_shared_refs!(i, mut vram)
+        res.release_vm_context!(@vm_id, mut @contexts, i, mut @vk_dev, mut @present_ipc, mut @wsi_pool, mut vram, sb)
+        reclaimed += 1_u64
+      end
+    end
+    @contexts = Array[res.VmContextEntry].new
+    @wddm_scanout.teardown!(mut @vk_dev, mut @present_ipc)
+    @wddm_scanout.engine0_fence = 0_u64
+    @wddm_scanout.engine1_fence = 0_u64
+    @shared_res.destroy_all!(@vm_id, mut @vk_dev, mut vram)
+    @shared_syncs.destroy_all!(mut @vk_dev)
+    @cuda_engine.teardown!(@vm_id, mut vram, sb)
+    @cuda_engine = cuda_exec.CudaSessionEngine.create(@cuda_available)
+    if @shm_base_addr != 0_u64 && @shm_region_len > 0_u64
+      base_p = trusted(reason: "re-registering pinned SHM after guest boot reset") do ffi.u64_to_ptr(@shm_base_addr) end
+      _ = @cuda_engine.register_pinned_shm!(base_p, @shm_region_len)
+    end
+    @boot_reset_occurred = true
+    sync_context_counters!
+    eff_sb = resolve_sb(sb)
+    match eff_sb
+      when Some(sv)
+        mut s = sv
+        s.store_kmd_fence_completed!(0_u64)
+        s.store_kmd_fence_node1_completed!(0_u64)
+        s.store_kmd_active_primary_surface_id!(0_u32)
+        s.store_kmd_active_present_id!(0_u64)
+        _ = vram.mirror_to_status_block(@vm_id, sv)
+      when None then ()
+    end
+    dt.trace_category_line(@debug_mask, dt.TRACE_SHM, "helios-host", "boot_reset", "vm=#{@vm_id} reclaimed_contexts=#{reclaimed}")
     reclaimed
   end
 
@@ -441,6 +529,8 @@ impl VmSession
 
   def handle_create_context_or_instance!(opcode: UInt16, owner_group_id: UInt64, payload: Bytes) -> sa.DispatchOutcome
     if !sa.context_slot_available?(context_count)
+      @gpu_counters.context_cap_rejections += 1_u64
+      sync_context_counters!
       return sa.DispatchOutcome.err_reply(slab.VK_ERROR_OUT_OF_HOST_MEMORY, op.HeliosErrorCode::HandleCapExceeded, "max VM contexts exceeded")
     end
     mut r = codec.BinReader.from_bytes(payload)
@@ -454,7 +544,7 @@ impl VmSession
     mut entry = res.VmContextEntry.create(cid, dev_slot, owner_group_id, req.app_name, req.api_version)
     entry.icd_wire_mode = (opcode == op.OP_VK_CREATE_INSTANCE)
     entry.created_via_ctrl_context = (opcode == op.OP_CTRL_CREATE_CONTEXT)
-    @contexts.push!(take entry)
+    insert_context_entry!(take entry)
     mut w = codec.BinWriter.create
     w.write_u64!(cid)
     @vk_dev.encode_physical_device_snapshot(mut w, @has_shm_heap)
@@ -493,11 +583,15 @@ impl VmSession
         @contexts[existing_idx].icd_wire_mode = true
         if @contexts[existing_idx].created_via_ctrl_context || parent_is_dxvk then @contexts[existing_idx].dxvk_proto_mode = true end
       when None
-        return sa.DispatchOutcome.err_reply(slab.VK_ERROR_OUT_OF_HOST_MEMORY, op.HeliosErrorCode::HandleCapExceeded, "max VM contexts exceeded") if !sa.context_slot_available?(context_count)
+        if !sa.context_slot_available?(context_count)
+          @gpu_counters.context_cap_rejections += 1_u64
+          sync_context_counters!
+          return sa.DispatchOutcome.err_reply(slab.VK_ERROR_OUT_OF_HOST_MEMORY, op.HeliosErrorCode::HandleCapExceeded, "max VM contexts exceeded")
+        end
         mut dev_entry = res.VmContextEntry.create(context_id, dev_slot, owner_group_id, "vk-device", gpu.VK_API_VERSION_1_3)
         dev_entry.icd_wire_mode = true
         dev_entry.dxvk_proto_mode = parent_is_dxvk
-        @contexts.push!(take dev_entry)
+        insert_context_entry!(take dev_entry)
     end
     coh_active = @has_shm_heap && @vk_dev.supports_external_memory_host?
     coh_sz = if coh_active && @shm_region_len > @shm_coherent_heap_off then @shm_region_len - @shm_coherent_heap_off else 0_u64 end
@@ -519,11 +613,24 @@ impl VmSession
     opcode: UInt16,
     context_id: UInt64,
     owner_group_id: UInt64,
+    is_shm_queue: Bool,
+    payload: Bytes,
     mut vram: ledger.HeliosVramLedger,
     sb: Option[shm_layout.StatusBlockView]
   ) -> sa.DispatchOutcome
     if sa.is_reclaim_context_sentinel?(context_id)
-      reclaimed = reclaim_owner_group!(owner_group_id, mut vram, sb)
+      reclaimed = if sa.is_kmd_delegated_reclaim_allowed?(owner_group_id, is_shm_queue) && payload.size >= 8_u64
+        target_q = endian.read_le_u64(payload, 0_u64)
+        if target_q == sa.RECLAIM_ALL_VM_QUEUES_ID
+          reset_guest_boot_session!(mut vram, sb)
+        elsif target_q >= 1_u64 && target_q < 64_u64
+          reclaim_owner_group!(sa.shm_queue_to_owner_group(target_q), mut vram, sb)
+        else
+          0_u64
+        end
+      else
+        reclaim_owner_group!(owner_group_id, mut vram, sb)
+      end
       mut w = codec.BinWriter.create
       w.write_u64!(reclaimed)
       return sa.DispatchOutcome.ok_reply(w.to_array)
@@ -538,6 +645,7 @@ impl VmSession
           end
         end
       end
+      sync_context_counters!
       return vk_result_ok_reply(gpu.VK_SUCCESS)
     end
     if opcode == op.OP_VK_DESTROY_DEVICE
@@ -546,6 +654,7 @@ impl VmSession
           if @contexts[idx].owner_group_id == owner_group_id
             release_ctx_shared_refs!(idx, mut vram)
             res.release_vm_context!(@vm_id, mut @contexts, idx, mut @vk_dev, mut @present_ipc, mut @wsi_pool, mut vram, sb)
+            sync_context_counters!
           end
         when None then ()
       end
@@ -558,6 +667,7 @@ impl VmSession
         return sa.DispatchOutcome.err_reply(slab.VK_ERROR_UNKNOWN, op.HeliosErrorCode::AuthRejected, "cross-owner context destroy rejected") if @contexts[idx].owner_group_id != owner_group_id
         release_ctx_shared_refs!(idx, mut vram)
         res.release_vm_context!(@vm_id, mut @contexts, idx, mut @vk_dev, mut @present_ipc, mut @wsi_pool, mut vram, sb)
+        sync_context_counters!
         sa.DispatchOutcome.ok_reply(Array[UInt8].new)
     end
   end
@@ -632,6 +742,19 @@ impl VmSession
       Some(handle_vk_create_device!(context_id, owner_group_id, payload))
     elsif opcode == op.OP_VK_GET_FORMAT_PROPS || opcode == op.OP_VK_GET_IMAGE_FORMAT_PROPS
       wddm.dispatch_format_props_op!(opcode, @vk_dev, payload)
+    elsif opcode == op.OP_WSI_SET_CURSOR && context_id == 0_u64 && payload.size == 20_u64
+      surf_id = endian.read_le_u64(payload, 0_u64)
+      cx = endian.read_le_u32(payload, 8_u64)
+      cy = endian.read_le_u32(payload, 12_u64)
+      cflags = endian.read_le_u32(payload, 16_u64)
+      if @present_ipc.connected?
+        hflags = if (cflags & 1_u32) != 0_u32 then present.CURSOR_FLAG_VISIBLE else 0_u16 end
+        hdr = present.set_cursor_header_new(hflags, 0_u64, surf_id, 0_u16, 0_u16, (cx & 0xFFFF_u32).to_u16, (cy & 0xFFFF_u32).to_u16)
+        _ = @present_ipc.send_set_cursor!(hdr, Array[UInt8].new.as_bytes)
+      end
+      mut w = codec.BinWriter.create
+      w.write_i32!(gpu.VK_SUCCESS)
+      Some(sa.DispatchOutcome.ok_reply(w.to_array))
     elsif opcode == op.OP_EVT_VRAM_PRESSURE_ACK
       match events.VramPressureAck.from_le_bytes(payload)
         when Ok(ack)
@@ -876,7 +999,7 @@ impl VmSession
       when None      then ()
     end
     if opcode == op.OP_CTRL_DESTROY_CONTEXT || opcode == op.OP_VK_DESTROY_INSTANCE || opcode == op.OP_VK_DESTROY_DEVICE
-      return handle_destroy_context_or_instance!(opcode, context_id, owner_group_id, mut svc.vram_ledger, sb)
+      return handle_destroy_context_or_instance!(opcode, context_id, owner_group_id, is_shm_queue, payload, mut svc.vram_ledger, sb)
     end
     return dispatch_cuda!(opcode, owner_group_id, payload, mut svc.vram_ledger, sb) if opcode >= op.OP_CUDA_RANGE_START && opcode <= op.OP_CUDA_RANGE_END
     if opcode >= op.OP_WDDM_RANGE_START && opcode <= op.OP_WDDM_RANGE_END
@@ -908,17 +1031,17 @@ impl VmSession
     end
     if opcode == op.OP_VK_CREATE_SHADER_MODULE
       out = if @contexts[ctx_idx].dxvk_proto_mode
-        dxdesc.dispatch_dxvk_create_shader!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut svc.spirv_cas)
+        dxdesc.dispatch_dxvk_create_shader_with_policy!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut svc.spirv_cas, @bda_allowed)
       else
-        vk_objs.dispatch_vk_create_shader!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut svc.spirv_cas)
+        vk_objs.dispatch_vk_create_shader_with_policy!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut svc.spirv_cas, @bda_allowed)
       end
       if outcome_vk_ok?(ctx_idx, out) then @gpu_counters.shaders_created += 1_u64 end
       out
     elsif opcode == op.OP_VK_CREATE_SHADER_MODULE_BY_HASH
       out = if @contexts[ctx_idx].dxvk_proto_mode
-        dxdesc.dispatch_dxvk_create_shader_by_hash!(mut @contexts, ctx_idx, mut @vk_dev, payload, svc.spirv_cas)
+        dxdesc.dispatch_dxvk_create_shader_by_hash_with_policy!(mut @contexts, ctx_idx, mut @vk_dev, payload, svc.spirv_cas, @bda_allowed)
       else
-        vk_objs.dispatch_vk_create_shader_by_hash!(mut @contexts, ctx_idx, mut @vk_dev, payload, svc.spirv_cas)
+        vk_objs.dispatch_vk_create_shader_by_hash_with_policy!(mut @contexts, ctx_idx, mut @vk_dev, payload, svc.spirv_cas, @bda_allowed)
       end
       if outcome_vk_ok?(ctx_idx, out) then @gpu_counters.shaders_created += 1_u64 end
       out
@@ -953,7 +1076,7 @@ impl VmSession
       when None      then ()
     end
     if opcode == op.OP_CTRL_DESTROY_CONTEXT || opcode == op.OP_VK_DESTROY_INSTANCE || opcode == op.OP_VK_DESTROY_DEVICE
-      return handle_destroy_context_or_instance!(opcode, context_id, owner_group_id, mut vram, sb)
+      return handle_destroy_context_or_instance!(opcode, context_id, owner_group_id, is_shm_queue, payload, mut vram, sb)
     end
     return dispatch_cuda!(opcode, owner_group_id, payload, mut vram, sb) if opcode >= op.OP_CUDA_RANGE_START && opcode <= op.OP_CUDA_RANGE_END
     if opcode >= op.OP_WDDM_RANGE_START && opcode <= op.OP_WDDM_RANGE_END
@@ -985,17 +1108,17 @@ impl VmSession
     end
     if opcode == op.OP_VK_CREATE_SHADER_MODULE
       out = if @contexts[ctx_idx].dxvk_proto_mode
-        dxdesc.dispatch_dxvk_create_shader!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut spirv_cas)
+        dxdesc.dispatch_dxvk_create_shader_with_policy!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut spirv_cas, @bda_allowed)
       else
-        vk_objs.dispatch_vk_create_shader!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut spirv_cas)
+        vk_objs.dispatch_vk_create_shader_with_policy!(mut @contexts, ctx_idx, mut @vk_dev, payload, mut spirv_cas, @bda_allowed)
       end
       if outcome_vk_ok?(ctx_idx, out) then @gpu_counters.shaders_created += 1_u64 end
       out
     elsif opcode == op.OP_VK_CREATE_SHADER_MODULE_BY_HASH
       out = if @contexts[ctx_idx].dxvk_proto_mode
-        dxdesc.dispatch_dxvk_create_shader_by_hash!(mut @contexts, ctx_idx, mut @vk_dev, payload, spirv_cas)
+        dxdesc.dispatch_dxvk_create_shader_by_hash_with_policy!(mut @contexts, ctx_idx, mut @vk_dev, payload, spirv_cas, @bda_allowed)
       else
-        vk_objs.dispatch_vk_create_shader_by_hash!(mut @contexts, ctx_idx, mut @vk_dev, payload, spirv_cas)
+        vk_objs.dispatch_vk_create_shader_by_hash_with_policy!(mut @contexts, ctx_idx, mut @vk_dev, payload, spirv_cas, @bda_allowed)
       end
       if outcome_vk_ok?(ctx_idx, out) then @gpu_counters.shaders_created += 1_u64 end
       out

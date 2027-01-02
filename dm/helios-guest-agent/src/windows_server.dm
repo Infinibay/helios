@@ -680,6 +680,10 @@ def win_serve_connected_pipe_client!(
       end
       mgr.release!(lid)
     end
+  else
+    if lid = grant.lease_id
+      mgr.release!(lid)
+    end
   end
 end
 
@@ -738,7 +742,7 @@ pub def run_windows_pipe_broker(pipe_name: StrView) -> Result[Unit, String]
   sa_ptr = if !Ffi.null?(sd_ptr) then Mem.addr_of(sa) else Ffi.null end
   pipe_c = to_nul_cstr(pipe_name)
   mut mgr = lease.LeaseManager.create_with_slab_size(12_u32, 4_u32, proto.SUB_SLAB_CHUNK_SIZE * 4_u64, shm_len)
-  overflow_pol = pol.OverflowPolicy.default
+  overflow_pol = pol.OverflowPolicy.load_default
 
   while trusted(reason: "check Win32 SCM stop flag") do Mem.volatile_read_u32(Mem.addr_of(G_WIN_STOP_REQUESTED)) end == 0_u32
     h_pipe = trusted(reason: "create Win32 Named Pipe server instance") do

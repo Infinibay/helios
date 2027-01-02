@@ -408,11 +408,42 @@ impl HcmdRecorder
     end
   end
 
+  # Exact DXVK `CmdRecCursor` layout (`vk_dxvk_replay.dm:153`): `buf_h(u64) | offset(u64) | draw_count(u32) | stride(u32)` (24B).
+  pub def cmd_draw_indirect!(buf_h: UInt64, offset: UInt64, draw_count: UInt32, stride: UInt32) -> Bool
+    mut p: FixedArray[UInt64, 3] = FixedArray.filled(0_u64)
+    p[0] = buf_h
+    p[1] = offset
+    p[2] = draw_count.to_u64 | (stride.to_u64 << 32_u64)
+    trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
+      emit_record!(CMD_OP_DRAW_INDIRECT, 0_u16, Mem.addr_of(p), 24_u64)
+    end
+  end
+
+  # Exact DXVK `CmdRecCursor` layout (`vk_dxvk_replay.dm:153`): `buf_h(u64) | offset(u64) | draw_count(u32) | stride(u32)` (24B).
+  pub def cmd_draw_indexed_indirect!(buf_h: UInt64, offset: UInt64, draw_count: UInt32, stride: UInt32) -> Bool
+    mut p: FixedArray[UInt64, 3] = FixedArray.filled(0_u64)
+    p[0] = buf_h
+    p[1] = offset
+    p[2] = draw_count.to_u64 | (stride.to_u64 << 32_u64)
+    trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
+      emit_record!(CMD_OP_DRAW_INDEXED_INDIRECT, 0_u16, Mem.addr_of(p), 24_u64)
+    end
+  end
+
   pub def cmd_dispatch!(gx: UInt32, gy: UInt32, gz: UInt32) -> Bool
     mut p: FixedArray[UInt32, 3] = FixedArray.filled(0_u32)
     p[0] = gx; p[1] = gy; p[2] = gz
     trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
       emit_record!(CMD_OP_DISPATCH, 0_u16, Mem.addr_of(p), 12_u64)
+    end
+  end
+
+  # Exact DXVK `CmdRecCursor` layout (`vk_dxvk_replay.dm:194`): `buf_h(u64) | offset(u64)`.
+  pub def cmd_dispatch_indirect!(buf_h: UInt64, offset: UInt64) -> Bool
+    mut p: FixedArray[UInt64, 2] = FixedArray.filled(0_u64)
+    p[0] = buf_h; p[1] = offset
+    trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
+      emit_record!(CMD_OP_DISPATCH_INDIRECT, 0_u16, Mem.addr_of(p), 16_u64)
     end
   end
 
@@ -678,12 +709,13 @@ impl HcmdRecorder
     true
   end
 
-  # Convenience single-color-RT + optional depth `CMD_OP_BEGIN_RENDERING` (`0x0024`).
-  pub def cmd_begin_rendering_1rt!(
+  # Convenience single-color-RT + optional depth + optional stencil `CMD_OP_BEGIN_RENDERING` (`0x0024`).
+  pub def cmd_begin_rendering_1rt_ds!(
     area_x: Int32, area_y: Int32, area_w: UInt32, area_h: UInt32,
     color_iv_h: UInt64, color_load_op: UInt32, color_store_op: UInt32,
     clear_r_bits: UInt32, clear_g_bits: UInt32, clear_b_bits: UInt32, clear_a_bits: UInt32,
     depth_iv_h: UInt64, depth_load_op: UInt32, depth_store_op: UInt32,
+    has_stencil: Bool, stencil_load_op: UInt32, stencil_store_op: UInt32,
     clear_depth_bits: UInt32, clear_stencil: UInt32
   ) -> Bool
     empty_att = HcmdRenderingAttachment.color(0_u64, 2_u32, 1_u32, 0_u32, 0_u32, 0_u32, 0_u32)
@@ -695,7 +727,26 @@ impl HcmdRecorder
     end
     has_d = depth_iv_h != 0_u64
     d_att = if has_d then HcmdRenderingAttachment.depth_stencil(depth_iv_h, depth_load_op, depth_store_op, clear_depth_bits, clear_stencil) else empty_att end
-    cmd_begin_rendering!(0_u32, area_x, area_y, area_w, area_h, 1_u32, 0_u32, cols, c_cnt, has_d, d_att, false, empty_att)
+    eff_s = has_d && has_stencil
+    s_att = if eff_s then HcmdRenderingAttachment.depth_stencil(depth_iv_h, stencil_load_op, stencil_store_op, clear_depth_bits, clear_stencil) else empty_att end
+    cmd_begin_rendering!(0_u32, area_x, area_y, area_w, area_h, 1_u32, 0_u32, cols, c_cnt, has_d, d_att, eff_s, s_att)
+  end
+
+  # Convenience single-color-RT + optional depth `CMD_OP_BEGIN_RENDERING` (`0x0024`).
+  pub def cmd_begin_rendering_1rt!(
+    area_x: Int32, area_y: Int32, area_w: UInt32, area_h: UInt32,
+    color_iv_h: UInt64, color_load_op: UInt32, color_store_op: UInt32,
+    clear_r_bits: UInt32, clear_g_bits: UInt32, clear_b_bits: UInt32, clear_a_bits: UInt32,
+    depth_iv_h: UInt64, depth_load_op: UInt32, depth_store_op: UInt32,
+    clear_depth_bits: UInt32, clear_stencil: UInt32
+  ) -> Bool
+    cmd_begin_rendering_1rt_ds!(
+      area_x, area_y, area_w, area_h,
+      color_iv_h, color_load_op, color_store_op,
+      clear_r_bits, clear_g_bits, clear_b_bits, clear_a_bits,
+      depth_iv_h, depth_load_op, depth_store_op,
+      false, 0_u32, 0_u32, clear_depth_bits, clear_stencil
+    )
   end
 
   pub def cmd_copy_buffer2_one!(src_h: UInt64, dst_h: UInt64, src_off: UInt64, dst_off: UInt64, size: UInt64) -> Bool
@@ -708,6 +759,30 @@ impl HcmdRecorder
 
   pub def cmd_copy_buffer2!(src_h: UInt64, dst_h: UInt64, src_off: UInt64, dst_off: UInt64, size: UInt64) -> Bool
     cmd_copy_buffer2_one!(src_h, dst_h, src_off, dst_off, size)
+  end
+
+  # Exact DXVK `CMD_OP_RESOLVE_IMAGE2` (`0x0035`, `vk_dxvk_replay_ext.dm:134`): 24B hdr + slice<80B region>(1) = 112B.
+  pub def cmd_resolve_image2!(
+    src_h: UInt64, src_lay: UInt32, dst_h: UInt64, dst_lay: UInt32,
+    src_aspect: UInt32, src_mip: UInt32, src_base_lay: UInt32, src_lay_cnt: UInt32,
+    src_x: Int32, src_y: Int32, src_z: Int32,
+    dst_aspect: UInt32, dst_mip: UInt32, dst_base_lay: UInt32, dst_lay_cnt: UInt32,
+    dst_x: Int32, dst_y: Int32, dst_z: Int32,
+    ext_w: UInt32, ext_h: UInt32, ext_d: UInt32
+  ) -> Bool
+    mut p: FixedArray[UInt32, 28] = FixedArray.filled(0_u32)
+    p[0] = (src_h & 0xFFFF_FFFF_u64).to_u32; p[1] = (src_h >> 32_u64).to_u32
+    p[2] = (dst_h & 0xFFFF_FFFF_u64).to_u32; p[3] = (dst_h >> 32_u64).to_u32
+    p[4] = src_lay; p[5] = dst_lay
+    p[6] = 1_u32; p[7] = 0_u32
+    p[8] = src_aspect; p[9] = src_mip; p[10] = src_base_lay; p[11] = src_lay_cnt
+    p[12] = src_x.to_u32; p[13] = src_y.to_u32; p[14] = src_z.to_u32; p[15] = 0_u32
+    p[16] = dst_aspect; p[17] = dst_mip; p[18] = dst_base_lay; p[19] = dst_lay_cnt
+    p[20] = dst_x.to_u32; p[21] = dst_y.to_u32; p[22] = dst_z.to_u32; p[23] = 0_u32
+    p[24] = ext_w; p[25] = ext_h; p[26] = ext_d; p[27] = 0_u32
+    trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
+      emit_record!(CMD_OP_RESOLVE_IMAGE2, 0_u16, Mem.addr_of(p), 112_u64)
+    end
   end
 
   # Exact DXVK `CMD_OP_COPY_IMAGE2` (`0x0031`, `vk_dxvk_replay_ext.dm:60`): 24B hdr + slice<80B region>(1) = 112B.
@@ -871,6 +946,16 @@ impl HcmdRecorder
     p[0] = r_bits; p[1] = g_bits; p[2] = b_bits; p[3] = a_bits
     trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
       emit_record!(CMD_OP_SET_BLEND_CONSTANTS, 0_u16, Mem.addr_of(p), 16_u64)
+    end
+  end
+
+  # Exact DXVK `CMD_OP_SET_STENCIL_MASK_REF` (`0x0040`, `vk_dxvk_replay_ext.dm:264`):
+  # `[face(u32), val(u32), kind(u32: 0=compare_mask, 1=write_mask, 2=reference)]` (12B).
+  pub def cmd_set_stencil_reference!(face_mask: UInt32, reference: UInt32) -> Bool
+    mut p: FixedArray[UInt32, 3] = FixedArray.filled(0_u32)
+    p[0] = face_mask; p[1] = reference; p[2] = 2_u32
+    trusted(reason: "pass stack FixedArray pointer to bounds-checked emit_record!") do
+      emit_record!(CMD_OP_SET_STENCIL_MASK_REF, 0_u16, Mem.addr_of(p), 12_u64)
     end
   end
 

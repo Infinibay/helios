@@ -226,8 +226,7 @@ impl BrokerChunkReq
   end
 end
 
-# Logical representation of the 16-byte wire `BrokerChunkResp`.
-#[repr(C)]
+# Logical representation of the 16-byte wire `BrokerChunkResp` (serialized via `to_le_bytes`/`from_le_bytes`).
 pub struct BrokerChunkResp
   magic: FixedArray[UInt8, 4]
   status: UInt32

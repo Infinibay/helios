@@ -17,7 +17,9 @@ import cache as cache
 
 pub const MAX_USED_JTI_ENTRIES: UInt64 = 65536_u64
 pub const RECLAIM_QUEUE_CONTEXT_ID: UInt64 = 0xFFFF_FFFF_FFFF_FFFF_u64
-pub const MAX_VM_CONTEXTS: UInt64 = 64_u64
+pub const RECLAIM_ALL_VM_QUEUES_ID: UInt64 = 0xFFFF_FFFF_FFFF_FFFF_u64
+pub const SHM_KMD_OWNER_GROUP_ID: UInt64 = 1_u64
+pub const MAX_VM_CONTEXTS: UInt64 = 512_u64
 pub const MAX_SHADER_UPLOAD_BYTES: UInt64 = 16777216_u64
 pub const MAX_HCMD_RECORDS_PER_SUBMIT: UInt64 = 65536_u64
 
@@ -57,7 +59,7 @@ pub verified total def shutdown_allowed_on_transport?(is_shm_queue: Bool, is_aut
 end
 
 pub verified total def context_slot_available?(active_contexts: UInt64) -> res: Bool
-  ensures res == (active_contexts < 64_u64)
+  ensures res == (active_contexts < 512_u64)
 
   active_contexts < MAX_VM_CONTEXTS
 end
@@ -66,6 +68,22 @@ pub verified total def is_reclaim_context_sentinel?(context_id: UInt64) -> res: 
   ensures res == (context_id == 0xFFFF_FFFF_FFFF_FFFF_u64)
 
   context_id == RECLAIM_QUEUE_CONTEXT_ID
+end
+
+pub verified total def shm_queue_to_owner_group(queue_id: UInt64) -> res: UInt64
+  requires queue_id < 64_u64
+  ensures  res == queue_id + 1_u64
+  ensures  res >= 1_u64 && res <= 64_u64
+
+  queue_id + 1_u64
+end
+
+pub verified total def is_kmd_delegated_reclaim_allowed?(owner_group_id: UInt64, is_shm_queue: Bool) -> res: Bool
+  ensures res == (owner_group_id == 1_u64 && is_shm_queue)
+  ensures (!is_shm_queue ==> res == false)
+  ensures (owner_group_id != 1_u64 ==> res == false)
+
+  owner_group_id == SHM_KMD_OWNER_GROUP_ID && is_shm_queue
 end
 
 # ============================================================================
@@ -243,6 +261,9 @@ pub struct GpuExecCounters
   gpu_readbacks_executed: UInt64
   queue_submits: UInt64
   wddm_presents_executed: UInt64
+  active_contexts: UInt64
+  max_contexts: UInt64
+  context_cap_rejections: UInt64
 end
 
 impl GpuExecCounters
@@ -255,7 +276,10 @@ impl GpuExecCounters
       copies_executed: 0_u64,
       gpu_readbacks_executed: 0_u64,
       queue_submits: 0_u64,
-      wddm_presents_executed: 0_u64
+      wddm_presents_executed: 0_u64,
+      active_contexts: 0_u64,
+      max_contexts: MAX_VM_CONTEXTS,
+      context_cap_rejections: 0_u64
     )
   end
 end
@@ -270,7 +294,10 @@ impl Clone for GpuExecCounters
       copies_executed: @copies_executed,
       gpu_readbacks_executed: @gpu_readbacks_executed,
       queue_submits: @queue_submits,
-      wddm_presents_executed: @wddm_presents_executed
+      wddm_presents_executed: @wddm_presents_executed,
+      active_contexts: @active_contexts,
+      max_contexts: @max_contexts,
+      context_cap_rejections: @context_cap_rejections
     )
   end
 end

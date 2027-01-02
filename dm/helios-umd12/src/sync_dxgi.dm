@@ -7,6 +7,7 @@ module HeliosUmd12SyncDxgi
 no_alloc
 
 import abi_types as uabi
+import caps_formats as caps
 import device_funcs as devf
 import cmd_list as cl
 
@@ -154,7 +155,7 @@ pub def open_shared_heap_and_resource!(
   if !uabi.umd_private_data_valid?(priv.magic, priv.version, priv.width, priv.height, priv.sample_count, priv.allocation_size)
     return fail
   end
-  return fail if priv.global_surf_id == 0_u64
+  return fail if priv.global_surf_id == 0_u64 || caps.dxgi_format_to_vk(priv.dxgi_format) == 0_u32
   rid = devf.device_create_resource!(
     mut dev,
     0_u32,

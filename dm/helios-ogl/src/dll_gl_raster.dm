@@ -287,10 +287,23 @@ end
 #[extern_c(no_unwind, system)]
 pub trusted def gl_viewport_thunk(x: Int32, y: Int32, w: Int32, h: Int32)
   return if w < 0_i32 || h < 0_i32
-  need_w = if x + w > 0_i32 then x + w else DEFAULT_SURFACE_DIM end
-  need_h = if y + h > 0_i32 then y + h else DEFAULT_SURFACE_DIM end
-  sp = ensure_gpu_surface!(need_w, need_h)
-  return if Ffi.null?(sp)
+  need_w64 = x.to_i64 + w.to_i64
+  need_h64 = y.to_i64 + h.to_i64
+  need_w: Int32 = if need_w64 <= 0 then DEFAULT_SURFACE_DIM elsif need_w64 > MAX_SURFACE_DIM.to_i64 then MAX_SURFACE_DIM else need_w64.to_i32 end
+  need_h: Int32 = if need_h64 <= 0 then DEFAULT_SURFACE_DIM elsif need_h64 > MAX_SURFACE_DIM.to_i64 then MAX_SURFACE_DIM else need_h64.to_i32 end
+  mut sp = G_STATE_PTR
+  if Ffi.null?(sp)
+    sp = ensure_gpu_surface!(need_w, need_h)
+    return if Ffi.null?(sp)
+  else
+    cur = load_state(sp)
+    if need_w > cur.width || need_h > cur.height
+      gw = if need_w > cur.width then need_w else cur.width end
+      gh = if need_h > cur.height then need_h else cur.height end
+      sp = ensure_gpu_surface!(gw, gh)
+      return if Ffi.null?(sp)
+    end
+  end
   mut st = load_state(sp)
   st.vp_x = x; st.vp_y = y; st.vp_w = w; st.vp_h = h
   save_state!(sp, st)
@@ -404,9 +417,15 @@ pub trusted def finish_immediate_primitive! -> UInt32
   elsif mode == gl.GL_TRIANGLE_STRIP
     mut i: Int32 = 0_i32
     while i + 2_i32 < n && out_n + 3_i32 <= MAX_TRI_VERTS
-      write_vtx!(st.tri_ptr, out_n, read_vtx(st.vtx_ptr, i))
-      write_vtx!(st.tri_ptr, out_n + 1_i32, read_vtx(st.vtx_ptr, i + 1_i32))
-      write_vtx!(st.tri_ptr, out_n + 2_i32, read_vtx(st.vtx_ptr, i + 2_i32))
+      if (i & 1_i32) == 0_i32
+        write_vtx!(st.tri_ptr, out_n, read_vtx(st.vtx_ptr, i))
+        write_vtx!(st.tri_ptr, out_n + 1_i32, read_vtx(st.vtx_ptr, i + 1_i32))
+        write_vtx!(st.tri_ptr, out_n + 2_i32, read_vtx(st.vtx_ptr, i + 2_i32))
+      else
+        write_vtx!(st.tri_ptr, out_n, read_vtx(st.vtx_ptr, i + 1_i32))
+        write_vtx!(st.tri_ptr, out_n + 1_i32, read_vtx(st.vtx_ptr, i))
+        write_vtx!(st.tri_ptr, out_n + 2_i32, read_vtx(st.vtx_ptr, i + 2_i32))
+      end
       out_n += 3_i32; i += 1_i32
     end
   elsif mode == gl.GL_TRIANGLE_FAN || mode == gl.GL_POLYGON
@@ -428,6 +447,15 @@ pub trusted def finish_immediate_primitive! -> UInt32
       write_vtx!(st.tri_ptr, out_n, q0); write_vtx!(st.tri_ptr, out_n + 1_i32, q1); write_vtx!(st.tri_ptr, out_n + 2_i32, q2)
       write_vtx!(st.tri_ptr, out_n + 3_i32, q0); write_vtx!(st.tri_ptr, out_n + 4_i32, q2); write_vtx!(st.tri_ptr, out_n + 5_i32, q3)
       out_n += 6_i32; i += 4_i32
+    end
+  elsif mode == gl.GL_QUAD_STRIP
+    mut i: Int32 = 0_i32
+    while i + 3_i32 < n && out_n + 6_i32 <= MAX_TRI_VERTS
+      q0 = read_vtx(st.vtx_ptr, i); q1 = read_vtx(st.vtx_ptr, i + 1_i32)
+      q2 = read_vtx(st.vtx_ptr, i + 2_i32); q3 = read_vtx(st.vtx_ptr, i + 3_i32)
+      write_vtx!(st.tri_ptr, out_n, q0); write_vtx!(st.tri_ptr, out_n + 1_i32, q1); write_vtx!(st.tri_ptr, out_n + 2_i32, q3)
+      write_vtx!(st.tri_ptr, out_n + 3_i32, q0); write_vtx!(st.tri_ptr, out_n + 4_i32, q3); write_vtx!(st.tri_ptr, out_n + 5_i32, q2)
+      out_n += 6_i32; i += 2_i32
     end
   end
   st.in_begin = 0_u32; st.vtx_count = 0_i32; st.draw_count += 1_u64

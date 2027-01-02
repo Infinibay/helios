@@ -452,7 +452,10 @@ def decode_rel_index(dwords: Array[UInt32], mut pos: Int64, end_pos: Int64) -> R
     reg_idx = dwords[pos]
     pos += 1
   end
-  if idim >= 2_u32 && pos < end_pos
+  if idim >= 2_u32
+    if pos >= end_pos
+      return Err(cont.DxbcError::InvalidShaderBytecode)
+    end
     pos += 1
   end
   Ok((DxbcRelIndex.new(has_rel: true, oper_type: op_ty, reg_idx: reg_idx, comp: comp), pos))
@@ -511,9 +514,11 @@ def decode_operand(dwords: Array[UInt32], start_pos: Int64, end_pos: Int64) -> R
   imm32: FixedArray[UInt32, 4] = FixedArray.filled(0_u32)
   imm_count: UInt32 = 0_u32
   if oper_type == OPER_IMMEDIATE32 || oper_type == OPER_IMMEDIATE64
-    cnt: Int64 = if num_comps == 2_u32 then 4 elsif num_comps == 1_u32 then 1 else 0 end
-    if oper_type == OPER_IMMEDIATE64
-      cnt = cnt * 2
+    cnt: Int64 = if oper_type == OPER_IMMEDIATE64
+      # DXBC IMMEDIATE64: 1-comp = 1 double (2 dwords), 4-comp = 2 doubles (4 dwords)
+      if num_comps == 2_u32 then 4 elsif num_comps == 1_u32 then 2 else 0 end
+    else
+      if num_comps == 2_u32 then 4 elsif num_comps == 1_u32 then 1 else 0 end
     end
     if pos + cnt > end_pos
       return Err(cont.DxbcError::InvalidShaderBytecode)
@@ -717,7 +722,8 @@ pub def decode_dxbc_program(data: Bytes, shader_chunk: cont.DxbcChunkRef) -> Res
           raw_extras.push!(dwords[cur])
           cur += 1
         end
-      elsif opcode == D3D_OP_DCL_RESOURCE || opcode == D3D_OP_DCL_UAV_TYPED ||
+      elsif opcode == D3D_OP_DCL_RESOURCE || opcode == D3D_OP_DCL_RESOURCE_RAW ||
+            opcode == D3D_OP_DCL_UAV_TYPED || opcode == D3D_OP_DCL_UAV_RAW ||
             opcode == D3D_OP_DCL_UAV_STRUCTURED || opcode == D3D_OP_DCL_RESOURCE_STRUCTURED ||
             opcode == D3D_OP_DCL_TGSM_RAW || opcode == D3D_OP_DCL_TGSM_STRUCTURED ||
             opcode == D3D_OP_DCL_CONSTANT_BUFFER || opcode == D3D_OP_DCL_SAMPLER ||

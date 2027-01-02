@@ -177,11 +177,20 @@ pub def dispatch_dxvk_register_shm_memory!(
       end
       contexts[ctx_idx].dxvk.shm_slabs.push!(dxstate.DxvkShmSlabEntry.new(super_slab_id: slab_id, vk_memory: slab_vk, size: ss.slab_size))
   end
-  contexts[ctx_idx].icd_memories.push!(res.IcdMemoryEntry.new(
+  entry_sub = res.IcdMemoryEntry.new(
     guest_handle: mem_h, alive: true, size: sz, is_device_local: false,
     is_host_visible: true, zero_initialized: false, is_shm_suballoc: true,
     shm_slab_offset: slab_off, vk_handle: slab_vk, owned_by_shared: false
-  ))
+  )
+  mut placed_sub = false
+  for mi in 0_u64...contexts[ctx_idx].icd_memories.size.to_u64
+    if !contexts[ctx_idx].icd_memories[mi].alive
+      contexts[ctx_idx].icd_memories[mi] = entry_sub
+      placed_sub = true
+      break
+    end
+  end
+  if !placed_sub then contexts[ctx_idx].icd_memories.push!(entry_sub) end
   vk_res_reply(gpu.VK_SUCCESS)
 end
 

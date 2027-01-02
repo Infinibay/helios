@@ -621,6 +621,19 @@ function Install-HeliosWddmDriver {
     $pkgReady = Ensure-HeliosWddmSignedPackage -DriverDir $dstDir -InfPath $dstInf -SysPath $dstSys -CatPath $dstCat
     if (-not $pkgReady) { return $false }
 
+    # Remove any prior helios_kmd.inf entry in DriverStore before adding the newly signed package
+    # so upgrades with identical INF DriverVer replace the staged binary cleanly instead of no-oping.
+    try {
+        $pnpList = (& pnputil.exe /enum-drivers 2>$null | Out-String)
+        foreach ($block in ($pnpList -split "(\r?\n){2,}")) {
+            if ($block -match "helios_kmd\.inf" -and $block -match "(oem\d+\.inf)") {
+                $oldOem = $Matches[1]
+                Write-Host "[helios] Replacing prior DriverStore package $oldOem (helios_kmd.inf)..."
+                & pnputil.exe /delete-driver $oldOem /uninstall | Out-Host
+            }
+        }
+    } catch { }
+
     Write-Host "[helios] Installing unified WDDM 2.x KMD + UMDs: helios_kmd.inf ($dstInf)"
     & pnputil.exe /add-driver $dstInf /install | Out-Host
     if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 259 -or $LASTEXITCODE -eq 3010) {

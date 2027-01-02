@@ -13,6 +13,7 @@ import formats as u_fmts
 import hcmd_bridge as u_hcmd
 import state_machine as u_sm
 import ddi_device_t0 as u_t0
+import helios_client_core.win_heap as cc_heap
 
 # ============================================================================
 # 1. Stage Resource / Sampler / ConstantBuffer[1] Binding Helpers
@@ -209,6 +210,8 @@ end
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_gen_mips(h_device: RawPtr, h_srv: RawPtr)
   return if Ffi.null?(h_device) || Ffi.null?(h_srv)
+  u_sm.invalidate_view_dyn_shadow!(h_srv)
+  u_sm.device_gen_mips!(h_device, h_srv)
   vh = u_hcmd.read_u64_at(h_srv, Mem.offset_of[u_sm.Umd11View, :host_view_handle]())
   u_sm.device_record_hcmd_u64_2!(h_device, u_hcmd.HCMD_GEN_MIPS, vh, 0_u64)
 end
@@ -263,6 +266,25 @@ pub trusted def ddi_destroy_query(h_device: RawPtr, h_query: RawPtr)
   u_hcmd.write_u32_at!(h_query, Mem.offset_of[u_sm.Umd11Query, :magic](), 0_u32)
 end
 
+# Monotonic QPC-derived nanosecond timestamp for D3D11_QUERY_TIMESTAMP (1 GHz frequency).
+trusted def qpc_timestamp_ns(fallback_tv: UInt64) -> UInt64
+  ticks = cc_heap.win_qpc_now
+  if ticks == 0_u64
+    return fallback_tv * 1000_u64 + 1_u64
+  end
+  freq = cc_heap.win_qpc_freq
+  if freq == 10_000_000_u64
+    return ticks * 100_u64
+  end
+  if freq == 0_u64
+    return ticks
+  end
+  secs = ticks / freq
+  rem = ticks % freq
+  ns = secs * 1_000_000_000_u64 + (rem * 1_000_000_000_u64) / freq
+  if ns == 0_u64 then 1_u64 else ns end
+end
+
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_query_begin(h_device: RawPtr, h_query: RawPtr)
   return if Ffi.null?(h_device) || Ffi.null?(h_query)
@@ -272,6 +294,11 @@ pub trusted def ddi_query_begin(h_device: RawPtr, h_query: RawPtr)
     u_hcmd.write_u32_at!(h_query, st_off, u_sm.QUERY_ACTIVE)
   end
   qtype = u_hcmd.read_u32_at(h_query, Mem.offset_of[u_sm.Umd11Query, :query_type]())
+  if qtype == u_ddi.D3D10DDI_QUERY_OCCLUSION || qtype == u_ddi.D3D10DDI_QUERY_OCCLUSIONPREDICATE
+    dc = u_hcmd.read_u64_at(h_device, Mem.offset_of[u_sm.Umd11Device, :draw_count]())
+    u_hcmd.write_u64_at!(h_query, Mem.offset_of[u_sm.Umd11Query, :result_u64_0](), 0_u64)
+    u_hcmd.write_u64_at!(h_query, Mem.offset_of[u_sm.Umd11Query, :result_u64_1](), dc)
+  end
   qpool = u_hcmd.read_u64_at(h_query, Mem.offset_of[u_sm.Umd11Query, :host_pool_handle]())
   qidx = u_hcmd.read_u32_at(h_query, Mem.offset_of[u_sm.Umd11Query, :query_index]())
   op = if qtype >= u_ddi.D3D10DDI_QUERY_STREAMOUTPUTSTATS then u_hcmd.HCMD_BEGIN_QUERY_INDEXED_EXT else u_hcmd.HCMD_BEGIN_QUERY end
@@ -282,21 +309,41 @@ end
 pub trusted def ddi_query_end(h_device: RawPtr, h_query: RawPtr)
   return if Ffi.null?(h_device) || Ffi.null?(h_query)
   u_hcmd.write_u32_at!(h_query, Mem.offset_of[u_sm.Umd11Query, :state](), u_sm.QUERY_ENDED)
-  tv = u_hcmd.read_u64_at(h_device, Mem.offset_of[u_sm.Umd11Device, :timeline_value]())
-  u_hcmd.write_u64_at!(h_query, Mem.offset_of[u_sm.Umd11Query, :submit_fence](), tv + 1_u64)
+  tv_off = Mem.offset_of[u_sm.Umd11Device, :timeline_value]()
+  tv = u_hcmd.read_u64_at(h_device, tv_off) + 1_u64
+  u_hcmd.write_u64_at!(h_device, tv_off, tv)
+  u_hcmd.write_u64_at!(h_query, Mem.offset_of[u_sm.Umd11Query, :submit_fence](), tv)
   qtype = u_hcmd.read_u32_at(h_query, Mem.offset_of[u_sm.Umd11Query, :query_type]())
   qpool = u_hcmd.read_u64_at(h_query, Mem.offset_of[u_sm.Umd11Query, :host_pool_handle]())
   qidx = u_hcmd.read_u32_at(h_query, Mem.offset_of[u_sm.Umd11Query, :query_index]())
   r0_off = Mem.offset_of[u_sm.Umd11Query, :result_u64_0]()
   r1_off = Mem.offset_of[u_sm.Umd11Query, :result_u64_1]()
-  if qtype == u_ddi.D3D10DDI_QUERY_TIMESTAMP
+  if qtype == u_ddi.D3D10DDI_QUERY_EVENT
+    # Flush pending GPU work so EVENT completes strictly after prior draws/copies!
+    if u_sm.device_gpu_ready?(h_device)
+      _ = u_sm.device_submit_hcmd_and_wait!(h_device, true)
+    end
+    u_hcmd.write_u64_at!(h_query, r0_off, 1_u64)
+  elsif qtype == u_ddi.D3D10DDI_QUERY_TIMESTAMP
+    if u_sm.device_gpu_ready?(h_device)
+      _ = u_sm.device_submit_hcmd_and_wait!(h_device, true)
+    end
     u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_WRITE_TIMESTAMP2, qpool.to_u32, qidx, 0_u32, 0_u32)
-    u_hcmd.write_u64_at!(h_query, r0_off, tv * 1000_u64 + 1_u64)
+    u_hcmd.write_u64_at!(h_query, r0_off, qpc_timestamp_ns(tv))
   elsif qtype == u_ddi.D3D10DDI_QUERY_TIMESTAMPDISJOINT
     u_hcmd.write_u64_at!(h_query, r0_off, 1_000_000_000_u64)
     u_hcmd.write_u64_at!(h_query, r1_off, 0_u64)
-  elsif qtype == u_ddi.D3D10DDI_QUERY_EVENT
-    u_hcmd.write_u64_at!(h_query, r0_off, 1_u64)
+  elsif qtype == u_ddi.D3D10DDI_QUERY_OCCLUSION || qtype == u_ddi.D3D10DDI_QUERY_OCCLUSIONPREDICATE
+    end_draws = u_hcmd.read_u64_at(h_device, Mem.offset_of[u_sm.Umd11Device, :draw_count]())
+    start_draws = u_hcmd.read_u64_at(h_query, r1_off)
+    delta = if end_draws > start_draws then end_draws - start_draws else 0_u64 end
+    val = if qtype == u_ddi.D3D10DDI_QUERY_OCCLUSIONPREDICATE
+      if delta > 0_u64 then 1_u64 else 0_u64 end
+    else
+      delta
+    end
+    u_hcmd.write_u64_at!(h_query, r0_off, val)
+    u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_END_QUERY, qpool.to_u32, qidx, qtype, 0_u32)
   else
     op = if qtype >= u_ddi.D3D10DDI_QUERY_STREAMOUTPUTSTATS then u_hcmd.HCMD_END_QUERY_INDEXED_EXT else u_hcmd.HCMD_END_QUERY end
     u_sm.device_record_hcmd_u32_4!(h_device, op, qpool.to_u32, qidx, qtype, 0_u32)
@@ -310,16 +357,31 @@ pub trusted def ddi_query_get_data(h_device: RawPtr, h_query: RawPtr, p_data: Ra
   u_hcmd.write_u32_at!(h_query, Mem.offset_of[u_sm.Umd11Query, :state](), u_sm.QUERY_AVAILABLE)
   qtype = u_hcmd.read_u32_at(h_query, Mem.offset_of[u_sm.Umd11Query, :query_type]())
   r0 = u_hcmd.read_u64_at(h_query, Mem.offset_of[u_sm.Umd11Query, :result_u64_0]())
-  if !Ffi.null?(p_data) && data_size >= 4_u32
-    if qtype == u_ddi.D3D10DDI_QUERY_EVENT || qtype == u_ddi.D3D10DDI_QUERY_OCCLUSIONPREDICATE || qtype == u_ddi.D3D10DDI_QUERY_STREAMOVERFLOWPREDICATE
-      u_hcmd.write_u32_at!(p_data, 0_u64, 1_u32)
-    elsif data_size >= 16_u32 && qtype == u_ddi.D3D10DDI_QUERY_TIMESTAMPDISJOINT
-      u_hcmd.write_u64_at!(p_data, 0_u64, r0)
-      u_hcmd.write_u32_at!(p_data, 8_u64, 0_u32)
-    elsif data_size >= 8_u32
-      u_hcmd.write_u64_at!(p_data, 0_u64, r0)
-    else
-      u_hcmd.write_u32_at!(p_data, 0_u64, r0.to_u32)
+  r1 = u_hcmd.read_u64_at(h_query, Mem.offset_of[u_sm.Umd11Query, :result_u64_1]())
+  if !Ffi.null?(p_data) && data_size > 0_u32
+    # Zero output buffer first so no stale/uninitialized bytes ever leak across query structs!
+    zlen = if data_size <= 256_u32 then data_size.to_u64 else 256_u64 end
+    mut zi: UInt64 = 0_u64
+    while zi < zlen
+      Mem.volatile_write_u8(Ffi.ptr_add(p_data, zi.to_i64), 0_u8)
+      zi += 1_u64
+    end
+    if data_size >= 4_u32
+      if qtype == u_ddi.D3D10DDI_QUERY_EVENT
+        u_hcmd.write_u32_at!(p_data, 0_u64, if r0 != 0_u64 then 1_u32 else 0_u32 end)
+      elsif qtype == u_ddi.D3D10DDI_QUERY_OCCLUSIONPREDICATE
+        u_hcmd.write_u32_at!(p_data, 0_u64, if r0 != 0_u64 then 1_u32 else 0_u32 end)
+      elsif qtype == u_ddi.D3D10DDI_QUERY_STREAMOVERFLOWPREDICATE
+        u_hcmd.write_u32_at!(p_data, 0_u64, 0_u32)
+      elsif data_size >= 12_u32 && qtype == u_ddi.D3D10DDI_QUERY_TIMESTAMPDISJOINT
+        freq_out = if r0 != 0_u64 then r0 else 1_000_000_000_u64 end
+        u_hcmd.write_u64_at!(p_data, 0_u64, freq_out)
+        u_hcmd.write_u32_at!(p_data, 8_u64, r1.to_u32)
+      elsif data_size >= 8_u32
+        u_hcmd.write_u64_at!(p_data, 0_u64, r0)
+      else
+        u_hcmd.write_u32_at!(p_data, 0_u64, r0.to_u32)
+      end
     end
   end
 end
@@ -355,18 +417,51 @@ end
 pub trusted def ddi_create_uav(h_device: RawPtr, p_desc: RawPtr, h_uav: RawPtr, h_rt_uav: RawPtr)
   _ = h_rt_uav
   return if Ffi.null?(h_device) || Ffi.null?(h_uav)
-  res_ptr = if !Ffi.null?(p_desc)
-  u_hcmd.read_vtable_slot(p_desc, 0_u32) else Ffi.null
-end
-  fmt = if !Ffi.null?(p_desc)
-  u_hcmd.read_u32_at(p_desc, Mem.size_of[RawPtr]()) else u_fmts.DXGI_FORMAT_R32_UINT
-end
-  hh = u_sm.device_alloc_host_handle!(h_device)
+  ptr_sz = Mem.size_of[RawPtr]()
+  res_ptr = if !Ffi.null?(p_desc) then u_hcmd.read_vtable_slot(p_desc, 0_u32) else Ffi.null end
+  fmt = if !Ffi.null?(p_desc) then u_hcmd.read_u32_at(p_desc, ptr_sz) else u_fmts.DXGI_FORMAT_R32_UINT end
+  rdim = if !Ffi.null?(p_desc) then u_hcmd.read_u32_at(p_desc, ptr_sz + 4_u64) else u_ddi.D3D10DDIRESOURCE_BUFFER end
+  res_is_buf = !Ffi.null?(res_ptr) && u_hcmd.read_u32_at(res_ptr, Mem.offset_of[u_sm.Umd11Resource, :magic]()) == u_sm.UMD11_RESOURCE_MAGIC &&
+    u_hcmd.read_u32_at(res_ptr, Mem.offset_of[u_sm.Umd11Resource, :is_buffer]()) != 0_u32
+  is_buf_uav = res_is_buf || rdim == u_ddi.D3D10DDIRESOURCE_BUFFER || rdim == u_ddi.D3D11DDIRESOURCE_BUFFEREX
+
+  if !is_buf_uav && !Ffi.null?(res_ptr)
+    # Texture1D / Texture2D / Texture3D UAV -> real VkImageView via create_view_common!
+    mut mip_slice: UInt32 = 0_u32
+    mut fslice: UInt32 = 0_u32
+    mut scnt: UInt32 = 1_u32
+    if !Ffi.null?(p_desc)
+      mip_slice = u_hcmd.read_u32_at(p_desc, ptr_sz + 8_u64)
+      if rdim == 6_u32 || rdim == 7_u32 || rdim == u_ddi.D3D10DDIRESOURCE_TEXTURE3D
+        fslice = u_hcmd.read_u32_at(p_desc, ptr_sz + 12_u64)
+        scnt = u_hcmd.read_u32_at(p_desc, ptr_sz + 16_u64)
+      end
+    end
+    u_t0.create_view_common!(h_device, h_uav, 4_u32, fmt, res_ptr, 0_u32, mip_slice, 1_u32, fslice, scnt)
+    return
+  end
+
+  # Buffer / Raw / StructuredBuffer UAV -> track FirstElement, NumElements, Flags & backing VkBuffer
+  mut first_el: UInt32 = 0_u32
+  mut num_el: UInt32 = 0_u32
+  mut raw_flags: UInt32 = 1_u32
+  if !Ffi.null?(p_desc)
+    first_el = u_hcmd.read_u32_at(p_desc, ptr_sz + 8_u64)
+    num_el = u_hcmd.read_u32_at(p_desc, ptr_sz + 12_u64)
+    raw_flags = u_hcmd.read_u32_at(p_desc, ptr_sz + 16_u64)
+  end
+  buf_h = if !Ffi.null?(res_ptr) && u_hcmd.read_u32_at(res_ptr, Mem.offset_of[u_sm.Umd11Resource, :magic]()) == u_sm.UMD11_RESOURCE_MAGIC
+    u_hcmd.read_u64_at(res_ptr, Mem.offset_of[u_sm.Umd11Resource, :vk_buf_h]())
+  else
+    0_u64
+  end
+  hh = if buf_h != 0_u64 then buf_h else u_sm.device_alloc_host_handle!(h_device) end
   cnt_h = u_sm.device_alloc_host_handle!(h_device)
   mut v = u_sm.Umd11View.new(
     magic: u_sm.UMD11_VIEW_MAGIC, view_kind: 4_u32, dxgi_format: fmt, vk_format: u_fmts.dxgi_format_to_vk(fmt),
-    first_mip: 0_u32, mip_count: 1_u32, first_slice: 0_u32, slice_count: 1_u32,
-    plane_slice: 0_u32, uav_flags: 1_u32, host_view_handle: hh, bound_vk_img_h: 0_u64,
+    first_mip: first_el, mip_count: num_el, first_slice: 0_u32, slice_count: 1_u32,
+    plane_slice: 0_u32, uav_flags: (raw_flags & 0xFF_u32) | u_sm.VIEW_FLAG_UAV_BUFFER,
+    host_view_handle: hh, bound_vk_img_h: 0_u64,
     counter_buf_handle: cnt_h, resource_ptr: res_ptr
   )
   u_hcmd.mem_copy!(h_uav, Mem.addr_of(v), Mem.size_of[u_sm.Umd11View]())
@@ -394,16 +489,16 @@ end
 
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_clear_uav_uint(h_device: RawPtr, h_uav: RawPtr, p_vals: RawPtr)
-  _ = p_vals
   return if Ffi.null?(h_device) || Ffi.null?(h_uav)
+  u_sm.device_clear_uav!(h_device, h_uav, p_vals, false)
   vh = u_hcmd.read_u64_at(h_uav, Mem.offset_of[u_sm.Umd11View, :host_view_handle]())
   u_sm.device_record_hcmd_u64_2!(h_device, u_hcmd.HCMD_CLEAR_COLOR_IMAGE, vh, 1_u64)
 end
 
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_clear_uav_float(h_device: RawPtr, h_uav: RawPtr, p_vals: RawPtr)
-  _ = p_vals
   return if Ffi.null?(h_device) || Ffi.null?(h_uav)
+  u_sm.device_clear_uav!(h_device, h_uav, p_vals, true)
   vh = u_hcmd.read_u64_at(h_uav, Mem.offset_of[u_sm.Umd11View, :host_view_handle]())
   u_sm.device_record_hcmd_u64_2!(h_device, u_hcmd.HCMD_CLEAR_COLOR_IMAGE, vh, 2_u64)
 end
@@ -416,6 +511,7 @@ end
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_dispatch(h_device: RawPtr, gx: UInt32, gy: UInt32, gz: UInt32)
   return if Ffi.null?(h_device)
+  _ = u_sm.device_dispatch_compute!(h_device, gx, gy, gz, Ffi.null, 0_u32)
   bump_dispatch_count!(h_device)
   u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_DISPATCH, gx, gy, gz, 0_u32)
 end
@@ -423,6 +519,7 @@ end
 #[extern_c(no_unwind, system)]
 pub trusted def ddi_dispatch_indirect(h_device: RawPtr, h_buf: RawPtr, offset: UInt32)
   return if Ffi.null?(h_device) || Ffi.null?(h_buf)
+  _ = u_sm.device_dispatch_compute!(h_device, 0_u32, 0_u32, 0_u32, h_buf, offset)
   bump_dispatch_count!(h_device)
   hh = u_hcmd.read_u64_at(h_buf, Mem.offset_of[u_sm.Umd11Resource, :host_handle]())
   u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_DISPATCH_INDIRECT, hh.to_u32, offset, 0_u32, 0_u32)
@@ -568,6 +665,10 @@ pub trusted def ddi_swap_device_context_state(h_device: RawPtr, h_new_state: Raw
   u_hcmd.write_ptr_at!(stage_bindings_ptr(h_device, u_sm.STAGE_HS), Mem.offset_of[u_sm.StageBindings, :shader](), u_hcmd.read_ptr_at(h_new_state, Mem.offset_of[u_sm.Umd11DeviceContextState, :saved_hs]()))
   u_hcmd.write_ptr_at!(stage_bindings_ptr(h_device, u_sm.STAGE_DS), Mem.offset_of[u_sm.StageBindings, :shader](), u_hcmd.read_ptr_at(h_new_state, Mem.offset_of[u_sm.Umd11DeviceContextState, :saved_ds]()))
   u_hcmd.write_ptr_at!(stage_bindings_ptr(h_device, u_sm.STAGE_CS), Mem.offset_of[u_sm.StageBindings, :shader](), u_hcmd.read_ptr_at(h_new_state, Mem.offset_of[u_sm.Umd11DeviceContextState, :saved_cs]()))
+  u_hcmd.write_ptr_at!(cp, Mem.offset_of[u_sm.Umd11ContextState, :input_layout](), u_hcmd.read_ptr_at(h_new_state, Mem.offset_of[u_sm.Umd11DeviceContextState, :saved_input_layout]()))
+  u_hcmd.write_ptr_at!(cp, Mem.offset_of[u_sm.Umd11ContextState, :blend_state](), u_hcmd.read_ptr_at(h_new_state, Mem.offset_of[u_sm.Umd11DeviceContextState, :saved_blend]()))
+  u_hcmd.write_ptr_at!(cp, Mem.offset_of[u_sm.Umd11ContextState, :ds_state](), u_hcmd.read_ptr_at(h_new_state, Mem.offset_of[u_sm.Umd11DeviceContextState, :saved_ds_state]()))
+  u_hcmd.write_ptr_at!(cp, Mem.offset_of[u_sm.Umd11ContextState, :rast_state](), u_hcmd.read_ptr_at(h_new_state, Mem.offset_of[u_sm.Umd11DeviceContextState, :saved_rast]()))
 end
 
 # ============================================================================
@@ -696,6 +797,13 @@ pub trusted def ddi_draw_instanced_indirect(h_device: RawPtr, h_buf: RawPtr, off
   return if Ffi.null?(h_device) || Ffi.null?(h_buf)
   off = Mem.offset_of[u_sm.Umd11Device, :draw_count]()
   u_hcmd.write_u64_at!(h_device, off, u_hcmd.read_u64_at(h_device, off) + 1_u64)
+  if u_hcmd.read_u32_at(h_buf, Mem.offset_of[u_sm.Umd11Resource, :magic]()) == u_sm.UMD11_RESOURCE_MAGIC &&
+     u_sm.indirect_draw_offset_aligned?(offset)
+    vk_buf_h = u_hcmd.read_u64_at(h_buf, Mem.offset_of[u_sm.Umd11Resource, :vk_buf_h]())
+    if vk_buf_h != 0_u64
+      u_t0.emit_real_gpu_draw_indirect!(h_device, false, vk_buf_h, offset.to_u64)
+    end
+  end
   hh = u_hcmd.read_u64_at(h_buf, Mem.offset_of[u_sm.Umd11Resource, :host_handle]())
   u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_DRAW_INDIRECT, hh.to_u32, offset, 1_u32, 16_u32)
 end
@@ -705,6 +813,13 @@ pub trusted def ddi_draw_indexed_instanced_indirect(h_device: RawPtr, h_buf: Raw
   return if Ffi.null?(h_device) || Ffi.null?(h_buf)
   off = Mem.offset_of[u_sm.Umd11Device, :draw_count]()
   u_hcmd.write_u64_at!(h_device, off, u_hcmd.read_u64_at(h_device, off) + 1_u64)
+  if u_hcmd.read_u32_at(h_buf, Mem.offset_of[u_sm.Umd11Resource, :magic]()) == u_sm.UMD11_RESOURCE_MAGIC &&
+     u_sm.indirect_draw_offset_aligned?(offset)
+    vk_buf_h = u_hcmd.read_u64_at(h_buf, Mem.offset_of[u_sm.Umd11Resource, :vk_buf_h]())
+    if vk_buf_h != 0_u64
+      u_t0.emit_real_gpu_draw_indirect!(h_device, true, vk_buf_h, offset.to_u64)
+    end
+  end
   hh = u_hcmd.read_u64_at(h_buf, Mem.offset_of[u_sm.Umd11Resource, :host_handle]())
   u_sm.device_record_hcmd_u32_4!(h_device, u_hcmd.HCMD_DRAW_INDEXED_INDIRECT, hh.to_u32, offset, 1_u32, 20_u32)
 end

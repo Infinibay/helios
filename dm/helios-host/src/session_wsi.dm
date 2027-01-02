@@ -210,18 +210,23 @@ def dispatch_wsi_present!(
   stride = w_px * bpp
   _ = contexts[ctx_idx].swapchains.replace!(req.swapchain_handle, take entry)
 
+  want_direct = match req.mode when present.PresentMode::DirectZeroCopy then true when _ then false end
   mut direct_present_acked = false
-  if present_ipc.connected?
+  if want_direct && present_ipc.connected?
     exp_buf = contexts[ctx_idx].wsi_export_buf
     if vk_dev.alive? && contexts[ctx_idx].wsi_vk_image != 0_u64 && exp_buf != 0_u64
       _ = vk_dev.copy_image_to_exported_surface!(contexts[ctx_idx].wsi_vk_image, exp_buf, w_px, h_px, vk_exec.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
     end
-    slot_msg = present.present_slot_new(0_u16, contexts[ctx_idx].context_id, surface_id, req.image_index, 0_u64, pid, pid, 0_u64)
+    slot_msg = present.present_slot_new(0_u16, contexts[ctx_idx].context_id, surface_id, 0_u32, 0_u64, pid, pid, 0_u64)
     match present_ipc.send_present_slot!(slot_msg)
       when Ok(ack_opt)
         match ack_opt
           when Some(ack)
-            if ack.status == present.PRESENT_ACK_STATUS_OK && exp_buf != 0_u64 then direct_present_acked = true end
+            if ack.status == present.PRESENT_ACK_STATUS_OK && exp_buf != 0_u64
+              direct_present_acked = true
+            elsif ack.status == present.PRESENT_ACK_STATUS_SURFACE_NOT_FOUND
+              contexts[ctx_idx].wsi_export_surface_id = 0_u64
+            end
           when None then ()
         end
       when Err(_) then ()
@@ -254,7 +259,7 @@ end
 
 # Forwards `OP_WSI_SET_CURSOR` over HPRS `present_ipc.send_set_cursor!` (`HOST-07`).
 pub def forward_wsi_set_cursor!(
-  ctx_id: UInt32,
+  ctx_id: UInt64,
   mut present_ipc: pipc.PresentIpcClient,
   payload: Bytes
 ) -> Int32
@@ -264,9 +269,13 @@ pub def forward_wsi_set_cursor!(
     when Ok(v)  then v
     when Err(_) then return slab.VK_ERROR_UNKNOWN
   end
+  if req.visible
+    return slab.VK_ERROR_UNKNOWN if !present.cursor_dims_valid?(req.width, req.height)
+    return slab.VK_ERROR_UNKNOWN if req.rgba.size != present.cursor_rgba_byte_len(req.width.to_u64, req.height.to_u64)
+  end
   if present_ipc.connected?
     flags = if req.visible then present.CURSOR_FLAG_VISIBLE else 0_u16 end
-    hdr = present.set_cursor_header_new(flags, ctx_id, req.width, req.height, req.hotspot_x, req.hotspot_y, req.rgba.size.to_u32)
+    hdr = present.set_cursor_header_new(flags, ctx_id, req.swapchain_handle.raw, req.width, req.height, req.hotspot_x, req.hotspot_y)
     _ = present_ipc.send_set_cursor!(hdr, req.rgba.as_bytes)
   end
   gpu.VK_SUCCESS

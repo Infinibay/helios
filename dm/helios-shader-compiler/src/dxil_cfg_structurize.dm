@@ -105,12 +105,12 @@ def intersect_idom(b1_in: Int64, b2_in: Int64, idom: Array[Int64], rpo_pos: Arra
   f1 = b1_in
   f2 = b2_in
   guard: Int64 = 0
-  while f1 != f2 && guard < 4096
-    while rpo_pos[f1] > rpo_pos[f2] && guard < 4096
+  while f1 != f2 && f1 >= 0 && f2 >= 0 && guard < 4096
+    while f1 >= 0 && f2 >= 0 && rpo_pos[f1] > rpo_pos[f2] && guard < 4096
       f1 = idom[f1]
       guard += 1
     end
-    while rpo_pos[f2] > rpo_pos[f1] && guard < 4096
+    while f1 >= 0 && f2 >= 0 && rpo_pos[f2] > rpo_pos[f1] && guard < 4096
       f2 = idom[f2]
       guard += 1
     end

@@ -49,12 +49,13 @@ pub def spirv_required_descriptor_sets(words: Array[UInt32]) -> UInt64
   max_sets
 end
 
-pub def dispatch_dxvk_create_shader!(
+pub def dispatch_dxvk_create_shader_with_policy!(
   mut contexts: Array[res.VmContextEntry],
   ctx_idx: UInt64,
   mut vk_dev: vk_exec.VkExecDevice,
   payload: Bytes,
-  mut spirv_cas: cache.SpirvCas
+  mut spirv_cas: cache.SpirvCas,
+  bda_allowed: Bool
 ) -> sa.DispatchOutcome
   mut r = codec.BinReader.from_bytes(payload)
   sh = match r.read_u64! when Ok(v) then v when Err(_) then return vk_res_reply(slab.VK_ERROR_UNKNOWN) end
@@ -66,6 +67,9 @@ pub def dispatch_dxvk_create_shader!(
   entry = match spirv_cas.insert_and_validate!(h32, spirv)
     when Ok(e) then e
     when Err(_) then return vk_res_reply(-3_i32)
+  end
+  if !bda_allowed && cache.spirv_uses_physical_storage_buffer?(entry.words)
+    return vk_res_reply(-8_i32)
   end
   mut vk_sm: UInt64 = 0_u64
   if vk_dev.alive?
@@ -81,6 +85,16 @@ pub def dispatch_dxvk_create_shader!(
   vk_res_reply(gpu.VK_SUCCESS)
 end
 
+pub def dispatch_dxvk_create_shader!(
+  mut contexts: Array[res.VmContextEntry],
+  ctx_idx: UInt64,
+  mut vk_dev: vk_exec.VkExecDevice,
+  payload: Bytes,
+  mut spirv_cas: cache.SpirvCas
+) -> sa.DispatchOutcome
+  dispatch_dxvk_create_shader_with_policy!(mut contexts, ctx_idx, mut vk_dev, payload, mut spirv_cas, true)
+end
+
 def spirv_words_to_le_bytes(words: Array[UInt32]) -> Array[UInt8]
   mut out = Array[UInt8].with_capacity(words.size.to_u64 * 4_u64)
   for i in 0_u64...words.size.to_u64
@@ -94,12 +108,13 @@ def spirv_words_to_le_bytes(words: Array[UInt32]) -> Array[UInt8]
 end
 
 # Real 32-byte BLAKE3 SpirvCas lookup for OP_VK_CREATE_SHADER_MODULE_BY_HASH (0x0181) (HOST-04).
-pub def dispatch_dxvk_create_shader_by_hash!(
+pub def dispatch_dxvk_create_shader_by_hash_with_policy!(
   mut contexts: Array[res.VmContextEntry],
   ctx_idx: UInt64,
   mut vk_dev: vk_exec.VkExecDevice,
   payload: Bytes,
-  spirv_cas: cache.SpirvCas
+  spirv_cas: cache.SpirvCas,
+  bda_allowed: Bool
 ) -> sa.DispatchOutcome
   mut r = codec.BinReader.from_bytes(payload)
   sh = match r.read_u64! when Ok(v) then v when Err(_) then return vk_res_reply(slab.VK_ERROR_UNKNOWN) end
@@ -110,6 +125,9 @@ pub def dispatch_dxvk_create_shader_by_hash!(
   validated = match spirv_cas.get(h32)
     when Some(v) then v
     when None    then return vk_res_reply(-3_i32)
+  end
+  if !bda_allowed && cache.spirv_uses_physical_storage_buffer?(validated.words)
+    return vk_res_reply(-8_i32)
   end
   code_bytes = spirv_words_to_le_bytes(validated.words)
   mut vk_sm: UInt64 = 0_u64
@@ -124,6 +142,16 @@ pub def dispatch_dxvk_create_shader_by_hash!(
   contexts[ctx_idx].dxvk.shaders.put!(sh, vk_sm)
   contexts[ctx_idx].dxvk.shader_req_sets.put!(sh, spirv_required_descriptor_sets(validated.words))
   vk_res_reply(gpu.VK_SUCCESS)
+end
+
+pub def dispatch_dxvk_create_shader_by_hash!(
+  mut contexts: Array[res.VmContextEntry],
+  ctx_idx: UInt64,
+  mut vk_dev: vk_exec.VkExecDevice,
+  payload: Bytes,
+  spirv_cas: cache.SpirvCas
+) -> sa.DispatchOutcome
+  dispatch_dxvk_create_shader_by_hash_with_policy!(mut contexts, ctx_idx, mut vk_dev, payload, spirv_cas, true)
 end
 
 def dispatch_dxvk_create_dsl!(mut contexts: Array[res.VmContextEntry], ctx_idx: UInt64, mut vk_dev: vk_exec.VkExecDevice, payload: Bytes) -> sa.DispatchOutcome

@@ -418,6 +418,23 @@ def test_cdylib_cuda_live_shm_broker_and_bulk_arena!
     when Ok(kpkt) then test.eq!(kpkt.payload.size, 72_u64)
     when Err(_)   then assert(false)
   end
+  # Audit regressions:
+  # 1. cuGetProcAddress_v2 MUST return CUDA_SUCCESS with *p_status = 1 (SYMBOL_NOT_FOUND) for missing symbols
+  bad_sym = cstr_buf("cuDoesNotExistAtAll")
+  mut gpa_fn: RawPtr = Ffi.null
+  mut gpa_status: UInt32 = 99_u32
+  test.eq!(ccu.live_cu_get_proc_address_v2(bad_sym.as_ptr, Mem.addr_of(gpa_fn), 12000_i32, 0_u64, Mem.addr_of(gpa_status)), cc.CUDA_SUCCESS)
+  test.eq!(gpa_status, 1_u32)
+  assert(Ffi.null?(gpa_fn))
+  # 2. cuda_shm_max_chunk_bytes clamps to max_inline - 256 when BulkArena is absent
+  inline_only_raw = tr.CudaShmRawTransport.new(
+    broker_fd: -1_i32, shm_fd: -1_i32, shm_base: 0_u64, shm_len: 0_u64,
+    queue_id: 0_u32, max_inline: 65536_u32, qt_off: 0_u64,
+    cmd_off: 0_u64, cmd_cap: 65536_u64, comp_off: 0_u64, comp_cap: 65536_u64,
+    ba_off: 0_u64, ba_sz: 0_u64, g2h_off: 0_u64, g2h_cap: 0_u64,
+    h2g_off: 0_u64, h2g_cap: 0_u64, active_features: 0_u64
+  )
+  assert(tr.cuda_shm_max_chunk_bytes(inline_only_raw) <= 65280_u64)
   tr.raw_shm_close!(empty_raw)
 end
 

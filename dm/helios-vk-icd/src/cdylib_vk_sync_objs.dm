@@ -413,7 +413,7 @@ def live_vk_update_desc_sets(_dev: RawPtr, write_cnt: UInt32, p_writes: RawPtr, 
       dtype = Mem.volatile_read_u32(Ffi.ptr_add(w_ptr, off + vko.VK_WRITE_DS_OFF_DESC_TYPE))
       p_ii_u64 = Mem.volatile_read_u64(Ffi.ptr_add(w_ptr, off + vko.VK_WRITE_DS_OFF_PIMG_INFO))
       p_bi_u64 = Mem.volatile_read_u64(Ffi.ptr_add(w_ptr, off + vko.VK_WRITE_DS_OFF_PBUF_INFO))
-      if (dtype == 0_u32 || dtype == 1_u32 || dtype == 2_u32 || dtype == 3_u32) && p_ii_u64 != 0_u64
+      if (dtype == 0_u32 || dtype == 1_u32 || dtype == 2_u32 || dtype == 3_u32 || dtype == 10_u32) && p_ii_u64 != 0_u64
         p_ii = trusted(reason: "read VkDescriptorImageInfo") do ffi.u64_to_ptr(p_ii_u64) end
         samp_h = Mem.volatile_read_u64(Ffi.ptr_add(p_ii, vko.VK_DESC_IMG_INFO_OFF_SAMPLER))
         iv_h = Mem.volatile_read_u64(Ffi.ptr_add(p_ii, vko.VK_DESC_IMG_INFO_OFF_IMAGE_VIEW))

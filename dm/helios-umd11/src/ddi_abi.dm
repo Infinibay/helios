@@ -484,7 +484,7 @@ pub struct D3d10_2DdiArgGetCaps
   DataSize: UInt32
 end
 
-# WDK D3D10DDIARG_SIGNATURE_ENTRY (12 bytes on x64 and x86)
+# WDK D3D10DDIARG_SIGNATURE_ENTRY (12 bytes on x64 and x86; D3D10/11.0 legacy)
 #[repr(C)]
 pub struct D3d10DdiArgSignatureEntry
   SystemValue: UInt32
@@ -493,6 +493,19 @@ pub struct D3d10DdiArgSignatureEntry
   _pad0: UInt8
   _pad1: UInt8
   _pad2: UInt8
+end
+
+# WDK D3D11_1DDIARG_SIGNATURE_ENTRY2 (20 bytes on x64 and x86; D3D11.1 / WDDM 2.0 DDI!)
+#[repr(C)]
+pub struct D3d11_1DdiArgSignatureEntry2
+  SystemValue: UInt32
+  Register: UInt32
+  Mask: UInt8
+  _pad0: UInt8
+  _pad1: UInt8
+  _pad2: UInt8
+  RegisterComponentType: UInt32
+  MinPrecision: UInt32
 end
 
 # WDK D3D10DDIARG_STAGE_IO_SIGNATURES (24 bytes x64 / 16 bytes x86)

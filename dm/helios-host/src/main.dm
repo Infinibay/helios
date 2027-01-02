@@ -370,7 +370,7 @@ pub def print_usage
   puts "  --shm-path PATH           Attach dedicated SHM backing file"
   puts "  --vm-id ID                VM identifier for standalone SHM mode"
   puts "  --shm-size-mib N          SHM backing size in MiB (64..=4096)"
-  puts "  --queues N                Queue pair count (1..=32)"
+  puts "  --queues N                Queue pair count (1..=64)"
 end
 
 pub def run_self_test(host_cfg: cfg.HostConfig) -> Int32

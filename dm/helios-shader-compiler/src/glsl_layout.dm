@@ -161,7 +161,12 @@ impl GlslReflection
   pub def add_default_uniform!(name: StrView, gty: UInt32, array_len: UInt32 = 0_u32) -> UInt32
     cur = @push_ubo_size.to_u64
     al = if array_len > 0_u32 then 16_u64 else glsl_base_align(gty, LAYOUT_STD140) end
-    off = glsl_align_up(cur, al)
+    off: UInt64 = if cur <= 16777216_u64
+      glsl_align_up(cur, al)
+    else
+      rem = cur % al
+      if rem == 0_u64 then cur else cur + (al - rem) end
+    end
     sz: UInt64 = if array_len > 0_u32
       glsl_array_stride(gty, LAYOUT_STD140) * array_len.to_u64
     else

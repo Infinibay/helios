@@ -497,6 +497,9 @@ impl RingProducer
     used = @local_head - @cached_tail
     if !ring_has_space?(used, @capacity, needed)
       @cached_tail = Atomic.load_u64_acquire(addrs.tail_addr)
+      if (@cached_tail & 7_u64) != 0_u64
+        return Err(RingPushErr::Fault(ShmFault::CorruptCursor))
+      end
       used2 = @local_head - @cached_tail
       if used2 > @capacity
         return Err(RingPushErr::Fault(ShmFault::CorruptCursor))
@@ -741,6 +744,7 @@ impl RingConsumer
     return Err(ShmFault::MalformedPacket) if header.payload_len.to_u64 > 262112_u64
     return Err(ShmFault::MalformedPacket) if layout.shm_packet_total_len(header.payload_len.to_u64) != header.total_len.to_u64
     return Err(ShmFault::ForbiddenCompressedOnShm) if (header.flags & c.FLAG_COMPRESSED) != 0_u16
+    return Err(ShmFault::MalformedPacket) if (header.flags & c.FLAG_BULK_REF) != 0_u16 && header.payload_len != 16_u32
     return Err(ShmFault::MalformedPacket) if c.HELIOS_PACKET_HEADER_SIZE + header.payload_len.to_u64 > total_u64
     if header.crc32c != 0_u32 || @enforce_crc
       actual = crc32c_addr(dst_addr + c.HELIOS_PACKET_HEADER_SIZE, header.payload_len.to_u64)

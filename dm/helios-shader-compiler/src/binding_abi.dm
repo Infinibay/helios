@@ -116,6 +116,23 @@ pub verified total def dxbc_reg_in_range?(res_kind: UInt32, reg_idx: UInt32) -> 
   end
 end
 
+# Proves whether a `(stage, res_kind)` pair is legal under the DxbcGfx/DxbcCs descriptor ABI
+# (Set 2 HS/DS/GS stages are restricted to CBV/Sampler/SRV so 256-slot sub-ranges never overlap).
+pub verified total def dxbc_stage_supports_res_kind?(stage: UInt32, res_kind: UInt32) -> res: Bool
+  requires stage <= 5_u32
+  ensures  (res_kind > 4_u32 ==> res == false)
+  ensures  (stage >= 2_u32 && stage <= 4_u32 && res_kind > 2_u32 ==> res == false)
+  ensures  ((stage <= 1_u32 || stage == 5_u32) && res_kind <= 4_u32 ==> res == true)
+
+  if res_kind > 4_u32
+    false
+  elsif stage >= 2_u32 && stage <= 4_u32
+    res_kind <= 2_u32
+  else
+    true
+  end
+end
+
 # Maps `(stage, res_kind, reg_idx)` to its canonical Vulkan binding number.
 # Note: HS/DS/GS only use CBV/Sampler/SRV (0..157) inside their 256-slot sub-range of Set 2.
 pub verified total def dxbc_binding_index(stage: UInt32, res_kind: UInt32, reg_idx: UInt32) -> res: UInt32

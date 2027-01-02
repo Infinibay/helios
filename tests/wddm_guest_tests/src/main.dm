@@ -56,5 +56,11 @@ def main -> Int32
   _g9 = wabi.iid_id3d12_resource()
   _g10 = wabi.iid_id3d12_root_signature()
   _g11 = wabi.iid_id3d12_pipeline_state()
-  if ok then 0_i32 else 1_i32 end
+  _g12 = wabi.iid_idxgi_surface()
+  _g13 = wabi.iid_id2d1_factory()
+  _g14 = wabi.iid_idwrite_factory()
+  ok2 = ok &&
+    val.conformance_surface_matches?(250_u32, 250_u32, 50_u32, 0_u32, 8_u32) &&
+    !val.conformance_surface_matches?(0_u32, 250_u32, 50_u32, 0_u32, 8_u32)
+  if ok2 then 0_i32 else 1_i32 end
 end

@@ -49,6 +49,10 @@ pub def verify_client_core_runtime_parity? -> Bool
   u_fmts.dxgi_format_to_vk(u_fmts.DXGI_FORMAT_B8G8R8A8_UNORM) == cc_fmt.dxgi_to_vk_format(cc_fmt.DXGI_FORMAT_B8G8R8A8_UNORM) &&
   u_fmts.dxgi_format_to_vk(u_fmts.DXGI_FORMAT_BC7_UNORM) == cc_fmt.dxgi_to_vk_format(cc_fmt.DXGI_FORMAT_BC7_UNORM) &&
   u_fmts.dxgi_format_to_vk(u_fmts.DXGI_FORMAT_NV12) == cc_fmt.dxgi_to_vk_format(cc_fmt.DXGI_FORMAT_NV12) &&
+  u_fmts.dxgi_format_to_vk(u_fmts.DXGI_FORMAT_P010) == cc_fmt.dxgi_to_vk_format(cc_fmt.DXGI_FORMAT_P010) &&
+  u_fmts.dxgi_format_to_vk(u_fmts.DXGI_FORMAT_B5G6R5_UNORM) == cc_fmt.dxgi_to_vk_format(cc_fmt.DXGI_FORMAT_B5G6R5_UNORM) &&
+  u_fmts.dxgi_format_to_vk(u_fmts.DXGI_FORMAT_B5G5R5A1_UNORM) == cc_fmt.dxgi_to_vk_format(cc_fmt.DXGI_FORMAT_B5G5R5A1_UNORM) &&
+  u_fmts.dxgi_format_to_vk(u_fmts.DXGI_FORMAT_B4G4R4A4_UNORM) == cc_fmt.dxgi_to_vk_format(cc_fmt.DXGI_FORMAT_B4G4R4A4_UNORM) &&
   cc_tr.WOW64_MAX_VIEW_BYTES == 134217728_u64 &&
   cc_tr.wow64_clamped_view_len(268435456_u64, cc_tr.WOW64_MAX_VIEW_BYTES) == cc_tr.WOW64_MAX_VIEW_BYTES
 end

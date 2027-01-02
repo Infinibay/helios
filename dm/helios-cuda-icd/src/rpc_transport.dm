@@ -372,11 +372,39 @@ end
 
 pub def cuda_shm_max_chunk_bytes(raw: CudaShmRawTransport) -> UInt64
   min_cap = if raw.g2h_cap < raw.h2g_cap then raw.g2h_cap else raw.h2g_cap end
-  if raw.ba_sz >= shm_c.BULK_ARENA_HEADER_SIZE && min_cap >= 131072_u64
+  if raw.ba_sz >= shm_c.BULK_ARENA_HEADER_SIZE && min_cap >= 16384_u64
     half = (min_cap / 2_u64) - 256_u64
     if half > DEFAULT_TCP_MAX_CHUNK_BYTES then DEFAULT_TCP_MAX_CHUNK_BYTES else half end
   else
-    DEFAULT_SHM_MAX_CHUNK_BYTES
+    comp_max = if raw.comp_cap > 0_u64 then shm_geom.max_inline_packet_for_cap(raw.comp_cap) else raw.max_inline.to_u64 end
+    eff_in = if raw.max_inline.to_u64 < comp_max then raw.max_inline.to_u64 else comp_max end
+    if eff_in > 256_u64
+      eff_in - 256_u64
+    elsif eff_in == 0_u64
+      DEFAULT_SHM_MAX_CHUNK_BYTES
+    else
+      4096_u64
+    end
+  end
+end
+
+def discard_cuda_h2g_bulk_ref!(raw: CudaShmRawTransport, flags: UInt16, plen: UInt64, rx_addr: UInt64, rx_cap: UInt64)
+  return if (flags & op.FLAG_BULK_REF) == 0_u16
+  return if raw.ba_sz == 0_u64 || raw.h2g_cap == 0_u64 || plen != 16_u64 || SHM_PKT_HDR_SIZE + 16_u64 > rx_cap
+  mut bref_raw: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  trusted(reason: "copy 16B BulkArenaRef from discarded completion to commit H2G FIFO tail") do
+    ffi.memmove!(Mem.addr_of(bref_raw), ffi.u64_to_ptr(rx_addr + SHM_PKT_HDR_SIZE), 16_u64)
+  end
+  bref = shm_layout.BulkArenaRef.from_le_bytes(bref_raw)
+  q_ctrl = raw.shm_base + raw.ba_off + shm_c.BAH_OFF_QUEUES + raw.queue_id.to_u64 * shm_c.BQC_STRIDE
+  match shm_arena.BulkArenaConsumer.create(q_ctrl + shm_c.BQC_OFF_H2G, raw.shm_base + raw.h2g_off, raw.h2g_cap)
+    when Ok(c) then
+      mut brx = c
+      match brx.peek_slice_ptr(bref)
+        when Ok(sl) then _ = brx.commit_tail!(sl)
+        when Err(_) then
+      end
+    when Err(_) then
   end
 end
 
@@ -435,17 +463,21 @@ def copy_cuda_dtoh_reply_chunk!(
       when Ok(s)  then s
       when Err(_) then return cc.CUDA_ERROR_INVALID_VALUE
     end
-    if !cso.cuda_resp_data_slice_ok?(sl.len, step)
+    if sl.len < cso.CUDA_RESP_DATA_HDR_SIZE
       _ = brx.commit_tail!(sl)
       return cc.CUDA_ERROR_INVALID_VALUE
     end
     tag = Mem.volatile_read_u8(sl.addr + cso.CUDA_RESP_DATA_OFF_TAG)
     rc_u32 = Mem.volatile_read_u32(sl.addr + cso.CUDA_RESP_DATA_OFF_RESULT)
     dlen = Mem.volatile_read_u32(sl.addr + cso.CUDA_RESP_DATA_OFF_LEN).to_u64
-    if tag != rpc.RESP_TAG_DATA || rc_u32 != cc.CUDA_SUCCESS || dlen != step
+    if tag != rpc.RESP_TAG_DATA || rc_u32 != cc.CUDA_SUCCESS
       _ = brx.commit_tail!(sl)
       err_rc = if rc_u32 != cc.CUDA_SUCCESS then rc_u32 else cc.CUDA_ERROR_INVALID_VALUE end
       return err_rc
+    end
+    if !cso.cuda_resp_data_slice_ok?(sl.len, step) || dlen != step
+      _ = brx.commit_tail!(sl)
+      return cc.CUDA_ERROR_INVALID_VALUE
     end
     trusted(reason: "single-copy H2G BulkArena DtoH directly into caller host pointer") do
       ffi.memmove!(dst_p, ffi.u64_to_ptr(sl.addr + cso.CUDA_RESP_DATA_HDR_SIZE), step)
@@ -453,15 +485,16 @@ def copy_cuda_dtoh_reply_chunk!(
     _ = brx.commit_tail!(sl)
     return cc.CUDA_SUCCESS
   end
-  return cc.CUDA_ERROR_INVALID_VALUE if !cso.cuda_resp_data_slice_ok?(plen, step)
+  return cc.CUDA_ERROR_INVALID_VALUE if plen < cso.CUDA_RESP_DATA_HDR_SIZE
   p_base = rx_addr + SHM_PKT_HDR_SIZE
   tag = Mem.volatile_read_u8(p_base + cso.CUDA_RESP_DATA_OFF_TAG)
   rc_u32 = Mem.volatile_read_u32(p_base + cso.CUDA_RESP_DATA_OFF_RESULT)
   dlen = Mem.volatile_read_u32(p_base + cso.CUDA_RESP_DATA_OFF_LEN).to_u64
-  if tag != rpc.RESP_TAG_DATA || rc_u32 != cc.CUDA_SUCCESS || dlen != step
+  if tag != rpc.RESP_TAG_DATA || rc_u32 != cc.CUDA_SUCCESS
     err_rc = if rc_u32 != cc.CUDA_SUCCESS then rc_u32 else cc.CUDA_ERROR_INVALID_VALUE end
     return err_rc
   end
+  return cc.CUDA_ERROR_INVALID_VALUE if !cso.cuda_resp_data_slice_ok?(plen, step) || dlen != step
   trusted(reason: "single-copy inline SHM DtoH directly into caller host pointer") do
     ffi.memmove!(dst_p, ffi.u64_to_ptr(p_base + cso.CUDA_RESP_DATA_HDR_SIZE), step)
   end
@@ -550,6 +583,8 @@ pub def raw_shm_recv_cuda_dtoh_raw!(
                 return Err(rc_copy) if rc_copy != cc.CUDA_SUCCESS
                 got_reply = true
                 break
+              else
+                discard_cuda_h2g_bulk_ref!(raw, hdr.flags, hdr.payload_len.to_u64, rx_addr, rx_cap)
               end
             when None then
               break if !cuda_shm_adaptive_wait_step(start_ns, deadline, mut spins, mut yields, mut slp)
@@ -832,6 +867,8 @@ pub def raw_shm_call_cuda_rpc_into_scratch!(
           when Some(hdr) then
             if (hdr.flags & op.FLAG_ASYNC_EVENT) == 0_u16 && hdr.seq_id == seq
               return decode_cuda_shm_rpc_reply!(raw, hdr.flags, hdr.payload_len.to_u64, rx_addr, rx_cap)
+            else
+              discard_cuda_h2g_bulk_ref!(raw, hdr.flags, hdr.payload_len.to_u64, rx_addr, rx_cap)
             end
           when None then
             break if !cuda_shm_adaptive_wait_step(start_ns, deadline, mut spins, mut yields, mut slp)
@@ -1393,7 +1430,8 @@ impl CudaTransportClient
     params: Array[Array[UInt8]],
     extra_buf: Bytes
   ) -> UInt32
-    if !cc.cuda_grid_launch_dims_valid?(
+    if gx > 2147483647_u32 || gy > 65535_u32 || gz > 65535_u32 || bz > 64_u32 ||
+       !cc.cuda_grid_launch_dims_valid?(
       gx.to_u64, gy.to_u64, gz.to_u64,
       bx.to_u64, by.to_u64, bz.to_u64,
       shared_mem_bytes.to_u64

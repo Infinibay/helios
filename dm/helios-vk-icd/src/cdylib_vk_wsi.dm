@@ -41,7 +41,7 @@ def alloc_sc_slot -> Int64
     for i in 0...MAX_SWAPCHAINS
       return i if Mem.volatile_read_u64(Ffi.ptr_add(Mem.addr_of(G_SC_HANDLES), i * 8)) == 0_u64
     end
-    0
+    -1
   end
 end
 
@@ -133,6 +133,10 @@ def live_vk_create_swapchain_khr(_dev: RawPtr, p_ci: RawPtr, _p_alloc: RawPtr, p
     if u != 0_u32 then usage = u end
   end
   slot = alloc_sc_slot
+  if slot < 0
+    st.release_lock!
+    return sc.VK_ERROR_OUT_OF_HOST_MEMORY
+  end
   mut handles = Array[ph.HeliosHandle].with_capacity(img_cnt.to_size)
   for i in 0...img_cnt.to_i64
     (ih, mh) = create_and_bind_wsi_image_locked!(w, h, fmt, usage)
@@ -276,9 +280,11 @@ def live_vk_acquire_next_image2_khr(dev: RawPtr, p_info: RawPtr, p_idx: RawPtr) 
 end
 
 #[extern_c(no_unwind)]
-def live_vk_queue_present_khr(_queue: RawPtr, p_info: RawPtr) -> Int32
+def live_vk_queue_present_khr(queue: RawPtr, p_info: RawPtr) -> Int32
   return sc.VK_ERROR_INITIALIZATION_FAILED if Ffi.null?(p_info)
   st.acquire_lock!
+  qf_idx = st.queue_family_from_ptr(queue)
+  q_idx = st.queue_index_from_ptr(queue)
   off = vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())
   w_cnt = Mem.volatile_read_u32(Ffi.ptr_add(p_info, off + vko.VK_PRESENT_OFF_WAIT_CNT))
   p_wsems_u64 = Mem.volatile_read_u64(Ffi.ptr_add(p_info, off + vko.VK_PRESENT_OFF_PWAIT_SEMS))
@@ -287,10 +293,10 @@ def live_vk_queue_present_khr(_queue: RawPtr, p_info: RawPtr) -> Int32
   p_idxs_u64 = Mem.volatile_read_u64(Ffi.ptr_add(p_info, off + vko.VK_PRESENT_OFF_PINDICES))
   p_res_u64 = Mem.volatile_read_u64(Ffi.ptr_add(p_info, off + vko.VK_PRESENT_OFF_PRESULTS))
   if st.live_connected? && w_cnt > 0_u32 && p_wsems_u64 != 0_u64
-    # Consume binary wait semaphores cleanly on host queue before OP_WSI_PRESENT readback
+    # Consume binary wait semaphores cleanly on the target host queue before OP_WSI_PRESENT
     safe_w = if w_cnt > 8_u32 then 8_u32 else w_cnt end
     mut sbw = pcodec.BinWriter.with_capacity(64_u64 + safe_w.to_u64 * 24_u64)
-    sbw.write_u32!(0_u32); sbw.write_u32!(0_u32)
+    sbw.write_u32!(qf_idx); sbw.write_u32!(q_idx)
     sbw.write_u64!(0_u64); sbw.write_u64!(0_u64)
     sbw.write_u32!(safe_w)
     pw = trusted(reason: "read VkPresentInfoKHR.pWaitSemaphores") do ffi.u64_to_ptr(p_wsems_u64) end
@@ -301,8 +307,8 @@ def live_vk_queue_present_khr(_queue: RawPtr, p_info: RawPtr) -> Int32
     end
     sbw.write_u32!(0_u32); sbw.write_u32!(0_u32)
     _ = st.live_call_rpc!(op.OP_VK_QUEUE_SUBMIT2, st.dev_ctx_id, sbw.buf.as_bytes)
-    _ = st.live_call_rpc!(op.OP_VK_DEVICE_WAIT_IDLE, st.dev_ctx_id, Array[UInt8].new.as_bytes)
   end
+  mut overall_rc: Int32 = sc.VK_SUCCESS
   if st.live_connected? && sc_cnt > 0_u32 && p_scs_u64 != 0_u64 && p_idxs_u64 != 0_u64
     p_scs = trusted(reason: "read VkPresentInfoKHR.pSwapchains") do ffi.u64_to_ptr(p_scs_u64) end
     p_idxs = trusted(reason: "read VkPresentInfoKHR.pImageIndices") do ffi.u64_to_ptr(p_idxs_u64) end
@@ -312,8 +318,8 @@ def live_vk_queue_present_khr(_queue: RawPtr, p_info: RawPtr) -> Int32
       img_idx = Mem.volatile_read_u32(Ffi.ptr_add(p_idxs, si * 4))
       preq = pp.WsiPresentReq.new(
         swapchain_handle: ph.HeliosHandle.from_raw(sc_h),
-        queue_family_index: 0_u32,
-        queue_index: 0_u32,
+        queue_family_index: qf_idx,
+        queue_index: q_idx,
         image_index: img_idx,
         mode: pp.PresentMode::ReadbackStream,
         flags: 0_u16,
@@ -324,16 +330,28 @@ def live_vk_queue_present_khr(_queue: RawPtr, p_info: RawPtr) -> Int32
       )
       mut bw = pcodec.BinWriter.with_capacity(32_u64)
       preq.encode(mut bw)
-      _ = st.live_call_rpc!(op.OP_WSI_PRESENT, st.dev_ctx_id, bw.buf.as_bytes)
+      mut item_rc: Int32 = sc.VK_SUCCESS
+      match st.live_call_rpc!(op.OP_WSI_PRESENT, st.dev_ctx_id, bw.buf.as_bytes)
+        when Ok(rep) then
+          if rep.size >= 4_u64
+            mut br = pcodec.BinReader.from_bytes(rep.as_bytes)
+            match br.read_i32!
+              when Ok(rc_v) then item_rc = rc_v
+              when Err(_)   then
+            end
+          end
+        when Err(_) then item_rc = sc.VK_ERROR_DEVICE_LOST
+      end
+      if item_rc != sc.VK_SUCCESS && overall_rc == sc.VK_SUCCESS then overall_rc = item_rc end
       if p_res_u64 != 0_u64
-        trusted(reason: "write VK_SUCCESS to VkPresentInfoKHR.pResults[i]") do
-          Mem.volatile_write_u32(Ffi.ptr_add(ffi.u64_to_ptr(p_res_u64), si * 4), 0_u32)
+        trusted(reason: "write VkResult to VkPresentInfoKHR.pResults[i]") do
+          Mem.volatile_write_u32(Ffi.ptr_add(ffi.u64_to_ptr(p_res_u64), si * 4), item_rc.to_u32)
         end
       end
     end
   end
   st.release_lock!
-  sc.VK_SUCCESS
+  overall_rc
 end
 
 pub def resolve_wsi_proc(p_name: RawPtr) -> RawPtr

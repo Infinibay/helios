@@ -18,8 +18,10 @@ DRV_EXPORTS="DrvValidateVersion,DrvSetCallbackProcs,DrvDescribePixelFormat,DrvSe
 
 cd "${SCRIPT_DIR}"
 
-echo "=== [1/5] Layer A: dm check + formal verification (--all-modules --audit-specs) ==="
+echo "=== [1/5] Layer A: dm check (Linux + Win64 + Win32) + formal verification (--all-modules --audit-specs) ==="
 "${DM_BIN}" check src/main.dm
+"${DM_BIN}" check --target x86_64-pc-windows-gnu src/dll_entry.dm
+"${DM_BIN}" check --target i686-pc-windows-gnu src/dll_entry.dm
 if [[ -f specs.lock ]]; then
   "${DM_BIN}" verify --all-modules --audit-specs --check-lock specs.lock src/main.dm
 else

@@ -196,6 +196,20 @@ def push_ctx_id!(cid: UInt64)
   end
 end
 
+def set_current_ctx_id!(cid: UInt64)
+  trusted(reason: "replace top CUDA context id on current stack per cuCtxSetCurrent") do
+    d = Mem.volatile_read_u64(Mem.addr_of(G_CTX_DEPTH))
+    if d == 0_u64
+      Mem.volatile_write_u64(Mem.addr_of(G_CTX_STACK), cid)
+      Mem.volatile_write_u64(Mem.addr_of(G_CTX_DEPTH), 1_u64)
+    else
+      idx = if d <= 8_u64 then (d - 1_u64).to_i64 else 7 end
+      Mem.volatile_write_u64(Ffi.ptr_add(Mem.addr_of(G_CTX_STACK), idx * 8), cid)
+    end
+    Mem.volatile_write_u32(Mem.addr_of(G_CTX_UNBOUND), 0_u32)
+  end
+end
+
 def pop_ctx_id! -> UInt64
   trusted(reason: "pop top CUDA context id from current stack") do
     d = Mem.volatile_read_u64(Mem.addr_of(G_CTX_DEPTH))
@@ -632,11 +646,12 @@ pub def live_cu_ctx_set_current(ctx: RawPtr) -> UInt32
   cid = ptr_to_id(ctx)
   lock_cuda!
   if cid == 0_u64
+    _ = pop_ctx_id!
     trusted(reason: "unbind current CUDA context") do
       Mem.volatile_write_u32(Mem.addr_of(G_CTX_UNBOUND), 1_u32)
     end
   else
-    push_ctx_id!(cid)
+    set_current_ctx_id!(cid)
   end
   unlock_cuda!
   cc.CUDA_SUCCESS
@@ -647,7 +662,10 @@ end
 pub def live_cu_ctx_get_current(p_ctx: RawPtr) -> UInt32
   return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
   return cc.CUDA_ERROR_INVALID_VALUE if Ffi.null?(p_ctx)
-  Mem.volatile_write_u64(p_ctx, current_ctx_id)
+  lock_cuda!
+  cid = current_ctx_id
+  unlock_cuda!
+  Mem.volatile_write_u64(p_ctx, cid)
   cc.CUDA_SUCCESS
 end
 
@@ -1081,6 +1099,9 @@ def do_memcpy_htod!(dst_dptr: UInt64, src_host: RawPtr, byte_count: UInt64, stre
         unlock_cuda!
         return cc.CUDA_SUCCESS
       when Err(e) then
+        trusted(reason: "advance CUDA RPC seq past failed multi-chunk SHM HtoD to avoid seq_id reuse") do
+          Mem.volatile_write_u64(Mem.addr_of(G_CUDA_NEXT_SEQ), seq + (byte_count / 4096_u64) + 16_u64)
+        end
         unlock_cuda!
         return e
     end
@@ -1152,6 +1173,9 @@ def do_memcpy_dtoh!(dst_host: RawPtr, src_dptr: UInt64, byte_count: UInt64, stre
         unlock_cuda!
         return cc.CUDA_SUCCESS
       when Err(e) then
+        trusted(reason: "advance CUDA RPC seq past failed multi-chunk SHM DtoH to avoid seq_id reuse") do
+          Mem.volatile_write_u64(Mem.addr_of(G_CUDA_NEXT_SEQ), seq + (byte_count / 4096_u64) + 16_u64)
+        end
         dmask = trusted(reason: "read cached CUDA debug mask") do Mem.volatile_read_u32(Mem.addr_of(G_CUDA_DEBUG_MASK)) end
         if dt.trace_enabled?(dmask, dt.TRACE_GPU)
           dt.log_error_line(dt.format_cuda_error("helios-cuda-icd", cid, "cuMemcpyDtoH", e, "bytes=#{byte_count}"))
@@ -1298,19 +1322,65 @@ def read_module_image_bytes(image: RawPtr) -> Option[Array[UInt8]]
   m2 = Mem.volatile_read_u8(Ffi.ptr_add(image, 2))
   m3 = Mem.volatile_read_u8(Ffi.ptr_add(image, 3))
   magic = m0.to_u32 | (m1.to_u32 << 8_u32) | (m2.to_u32 << 16_u32) | (m3.to_u32 << 24_u32)
+  mut img_ptr = image
   mut img_len: UInt64 = 0_u64
+  if magic == 0x466243B1_u32
+    # NVIDIA __fatBinC_Wrapper_t: { u32 magic, u32 version, void* data, void* filename_or_fatbins }
+    inner_u64 = Mem.volatile_read_u64(Ffi.ptr_add(image, 8))
+    return None if inner_u64 == 0_u64
+    img_ptr = trusted(reason: "dereference __fatBinC_Wrapper_t.data pointer") do ffi.u64_to_ptr(inner_u64) end
+    m0 = Mem.volatile_read_u8(img_ptr)
+    m1 = Mem.volatile_read_u8(Ffi.ptr_add(img_ptr, 1))
+    m2 = Mem.volatile_read_u8(Ffi.ptr_add(img_ptr, 2))
+    m3 = Mem.volatile_read_u8(Ffi.ptr_add(img_ptr, 3))
+    magic = m0.to_u32 | (m1.to_u32 << 8_u32) | (m2.to_u32 << 16_u32) | (m3.to_u32 << 24_u32)
+  end
   if magic == cso.CUDA_FATBIN_MAGIC
-    hdr_sz = Mem.volatile_read_u16(Ffi.ptr_add(image, cso.CUDA_FATBIN_OFF_HDR_SIZE)).to_u64
-    fat_sz = Mem.volatile_read_u64(Ffi.ptr_add(image, cso.CUDA_FATBIN_OFF_PAYLOAD_SIZE))
+    hdr_sz = Mem.volatile_read_u16(Ffi.ptr_add(img_ptr, cso.CUDA_FATBIN_OFF_HDR_SIZE)).to_u64
+    fat_sz = Mem.volatile_read_u64(Ffi.ptr_add(img_ptr, cso.CUDA_FATBIN_OFF_PAYLOAD_SIZE))
     match cc.cuda_fatbin_total_len_verified(magic, hdr_sz, fat_sz)
       when Some(t) then img_len = t
       when None    then return None
     end
+  elsif magic == 0x464C457F_u32
+    # ELF64 cubin: compute full image size from ELF64 header, section table, and section extents
+    e_class = Mem.volatile_read_u8(Ffi.ptr_add(img_ptr, 4))
+    return None if e_class != 2_u8
+    e_phoff = Mem.volatile_read_u64(Ffi.ptr_add(img_ptr, 32))
+    e_shoff = Mem.volatile_read_u64(Ffi.ptr_add(img_ptr, 40))
+    e_phentsize = Mem.volatile_read_u16(Ffi.ptr_add(img_ptr, 54)).to_u64
+    e_phnum = Mem.volatile_read_u16(Ffi.ptr_add(img_ptr, 56)).to_u64
+    e_shentsize = Mem.volatile_read_u16(Ffi.ptr_add(img_ptr, 58)).to_u64
+    e_shnum = Mem.volatile_read_u16(Ffi.ptr_add(img_ptr, 60)).to_u64
+    mut max_end: UInt64 = 64_u64
+    if e_phoff > 0_u64 && e_phentsize > 0_u64 && e_phnum > 0_u64 && e_phnum <= 256_u64
+      ph_end = e_phoff + e_phentsize * e_phnum
+      if ph_end > max_end then max_end = ph_end end
+    end
+    if e_shoff > 0_u64 && e_shentsize >= 64_u64 && e_shnum > 0_u64 && e_shnum <= 4096_u64
+      sh_tbl_end = e_shoff + e_shentsize * e_shnum
+      if sh_tbl_end > max_end then max_end = sh_tbl_end end
+      if sh_tbl_end <= 67108864_u64
+        for si in 0_u64...e_shnum
+          sh_base = e_shoff + si * e_shentsize
+          sh_type = Mem.volatile_read_u32(Ffi.ptr_add(img_ptr, (sh_base + 4_u64).to_i64))
+          next if sh_type == 8_u32 # SHT_NOBITS occupies no file bytes
+          sh_off = Mem.volatile_read_u64(Ffi.ptr_add(img_ptr, (sh_base + 24_u64).to_i64))
+          sh_sz = Mem.volatile_read_u64(Ffi.ptr_add(img_ptr, (sh_base + 32_u64).to_i64))
+          if sh_off <= 67108864_u64 && sh_sz <= 67108864_u64
+            sec_end = sh_off + sh_sz
+            if sec_end > max_end then max_end = sec_end end
+          end
+        end
+      end
+    end
+    return None if max_end == 0_u64 || max_end > 67108864_u64
+    img_len = max_end
   else
     # NUL-terminated PTX text (capped at 16 MiB)
     mut len: Int64 = 0
     while len < cso.CUDA_MAX_PTX_SCAN_BYTES
-      b = Mem.volatile_read_u8(Ffi.ptr_add(image, len))
+      b = Mem.volatile_read_u8(Ffi.ptr_add(img_ptr, len))
       len += 1
       break if b == 0_u8
     end
@@ -1320,7 +1390,7 @@ def read_module_image_bytes(image: RawPtr) -> Option[Array[UInt8]]
   mut out = Array[UInt8].with_capacity(img_len.to_size)
   out.resize!(img_len.to_size)
   trusted(reason: "copy cuModuleLoadData image into RPC buffer") do
-    ffi.memmove!(out.as_mut_ptr, image, img_len)
+    ffi.memmove!(out.as_mut_ptr, img_ptr, img_len)
   end
   Some(out)
 end
@@ -1483,6 +1553,33 @@ def try_fast_shm_launch_kernel!(
   Some(transport.raw_shm_send_cuda_raw_ptr!(load_cuda_raw_shm, op.OP_CUDA_LAUNCH_KERNEL, seq, scratch_addr, pos.to_u64))
 end
 
+def parse_launch_extra_buffer(extra: RawPtr) -> Option[Array[UInt8]]
+  return None if Ffi.null?(extra)
+  mut buf_u64: UInt64 = 0_u64
+  mut size_u64: UInt64 = 0_u64
+  mut idx: Int64 = 0
+  while idx < 32
+    tag = Mem.volatile_read_u64(Ffi.ptr_add(extra, idx * 8))
+    break if tag == 0_u64 # CU_LAUNCH_PARAM_END
+    val = Mem.volatile_read_u64(Ffi.ptr_add(extra, (idx + 1) * 8))
+    if tag == 1_u64 # CU_LAUNCH_PARAM_BUFFER_POINTER
+      buf_u64 = val
+    elsif tag == 2_u64 # CU_LAUNCH_PARAM_BUFFER_SIZE
+      if val != 0_u64
+        size_u64 = Mem.volatile_read_u64(trusted(reason: "read CU_LAUNCH_PARAM_BUFFER_SIZE size_t*") do ffi.u64_to_ptr(val) end)
+      end
+    end
+    idx += 2
+  end
+  return None if buf_u64 == 0_u64 || size_u64 == 0_u64 || size_u64 > 65536_u64
+  mut out = Array[UInt8].with_capacity(size_u64.to_size)
+  out.resize!(size_u64.to_size)
+  trusted(reason: "copy CU_LAUNCH_PARAM_BUFFER_POINTER extra buffer for cuLaunchKernel") do
+    ffi.memmove!(out.as_mut_ptr, ffi.u64_to_ptr(buf_u64), size_u64)
+  end
+  Some(out)
+end
+
 #[export("cuLaunchKernel")]
 #[extern_c(no_unwind)]
 pub def live_cu_launch_kernel(
@@ -1492,22 +1589,25 @@ pub def live_cu_launch_kernel(
   shared_mem: UInt32,
   hstream: RawPtr,
   kernel_params: RawPtr,
-  _extra: RawPtr
+  extra: RawPtr
 ) -> UInt32
   return cc.CUDA_ERROR_NOT_INITIALIZED if !is_cuda_init?
   fid = ptr_to_id(f)
   return cc.CUDA_ERROR_INVALID_HANDLE if fid == 0_u64
   cid = current_ctx_id
   return CUDA_ERROR_INVALID_CONTEXT if cid == 0_u64
+  return cc.CUDA_ERROR_INVALID_VALUE if gx > 2147483647_u32 || gy > 65535_u32 || gz > 65535_u32 || bz > 64_u32
   return cc.CUDA_ERROR_INVALID_VALUE if !cc.cuda_grid_launch_dims_valid?(
     gx.to_u64, gy.to_u64, gz.to_u64, bx.to_u64, by.to_u64, bz.to_u64, shared_mem.to_u64
   )
+  extra_opt = if Ffi.null?(kernel_params) && !Ffi.null?(extra) then parse_launch_extra_buffer(extra) else None end
+  has_extra = extra_opt.some?
   lock_cuda!
   kind = trusted(reason: "check SHM transport for zero-alloc launch fast path") do
     Mem.volatile_read_u32(Mem.addr_of(G_CUDA_TRANSPORT_KIND))
   end
   stream_id = ptr_to_id(hstream)
-  if kind == transport.TRANSPORT_SHM
+  if kind == transport.TRANSPORT_SHM && !has_extra
     cslot = if Ffi.null?(kernel_params) then -1 else find_cached_param_slot(fid) end
     if Ffi.null?(kernel_params) || cslot >= 0
       if fast_rc = try_fast_shm_launch_kernel!(cid, fid, gx, gy, gz, bx, by, bz, shared_mem, stream_id, kernel_params, cslot)
@@ -1520,25 +1620,29 @@ pub def live_cu_launch_kernel(
     when Some(c) then c
     when None    then unlock_cuda!; return cc.CUDA_ERROR_NO_DEVICE
   end
-  mut p_sizes = Array[UInt32].new
-  if !Ffi.null?(kernel_params)
-    match lookup_cached_param_sizes(fid)
-      when Some(cached) then
-        p_sizes = cached
-      when None then
-        pinfo = match cli.live_func_get_param_info!(cid, fid)
-          when Ok(pi) then pi
-          when Err(e) then return_live_client!(mut cli); unlock_cuda!; return e
-        end
-        store_cached_param_sizes!(fid, pinfo.sizes)
-        p_sizes = pinfo.sizes
+  pkt = if eb = extra_opt
+    rpc.encode_launch_kernel_req(cid, fid, gx, gy, gz, bx, by, bz, shared_mem, stream_id, Array[Array[UInt8]].new, eb.as_bytes)
+  else
+    mut p_sizes = Array[UInt32].new
+    if !Ffi.null?(kernel_params)
+      match lookup_cached_param_sizes(fid)
+        when Some(cached) then
+          p_sizes = cached
+        when None then
+          pinfo = match cli.live_func_get_param_info!(cid, fid)
+            when Ok(pi) then pi
+            when Err(e) then return_live_client!(mut cli); unlock_cuda!; return e
+          end
+          store_cached_param_sizes!(fid, pinfo.sizes)
+          p_sizes = pinfo.sizes
+      end
     end
-  end
-  pkt = match rpc.encode_launch_kernel_raw_ptrs(
-    cid, fid, gx, gy, gz, bx, by, bz, shared_mem, stream_id, p_sizes.size.to_u32, p_sizes, kernel_params
-  )
-    when Ok(w)  then w
-    when Err(e) then return_live_client!(mut cli); unlock_cuda!; return e
+    match rpc.encode_launch_kernel_raw_ptrs(
+      cid, fid, gx, gy, gz, bx, by, bz, shared_mem, stream_id, p_sizes.size.to_u32, p_sizes, kernel_params
+    )
+      when Ok(w)  then w
+      when Err(e) then return_live_client!(mut cli); unlock_cuda!; return e
+    end
   end
   rc = cli.call_cuda_async!(pkt)
   return_live_client!(mut cli)
@@ -1844,9 +1948,15 @@ end
 #[extern_c(no_unwind)]
 pub def live_cu_get_proc_address_v2(p_sym: RawPtr, pp_fn: RawPtr, cuda_ver: Int32, flags: UInt64, p_status: RawPtr) -> UInt32
   rc = live_cu_get_proc_address(p_sym, pp_fn, cuda_ver, flags)
-  if !Ffi.null?(p_status)
-    Mem.volatile_write_u32(p_status, if rc == cc.CUDA_SUCCESS then 0_u32 else 2_u32 end)
+  if rc == cc.CUDA_SUCCESS
+    if !Ffi.null?(p_status) then Mem.volatile_write_u32(p_status, 0_u32) end
+    return cc.CUDA_SUCCESS
   end
+  if rc == cc.CUDA_ERROR_NOT_FOUND
+    if !Ffi.null?(p_status) then Mem.volatile_write_u32(p_status, 1_u32) end # CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND
+    return cc.CUDA_SUCCESS
+  end
+  if !Ffi.null?(p_status) then Mem.volatile_write_u32(p_status, 1_u32) end
   rc
 end
 

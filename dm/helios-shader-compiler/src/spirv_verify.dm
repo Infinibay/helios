@@ -136,19 +136,48 @@ def opcode_result_id_offset(opcode: UInt32) -> Int64
         opcode == ops.OP_UNDEF || opcode == ops.OP_BITCAST || opcode == ops.OP_SELECT ||
         opcode == ops.OP_COMPOSITE_CONSTRUCT || opcode == ops.OP_COMPOSITE_EXTRACT ||
         opcode == ops.OP_COMPOSITE_INSERT || opcode == ops.OP_VECTOR_SHUFFLE ||
+        opcode == ops.OP_VECTOR_EXTRACT_DYNAMIC || opcode == ops.OP_VECTOR_INSERT_DYNAMIC ||
+        opcode == ops.OP_ARRAY_LENGTH ||
         opcode == ops.OP_SAMPLED_IMAGE || opcode == ops.OP_IMAGE_SAMPLE_IMPLICIT_LOD ||
-        opcode == ops.OP_IMAGE_SAMPLE_EXPLICIT_LOD || opcode == ops.OP_IMAGE_FETCH ||
-        opcode == ops.OP_IMAGE_GATHER || opcode == ops.OP_IMAGE_READ ||
+        opcode == ops.OP_IMAGE_SAMPLE_EXPLICIT_LOD || opcode == ops.OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD ||
+        opcode == ops.OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD || opcode == ops.OP_IMAGE_FETCH ||
+        opcode == ops.OP_IMAGE_GATHER || opcode == ops.OP_IMAGE_DREF_GATHER || opcode == ops.OP_IMAGE_READ ||
+        opcode == ops.OP_IMAGE_QUERY_SIZE_LOD || opcode == ops.OP_IMAGE_QUERY_SIZE ||
+        opcode == ops.OP_IMAGE_QUERY_LOD || opcode == ops.OP_IMAGE_QUERY_LEVELS || opcode == ops.OP_IMAGE_QUERY_SAMPLES ||
         opcode == ops.OP_CONVERT_F_TO_U || opcode == ops.OP_CONVERT_F_TO_S ||
         opcode == ops.OP_CONVERT_S_TO_F || opcode == ops.OP_CONVERT_U_TO_F ||
+        opcode == ops.OP_U_CONVERT || opcode == ops.OP_S_CONVERT || opcode == ops.OP_F_CONVERT ||
         opcode == ops.OP_F_NEGATE || opcode == ops.OP_S_NEGATE ||
         opcode == ops.OP_I_ADD || opcode == ops.OP_F_ADD || opcode == ops.OP_I_SUB || opcode == ops.OP_F_SUB ||
         opcode == ops.OP_I_MUL || opcode == ops.OP_F_MUL || opcode == ops.OP_U_DIV || opcode == ops.OP_S_DIV ||
-        opcode == ops.OP_F_DIV || opcode == ops.OP_DOT
+        opcode == ops.OP_F_DIV || opcode == ops.OP_U_MOD || opcode == ops.OP_S_REM || opcode == ops.OP_S_MOD ||
+        opcode == ops.OP_F_REM || opcode == ops.OP_F_MOD ||
+        opcode == ops.OP_VECTOR_TIMES_SCALAR || opcode == ops.OP_MATRIX_TIMES_SCALAR ||
+        opcode == ops.OP_VECTOR_TIMES_MATRIX || opcode == ops.OP_MATRIX_TIMES_VECTOR ||
+        opcode == ops.OP_MATRIX_TIMES_MATRIX || opcode == ops.OP_DOT ||
+        opcode == ops.OP_I_ADD_CARRY || opcode == ops.OP_I_SUB_BORROW ||
+        opcode == ops.OP_U_MUL_EXTENDED || opcode == ops.OP_S_MUL_EXTENDED ||
+        opcode == ops.OP_ANY || opcode == ops.OP_ALL || opcode == ops.OP_IS_NAN || opcode == ops.OP_IS_INF ||
+        (opcode >= ops.OP_LOGICAL_EQUAL && opcode <= ops.OP_BIT_COUNT) ||
+        (opcode >= ops.OP_DPDX && opcode <= ops.OP_DPDY_COARSE) ||
+        (opcode >= ops.OP_ATOMIC_LOAD && opcode <= ops.OP_ATOMIC_XOR && opcode != ops.OP_ATOMIC_STORE) ||
+        (opcode >= ops.OP_GROUP_NON_UNIFORM_ELECT && opcode <= ops.OP_GROUP_NON_UNIFORM_QUAD_SWAP) ||
+        opcode == ops.OP_IS_HELPER_INVOCATION_EXT
     2
   else
     0
   end
+end
+
+def words_match_utf8_ext?(words: Array[UInt32], start: Int64, word_len: Int64, target: StrView) -> Bool
+  enc = ops.spv_encode_utf8_words(target)
+  return false if word_len != enc.size
+  i: Int64 = 0
+  while i < word_len
+    return false if words[start + i] != enc[i]
+    i += 1
+  end
+  true
 end
 
 pub def validate_spirv_words(words: Array[UInt32]) -> Result[Unit, SpirvCheckError]
@@ -188,7 +217,22 @@ pub def validate_spirv_words(words: Array[UInt32]) -> Result[Unit, SpirvCheckErr
     if spirv_inst_forbids_bda?(opcode, arg0)
       return Err(SpirvCheckError::ForbiddenBdaDetected(arg0))
     end
+    if opcode == ops.OP_EXTENSION && wc >= 2_u64
+      ext_wlen = (wc - 1_u64).to_i64
+      ext_start = idx.to_i64 + 1
+      if words_match_utf8_ext?(words, ext_start, ext_wlen, "SPV_KHR_physical_storage_buffer") ||
+         words_match_utf8_ext?(words, ext_start, ext_wlen, "SPV_EXT_physical_storage_buffer")
+        return Err(SpirvCheckError::ForbiddenBdaDetected(ops.CAP_FORBIDDEN_PHYS_SB_ADDRS))
+      end
+    end
     if opcode == ops.OP_MEMORY_MODEL
+      if wc != 3_u64
+        return Err(SpirvCheckError::TruncatedInstruction(idx))
+      end
+      arg1 = words[(idx + 2_u64).to_i64]
+      if arg1 != ops.MEM_MODEL_GLSL450
+        return Err(SpirvCheckError::ForbiddenBdaDetected(arg1))
+      end
       saw_mem_model = true
     end
     sec = spirv_section_rank(opcode, in_fn)
@@ -215,6 +259,9 @@ pub def validate_spirv_words(words: Array[UInt32]) -> Result[Unit, SpirvCheckErr
 
   if !saw_mem_model
     return Err(SpirvCheckError::MissingMemoryModel)
+  end
+  if in_fn
+    return Err(SpirvCheckError::TruncatedInstruction(total_words))
   end
   Ok(Unit)
 end

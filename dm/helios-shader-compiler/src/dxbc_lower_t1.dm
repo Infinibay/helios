@@ -47,6 +47,29 @@ pub verified total def dxbc_udiv_quot_spec(a: UInt32, b: UInt32) -> res: UInt32
   end
 end
 
+# SPIR-V OpImageQueryLod takes a non-arrayed coordinate (1 for 1D, 2 for 2D, 3 for 3D/Cube).
+pub verified total def dxbc_lod_coord_count(spv_dim: UInt32) -> res: UInt32
+  ensures res >= 1_u32 && res <= 3_u32
+  ensures (spv_dim == 0_u32 ==> res == 1_u32)
+  ensures (spv_dim == 1_u32 ==> res == 2_u32)
+
+  if spv_dim == ops.DIM_1D
+    1_u32
+  elsif spv_dim == ops.DIM_2D
+    2_u32
+  else
+    3_u32
+  end
+end
+
+# Masks MSAA sample index into the 16-entry standard D3D11 sample-position LUT.
+pub verified total def dxbc_samplepos_lut_index(sample_idx: UInt32) -> res: UInt32
+  ensures res == (sample_idx & 15_u32)
+  ensures res < 16_u32
+
+  sample_idx & 15_u32
+end
+
 # ============================================================================
 # 2. Tier-1 Extended Lowering State (Indexable Temps x#[], Switch CFG, Precise)
 # ============================================================================
@@ -176,56 +199,12 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
   u32_ty = ctx.b.ty_u32!
   i32_ty = ctx.b.ty_i32!
 
-  # Handle indexable temp x#[] reads/writes for MOV first if either operand is OPER_INDEXABLE_TEMP
-  if op == dec.D3D_OP_MOV && (inst.operands[0].oper_type == dec.OPER_INDEXABLE_TEMP || inst.operands[1].oper_type == dec.OPER_INDEXABLE_TEMP)
-    src_val = if inst.operands[1].oper_type == dec.OPER_INDEXABLE_TEMP
-      xt = match t1.find_x_temp(inst.operands[1].idx0)
-        when Some(s) then s
-        when None    then return Err(t0.LowerError::InvalidOperand(dec.OPER_INDEXABLE_TEMP))
-      end
-      eidx = ctx.eval_rel_index!(inst.operands[1].rel1, inst.operands[1].idx1)
-      ptr_v4 = ctx.b.ty_ptr!(ops.SC_FUNCTION, v4f)
-      ptr = ctx.b.emit_access_chain!(ptr_v4, xt.var_id, [eidx])
-      raw = ctx.b.emit_load!(v4f, ptr)
-      so = inst.operands[1]
-      if so.swizzle[0] == 0_u32 && so.swizzle[1] == 1_u32 && so.swizzle[2] == 2_u32 && so.swizzle[3] == 3_u32
-        raw
-      else
-        ctx.b.emit_vector_shuffle!(v4f, raw, raw, [so.swizzle[0], so.swizzle[1], so.swizzle[2], so.swizzle[3]])
-      end
-    else
-      try ctx.load_src_f32!(inst.operands[1])
-    end
-
-    if inst.operands[0].oper_type == dec.OPER_INDEXABLE_TEMP
-      xt = match t1.find_x_temp(inst.operands[0].idx0)
-        when Some(s) then s
-        when None    then return Err(t0.LowerError::InvalidOperand(dec.OPER_INDEXABLE_TEMP))
-      end
-      eidx = ctx.eval_rel_index!(inst.operands[0].rel1, inst.operands[0].idx1)
-      ptr_v4 = ctx.b.ty_ptr!(ops.SC_FUNCTION, v4f)
-      ptr = ctx.b.emit_access_chain!(ptr_v4, xt.var_id, [eidx])
-      mask = inst.operands[0].write_mask & 0x0F_u32
-      if mask == 0x0F_u32
-        ctx.b.emit_store!(ptr, src_val)
-      elsif mask != 0_u32
-        old_v = ctx.b.emit_load!(v4f, ptr)
-        l0: UInt32 = if (mask & 1_u32) != 0_u32 then 4_u32 else 0_u32 end
-        l1: UInt32 = if (mask & 2_u32) != 0_u32 then 5_u32 else 1_u32 end
-        l2: UInt32 = if (mask & 4_u32) != 0_u32 then 6_u32 else 2_u32 end
-        l3: UInt32 = if (mask & 8_u32) != 0_u32 then 7_u32 else 3_u32 end
-        merged = ctx.b.emit_vector_shuffle!(v4f, old_v, src_val, [l0, l1, l2, l3])
-        ctx.b.emit_store!(ptr, merged)
-      end
-      return Ok(true)
-    else
-      _ = try ctx.store_dst_f32!(inst.operands[0], src_val, inst.saturate)
-      return Ok(true)
-    end
-  end
+  # Note: OPER_INDEXABLE_TEMP (x#[]) is handled directly in DxbcLowerCtx.load_raw_vec4! / store_dst_f32!
+  # so every Tier 0/1/2 instruction automatically supports x#[] with swizzles, abs/neg, masks & saturate.
 
   # --- Integer ALU ---
   if op == dec.D3D_OP_IADD
+    _ = try t0.need_ops(inst, 3)
     a = try load_src_i32!(mut ctx, inst.operands[1])
     bv = try load_src_i32!(mut ctx, inst.operands[2])
     r = ctx.b.emit_op2!(ops.OP_I_ADD, v4i, a, bv)
@@ -233,35 +212,41 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
     _ = try store_dst_bits!(mut ctx, inst.operands[0], r)
     return Ok(true)
   elsif op == dec.D3D_OP_INEG
+    _ = try t0.need_ops(inst, 2)
     a = try load_src_i32!(mut ctx, inst.operands[1])
     r = ctx.b.emit_op1!(ops.OP_S_NEGATE, v4i, a)
     _ = try store_dst_bits!(mut ctx, inst.operands[0], r)
     return Ok(true)
   elsif op == dec.D3D_OP_IMIN
+    _ = try t0.need_ops(inst, 3)
     a = try load_src_i32!(mut ctx, inst.operands[1])
     bv = try load_src_i32!(mut ctx, inst.operands[2])
     r = ctx.b.emit_glsl2!(ops.GLSL_SMIN, v4i, a, bv)
     _ = try store_dst_bits!(mut ctx, inst.operands[0], r)
     return Ok(true)
   elsif op == dec.D3D_OP_IMAX
+    _ = try t0.need_ops(inst, 3)
     a = try load_src_i32!(mut ctx, inst.operands[1])
     bv = try load_src_i32!(mut ctx, inst.operands[2])
     r = ctx.b.emit_glsl2!(ops.GLSL_SMAX, v4i, a, bv)
     _ = try store_dst_bits!(mut ctx, inst.operands[0], r)
     return Ok(true)
   elsif op == dec.D3D_OP_UMIN
+    _ = try t0.need_ops(inst, 3)
     a = try load_src_u32!(mut ctx, inst.operands[1])
     bv = try load_src_u32!(mut ctx, inst.operands[2])
     r = ctx.b.emit_glsl2!(ops.GLSL_UMIN, v4u, a, bv)
     _ = try store_dst_bits!(mut ctx, inst.operands[0], r)
     return Ok(true)
   elsif op == dec.D3D_OP_UMAX
+    _ = try t0.need_ops(inst, 3)
     a = try load_src_u32!(mut ctx, inst.operands[1])
     bv = try load_src_u32!(mut ctx, inst.operands[2])
     r = ctx.b.emit_glsl2!(ops.GLSL_UMAX, v4u, a, bv)
     _ = try store_dst_bits!(mut ctx, inst.operands[0], r)
     return Ok(true)
   elsif op == dec.D3D_OP_IMAD
+    _ = try t0.need_ops(inst, 4)
     a = try load_src_i32!(mut ctx, inst.operands[1])
     bv = try load_src_i32!(mut ctx, inst.operands[2])
     c = try load_src_i32!(mut ctx, inst.operands[3])
@@ -270,6 +255,7 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
     _ = try store_dst_bits!(mut ctx, inst.operands[0], r)
     return Ok(true)
   elsif op == dec.D3D_OP_UMAD
+    _ = try t0.need_ops(inst, 4)
     a = try load_src_u32!(mut ctx, inst.operands[1])
     bv = try load_src_u32!(mut ctx, inst.operands[2])
     c = try load_src_u32!(mut ctx, inst.operands[3])
@@ -278,6 +264,7 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
     _ = try store_dst_bits!(mut ctx, inst.operands[0], r)
     return Ok(true)
   elsif op == dec.D3D_OP_IMUL || op == dec.D3D_OP_UMUL
+    _ = try t0.need_ops(inst, 4)
     # 2-dest nullable: dst_hi, dst_lo, a, b
     is_signed = op == dec.D3D_OP_IMUL
     vty = if is_signed then v4i else v4u end
@@ -292,6 +279,7 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
     _ = try store_dst_bits!(mut ctx, inst.operands[1], lo)
     return Ok(true)
   elsif op == dec.D3D_OP_UDIV
+    _ = try t0.need_ops(inst, 4)
     # 2-dest nullable with div-by-zero -> 0xFFFFFFFF guard!
     a = try load_src_u32!(mut ctx, inst.operands[2])
     bv = try load_src_u32!(mut ctx, inst.operands[3])
@@ -308,6 +296,7 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
     _ = try store_dst_bits!(mut ctx, inst.operands[1], rm)
     return Ok(true)
   elsif op == dec.D3D_OP_UADDC || op == dec.D3D_OP_USUBB
+    _ = try t0.need_ops(inst, 4)
     # 2-dest: dst_val, dst_carry_or_borrow, a, b
     a = try load_src_u32!(mut ctx, inst.operands[2])
     bv = try load_src_u32!(mut ctx, inst.operands[3])
@@ -320,6 +309,7 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
     _ = try store_dst_bits!(mut ctx, inst.operands[1], cb)
     return Ok(true)
   elsif op == dec.D3D_OP_ISHL || op == dec.D3D_OP_ISHR || op == dec.D3D_OP_USHR
+    _ = try t0.need_ops(inst, 3)
     # Strict D3D11 `& 31` shift mask!
     m31 = emit_vec4_u32_const!(mut ctx.b, 31_u32)
     sh_raw = try load_src_u32!(mut ctx, inst.operands[2])
@@ -341,36 +331,42 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
 
   # --- Integer Compares ---
   elsif op == dec.D3D_OP_IEQ
+    _ = try t0.need_ops(inst, 3)
     a = try load_src_i32!(mut ctx, inst.operands[1])
     bv = try load_src_i32!(mut ctx, inst.operands[2])
     cmp = ctx.b.emit_op2!(ops.OP_I_EQUAL, v4b, a, bv)
     _ = try emit_cmp_to_mask!(mut ctx, inst.operands[0], cmp)
     return Ok(true)
   elsif op == dec.D3D_OP_INE
+    _ = try t0.need_ops(inst, 3)
     a = try load_src_i32!(mut ctx, inst.operands[1])
     bv = try load_src_i32!(mut ctx, inst.operands[2])
     cmp = ctx.b.emit_op2!(ops.OP_I_NOT_EQUAL, v4b, a, bv)
     _ = try emit_cmp_to_mask!(mut ctx, inst.operands[0], cmp)
     return Ok(true)
   elsif op == dec.D3D_OP_ILT
+    _ = try t0.need_ops(inst, 3)
     a = try load_src_i32!(mut ctx, inst.operands[1])
     bv = try load_src_i32!(mut ctx, inst.operands[2])
     cmp = ctx.b.emit_op2!(ops.OP_S_LESS_THAN, v4b, a, bv)
     _ = try emit_cmp_to_mask!(mut ctx, inst.operands[0], cmp)
     return Ok(true)
   elsif op == dec.D3D_OP_IGE
+    _ = try t0.need_ops(inst, 3)
     a = try load_src_i32!(mut ctx, inst.operands[1])
     bv = try load_src_i32!(mut ctx, inst.operands[2])
     cmp = ctx.b.emit_op2!(ops.OP_S_GREATER_THAN_EQUAL, v4b, a, bv)
     _ = try emit_cmp_to_mask!(mut ctx, inst.operands[0], cmp)
     return Ok(true)
   elsif op == dec.D3D_OP_ULT
+    _ = try t0.need_ops(inst, 3)
     a = try load_src_u32!(mut ctx, inst.operands[1])
     bv = try load_src_u32!(mut ctx, inst.operands[2])
     cmp = ctx.b.emit_op2!(ops.OP_U_LESS_THAN, v4b, a, bv)
     _ = try emit_cmp_to_mask!(mut ctx, inst.operands[0], cmp)
     return Ok(true)
   elsif op == dec.D3D_OP_UGE
+    _ = try t0.need_ops(inst, 3)
     a = try load_src_u32!(mut ctx, inst.operands[1])
     bv = try load_src_u32!(mut ctx, inst.operands[2])
     cmp = ctx.b.emit_op2!(ops.OP_U_GREATER_THAN_EQUAL, v4b, a, bv)
@@ -379,6 +375,7 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
 
   # --- Bitwise & Bit-Manipulation Ops ---
   elsif op == dec.D3D_OP_AND || op == dec.D3D_OP_OR || op == dec.D3D_OP_XOR
+    _ = try t0.need_ops(inst, 3)
     a = try load_src_u32!(mut ctx, inst.operands[1])
     bv = try load_src_u32!(mut ctx, inst.operands[2])
     spv_op = if op == dec.D3D_OP_AND then ops.OP_BITWISE_AND elsif op == dec.D3D_OP_OR then ops.OP_BITWISE_OR else ops.OP_BITWISE_XOR end
@@ -386,21 +383,25 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
     _ = try store_dst_bits!(mut ctx, inst.operands[0], r)
     return Ok(true)
   elsif op == dec.D3D_OP_NOT
+    _ = try t0.need_ops(inst, 2)
     a = try load_src_u32!(mut ctx, inst.operands[1])
     r = ctx.b.emit_op1!(ops.OP_NOT, v4u, a)
     _ = try store_dst_bits!(mut ctx, inst.operands[0], r)
     return Ok(true)
   elsif op == dec.D3D_OP_BFREV
+    _ = try t0.need_ops(inst, 2)
     a = try load_src_u32!(mut ctx, inst.operands[1])
     r = ctx.b.emit_op1!(ops.OP_BIT_REVERSE, v4u, a)
     _ = try store_dst_bits!(mut ctx, inst.operands[0], r)
     return Ok(true)
   elsif op == dec.D3D_OP_COUNTBITS
+    _ = try t0.need_ops(inst, 2)
     a = try load_src_u32!(mut ctx, inst.operands[1])
     r = ctx.b.emit_op1!(ops.OP_BIT_COUNT, v4u, a)
     _ = try store_dst_bits!(mut ctx, inst.operands[0], r)
     return Ok(true)
   elsif op == dec.D3D_OP_BFI
+    _ = try t0.need_ops(inst, 5)
     # bfi dst, width, offset, insert, base (per-lane OpBitFieldInsert takes scalar offset & count!)
     m31 = ctx.b.const_u32!(31_u32)
     w_v = try load_src_u32!(mut ctx, inst.operands[1])
@@ -421,6 +422,7 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
     _ = try store_dst_bits!(mut ctx, inst.operands[0], res)
     return Ok(true)
   elsif op == dec.D3D_OP_IBFE || op == dec.D3D_OP_UBFE
+    _ = try t0.need_ops(inst, 4)
     is_signed = op == dec.D3D_OP_IBFE
     sty = if is_signed then i32_ty else u32_ty end
     vty = if is_signed then v4i else v4u end
@@ -442,11 +444,13 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
     _ = try store_dst_bits!(mut ctx, inst.operands[0], res)
     return Ok(true)
   elsif op == dec.D3D_OP_FIRSTBIT_LO
+    _ = try t0.need_ops(inst, 2)
     a = try load_src_u32!(mut ctx, inst.operands[1])
     r = ctx.b.emit_glsl1!(ops.GLSL_FIND_ILSB, v4u, a)
     _ = try store_dst_bits!(mut ctx, inst.operands[0], r)
     return Ok(true)
   elsif op == dec.D3D_OP_FIRSTBIT_HI || op == dec.D3D_OP_FIRSTBIT_SHI
+    _ = try t0.need_ops(inst, 2)
     # D3D11 firstbit_hi counts from MSB (31 - msb_pos), returning 0xFFFFFFFF if no bit found
     is_s = op == dec.D3D_OP_FIRSTBIT_SHI
     a = if is_s then try load_src_i32!(mut ctx, inst.operands[1]) else try load_src_u32!(mut ctx, inst.operands[1]) end
@@ -464,6 +468,7 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
 
   # --- Transcendentals & Rounding ---
   elsif op == dec.D3D_OP_SINCOS
+    _ = try t0.need_ops(inst, 3)
     # 2-dest nullable: dst_sin, dst_cos, angle
     ang = try ctx.load_src_f32!(inst.operands[2])
     if inst.operands[0].oper_type != dec.OPER_NULL
@@ -476,18 +481,21 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
     end
     return Ok(true)
   elsif op == dec.D3D_OP_LOG
+    _ = try t0.need_ops(inst, 2)
     # Base-2 log!
     a = try ctx.load_src_f32!(inst.operands[1])
     r = ctx.b.emit_glsl1!(ops.GLSL_LOG2, v4f, a)
     _ = try ctx.store_dst_f32!(inst.operands[0], r, inst.saturate)
     return Ok(true)
   elsif op == dec.D3D_OP_EXP
+    _ = try t0.need_ops(inst, 2)
     # Base-2 exp!
     a = try ctx.load_src_f32!(inst.operands[1])
     r = ctx.b.emit_glsl1!(ops.GLSL_EXP2, v4f, a)
     _ = try ctx.store_dst_f32!(inst.operands[0], r, inst.saturate)
     return Ok(true)
   elsif op == dec.D3D_OP_ROUND_NE || op == dec.D3D_OP_ROUND_NI || op == dec.D3D_OP_ROUND_PI || op == dec.D3D_OP_ROUND_Z || op == dec.D3D_OP_FRC
+    _ = try t0.need_ops(inst, 2)
     a = try ctx.load_src_f32!(inst.operands[1])
     g_op = if op == dec.D3D_OP_ROUND_NE
       ops.GLSL_ROUND_EVEN
@@ -506,26 +514,31 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
 
   # --- Conversions ---
   elsif op == dec.D3D_OP_FTOI
+    _ = try t0.need_ops(inst, 2)
     a = try ctx.load_src_f32!(inst.operands[1])
     r = ctx.b.emit_op1!(ops.OP_CONVERT_F_TO_S, v4i, a)
     _ = try store_dst_bits!(mut ctx, inst.operands[0], r)
     return Ok(true)
   elsif op == dec.D3D_OP_FTOU
+    _ = try t0.need_ops(inst, 2)
     a = try ctx.load_src_f32!(inst.operands[1])
     r = ctx.b.emit_op1!(ops.OP_CONVERT_F_TO_U, v4u, a)
     _ = try store_dst_bits!(mut ctx, inst.operands[0], r)
     return Ok(true)
   elsif op == dec.D3D_OP_ITOF
+    _ = try t0.need_ops(inst, 2)
     a = try load_src_i32!(mut ctx, inst.operands[1])
     r = ctx.b.emit_op1!(ops.OP_CONVERT_S_TO_F, v4f, a)
     _ = try ctx.store_dst_f32!(inst.operands[0], r, inst.saturate)
     return Ok(true)
   elsif op == dec.D3D_OP_UTOF
+    _ = try t0.need_ops(inst, 2)
     a = try load_src_u32!(mut ctx, inst.operands[1])
     r = ctx.b.emit_op1!(ops.OP_CONVERT_U_TO_F, v4f, a)
     _ = try ctx.store_dst_f32!(inst.operands[0], r, inst.saturate)
     return Ok(true)
   elsif op == dec.D3D_OP_F32TOF16
+    _ = try t0.need_ops(inst, 2)
     a = try ctx.load_src_f32!(inst.operands[1])
     v2f = ctx.b.ty_vec2_f32!
     zf = ctx.b.const_f32_bits!(0_u32)
@@ -543,6 +556,7 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
     _ = try store_dst_bits!(mut ctx, inst.operands[0], res)
     return Ok(true)
   elsif op == dec.D3D_OP_F16TOF32
+    _ = try t0.need_ops(inst, 2)
     a = try load_src_u32!(mut ctx, inst.operands[1])
     v2f = ctx.b.ty_vec2_f32!
     lanes = Array[UInt32].with_capacity(4_u64)
@@ -561,6 +575,7 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
   elsif op == dec.D3D_OP_DERIV_RTX || op == dec.D3D_OP_DERIV_RTY ||
         op == dec.D3D_OP_DERIV_RTX_COARSE || op == dec.D3D_OP_DERIV_RTX_FINE ||
         op == dec.D3D_OP_DERIV_RTY_COARSE || op == dec.D3D_OP_DERIV_RTY_FINE
+    _ = try t0.need_ops(inst, 2)
     a = try ctx.load_src_f32!(inst.operands[1])
     spv_op = if op == dec.D3D_OP_DERIV_RTX
       ops.OP_DPDX
@@ -587,7 +602,8 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
   elsif op == dec.D3D_OP_SAMPLE_B || op == dec.D3D_OP_SAMPLE_D || op == dec.D3D_OP_SAMPLE_C || op == dec.D3D_OP_SAMPLE_C_LZ
     _ = try lower_ext_sample!(mut ctx, inst)
     return Ok(true)
-  elsif op == dec.D3D_OP_GATHER4 || op == dec.D3D_OP_GATHER4_C
+  elsif op == dec.D3D_OP_GATHER4 || op == dec.D3D_OP_GATHER4_C ||
+        op == dec.D3D_OP_GATHER4_PO || op == dec.D3D_OP_GATHER4_PO_C
     _ = try lower_gather4!(mut ctx, inst)
     return Ok(true)
   elsif op == dec.D3D_OP_LD_MS
@@ -599,10 +615,14 @@ pub def lower_t1_inst!(mut ctx: t0.DxbcLowerCtx, mut t1: Tier1State, inst: dec.D
   elsif op == dec.D3D_OP_SAMPLE_INFO
     _ = try lower_sampleinfo!(mut ctx, inst)
     return Ok(true)
+  elsif op == dec.D3D_OP_SAMPLE_POS
+    _ = try lower_samplepos!(mut ctx, inst)
+    return Ok(true)
   elsif op == dec.D3D_OP_LOD
     _ = try lower_lod_query!(mut ctx, inst)
     return Ok(true)
   elsif op == dec.D3D_OP_CHECK_ACCESS_FULLY_MAPPED
+    _ = try t0.need_ops(inst, 1)
     ff4 = emit_vec4_u32_const!(mut ctx.b, 0xFFFF_FFFF_u32)
     _ = try store_dst_bits!(mut ctx, inst.operands[0], ff4)
     return Ok(true)
@@ -613,6 +633,7 @@ end
 
 def lower_ext_sample!(mut ctx: t0.DxbcLowerCtx, inst: dec.DxbcInst) -> Result[Unit, t0.LowerError]
   op = inst.opcode
+  _ = try t0.need_ops(inst, if op == dec.D3D_OP_SAMPLE_D then 6 else 5 end)
   v4f = ctx.b.ty_vec4_f32!
   f32_ty = ctx.b.ty_f32!
   coord_v4 = try ctx.load_src_f32!(inst.operands[1])
@@ -647,8 +668,24 @@ def lower_ext_sample!(mut ctx: t0.DxbcLowerCtx, inst: dec.DxbcInst) -> Result[Un
   if op == dec.D3D_OP_SAMPLE_B
     bias_v = try ctx.load_src_f32!(inst.operands[4])
     bias_s = ctx.b.emit_composite_extract!(f32_ty, bias_v, 0_u32)
-    sampled = ctx.b.emit_op_n!(ops.OP_IMAGE_SAMPLE_IMPLICIT_LOD, res_vec_ty, [si, coord, ops.IMG_OP_BIAS, bias_s])
-    ctx.store_dst_f32!(inst.operands[0], sampled, inst.saturate)
+    img_op: UInt32 = ops.IMG_OP_BIAS | (if inst.has_tex_offset then ops.IMG_OP_CONST_OFFSET else 0_u32 end)
+    args = Array[UInt32].with_capacity(6_u64)
+    args.push!(si); args.push!(coord); args.push!(img_op); args.push!(bias_s)
+    if inst.has_tex_offset
+      args.push!(ctx.build_tex_offset_const!(res_b.spv_dim, inst.tex_off_u, inst.tex_off_v, inst.tex_off_w))
+    end
+    sampled = ctx.b.emit_op_n!(ops.OP_IMAGE_SAMPLE_IMPLICIT_LOD, res_vec_ty, args)
+    sampled_f = if res_b.ret_type == decls.RET_UINT || res_b.ret_type == decls.RET_SINT
+      ctx.b.emit_bitcast!(v4f, sampled)
+    else
+      sampled
+    end
+    swiz = if t_op.swizzle[0] == 0_u32 && t_op.swizzle[1] == 1_u32 && t_op.swizzle[2] == 2_u32 && t_op.swizzle[3] == 3_u32
+      sampled_f
+    else
+      ctx.b.emit_vector_shuffle!(v4f, sampled_f, sampled_f, [t_op.swizzle[0], t_op.swizzle[1], t_op.swizzle[2], t_op.swizzle[3]])
+    end
+    ctx.store_dst_f32!(inst.operands[0], swiz, inst.saturate)
   elsif op == dec.D3D_OP_SAMPLE_D
     ddx_v = try ctx.load_src_f32!(inst.operands[4])
     ddy_v = try ctx.load_src_f32!(inst.operands[5])
@@ -667,12 +704,34 @@ def lower_ext_sample!(mut ctx: t0.DxbcLowerCtx, inst: dec.DxbcInst) -> Result[Un
     else
       ctx.b.emit_vector_shuffle!(ctx.b.ty_vec3_f32!, ddy_v, ddy_v, [0_u32, 1_u32, 2_u32])
     end
-    sampled = ctx.b.emit_op_n!(ops.OP_IMAGE_SAMPLE_EXPLICIT_LOD, res_vec_ty, [si, coord, ops.IMG_OP_GRAD, ddx, ddy])
-    ctx.store_dst_f32!(inst.operands[0], sampled, inst.saturate)
+    img_op: UInt32 = ops.IMG_OP_GRAD | (if inst.has_tex_offset then ops.IMG_OP_CONST_OFFSET else 0_u32 end)
+    args = Array[UInt32].with_capacity(7_u64)
+    args.push!(si); args.push!(coord); args.push!(img_op); args.push!(ddx); args.push!(ddy)
+    if inst.has_tex_offset
+      args.push!(ctx.build_tex_offset_const!(res_b.spv_dim, inst.tex_off_u, inst.tex_off_v, inst.tex_off_w))
+    end
+    sampled = ctx.b.emit_op_n!(ops.OP_IMAGE_SAMPLE_EXPLICIT_LOD, res_vec_ty, args)
+    sampled_f = if res_b.ret_type == decls.RET_UINT || res_b.ret_type == decls.RET_SINT
+      ctx.b.emit_bitcast!(v4f, sampled)
+    else
+      sampled
+    end
+    swiz = if t_op.swizzle[0] == 0_u32 && t_op.swizzle[1] == 1_u32 && t_op.swizzle[2] == 2_u32 && t_op.swizzle[3] == 3_u32
+      sampled_f
+    else
+      ctx.b.emit_vector_shuffle!(v4f, sampled_f, sampled_f, [t_op.swizzle[0], t_op.swizzle[1], t_op.swizzle[2], t_op.swizzle[3]])
+    end
+    ctx.store_dst_f32!(inst.operands[0], swiz, inst.saturate)
   elsif op == dec.D3D_OP_SAMPLE_C
     ref_v = try ctx.load_src_f32!(inst.operands[4])
     ref_s = ctx.b.emit_composite_extract!(f32_ty, ref_v, 0_u32)
-    dref = ctx.b.emit_op_n!(ops.OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD, f32_ty, [si, coord, ref_s])
+    args = Array[UInt32].with_capacity(5_u64)
+    args.push!(si); args.push!(coord); args.push!(ref_s)
+    if inst.has_tex_offset
+      args.push!(ops.IMG_OP_CONST_OFFSET)
+      args.push!(ctx.build_tex_offset_const!(res_b.spv_dim, inst.tex_off_u, inst.tex_off_v, inst.tex_off_w))
+    end
+    dref = ctx.b.emit_op_n!(ops.OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD, f32_ty, args)
     splat = ctx.b.emit_composite_construct!(v4f, [dref, dref, dref, dref])
     ctx.store_dst_f32!(inst.operands[0], splat, inst.saturate)
   else
@@ -680,17 +739,35 @@ def lower_ext_sample!(mut ctx: t0.DxbcLowerCtx, inst: dec.DxbcInst) -> Result[Un
     ref_v = try ctx.load_src_f32!(inst.operands[4])
     ref_s = ctx.b.emit_composite_extract!(f32_ty, ref_v, 0_u32)
     z_lod = ctx.b.const_f32_bits!(0_u32)
-    dref = ctx.b.emit_op_n!(ops.OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, f32_ty, [si, coord, ref_s, ops.IMG_OP_LOD, z_lod])
+    img_op: UInt32 = ops.IMG_OP_LOD | (if inst.has_tex_offset then ops.IMG_OP_CONST_OFFSET else 0_u32 end)
+    args = Array[UInt32].with_capacity(7_u64)
+    args.push!(si); args.push!(coord); args.push!(ref_s); args.push!(img_op); args.push!(z_lod)
+    if inst.has_tex_offset
+      args.push!(ctx.build_tex_offset_const!(res_b.spv_dim, inst.tex_off_u, inst.tex_off_v, inst.tex_off_w))
+    end
+    dref = ctx.b.emit_op_n!(ops.OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, f32_ty, args)
     splat = ctx.b.emit_composite_construct!(v4f, [dref, dref, dref, dref])
     ctx.store_dst_f32!(inst.operands[0], splat, inst.saturate)
   end
 end
 
 def lower_gather4!(mut ctx: t0.DxbcLowerCtx, inst: dec.DxbcInst) -> Result[Unit, t0.LowerError]
+  op = inst.opcode
+  is_po = op == dec.D3D_OP_GATHER4_PO || op == dec.D3D_OP_GATHER4_PO_C
+  is_cmp = op == dec.D3D_OP_GATHER4_C || op == dec.D3D_OP_GATHER4_PO_C
+  min_ops: Int64 = if is_po && is_cmp
+    6
+  elsif is_po || is_cmp
+    5
+  else
+    4
+  end
+  _ = try t0.need_ops(inst, min_ops)
   f32_ty = ctx.b.ty_f32!
+  i32_ty = ctx.b.ty_i32!
   coord_v4 = try ctx.load_src_f32!(inst.operands[1])
-  t_op = inst.operands[2]
-  s_op = inst.operands[3]
+  t_op = if is_po then inst.operands[3] else inst.operands[2] end
+  s_op = if is_po then inst.operands[4] else inst.operands[3] end
   res_b = match ctx.find_resource(t_op.idx0)
     when Some(r) then r
     when None    then return Err(t0.LowerError::InvalidOperand(t_op.oper_type))
@@ -715,14 +792,40 @@ def lower_gather4!(mut ctx: t0.DxbcLowerCtx, inst: dec.DxbcInst) -> Result[Unit,
   si = ctx.b.emit_op2!(ops.OP_SAMPLED_IMAGE, si_ty, img, samp)
   res_vec_ty = ctx.b.ty_vec!(res_b.sampled_ty, 4_u32)
 
-  if inst.opcode == dec.D3D_OP_GATHER4_C
-    ref_v = try ctx.load_src_f32!(inst.operands[4])
+  po_off: UInt32 = 0_u32
+  if is_po
+    ctx.b.add_capability!(ops.CAP_IMAGE_GATHER_EXTENDED)
+    off_i4 = try load_src_i32!(mut ctx, inst.operands[2])
+    po_off = ctx.b.emit_vector_shuffle!(ctx.b.ty_vec!(i32_ty, 2_u32), off_i4, off_i4, [0_u32, 1_u32])
+  end
+
+  if is_cmp
+    ref_v = try ctx.load_src_f32!(if is_po then inst.operands[5] else inst.operands[4] end)
     ref_s = ctx.b.emit_composite_extract!(f32_ty, ref_v, 0_u32)
-    g = ctx.b.emit_op_n!(ops.OP_IMAGE_DREF_GATHER, ctx.b.ty_vec4_f32!, [si, coord, ref_s])
+    args = Array[UInt32].with_capacity(5_u64)
+    args.push!(si); args.push!(coord); args.push!(ref_s)
+    if is_po
+      args.push!(ops.IMG_OP_OFFSET)
+      args.push!(po_off)
+    elsif inst.has_tex_offset
+      args.push!(ops.IMG_OP_CONST_OFFSET)
+      args.push!(ctx.build_tex_offset_const!(res_b.spv_dim, inst.tex_off_u, inst.tex_off_v, inst.tex_off_w))
+    end
+    g = ctx.b.emit_op_n!(ops.OP_IMAGE_DREF_GATHER, ctx.b.ty_vec4_f32!, args)
     ctx.store_dst_f32!(inst.operands[0], g, inst.saturate)
   else
-    comp_c = ctx.b.const_u32!(s_op.swizzle[0])
-    g = ctx.b.emit_op_n!(ops.OP_IMAGE_GATHER, res_vec_ty, [si, coord, comp_c])
+    # DXBC SM 5.0 encodes the gather channel (0..3) in the resource operand's swizzle[0] (e.g. t0.y -> 1).
+    comp_c = ctx.b.const_u32!(t_op.swizzle[0])
+    args = Array[UInt32].with_capacity(5_u64)
+    args.push!(si); args.push!(coord); args.push!(comp_c)
+    if is_po
+      args.push!(ops.IMG_OP_OFFSET)
+      args.push!(po_off)
+    elsif inst.has_tex_offset
+      args.push!(ops.IMG_OP_CONST_OFFSET)
+      args.push!(ctx.build_tex_offset_const!(res_b.spv_dim, inst.tex_off_u, inst.tex_off_v, inst.tex_off_w))
+    end
+    g = ctx.b.emit_op_n!(ops.OP_IMAGE_GATHER, res_vec_ty, args)
     g_f = if res_b.ret_type == decls.RET_UINT || res_b.ret_type == decls.RET_SINT
       ctx.b.emit_bitcast!(ctx.b.ty_vec4_f32!, g)
     else
@@ -733,6 +836,7 @@ def lower_gather4!(mut ctx: t0.DxbcLowerCtx, inst: dec.DxbcInst) -> Result[Unit,
 end
 
 def lower_ld_ms!(mut ctx: t0.DxbcLowerCtx, inst: dec.DxbcInst) -> Result[Unit, t0.LowerError]
+  _ = try t0.need_ops(inst, 4)
   i32_ty = ctx.b.ty_i32!
   v4i = ctx.b.ty_vec4_i32!
   coord_f = try ctx.load_src_f32!(inst.operands[1])
@@ -763,8 +867,10 @@ def lower_ld_ms!(mut ctx: t0.DxbcLowerCtx, inst: dec.DxbcInst) -> Result[Unit, t
 end
 
 def lower_resinfo!(mut ctx: t0.DxbcLowerCtx, inst: dec.DxbcInst) -> Result[Unit, t0.LowerError]
+  _ = try t0.need_ops(inst, 3)
   ctx.b.add_capability!(ops.CAP_IMAGE_QUERY)
   u32_ty = ctx.b.ty_u32!
+  f32_ty = ctx.b.ty_f32!
   v4u = ctx.b.ty_vec4_u32!
   v4f = ctx.b.ty_vec4_f32!
   mip_v = try load_src_u32!(mut ctx, inst.operands[1])
@@ -777,7 +883,12 @@ def lower_resinfo!(mut ctx: t0.DxbcLowerCtx, inst: dec.DxbcInst) -> Result[Unit,
 
   img = ctx.b.emit_load!(res_b.img_ty, res_b.var_id)
   z_u = ctx.b.const_u32!(0_u32)
-  cc = t0.res_coord_count(res_b.spv_dim, res_b.arrayed)
+  # OpImageQuerySizeLod returns uvec2 for Cube (uvec3 for CubeArray), unlike sampling coord count (3/4).
+  cc = if res_b.spv_dim == ops.DIM_CUBE
+    2_u32 + res_b.arrayed
+  else
+    t0.res_coord_count(res_b.spv_dim, res_b.arrayed)
+  end
   sz_ty = ctx.b.ty_vec!(u32_ty, cc)
   sz = if res_b.spv_dim == ops.DIM_BUFFER || res_b.ms == 1_u32
     ctx.b.emit_op1!(ops.OP_IMAGE_QUERY_SIZE, sz_ty, img)
@@ -799,6 +910,24 @@ def lower_resinfo!(mut ctx: t0.DxbcLowerCtx, inst: dec.DxbcInst) -> Result[Unit,
   ret_mode = inst.controls & 3_u32
   if ret_mode == 2_u32
     store_dst_bits!(mut ctx, inst.operands[0], res_u)
+  elsif ret_mode == 1_u32
+    one_f = ctx.b.const_f32_bits!(0x3F80_0000_u32)
+    z_f = ctx.b.const_f32_bits!(0_u32)
+    res_f = ctx.b.emit_op1!(ops.OP_CONVERT_U_TO_F, v4f, res_u)
+    rx = ctx.b.emit_op2!(ops.OP_F_DIV, f32_ty, one_f, ctx.b.emit_composite_extract!(f32_ty, res_f, 0_u32))
+    ry = if cc >= 2_u32
+      ctx.b.emit_op2!(ops.OP_F_DIV, f32_ty, one_f, ctx.b.emit_composite_extract!(f32_ty, res_f, 1_u32))
+    else
+      z_f
+    end
+    rz = if cc >= 3_u32
+      ctx.b.emit_op2!(ops.OP_F_DIV, f32_ty, one_f, ctx.b.emit_composite_extract!(f32_ty, res_f, 2_u32))
+    else
+      z_f
+    end
+    rw = ctx.b.emit_composite_extract!(f32_ty, res_f, 3_u32)
+    rcp_v = ctx.b.emit_composite_construct!(v4f, [rx, ry, rz, rw])
+    ctx.store_dst_f32!(inst.operands[0], rcp_v, false)
   else
     res_f = ctx.b.emit_op1!(ops.OP_CONVERT_U_TO_F, v4f, res_u)
     ctx.store_dst_f32!(inst.operands[0], res_f, false)
@@ -806,21 +935,70 @@ def lower_resinfo!(mut ctx: t0.DxbcLowerCtx, inst: dec.DxbcInst) -> Result[Unit,
 end
 
 def lower_sampleinfo!(mut ctx: t0.DxbcLowerCtx, inst: dec.DxbcInst) -> Result[Unit, t0.LowerError]
-  ctx.b.add_capability!(ops.CAP_IMAGE_QUERY)
+  _ = try t0.need_ops(inst, 2)
   u32_ty = ctx.b.ty_u32!
   v4u = ctx.b.ty_vec4_u32!
+  v4f = ctx.b.ty_vec4_f32!
   t_op = inst.operands[1]
-  res_b = match ctx.find_resource(t_op.idx0)
-    when Some(r) then r
-    when None    then return Err(t0.LowerError::InvalidOperand(t_op.oper_type))
+  s = if t_op.oper_type == dec.OPER_RASTERIZER
+    ctx.b.const_u32!(1_u32)
+  else
+    ctx.b.add_capability!(ops.CAP_IMAGE_QUERY)
+    res_b = match ctx.find_resource(t_op.idx0)
+      when Some(r) then r
+      when None    then return Err(t0.LowerError::InvalidOperand(t_op.oper_type))
+    end
+    img = ctx.b.emit_load!(res_b.img_ty, res_b.var_id)
+    ctx.b.emit_op1!(ops.OP_IMAGE_QUERY_SAMPLES, u32_ty, img)
   end
-  img = ctx.b.emit_load!(res_b.img_ty, res_b.var_id)
-  s = ctx.b.emit_op1!(ops.OP_IMAGE_QUERY_SAMPLES, u32_ty, img)
-  v = ctx.b.emit_composite_construct!(v4u, [s, s, s, s])
-  store_dst_bits!(mut ctx, inst.operands[0], v)
+  v_u = ctx.b.emit_composite_construct!(v4u, [s, s, s, s])
+  # controls & 1: 0 = float, 1 = uint
+  if (inst.controls & 1_u32) != 0_u32
+    store_dst_bits!(mut ctx, inst.operands[0], v_u)
+  else
+    v_f = ctx.b.emit_op1!(ops.OP_CONVERT_U_TO_F, v4f, v_u)
+    ctx.store_dst_f32!(inst.operands[0], v_f, false)
+  end
+end
+
+def lower_samplepos!(mut ctx: t0.DxbcLowerCtx, inst: dec.DxbcInst) -> Result[Unit, t0.LowerError]
+  _ = try t0.need_ops(inst, 3)
+  # samplepos dst, srcResource_or_rasterizer, sampleIndex
+  # Standard D3D11 MSAA 4x/16x sample position table (pixel-center relative offsets in [-0.5, +0.5]).
+  u32_ty = ctx.b.ty_u32!
+  f32_ty = ctx.b.ty_f32!
+  v2f = ctx.b.ty_vec2_f32!
+  v4f = ctx.b.ty_vec4_f32!
+
+  sidx_v = try load_src_u32!(mut ctx, inst.operands[2])
+  sidx_raw = ctx.b.emit_composite_extract!(u32_ty, sidx_v, 0_u32)
+  sidx = ctx.b.emit_op2!(ops.OP_BITWISE_AND, u32_ty, sidx_raw, ctx.b.const_u32!(15_u32))
+
+  # Standard D3D11 4x MSAA positions repeated across 16 entries (exact D3D11 spec 1/16-pixel grid):
+  # 0: (-2/16, -6/16), 1: (6/16, -2/16), 2: (-6/16, 2/16), 3: (2/16, 6/16)
+  p_n2 = ctx.b.const_f32_bits!(0xBE00_0000_u32) # -0.125
+  p_n6 = ctx.b.const_f32_bits!(0xBEC0_0000_u32) # -0.375
+  p_p2 = ctx.b.const_f32_bits!(0x3E00_0000_u32) # +0.125
+  p_p6 = ctx.b.const_f32_bits!(0x3EC0_0000_u32) # +0.375
+  c0 = ctx.b.const_composite!(v2f, [p_n2, p_n6])
+  c1 = ctx.b.const_composite!(v2f, [p_p6, p_n2])
+  c2 = ctx.b.const_composite!(v2f, [p_n6, p_p2])
+  c3 = ctx.b.const_composite!(v2f, [p_p2, p_p6])
+  arr_ty = ctx.b.ty_array!(v2f, 16_u32, 0_u32)
+  lut_init = ctx.b.const_composite!(arr_ty, [c0, c1, c2, c3, c0, c1, c2, c3, c0, c1, c2, c3, c0, c1, c2, c3])
+  lut_var = ctx.b.add_global_var!(ops.SC_PRIVATE, arr_ty, lut_init)
+  ptr_v2 = ctx.b.ty_ptr!(ops.SC_PRIVATE, v2f)
+  elem_ptr = ctx.b.emit_access_chain!(ptr_v2, lut_var, [sidx])
+  pos2 = ctx.b.emit_load!(v2f, elem_ptr)
+  px = ctx.b.emit_composite_extract!(f32_ty, pos2, 0_u32)
+  py = ctx.b.emit_composite_extract!(f32_ty, pos2, 1_u32)
+  zf = ctx.b.const_f32_bits!(0_u32)
+  out_v = ctx.b.emit_composite_construct!(v4f, [px, py, zf, zf])
+  ctx.store_dst_f32!(inst.operands[0], out_v, false)
 end
 
 def lower_lod_query!(mut ctx: t0.DxbcLowerCtx, inst: dec.DxbcInst) -> Result[Unit, t0.LowerError]
+  _ = try t0.need_ops(inst, 4)
   ctx.b.add_capability!(ops.CAP_IMAGE_QUERY)
   f32_ty = ctx.b.ty_f32!
   v2f = ctx.b.ty_vec2_f32!
@@ -836,7 +1014,8 @@ def lower_lod_query!(mut ctx: t0.DxbcLowerCtx, inst: dec.DxbcInst) -> Result[Uni
     when Some(s) then s
     when None    then return Err(t0.LowerError::InvalidOperand(s_op.oper_type))
   end
-  cc = t0.res_coord_count(res_b.spv_dim, res_b.arrayed)
+  # SPIR-V OpImageQueryLod takes a non-arrayed coordinate (no array layer component).
+  cc = dxbc_lod_coord_count(res_b.spv_dim)
   coord = if cc == 1_u32
     ctx.b.emit_composite_extract!(f32_ty, coord_v4, 0_u32)
   elsif cc == 2_u32

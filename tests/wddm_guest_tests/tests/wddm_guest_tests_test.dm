@@ -115,6 +115,14 @@ def test_json_buf_and_abi -> Bool
     val.hex_nibble_ascii(15_u8) == 102_u8
 end
 
+def test_conformance_surface_predicate -> Bool
+  val.conformance_surface_matches?(200_u32, 200_u32, 50_u32, 0_u32, 16_u32) &&
+    val.conformance_surface_matches?(180_u32, 200_u32, 50_u32, 12_u32, 16_u32) &&
+    !val.conformance_surface_matches?(0_u32, 200_u32, 50_u32, 0_u32, 16_u32) &&
+    !val.conformance_surface_matches?(200_u32, 0_u32, 50_u32, 0_u32, 16_u32) &&
+    !val.conformance_surface_matches?(200_u32, 200_u32, 50_u32, 17_u32, 16_u32)
+end
+
 def main -> Int32
   ok = test_vendor_and_feature_levels() &&
     test_opengl_pfd_and_renderer() &&
@@ -122,6 +130,7 @@ def main -> Int32
     test_gradient_shader_predicates() &&
     test_chaos_resize_schedule() &&
     test_kmd_escape_validation() &&
-    test_json_buf_and_abi()
+    test_json_buf_and_abi() &&
+    test_conformance_surface_predicate()
   if ok then 0_i32 else 1_i32 end
 end

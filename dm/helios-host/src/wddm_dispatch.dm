@@ -445,25 +445,27 @@ def handle_wddm_set_scanout_mode!(
   sa.DispatchOutcome.ok_reply(w.to_array)
 end
 
-def handle_wddm_present_primary!(
+pub def wddm_dirql_flip_pending?(guest_present_id: UInt64, host_present_seq: UInt64, active_surf_id: UInt32) -> Bool
+  active_surf_id != 0_u32 && guest_present_id > host_present_seq
+end
+
+pub def present_primary_by_gid!(
   vm_id: StrView,
   mut vk_dev: vk_exec.VkExecDevice,
   mut present_ipc: pipc.PresentIpcClient,
   shared_res: shres.SharedResourceTable,
   mut scanout: WddmScanoutState,
   sb: Option[shm_layout.StatusBlockView],
-  payload: Bytes
-) -> sa.DispatchOutcome
-  mut r = codec.BinReader.from_bytes(payload)
-  gid = match r.read_u64! when Ok(v) then v when Err(_) then return wddm_rc_u64_reply(slab.VK_ERROR_UNKNOWN, 0_u64) end
-  req_pid = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
-  extra_flags = match r.read_u16! when Ok(v) then v when Err(_) then 0_u16 end
+  gid: UInt64,
+  req_pid: UInt64,
+  extra_flags: UInt16
+) -> Result[UInt64, Int32]
   entry = match shared_res.get_entry(gid)
     when Some(e) then e
-    when None    then return wddm_rc_u64_reply(slab.VK_ERROR_UNKNOWN, 0_u64)
+    when None    then return Err(slab.VK_ERROR_UNKNOWN)
   end
   pid = if req_pid > 0_u64 then req_pid else scanout.present_seq + 1_u64 end
-  scanout.present_seq = pid
+  if pid > scanout.present_seq then scanout.present_seq = pid end
   scanout.vsync_seq += 1_u64
   if vk_dev.alive? && entry.last_write_timeline_sem != 0_u64 && entry.last_write_val > 0_u64
     mut sems = Array[UInt64].new; sems.push!(entry.last_write_timeline_sem)
@@ -489,7 +491,22 @@ def handle_wddm_present_primary!(
       pflags = extra_flags | shm_c.HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP
       slot_msg = present.present_slot_new(pflags, 0_u32, shm_c.WDDM_DESKTOP_SURFACE_ID, 0_u32, 0_u64, pid, pid, 0_u64)
       match present_ipc.send_present_slot!(slot_msg)
-        when Ok(_)  then ()
+        when Ok(opt)
+          match opt
+            when Some(ack)
+              if ack.status == present.PRESENT_ACK_STATUS_SURFACE_NOT_FOUND
+                # infinigpu-host restarted and lost its registered surface table: re-export and retry once.
+                was_active = scanout.active
+                ew = scanout.width; eh = scanout.height; ef = scanout.vk_format
+                scanout.teardown!(mut vk_dev, mut present_ipc)
+                scanout.active = was_active; scanout.width = ew; scanout.height = eh; scanout.vk_format = ef
+                if ensure_wddm_scanout_exported!(vm_id, mut vk_dev, mut present_ipc, mut scanout, ew, eh, ef) && scanout.export_buf != 0_u64
+                  _ = vk_dev.copy_image_to_buffer_with_waits!(entry.vk_image, scanout.export_buf, cp_w, cp_h, dffi.VK_IMAGE_LAYOUT_GENERAL, Array[abi.VkSemSubmitEntry].new)
+                  _ = present_ipc.send_present_slot!(slot_msg)
+                end
+              end
+            when None then ()
+          end
         when Err(_) then if !present_ipc.connected? then scanout.direct_exported = false end
       end
     end
@@ -497,12 +514,63 @@ def handle_wddm_present_primary!(
   match sb
     when Some(sv)
       mut s = sv
-      s.store_kmd_active_primary_surface_id!(gid.to_u32)
-      s.store_kmd_active_present_id!(pid)
+      # Never overwrite a newer concurrent guest DIRQL flip published in SHM CL3
+      if pid >= s.load_kmd_active_present_id
+        s.store_kmd_active_primary_surface_id!(gid.to_u32)
+        s.store_kmd_active_present_id!(pid)
+      end
       _ = s.advance_kmd_vsync_seq!(scanout.vsync_seq)
     when None then ()
   end
-  wddm_rc_u64_reply(gpu.VK_SUCCESS, pid)
+  Ok(pid)
+end
+
+# Dispatches any DIRQL DxgkDdiSetVidPnSourceAddress VSync flip published by helios_kmd.sys
+# into SHM CL3 (`kmd_active_primary_surface_id`, `kmd_active_present_id`) + `present_doorbell_efd`.
+pub def poll_dirql_present_flip!(
+  vm_id: StrView,
+  mut vk_dev: vk_exec.VkExecDevice,
+  mut present_ipc: pipc.PresentIpcClient,
+  shared_res: shres.SharedResourceTable,
+  mut scanout: WddmScanoutState,
+  sb: Option[shm_layout.StatusBlockView]
+) -> Bool
+  sv = match sb
+    when Some(v) then v
+    when None    then return false
+  end
+  guest_pid = sv.load_kmd_active_present_id
+  active_sid = sv.load_kmd_active_primary_surface_id
+  return false if !wddm_dirql_flip_pending?(guest_pid, scanout.present_seq, active_sid)
+  match present_primary_by_gid!(
+    vm_id, mut vk_dev, mut present_ipc, shared_res, mut scanout, sb,
+    active_sid.to_u64, guest_pid, shm_c.HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP
+  )
+    when Ok(_)  then true
+    when Err(_)
+      # Avoid hot-spinning if guest published an already-released/unknown surface ID
+      if guest_pid > scanout.present_seq then scanout.present_seq = guest_pid end
+      false
+  end
+end
+
+def handle_wddm_present_primary!(
+  vm_id: StrView,
+  mut vk_dev: vk_exec.VkExecDevice,
+  mut present_ipc: pipc.PresentIpcClient,
+  shared_res: shres.SharedResourceTable,
+  mut scanout: WddmScanoutState,
+  sb: Option[shm_layout.StatusBlockView],
+  payload: Bytes
+) -> sa.DispatchOutcome
+  mut r = codec.BinReader.from_bytes(payload)
+  gid = match r.read_u64! when Ok(v) then v when Err(_) then return wddm_rc_u64_reply(slab.VK_ERROR_UNKNOWN, 0_u64) end
+  req_pid = match r.read_u64! when Ok(v) then v when Err(_) then 0_u64 end
+  extra_flags = match r.read_u16! when Ok(v) then v when Err(_) then 0_u16 end
+  match present_primary_by_gid!(vm_id, mut vk_dev, mut present_ipc, shared_res, mut scanout, sb, gid, req_pid, extra_flags)
+    when Ok(pid) then wddm_rc_u64_reply(gpu.VK_SUCCESS, pid)
+    when Err(rc) then wddm_rc_u64_reply(rc, 0_u64)
+  end
 end
 
 def advance_kmd_fence_and_irq!(

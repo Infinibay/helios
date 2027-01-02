@@ -7,19 +7,32 @@ no_alloc
 
 import ogl_abi as oabi
 import gl_enums as gl
-import wgl_pfd as wgl
+import wgl_pfd as wpfd
 
 static mut G_WGL_EXT_BUF: FixedArray[UInt8, 512] = FixedArray.filled(0_u8)
+static mut G_GL_EXT_BUF: FixedArray[UInt8, 512] = FixedArray.filled(0_u8)
 static mut G_GL_VENDOR_CSTR: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
 static mut G_GL_RENDERER_CSTR: FixedArray[UInt8, 96] = FixedArray.filled(0_u8)
 static mut G_GL_VERSION_CSTR: FixedArray[UInt8, 96] = FixedArray.filled(0_u8)
 static mut G_GL_SL_CSTR: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
 static mut G_WGL_EXT_INIT: UInt32 = 0_u32
 static mut G_SWAP_INT: Int32 = 1_i32
-static mut G_PBUF_SEQ: UInt32 = 1_u32
-static mut G_DX_DEV_SEQ: UInt32 = 1_u32
-static mut G_DX_OBJ_SEQ: UInt32 = 1_u32
+static mut G_PBUF_USED: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
+static mut G_PBUF_W: FixedArray[Int32, 16] = FixedArray.filled(0_i32)
+static mut G_PBUF_H: FixedArray[Int32, 16] = FixedArray.filled(0_i32)
+static mut G_DX_DEV_USED: FixedArray[UInt32, 8] = FixedArray.filled(0_u32)
+static mut G_DX_OBJ_FLAGS: FixedArray[UInt32, 32] = FixedArray.filled(0_u32) # bit0=in_use, bit1=locked
 static mut G_CUR_READ_HDC: RawPtr = Ffi.null
+
+const GL_EXTENSIONS_STR: StrView = "GL_ARB_direct_state_access GL_ARB_buffer_storage GL_ARB_clip_control GL_ARB_compute_shader GL_ARB_shader_storage_buffer_object GL_ARB_sync GL_ARB_texture_storage GL_ARB_texture_view GL_ARB_vertex_array_object GL_ARB_framebuffer_object GL_ARB_framebuffer_sRGB GL_ARB_gl_spirv"
+
+def ptr_to_u32_id(p: RawPtr) -> UInt32
+  return 0_u32 if Ffi.null?(p)
+  v = p
+  trusted(reason: "read low 32-bit opaque handle ID") do
+    Mem.volatile_read_u32(Mem.addr_of(v))
+  end
+end
 
 def id_ptr(id: UInt32) -> RawPtr
   if id == 0_u32 then Ffi.null else Ffi.ptr_add(Ffi.null, id.to_i64) end
@@ -43,11 +56,12 @@ end
 pub trusted def get_wgl_ext_cstr_ptr -> RawPtr
   trusted(reason: "initialize and return static WGL extensions string") do
     if Mem.volatile_read_u32(Mem.addr_of(G_WGL_EXT_INIT)) == 0_u32
-      copy_sv_cstr(Mem.addr_of(G_WGL_EXT_BUF), 512, wgl.WGL_EXTENSIONS_STR)
-      copy_sv_cstr(Mem.addr_of(G_GL_VENDOR_CSTR), 64, wgl.GL_VENDOR_STR)
-      copy_sv_cstr(Mem.addr_of(G_GL_RENDERER_CSTR), 96, wgl.GL_RENDERER_STR)
-      copy_sv_cstr(Mem.addr_of(G_GL_VERSION_CSTR), 96, wgl.GL_VERSION_STR)
-      copy_sv_cstr(Mem.addr_of(G_GL_SL_CSTR), 64, wgl.GL_SL_VERSION_STR)
+      copy_sv_cstr(Mem.addr_of(G_WGL_EXT_BUF), 512, wpfd.WGL_EXTENSIONS_STR)
+      copy_sv_cstr(Mem.addr_of(G_GL_EXT_BUF), 512, GL_EXTENSIONS_STR)
+      copy_sv_cstr(Mem.addr_of(G_GL_VENDOR_CSTR), 64, wpfd.GL_VENDOR_STR)
+      copy_sv_cstr(Mem.addr_of(G_GL_RENDERER_CSTR), 96, wpfd.GL_RENDERER_STR)
+      copy_sv_cstr(Mem.addr_of(G_GL_VERSION_CSTR), 96, wpfd.GL_VERSION_STR)
+      copy_sv_cstr(Mem.addr_of(G_GL_SL_CSTR), 64, wpfd.GL_SL_VERSION_STR)
       Mem.volatile_write_u32(Mem.addr_of(G_WGL_EXT_INIT), 1_u32)
     end
     Mem.addr_of(G_WGL_EXT_BUF)
@@ -57,12 +71,13 @@ end
 #[extern_c(no_unwind, system)]
 pub trusted def gl_get_string_thunk(name: UInt32) -> RawPtr
   _ = get_wgl_ext_cstr_ptr
-  trusted(reason: "return static NUL-terminated GL string") do
+  trusted(reason: "return static NUL-terminated GL string or NULL for invalid enum") do
     if name == gl.GL_VENDOR then Mem.addr_of(G_GL_VENDOR_CSTR)
     elsif name == gl.GL_RENDERER then Mem.addr_of(G_GL_RENDERER_CSTR)
     elsif name == gl.GL_VERSION then Mem.addr_of(G_GL_VERSION_CSTR)
     elsif name == gl.GL_SHADING_LANGUAGE_VERSION then Mem.addr_of(G_GL_SL_CSTR)
-    else Mem.addr_of(G_WGL_EXT_BUF)
+    elsif name == gl.GL_EXTENSIONS then Mem.addr_of(G_GL_EXT_BUF)
+    else Ffi.null
     end
   end
 end
@@ -122,7 +137,7 @@ pub trusted def wgl_get_pixel_format_attrib_iv_arb(
     off = i.to_i64 * 4
     trusted(reason: "read WGL pixel format attribute and store integer value") do
       attr = Mem.volatile_read_u32(Ffi.ptr_add(pi_attributes, off)).to_i32
-      val = wgl.query_pixel_format_attrib(i_pixel_format, attr)
+      val = wpfd.query_pixel_format_attrib(i_pixel_format, attr)
       Mem.volatile_write_u32(Ffi.ptr_add(pi_values, off), val.to_u32)
     end
     i += 1_u32
@@ -147,7 +162,7 @@ pub trusted def wgl_get_pixel_format_attrib_fv_arb(
     off = i.to_i64 * 4
     trusted(reason: "read WGL pixel format attribute and store IEEE 754 Float32 value") do
       attr = Mem.volatile_read_u32(Ffi.ptr_add(pi_attributes, off)).to_i32
-      val = wgl.query_pixel_format_attrib(i_pixel_format, attr)
+      val = wpfd.query_pixel_format_attrib(i_pixel_format, attr)
       fbits = int32_to_f32_bits(val)
       Mem.volatile_write_u32(Ffi.ptr_add(pf_values, off), fbits)
     end
@@ -192,11 +207,20 @@ end
 #[extern_c(no_unwind, system)]
 pub trusted def wgl_create_pbuffer_arb(hdc: RawPtr, pf: Int32, width: Int32, height: Int32, attribs: RawPtr) -> RawPtr
   _ = (hdc, attribs)
-  return Ffi.null if !oabi.wgl_pfd_index_valid?(pf, wgl.TOTAL_PIXEL_FORMATS) || width <= 0_i32 || height <= 0_i32
-  trusted(reason: "allocate pbuffer handle") do
-    id = Mem.volatile_read_u32(Mem.addr_of(G_PBUF_SEQ))
-    Mem.volatile_write_u32(Mem.addr_of(G_PBUF_SEQ), id + 1_u32)
-    id_ptr(id)
+  return Ffi.null if !oabi.wgl_pfd_index_valid?(pf, wpfd.TOTAL_PIXEL_FORMATS) || width <= 0_i32 || height <= 0_i32
+  trusted(reason: "allocate pbuffer slot and record real dimensions") do
+    i: Int64 = 0
+    while i < 16
+      slot_p = Ffi.ptr_add(Mem.addr_of(G_PBUF_USED), i * 4)
+      if Mem.volatile_read_u32(slot_p) == 0_u32
+        Mem.volatile_write_u32(slot_p, 1_u32)
+        Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_PBUF_W), i * 4), width.to_u32)
+        Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_PBUF_H), i * 4), height.to_u32)
+        return id_ptr((i + 1).to_u32)
+      end
+      i += 1
+    end
+    Ffi.null
   end
 end
 
@@ -210,14 +234,33 @@ end
 
 #[extern_c(no_unwind, system)]
 pub trusted def wgl_destroy_pbuffer_arb(hpbuf: RawPtr) -> Int32
-  if Ffi.null?(hpbuf) then 0_i32 else 1_i32 end
+  id = ptr_to_u32_id(hpbuf)
+  return 0_i32 if id == 0_u32 || id > 16_u32
+  idx = (id - 1_u32).to_i64
+  trusted(reason: "release pbuffer slot") do
+    slot_p = Ffi.ptr_add(Mem.addr_of(G_PBUF_USED), idx * 4)
+    return 0_i32 if Mem.volatile_read_u32(slot_p) == 0_u32
+    Mem.volatile_write_u32(slot_p, 0_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_PBUF_W), idx * 4), 0_u32)
+    Mem.volatile_write_u32(Ffi.ptr_add(Mem.addr_of(G_PBUF_H), idx * 4), 0_u32)
+  end
+  1_i32
 end
 
 #[extern_c(no_unwind, system)]
 pub trusted def wgl_query_pbuffer_arb(hpbuf: RawPtr, attrib: Int32, pi_value: RawPtr) -> Int32
-  return 0_i32 if Ffi.null?(hpbuf) || Ffi.null?(pi_value)
-  val: Int32 = if attrib == gl.WGL_PBUFFER_WIDTH_ARB then 1280_i32 elsif attrib == gl.WGL_PBUFFER_HEIGHT_ARB then 720_i32 else 0_i32 end
-  trusted(reason: "write pbuffer attribute") do
+  id = ptr_to_u32_id(hpbuf)
+  return 0_i32 if id == 0_u32 || id > 16_u32 || Ffi.null?(pi_value)
+  idx = (id - 1_u32).to_i64
+  trusted(reason: "read recorded pbuffer dimensions") do
+    return 0_i32 if Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_PBUF_USED), idx * 4)) == 0_u32
+    val: Int32 = if attrib == gl.WGL_PBUFFER_WIDTH_ARB
+      Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_PBUF_W), idx * 4)).to_i32
+    elsif attrib == gl.WGL_PBUFFER_HEIGHT_ARB
+      Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_PBUF_H), idx * 4)).to_i32
+    else
+      0_i32
+    end
     Mem.volatile_write_u32(pi_value, val.to_u32)
   end
   1_i32
@@ -241,15 +284,29 @@ end
 pub trusted def wgl_dx_open_device_nv(dx_device: RawPtr) -> RawPtr
   return Ffi.null if Ffi.null?(dx_device)
   trusted(reason: "allocate WGL_NV_DX_interop2 device handle") do
-    id = Mem.volatile_read_u32(Mem.addr_of(G_DX_DEV_SEQ))
-    Mem.volatile_write_u32(Mem.addr_of(G_DX_DEV_SEQ), id + 1_u32)
-    id_ptr(id)
+    i: Int64 = 0
+    while i < 8
+      p = Ffi.ptr_add(Mem.addr_of(G_DX_DEV_USED), i * 4)
+      if Mem.volatile_read_u32(p) == 0_u32
+        Mem.volatile_write_u32(p, 1_u32)
+        return id_ptr((i + 1).to_u32)
+      end
+      i += 1
+    end
+    Ffi.null
   end
 end
 
 #[extern_c(no_unwind, system)]
 pub trusted def wgl_dx_close_device_nv(h_device: RawPtr) -> Int32
-  if Ffi.null?(h_device) then 0_i32 else 1_i32 end
+  id = ptr_to_u32_id(h_device)
+  return 0_i32 if id == 0_u32 || id > 8_u32
+  trusted(reason: "release WGL_NV_DX_interop2 device slot") do
+    p = Ffi.ptr_add(Mem.addr_of(G_DX_DEV_USED), (id - 1_u32).to_i64 * 4)
+    return 0_i32 if Mem.volatile_read_u32(p) == 0_u32
+    Mem.volatile_write_u32(p, 0_u32)
+  end
+  1_i32
 end
 
 #[extern_c(no_unwind, system)]
@@ -261,22 +318,106 @@ pub trusted def wgl_dx_register_object_nv(
   access: UInt32
 ) -> RawPtr
   _ = (gl_type, access)
-  return Ffi.null if Ffi.null?(h_device) || Ffi.null?(dx_object) || gl_name == 0_u32
+  did = ptr_to_u32_id(h_device)
+  return Ffi.null if did == 0_u32 || did > 8_u32 || Ffi.null?(dx_object) || gl_name == 0_u32
   trusted(reason: "allocate WGL_NV_DX_interop2 shared object handle") do
-    id = Mem.volatile_read_u32(Mem.addr_of(G_DX_OBJ_SEQ))
-    Mem.volatile_write_u32(Mem.addr_of(G_DX_OBJ_SEQ), id + 1_u32)
-    id_ptr(id)
+    return Ffi.null if Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_DX_DEV_USED), (did - 1_u32).to_i64 * 4)) == 0_u32
+    i: Int64 = 0
+    while i < 32
+      p = Ffi.ptr_add(Mem.addr_of(G_DX_OBJ_FLAGS), i * 4)
+      if Mem.volatile_read_u32(p) == 0_u32
+        Mem.volatile_write_u32(p, 1_u32)
+        return id_ptr((i + 1).to_u32)
+      end
+      i += 1
+    end
+    Ffi.null
   end
 end
 
 #[extern_c(no_unwind, system)]
 pub trusted def wgl_dx_unregister_object_nv(h_device: RawPtr, h_object: RawPtr) -> Int32
-  if Ffi.null?(h_device) || Ffi.null?(h_object) then 0_i32 else 1_i32 end
+  did = ptr_to_u32_id(h_device)
+  oid = ptr_to_u32_id(h_object)
+  return 0_i32 if did == 0_u32 || did > 8_u32 || oid == 0_u32 || oid > 32_u32
+  trusted(reason: "unregister WGL_NV_DX_interop2 object if device open and object unlocked") do
+    return 0_i32 if Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_DX_DEV_USED), (did - 1_u32).to_i64 * 4)) == 0_u32
+    p = Ffi.ptr_add(Mem.addr_of(G_DX_OBJ_FLAGS), (oid - 1_u32).to_i64 * 4)
+    fl = Mem.volatile_read_u32(p)
+    return 0_i32 if (fl & 1_u32) == 0_u32 || (fl & 2_u32) != 0_u32
+    Mem.volatile_write_u32(p, 0_u32)
+  end
+  1_i32
+end
+
+trusted def read_raw_ptr_at(src: RawPtr) -> RawPtr
+  if Mem.size_of[RawPtr]() == 4_u64
+    Ffi.ptr_add(Ffi.null, Mem.volatile_read_u32(src).to_i64)
+  else
+    Ffi.ptr_add(Ffi.null, Mem.volatile_read_u64(src).to_i64)
+  end
 end
 
 #[extern_c(no_unwind, system)]
-pub trusted def wgl_dx_lock_unlock_objects_nv(h_device: RawPtr, count: Int32, h_objects: RawPtr) -> Int32
-  if Ffi.null?(h_device) || count <= 0_i32 || Ffi.null?(h_objects) then 0_i32 else 1_i32 end
+pub trusted def wgl_dx_lock_objects_nv(h_device: RawPtr, count: Int32, h_objects: RawPtr) -> Int32
+  did = ptr_to_u32_id(h_device)
+  return 0_i32 if did == 0_u32 || did > 8_u32 || count <= 0_i32 || Ffi.null?(h_objects)
+  ps = Mem.size_of[RawPtr]().to_i64
+  trusted(reason: "validate and lock WGL_NV_DX_interop2 objects") do
+    return 0_i32 if Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_DX_DEV_USED), (did - 1_u32).to_i64 * 4)) == 0_u32
+    # First pass: verify all handles are registered, unlocked, and non-duplicate
+    mut seen_mask: UInt32 = 0_u32
+    mut i: Int32 = 0_i32
+    while i < count
+      oid = ptr_to_u32_id(read_raw_ptr_at(Ffi.ptr_add(h_objects, i.to_i64 * ps)))
+      return 0_i32 if oid == 0_u32 || oid > 32_u32
+      bit = 1_u32 << (oid - 1_u32)
+      return 0_i32 if (seen_mask & bit) != 0_u32
+      seen_mask = seen_mask | bit
+      fl = Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_DX_OBJ_FLAGS), (oid - 1_u32).to_i64 * 4))
+      return 0_i32 if (fl & 1_u32) == 0_u32 || (fl & 2_u32) != 0_u32
+      i += 1_i32
+    end
+    # Second pass: mark locked
+    i = 0_i32
+    while i < count
+      oid = ptr_to_u32_id(read_raw_ptr_at(Ffi.ptr_add(h_objects, i.to_i64 * ps)))
+      p = Ffi.ptr_add(Mem.addr_of(G_DX_OBJ_FLAGS), (oid - 1_u32).to_i64 * 4)
+      Mem.volatile_write_u32(p, Mem.volatile_read_u32(p) | 2_u32)
+      i += 1_i32
+    end
+  end
+  1_i32
+end
+
+#[extern_c(no_unwind, system)]
+pub trusted def wgl_dx_unlock_objects_nv(h_device: RawPtr, count: Int32, h_objects: RawPtr) -> Int32
+  did = ptr_to_u32_id(h_device)
+  return 0_i32 if did == 0_u32 || did > 8_u32 || count <= 0_i32 || Ffi.null?(h_objects)
+  ps = Mem.size_of[RawPtr]().to_i64
+  trusted(reason: "validate and unlock WGL_NV_DX_interop2 objects") do
+    return 0_i32 if Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_DX_DEV_USED), (did - 1_u32).to_i64 * 4)) == 0_u32
+    mut seen_mask: UInt32 = 0_u32
+    mut i: Int32 = 0_i32
+    while i < count
+      oid = ptr_to_u32_id(read_raw_ptr_at(Ffi.ptr_add(h_objects, i.to_i64 * ps)))
+      return 0_i32 if oid == 0_u32 || oid > 32_u32
+      bit = 1_u32 << (oid - 1_u32)
+      return 0_i32 if (seen_mask & bit) != 0_u32
+      seen_mask = seen_mask | bit
+      fl = Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(G_DX_OBJ_FLAGS), (oid - 1_u32).to_i64 * 4))
+      return 0_i32 if (fl & 1_u32) == 0_u32 || (fl & 2_u32) == 0_u32
+      i += 1_i32
+    end
+    i = 0_i32
+    while i < count
+      oid = ptr_to_u32_id(read_raw_ptr_at(Ffi.ptr_add(h_objects, i.to_i64 * ps)))
+      p = Ffi.ptr_add(Mem.addr_of(G_DX_OBJ_FLAGS), (oid - 1_u32).to_i64 * 4)
+      Mem.volatile_write_u32(p, Mem.volatile_read_u32(p) & (2_u32 ^ 0xFFFFFFFF_u32))
+      i += 1_i32
+    end
+  end
+  1_i32
 end
 
 #[extern_c(no_unwind, system)]

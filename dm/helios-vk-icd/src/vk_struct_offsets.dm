@@ -689,6 +689,29 @@ pub verified total def vk_shm_safe_chunk_bytes(g2h_cap: UInt64, h2g_cap: UInt64)
   end
 end
 
+# Formally verified BulkArena chunk bound that proves `res + header_bytes <= min(g2h_cap, h2g_cap) / 2`
+# for every valid `BulkArena` sub-arena (`>= 8192` bytes), preventing H2G/G2H `PACKET_TOO_LARGE` spills.
+pub verified total def vk_shm_bounded_chunk_bytes(g2h_cap: UInt64, h2g_cap: UInt64, header_bytes: UInt64) -> res: UInt64
+  requires header_bytes <= 256_u64
+  ensures  res >= 1024_u64
+  ensures  res <= 4194048_u64
+  ensures  (g2h_cap >= 8192_u64 && h2g_cap >= 8192_u64 ==> res + header_bytes <= g2h_cap / 2_u64)
+  ensures  (g2h_cap >= 8192_u64 && h2g_cap >= 8192_u64 ==> res + header_bytes <= h2g_cap / 2_u64)
+
+  m = if g2h_cap < h2g_cap then g2h_cap else h2g_cap end
+  if m >= 8192_u64
+    half = m / 2_u64
+    avail = half - 256_u64
+    if avail > 4194048_u64
+      4194048_u64
+    else
+      avail
+    end
+  else
+    1024_u64
+  end
+end
+
 # ============================================================================
 # Architecture-Aware Vulkan pNext Chain Header Offsets (ILP32 vs LP64)
 # ============================================================================

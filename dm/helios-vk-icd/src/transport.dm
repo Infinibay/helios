@@ -923,6 +923,8 @@ pub def raw_shm_call_rpc_into_scratch!(
           when Some(hdr) then
             if (hdr.flags & op.FLAG_ASYNC_EVENT) == 0_u16 && hdr.seq_id == seq_id
               return shm_decode_reply_payload!(raw, opcode, hdr.flags, hdr.payload_len.to_u64, rx_addr, rx_cap)
+            else
+              discard_vk_h2g_bulk_ref!(raw, hdr.flags, hdr.payload_len.to_u64, rx_addr, rx_cap)
             end
           when None then
             break if !vk_shm_adaptive_wait_step(start_ns, deadline, mut spins, mut yields, mut slp)
@@ -931,6 +933,26 @@ pub def raw_shm_call_rpc_into_scratch!(
     end
   end
   Err("SHM RPC timeout waiting for #{dt.opcode_name(opcode)} seq=#{seq_id}")
+end
+
+def discard_vk_h2g_bulk_ref!(raw: ShmRawTransport, flags: UInt16, plen: UInt64, rx_addr: UInt64, rx_cap: UInt64)
+  return if (flags & op.FLAG_BULK_REF) == 0_u16
+  return if raw.ba_sz == 0_u64 || raw.h2g_cap == 0_u64 || plen != 16_u64 || SHM_PKT_HDR_SIZE + 16_u64 > rx_cap
+  mut bref_raw: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  trusted(reason: "copy 16B BulkArenaRef from discarded VK completion to commit H2G FIFO tail") do
+    ffi.memmove!(Mem.addr_of(bref_raw), ffi.u64_to_ptr(rx_addr + SHM_PKT_HDR_SIZE), 16_u64)
+  end
+  bref = shm_layout.BulkArenaRef.from_le_bytes(bref_raw)
+  q_ctrl = raw.shm_base + raw.ba_off + shm_c.BAH_OFF_QUEUES + raw.queue_id.to_u64 * shm_c.BQC_STRIDE
+  match shm_arena.BulkArenaConsumer.create(q_ctrl + shm_c.BQC_OFF_H2G, raw.shm_base + raw.h2g_off, raw.h2g_cap)
+    when Ok(c) then
+      mut brx = c
+      match brx.peek_slice_ptr(bref)
+        when Ok(sl) then _ = brx.commit_tail!(sl)
+        when Err(_) then
+      end
+    when Err(_) then
+  end
 end
 
 pub def raw_shm_call_rpc!(
@@ -944,16 +966,16 @@ pub def raw_shm_call_rpc!(
 end
 
 # Computes the largest safe single-chunk byte count that fits both G2H and H2G BulkArena `max_slice_len`
-# (`cap / 2 - 64`) with headroom for RPC framing headers (eliminates `PACKET_TOO_LARGE` on 4 MiB readbacks).
+# (`cap / 2`) with 256B headroom for RPC framing headers (eliminates `PACKET_TOO_LARGE` on 4 MiB+8B readbacks).
 pub def vk_shm_max_chunk_bytes(raw: ShmRawTransport) -> UInt64
-  if raw.ba_sz == 0_u64 || raw.g2h_cap == 0_u64 || raw.h2g_cap == 0_u64
-    fb = if raw.max_inline > 128_u32 then raw.max_inline.to_u64 - 128_u64 else 4096_u64 end
+  if raw.ba_sz == 0_u64 || raw.g2h_cap < 8192_u64 || raw.h2g_cap < 8192_u64
+    fb = if raw.max_inline > 128_u32 then raw.max_inline.to_u64 - 128_u64 else 1024_u64 end
     return fb
   end
   m = if raw.g2h_cap < raw.h2g_cap then raw.g2h_cap else raw.h2g_cap end
   half = m / 2_u64
-  raw_chunk = if half > 256_u64 then half - 256_u64 else 4096_u64 end
-  if raw_chunk < 4096_u64 then 4096_u64 elsif raw_chunk > 4194304_u64 then 4194304_u64 else raw_chunk end
+  raw_chunk = half - 256_u64
+  if raw_chunk > 4194048_u64 then 4194048_u64 else raw_chunk end
 end
 
 def shm_copy_vk_read_reply_into_ptr!(
@@ -961,7 +983,23 @@ def shm_copy_vk_read_reply_into_ptr!(
 ) -> Result[Int32, String]
   return Err("SHM vk read reply exceeds rx buffer") if SHM_PKT_HDR_SIZE + plen > rx_cap
   if (flags & op.FLAG_ERROR) != 0_u16
+    discard_vk_h2g_bulk_ref!(raw, flags, plen, rx_addr, rx_cap)
     return Err("SHM host returned FLAG_ERROR for OP_VK_READ_MEMORY_RANGE")
+  end
+  if (flags & op.FLAG_COMPRESSED) != 0_u16
+    dec = try shm_decode_reply_payload!(raw, op.OP_VK_READ_MEMORY_RANGE, flags, plen, rx_addr, rx_cap)
+    return Err("SHM compressed vk read reply shorter than 8B header") if dec.size < VK_READ_HDR_SIZE
+    vk_rc = endian.read_le_i32(dec.as_bytes, 0_u64)
+    dlen = endian.read_le_u32(dec.as_bytes, VK_READ_OFF_LEN).to_u64
+    avail = dec.size - VK_READ_HDR_SIZE
+    n_copy = if dlen < avail then dlen else avail end
+    capped = if n_copy < dst_cap then n_copy else dst_cap end
+    if vk_rc == 0_i32 && capped > 0_u64 && !Ffi.null?(dst_ptr)
+      trusted(reason: "copy decompressed VK readback into mapped HostShadow") do
+        ffi.memmove!(dst_ptr, Ffi.ptr_add(dec.as_ptr, VK_READ_HDR_SIZE.to_i64), capped)
+      end
+    end
+    return Ok(vk_rc)
   end
   if (flags & op.FLAG_BULK_REF) != 0_u16
     return Err("SHM vk read FLAG_BULK_REF without H2G BulkArena") if raw.ba_sz == 0_u64 || raw.h2g_cap == 0_u64 || plen != 16_u64
@@ -1060,6 +1098,8 @@ pub def raw_shm_read_vk_memory_chunk_into_ptr!(
           when Some(hdr) then
             if (hdr.flags & op.FLAG_ASYNC_EVENT) == 0_u16 && hdr.seq_id == seq_id
               return shm_copy_vk_read_reply_into_ptr!(raw, hdr.flags, hdr.payload_len.to_u64, rx_addr, rx_cap, dst_ptr, dst_cap)
+            else
+              discard_vk_h2g_bulk_ref!(raw, hdr.flags, hdr.payload_len.to_u64, rx_addr, rx_cap)
             end
           when None then
             break if !vk_shm_adaptive_wait_step(start_ns, deadline, mut spins, mut yields, mut slp)
@@ -1235,22 +1275,33 @@ impl VkTcpTransport
       when Ok(_)  then
       when Err(e) then return Err("tcp write failed for #{dt.opcode_name(opcode)}: #{e.message}")
     end
-    resp_raw = match read_tcp_stream_frame!(stream, pstream.DEFAULT_POST_AUTH_LIMIT)
-      when Ok(b)  then b
-      when Err(e) then return Err("tcp read reply failed for #{dt.opcode_name(opcode)}: #{e}")
+    mut skipped: UInt32 = 0_u32
+    while skipped < 64_u32
+      resp_raw = match read_tcp_stream_frame!(stream, pstream.DEFAULT_POST_AUTH_LIMIT)
+        when Ok(b)  then b
+        when Err(e) then return Err("tcp read reply failed for #{dt.opcode_name(opcode)}: #{e}")
+      end
+      step = match pstream.decode_stream_packet_view(resp_raw.as_bytes, pstream.DEFAULT_POST_AUTH_LIMIT, false)
+        when Ok(s)  then s
+        when Err(_) then return Err("decode_stream_packet_view failed for #{dt.opcode_name(opcode)}")
+      end
+      if (step.flags & op.FLAG_ASYNC_EVENT) != 0_u16 || step.seq_id != seq_id
+        skipped += 1_u32
+        next
+      end
+      if (step.flags & op.FLAG_ERROR) != 0_u16
+        return Err("host returned FLAG_ERROR for #{dt.opcode_name(opcode)} seq=#{seq_id}")
+      end
+      if (step.flags & op.FLAG_COMPRESSED) != 0_u16
+        return decompress_lz4_stream_payload(step.payload, pstream.DEFAULT_POST_AUTH_LIMIT.to_u64)
+      end
+      mut out = Array[UInt8].with_capacity(step.payload.size)
+      if step.payload.size > 0_u64
+        out.extend_bytes!(step.payload)
+      end
+      return Ok(out)
     end
-    step = match pstream.decode_stream_packet_view(resp_raw.as_bytes, pstream.DEFAULT_POST_AUTH_LIMIT, false)
-      when Ok(s)  then s
-      when Err(_) then return Err("decode_stream_packet_view failed for #{dt.opcode_name(opcode)}")
-    end
-    if (step.flags & op.FLAG_COMPRESSED) != 0_u16
-      return decompress_lz4_stream_payload(step.payload, pstream.DEFAULT_POST_AUTH_LIMIT.to_u64)
-    end
-    mut out = Array[UInt8].with_capacity(step.payload.size)
-    if step.payload.size > 0_u64
-      out.extend_bytes!(step.payload)
-    end
-    Ok(out)
+    Err("tcp reply exceeded async skip cap waiting for #{dt.opcode_name(opcode)} seq=#{seq_id}")
   end
 
   # Sends a fire-and-forget async Vulkan RPC packet over TCP (flags = 0).

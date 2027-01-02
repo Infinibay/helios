@@ -309,6 +309,7 @@ end
 
 static mut G_MOCK_SHM_VA: UInt64 = 0_u64
 static mut G_MOCK_SHM_LEN: UInt64 = 262144_u64
+static mut G_MOCK_LAST_MAP_FLAGS: UInt32 = 0_u32
 
 #[extern_c(no_unwind, system)]
 def mock_kmd_escape_cb(_h_adapter: RawPtr, p_esc: RawPtr) -> Int32
@@ -324,6 +325,7 @@ def mock_kmd_escape_cb(_h_adapter: RawPtr, p_esc: RawPtr) -> Int32
       Mem.volatile_write_u32(Ffi.ptr_add(dp, 24), 1_u32)
       Mem.volatile_write_u32(Ffi.ptr_add(dp, 16), 0_u32)
     elsif opcode == abi.ESC_MAP_SHM_USER
+      Mem.volatile_write_u32(Mem.addr_of(G_MOCK_LAST_MAP_FLAGS), Mem.volatile_read_u32(Ffi.ptr_add(dp, 56)))
       Mem.volatile_write_u64(Ffi.ptr_add(dp, 40), Mem.volatile_read_u64(Mem.addr_of(G_MOCK_SHM_VA)))
       Mem.volatile_write_u64(Ffi.ptr_add(dp, 48), Mem.volatile_read_u64(Mem.addr_of(G_MOCK_SHM_LEN)))
       Mem.volatile_write_u32(Ffi.ptr_add(dp, 16), 0_u32)
@@ -593,6 +595,30 @@ def test_win_shm_transport_escape_ring_bulk_and_cl3!
   test.eq!(h2g_rc, tr.SHM_TR_OK)
   test.eq!(dst8[0], 0x08_u8)
   test.eq!(dst8[7], 0x01_u8)
+
+  # Regression: bulk_h2g_read_into! MUST reject oversized > 64 MiB length cleanly before contract call
+  h2g_oob_rc = trusted(reason: "verify oversized bulk_h2g_read_into! rejected") do
+    trs.bulk_h2g_read_into!(tr.ShmBulkRef.new(arena_offset: 0_u64, byte_len: 134217728_u32, epoch: 0_u32), Mem.addr_of(dst8), 8_u64)
+  end
+  test.eq!(h2g_oob_rc, tr.SHM_TR_ERR_INVALID)
+
+  # Regression: WoW64 subrange request MUST preserve MAP_SHM_FLAG_WOW64_SUBRANGE even when total_shm_size <= 128 MiB
+  trusted(reason: "reset mock map flags") do
+    Mem.volatile_write_u32(Mem.addr_of(G_MOCK_LAST_MAP_FLAGS), 0_u32)
+  end
+  mut tr_wow_flag = match trusted(reason: "attach via mock KMD escape with WoW64 128 MiB cap on 256 KiB SHM") do
+    tr.WinShmTransport.attach_via_escape!(pfn_esc, Ffi.null, Ffi.null, Ffi.null, tr.WOW64_MAX_VIEW_BYTES)
+  end
+    when Some(v) then v
+    when None
+      test.eq!(true, false)
+      return
+  end
+  got_flags = trusted(reason: "read captured map_flags") do Mem.volatile_read_u32(Mem.addr_of(G_MOCK_LAST_MAP_FLAGS)) end
+  test.eq!(got_flags, abi.MAP_SHM_FLAG_WOW64_SUBRANGE)
+  trusted(reason: "detach WoW64 flag test transport") do
+    tr_wow_flag.detach_via_escape!(pfn_esc, Ffi.null, Ffi.null, Ffi.null)
+  end
 
   # Regression test (#830): WoW64 truncated SHM view where shm_len < ba_sz AND ba_off >= shm_len
   # Previously `ba_off <= shm_len - ba_sz` underflowed UInt64 and AV'd reading unmapped bq_off!
@@ -996,7 +1022,7 @@ def test_dxvk_hcmd_exact_byte_layouts_and_blake3!
     test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(pbuf4), ms_off)), 4_u32)
     test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(pbuf0), ms_off)), 1_u32)
 
-    # 7f. Dynamic VK_DYNAMIC_STATE_BLEND_CONSTANTS (5) encoding parity for DWM opacity / ClearType
+    # 7f. Dynamic VK_DYNAMIC_STATE_BLEND_CONSTANTS (5) + STENCIL_REFERENCE (8) & VkStencilOpState wire parity
     mut spec_bc = wire.VkGfxPipelineDynSpec.create(0x11_u64, 0x22_u64, 0x33_u64, 37_i32)
     spec_bc.dyn_blend_constants = true
     mut pbuf_bc: FixedArray[UInt8, 1024] = FixedArray.filled(0_u8)
@@ -1004,6 +1030,43 @@ def test_dxvk_hcmd_exact_byte_layouts_and_blake3!
     wire.encode_create_gfx_pipeline_dyn!(mut w_bc, 0x99_u64, spec_bc)
     test.eq!(w_bc.ok?, true)
     test.eq!(w_bc.byte_len, w1.byte_len + 4_u64)
+
+    mut spec_st = wire.VkGfxPipelineDynSpec.create(0x11_u64, 0x22_u64, 0x33_u64, 37_i32)
+    spec_st.stencil_test = true
+    spec_st.dyn_blend_constants = true
+    spec_st.dyn_stencil_reference = true
+    spec_st.stencil_fmt = 129_i32
+    spec_st.front_stencil = wire.VkStencilOpState.new(
+      fail_op: 0_u32, pass_op: 2_u32, depth_fail_op: 0_u32, compare_op: 2_u32,
+      compare_mask: 0xFF_u32, write_mask: 0x0F_u32, reference: 1_u32
+    )
+    mut pbuf_st: FixedArray[UInt8, 1024] = FixedArray.filled(0_u8)
+    mut w_st = wire.WireBuf.create(Mem.addr_of(pbuf_st), 1024_u64)
+    wire.encode_create_gfx_pipeline_dyn!(mut w_st, 0x99_u64, spec_st)
+    test.eq!(w_st.ok?, true)
+    test.eq!(w_st.byte_len, w1.byte_len + 8_u64)
+
+    # 7g. CMD_OP_RESOLVE_IMAGE2 (0x0035), CMD_OP_SET_STENCIL_MASK_REF (0x0040) & BeginRendering with stencil attachment
+    mut hbuf_r: FixedArray[UInt8, 1024] = FixedArray.filled(0_u8)
+    mut rec_r = vkw.HcmdRecorder.create(Mem.addr_of(hbuf_r), 1024_u64, false)
+    test.eq!(rec_r.begin!, true)
+    test.eq!(rec_r.cmd_resolve_image2!(0xA1_u64, 6_u32, 0xB2_u64, 7_u32, 1_u32, 0_u32, 0_u32, 1_u32, 0_i32, 0_i32, 0_i32, 1_u32, 0_u32, 0_u32, 1_u32, 0_i32, 0_i32, 0_i32, 64_u32, 64_u32, 1_u32), true)
+    test.eq!(rec_r.cmd_set_stencil_reference!(3_u32, 0x7A_u32), true)
+    test.eq!(rec_r.cmd_begin_rendering_1rt_ds!(0_i32, 0_i32, 64_u32, 64_u32, 0_u64, 0_u32, 0_u32, 0_u32, 0_u32, 0_u32, 0_u32, 0xD5_u64, 0_u32, 0_u32, true, 0_u32, 0_u32, wire.VK_F32_ONE_BITS, 0_u32), true)
+    test.eq!(rec_r.cmd_end_rendering!, true)
+    test.eq!(rec_r.finish!, true)
+    # Record 0 at offset 16: opcode = CMD_OP_RESOLVE_IMAGE2 (0x0035), payload_len = 112
+    test.eq!(Mem.volatile_read_u16(Ffi.ptr_add(Mem.addr_of(hbuf_r), 16)), vkw.CMD_OP_RESOLVE_IMAGE2)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(hbuf_r), 20)), 112_u32)
+    # Record 1 at offset 16 + 8 + 112 = 136: opcode = CMD_OP_SET_STENCIL_MASK_REF (0x0040), payload_len = 12, [face=3, ref=0x7A, kind=2]
+    test.eq!(Mem.volatile_read_u16(Ffi.ptr_add(Mem.addr_of(hbuf_r), 136)), vkw.CMD_OP_SET_STENCIL_MASK_REF)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(hbuf_r), 140)), 12_u32)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(hbuf_r), 144)), 3_u32)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(hbuf_r), 148)), 0x7A_u32)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(hbuf_r), 152)), 2_u32)
+    # Record 2 at offset 136 + 8 + 16(aligned12) = 160: CMD_OP_BEGIN_RENDERING with color_cnt=0, has_depth=1, has_stencil=1
+    test.eq!(Mem.volatile_read_u16(Ffi.ptr_add(Mem.addr_of(hbuf_r), 160)), vkw.CMD_OP_BEGIN_RENDERING)
+    test.eq!(Mem.volatile_read_u32(Ffi.ptr_add(Mem.addr_of(hbuf_r), 164)), 152_u32) # 32 + 8 + 0 + 56 + 56
   end
 
   # 7e. Atomic handle uniqueness across value-copied VkGpuClient instances (#859)
@@ -1026,9 +1089,66 @@ def test_dxvk_hcmd_exact_byte_layouts_and_blake3!
   test.eq!(h1 & 0xFFFF_FFFF_u64, 1_u64)
   test.eq!(h2 & 0xFFFF_FFFF_u64, 2_u64)
   test.eq!(h3 & 0xFFFF_FFFF_u64, 3_u64)
+  # 7h. Bug E1: BufferView opcode/usage/descriptor parity against helios-proto
+  test.eq!(wire.OP_VK_CREATE_BUFFER_VIEW, op.OP_VK_CREATE_BUFFER_VIEW)
+  test.eq!(wire.OP_VK_DESTROY_BUFFER_VIEW, op.OP_VK_DESTROY_BUFFER_VIEW)
+  test.eq!(wire.VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER, 0x0000_0004_u32)
+  test.eq!(wire.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 4_i32)
+  hbv = c1.alloc_handle!(ph.HANDLE_TYPE_BUFFER_VIEW)
+  test.eq!((hbv >> 56_u64) & 0xFF_u64, ph.HANDLE_TYPE_BUFFER_VIEW.to_u64)
   trusted(reason: "free test sync block") do
     wheap.win_heap_free(sb_ptr, gpu_cli.VK_GPU_SYNC_BLK_SIZE, 64_u64)
   end
+end
+
+def test_bug_g1_adaptive_qpc_shm_wait_backoff!
+  # Bug G1 regression: QPC-bounded adaptive SHM wait keeps hot RPCs in spin/yield for 2ms
+  # instead of calling Win32 Sleep(1) (= 15.625ms OS tick stall) after 512 spins!
+  test.eq!(tr.shm_qpc_budget_ticks(10_000_000_u64, 2_u64), 20_000_u64)
+  test.eq!(tr.shm_qpc_budget_ticks(0_u64, 2_u64), 0_u64)
+  test.eq!(tr.shm_qpc_budget_ticks(10_000_000_u64, 0_u64), 0_u64)
+  test.eq!(tr.shm_wait_backoff_stage(0_u32, 0_u64, 20_000_u64), tr.SHM_WAIT_STAGE_SPIN)
+  test.eq!(tr.shm_wait_backoff_stage(255_u32, 19_999_u64, 20_000_u64), tr.SHM_WAIT_STAGE_SPIN)
+  test.eq!(tr.shm_wait_backoff_stage(256_u32, 500_u64, 20_000_u64), tr.SHM_WAIT_STAGE_YIELD)
+  test.eq!(tr.shm_wait_backoff_stage(10_000_u32, 19_999_u64, 20_000_u64), tr.SHM_WAIT_STAGE_YIELD)
+  test.eq!(tr.shm_wait_backoff_stage(10_000_u32, 20_000_u64, 20_000_u64), tr.SHM_WAIT_STAGE_SLEEP)
+  # Host-CI fallback without QPC (budget == 0): yield for 256..511, sleep at 512+
+  test.eq!(tr.shm_wait_backoff_stage(256_u32, 0_u64, 0_u64), tr.SHM_WAIT_STAGE_YIELD)
+  test.eq!(tr.shm_wait_backoff_stage(512_u32, 0_u64, 0_u64), tr.SHM_WAIT_STAGE_SLEEP)
+end
+
+def test_4mib_h2g_spill_chunk_contract!
+  # Regression test (Fase 1.1): 4 MiB D3D12 MapHeap / OGL readback on 2 MiB H2G BulkArena
+  # MUST chunk to <= h2g_cap / 2 - 8B header so `helios-host` NEVER sees `len=4194312`!
+  test.eq!(wire.safe_shm_io_chunk_bytes(0_u64, 8_u64), 3072_u64)
+  test.eq!(wire.safe_shm_io_chunk_bytes(4096_u64, 8_u64), 3072_u64)
+  # Minimum valid BulkArena sub-arena (8192 B -> max_slice_len = 4096 B)
+  min_h2g = wire.safe_shm_io_chunk_bytes(8192_u64, 8_u64)
+  test.eq!(min_h2g, 4088_u64)
+  assert(min_h2g + 8_u64 <= 4096_u64)
+  min_g2h = wire.safe_shm_io_chunk_bytes(8192_u64, 20_u64)
+  test.eq!(min_g2h, 4076_u64)
+  assert(min_g2h + 20_u64 <= 4096_u64)
+  # Live Win11-Verified geometry: 2 MiB H2G sub-arena (max_slice_len = 1 MiB = 1,048,576 B)
+  h2g_2m = wire.safe_shm_io_chunk_bytes(2_097_152_u64, 8_u64)
+  test.eq!(h2g_2m, 262_144_u64)
+  assert(wire.read_memory_icd_reply_bytes(h2g_2m) == 262_152_u64)
+  assert(wire.read_memory_icd_reply_bytes(h2g_2m) <= 1_048_576_u64)
+  # 4 MiB H2G sub-arena (max_slice_len = 2 MiB) still caps at 256 KiB, never 4 MiB
+  h2g_4m = wire.safe_shm_io_chunk_bytes(4_194_304_u64, 8_u64)
+  test.eq!(h2g_4m, 262_144_u64)
+  assert(wire.read_memory_icd_reply_bytes(h2g_4m) <= 2_097_152_u64)
+  # Simulate chunking a 4 MiB (4,194,304 B) D3D12 heap readback over 2 MiB H2G sub-arena
+  mut pos: UInt64 = 0_u64
+  mut chunks: UInt64 = 0_u64
+  while pos < 4_194_304_u64
+    c = wire.shm_io_chunk_step(4_194_304_u64 - pos, h2g_2m)
+    assert(wire.read_memory_icd_reply_bytes(c) <= 1_048_576_u64)
+    pos += c
+    chunks += 1_u64
+  end
+  test.eq!(pos, 4_194_304_u64)
+  test.eq!(chunks, 16_u64)
 end
 
 def main
@@ -1039,4 +1159,6 @@ def main
   test_win_shm_transport_escape_ring_bulk_and_cl3!
   test_vk_wire_client_hcmd_shadow_staging_and_codecs!
   test_dxvk_hcmd_exact_byte_layouts_and_blake3!
+  test_bug_g1_adaptive_qpc_shm_wait_backoff!
+  test_4mib_h2g_spill_chunk_contract!
 end

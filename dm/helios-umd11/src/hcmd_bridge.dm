@@ -354,6 +354,21 @@ pub struct ShaderByHashWireReq
   payload: FixedArray[UInt8, 40]
 end
 
+# Parameter block for single-pointer typed SM4/SM5 -> SPIR-V callback (x64 & x86-32 stdcall safe).
+# Carries per-register SINT/UINT masks derived from bound Umd11InputLayout for exact VS ISGN typing.
+#[repr(C)]
+pub struct ShaderCompileTypedReq
+  p_code: RawPtr
+  p_sigs: RawPtr
+  stage: UInt32
+  sint_in_mask: UInt32
+  uint_in_mask: UInt32
+  _pad: UInt32
+  p_out_spv_ptr: RawPtr
+  p_out_spv_len: RawPtr
+  p_out_hash32: RawPtr
+end
+
 pub def encode_shader_by_hash_req(guest_handle: UInt64, blake3_hash: FixedArray[UInt8, 32]) -> ShaderByHashWireReq
   mut p: FixedArray[UInt8, 40] = FixedArray.filled(0_u8)
   p[0] = (guest_handle & 0xFF_u64).to_u8

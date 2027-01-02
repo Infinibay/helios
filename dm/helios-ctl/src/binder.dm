@@ -449,7 +449,24 @@ pub def bind_single_dir!(
     (bak_opt, did_bak) = try prepare_target_dll_slot!(target_dir, sp.dll_name, mut prior)
     backed_up += 1_u64 if did_bak
 
-    mode = try link_or_copy!(src, dst)
+    mode = match link_or_copy!(src, dst)
+      when Ok(m) then m
+      when Err(e)
+        # Restore backup for the failed slot and roll back any files already placed in this dir
+        if bp = bak_opt
+          if fs.exists?(bp) then _ = fs.rename(bp, dst) end
+        end
+        mut rb_i = bound_files.size
+        while rb_i > 0_u64
+          rb_i -= 1_u64
+          bf = bound_files[rb_i]
+          if fs.exists?(bf.dest_path) then _ = fs.remove_file(bf.dest_path) end
+          if bbp = bf.backup_path
+            if fs.exists?(bbp) then _ = fs.rename(bbp, bf.dest_path) end
+          end
+        end
+        return Err(e)
+    end
     placed += 1_u64
     if mode == pol.LINK_HARDLINK then hardlinked += 1_u64 else copied += 1_u64 end
     bound_files.push!(led.BoundFile.new(
@@ -581,21 +598,39 @@ pub def unbind_path!(
       when None       then true
     end
     if should_unbind
-      unbound_dirs += 1_u64
+      mut remaining_files = Array[led.BoundFile].new
       j: Size = 0_u64
       while j < b.files.size
         f = b.files[j]
+        mut file_ok = true
         if pol.is_path_traversal_free?(f.dest_path) && fs.exists?(f.dest_path)
-          _ = fs.remove_file(f.dest_path)
-          removed_files += 1_u64
-        end
-        if bp = f.backup_path
-          if pol.is_path_traversal_free?(bp) && fs.exists?(bp)
-            _ = fs.rename(bp, f.dest_path)
-            restored_backups += 1_u64
+          match fs.remove_file(f.dest_path)
+            when Ok(_)  then removed_files += 1_u64
+            when Err(_) then file_ok = false
           end
         end
+        if file_ok
+          if bp = f.backup_path
+            if pol.is_path_traversal_free?(bp) && fs.exists?(bp)
+              match fs.rename(bp, f.dest_path)
+                when Ok(_)  then restored_backups += 1_u64
+                when Err(_) then file_ok = false
+              end
+            end
+          end
+        end
+        if !file_ok
+          remaining_files.push!(f)
+        end
         j += 1_u64
+      end
+      if remaining_files.empty?
+        unbound_dirs += 1_u64
+      else
+        kept.push!(led.DirBinding.new(
+          target_dir: b.target_dir, arch: b.arch, api_profile: b.api_profile,
+          with_d3d9: b.with_d3d9, skip_d3d9_ui: b.skip_d3d9_ui, files: remaining_files
+        ))
       end
     else
       kept.push!(b)

@@ -1068,7 +1068,16 @@ def live_vk_queue_submit(queue: RawPtr, submit_cnt: UInt32, p_submits: RawPtr, f
     q_idx = st.queue_index_from_ptr(queue)
     off = vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())
     pnext_off = vko.vk_pnext_offset(Mem.size_of[RawPtr]())
-    if submit_cnt == 0_u32 || Ffi.null?(p_submits)
+    if submit_cnt == 0_u32
+      if fence_h != 0_u64
+        empty_u64 = Array[UInt64].new
+        empty_streams = Array[Array[UInt8]].new
+        match vks.encode_queue_submit2_full_req(qf_idx, q_idx, fence_h, 1_u64, empty_u64, empty_u64, empty_u64, empty_u64, empty_u64, empty_u64, empty_streams)
+          when Ok(sreq) then _ = st.live_send_async!(op.OP_VK_QUEUE_SUBMIT2, dev_ctx, sreq.as_bytes)
+          when Err(_)   then
+        end
+      end
+    elsif Ffi.null?(p_submits)
       last_s = st.last_cb_slot
       if st.cmd_ring_count_for(last_s) > 0_u32
         cmem.flush_all_coherent_shadows_locked!
@@ -1126,7 +1135,16 @@ def live_vk_queue_submit2(queue: RawPtr, submit_cnt: UInt32, p_submits: RawPtr, 
     qf_idx = st.queue_family_from_ptr(queue)
     q_idx = st.queue_index_from_ptr(queue)
     off = vko.vk_chain_payload_offset(Mem.size_of[RawPtr]())
-    if submit_cnt == 0_u32 || Ffi.null?(p_submits)
+    if submit_cnt == 0_u32
+      if fence_h != 0_u64
+        empty_u64 = Array[UInt64].new
+        empty_streams = Array[Array[UInt8]].new
+        match vks.encode_queue_submit2_full_req(qf_idx, q_idx, fence_h, 1_u64, empty_u64, empty_u64, empty_u64, empty_u64, empty_u64, empty_u64, empty_streams)
+          when Ok(sreq) then _ = st.live_send_async!(op.OP_VK_QUEUE_SUBMIT2, dev_ctx, sreq.as_bytes)
+          when Err(_)   then
+        end
+      end
+    elsif Ffi.null?(p_submits)
       last_s = st.last_cb_slot
       if st.cmd_ring_count_for(last_s) > 0_u32
         cmem.flush_all_coherent_shadows_locked!

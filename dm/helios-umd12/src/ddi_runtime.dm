@@ -479,7 +479,8 @@ pub trusted def dev_create_heap_and_resource(
     if !Ffi.null?(sess)
       if rtype == 1_u32
         _ = shmb.umd12_gpu_create_buffer!(sess, eff_sz, Mem.addr_of(buf_h), Mem.addr_of(mem_h))
-        if !Ffi.null?(h_heap) && buf_h != 0_u64
+        # Only alias implicit committed heap to the buffer; NEVER overwrite an existing explicit placed heap!
+        if !Ffi.null?(p_create_heap) && !Ffi.null?(h_heap) && buf_h != 0_u64
           Mem.volatile_write_u64(Ffi.ptr_add(h_heap, Mem.offset_of[Umd12Heap, :vk_buf_h]().to_i64), buf_h)
           Mem.volatile_write_u64(Ffi.ptr_add(h_heap, Mem.offset_of[Umd12Heap, :vk_mem_h]().to_i64), mem_h)
           Mem.volatile_write_u64(Ffi.ptr_add(h_heap, Mem.offset_of[Umd12Heap, :byte_size]().to_i64), eff_sz)
@@ -519,8 +520,13 @@ pub trusted def dev_destroy_heap_and_resource(hdev: RawPtr, h_heap: RawPtr, h_re
     mem_h = Mem.volatile_read_u64(Ffi.ptr_add(h_res, Mem.offset_of[Umd12Resource, :vk_mem_h]().to_i64))
     if img_h != 0_u64
       shmb.umd12_gpu_destroy_texture2d!(sess, img_h, mem_h, iv_h)
+      Mem.volatile_write_u64(Ffi.ptr_add(h_res, Mem.offset_of[Umd12Resource, :vk_img_h]().to_i64), 0_u64)
+      Mem.volatile_write_u64(Ffi.ptr_add(h_res, Mem.offset_of[Umd12Resource, :vk_iv_h]().to_i64), 0_u64)
+      Mem.volatile_write_u64(Ffi.ptr_add(h_res, Mem.offset_of[Umd12Resource, :vk_mem_h]().to_i64), 0_u64)
     elsif buf_h != 0_u64
       shmb.umd12_gpu_destroy_buffer!(sess, buf_h, mem_h)
+      Mem.volatile_write_u64(Ffi.ptr_add(h_res, Mem.offset_of[Umd12Resource, :vk_buf_h]().to_i64), 0_u64)
+      Mem.volatile_write_u64(Ffi.ptr_add(h_res, Mem.offset_of[Umd12Resource, :vk_mem_h]().to_i64), 0_u64)
     end
   end
   if !Ffi.null?(h_heap)
@@ -531,6 +537,9 @@ pub trusted def dev_destroy_heap_and_resource(hdev: RawPtr, h_heap: RawPtr, h_re
       bh = Mem.volatile_read_u64(Ffi.ptr_add(h_heap, Mem.offset_of[Umd12Heap, :vk_buf_h]().to_i64))
       mh = Mem.volatile_read_u64(Ffi.ptr_add(h_heap, Mem.offset_of[Umd12Heap, :vk_mem_h]().to_i64))
       shmb.umd12_gpu_destroy_buffer!(sess, bh, mh)
+      Mem.volatile_write_u32(Ffi.ptr_add(h_heap, Mem.offset_of[Umd12Heap, :owns_vk_buf]().to_i64), 0_u32)
+      Mem.volatile_write_u64(Ffi.ptr_add(h_heap, Mem.offset_of[Umd12Heap, :vk_buf_h]().to_i64), 0_u64)
+      Mem.volatile_write_u64(Ffi.ptr_add(h_heap, Mem.offset_of[Umd12Heap, :vk_mem_h]().to_i64), 0_u64)
     end
   end
 end

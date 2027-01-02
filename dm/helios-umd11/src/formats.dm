@@ -116,11 +116,11 @@ pub const DXGI_FORMAT_B4G4R4A4_UNORM: UInt32 = 115_u32
 # ============================================================================
 
 pub const VK_FORMAT_UNDEFINED: UInt32 = 0_u32
-pub const VK_FORMAT_R4G4B4A4_UNORM_PACK16: UInt32 = 4_u32
-pub const VK_FORMAT_B4G4R4A4_UNORM_PACK16: UInt32 = 5_u32
-pub const VK_FORMAT_R5G6B5_UNORM_PACK16: UInt32 = 6_u32
-pub const VK_FORMAT_B5G6R5_UNORM_PACK16: UInt32 = 7_u32
-pub const VK_FORMAT_A1R5G5B5_UNORM_PACK16: UInt32 = 10_u32
+pub const VK_FORMAT_R4G4B4A4_UNORM_PACK16: UInt32 = 2_u32
+pub const VK_FORMAT_B4G4R4A4_UNORM_PACK16: UInt32 = 3_u32
+pub const VK_FORMAT_R5G6B5_UNORM_PACK16: UInt32 = 4_u32
+pub const VK_FORMAT_B5G6R5_UNORM_PACK16: UInt32 = 5_u32
+pub const VK_FORMAT_A1R5G5B5_UNORM_PACK16: UInt32 = 8_u32
 pub const VK_FORMAT_R8_UNORM: UInt32 = 9_u32
 pub const VK_FORMAT_R8_SNORM: UInt32 = 10_u32
 pub const VK_FORMAT_R8_UINT: UInt32 = 13_u32
@@ -186,7 +186,7 @@ pub const VK_FORMAT_BC6H_SFLOAT_BLOCK: UInt32 = 144_u32
 pub const VK_FORMAT_BC7_UNORM_BLOCK: UInt32 = 145_u32
 pub const VK_FORMAT_BC7_SRGB_BLOCK: UInt32 = 146_u32
 pub const VK_FORMAT_G8_B8R8_2PLANE_420_UNORM: UInt32 = 1000156003_u32
-pub const VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16: UInt32 = 1000156017_u32
+pub const VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16: UInt32 = 1000156013_u32
 
 # Exact WDK D3D10/D3D11.1/WDDM2.0 FORMAT_SUPPORT flags (d3d10umddi.h)
 pub const D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE: UInt32 = 0x0000_0001_u32
@@ -216,6 +216,67 @@ pub verified total def dxgi_format_a8_swizzle_needed?(fmt: UInt32) -> res: Bool
   ensures res == (fmt == 65_u32)
 
   fmt == DXGI_FORMAT_A8_UNORM
+end
+
+# DXGI_FORMAT_A8_UNORM RTV emulation on VK_FORMAT_R8_UNORM:
+# Remaps destination-alpha blend factors (DST_ALPHA=8 -> DST_COLOR=4, ONE_MINUS_DST_ALPHA=9 -> ONE_MINUS_DST_COLOR=5)
+# and SRC_ALPHA_SATURATE (14 -> ONE=1 for alpha channel) so R8_UNORM stores exact D3D11 alpha-channel blending!
+pub verified total def a8_rt_blend_factor_to_r8(vk_factor: UInt32) -> res: UInt32
+  ensures (vk_factor == 8_u32 ==> res == 4_u32)
+  ensures (vk_factor == 9_u32 ==> res == 5_u32)
+  ensures (vk_factor == 14_u32 ==> res == 1_u32)
+
+  if vk_factor == 8_u32
+    4_u32
+  else
+    if vk_factor == 9_u32
+      5_u32
+    else
+      if vk_factor == 14_u32
+        1_u32
+      else
+        vk_factor
+      end
+    end
+  end
+end
+
+# Maps D3D11 RenderTargetWriteMask ALPHA bit (bit 3, value 8) to Vulkan R8_UNORM colorWriteMask (0xF or 0).
+pub verified total def a8_rt_write_mask_to_r8(d3d_write_mask: UInt32) -> res: UInt32
+  ensures res == 0_u32 || res == 15_u32
+  ensures (d3d_write_mask == 8_u32 || d3d_write_mask == 15_u32 ==> res == 15_u32)
+  ensures (d3d_write_mask == 0_u32 || d3d_write_mask == 7_u32 ==> res == 0_u32)
+
+  if ((d3d_write_mask / 8_u32) % 2_u32) != 0_u32
+    15_u32
+  else
+    0_u32
+  end
+end
+
+# Exact DXBC ISGN D3D_REGISTER_COMPONENT_TYPE for a Vulkan vertex attribute format:
+#   1 = COMP_UINT32 (VK_FORMAT_*_UINT)
+#   2 = COMP_SINT32 (VK_FORMAT_*_SINT — critical for Direct2D/DirectWrite glyph VS R16G16_SINT/R32G32_SINT!)
+#   3 = COMP_FLOAT32 (all FLOAT/UNORM/SNORM formats)
+pub verified total def vk_format_vertex_comp_type(vk_fmt: UInt32) -> res: UInt32
+  ensures res >= 1_u32 && res <= 3_u32
+  ensures (vk_fmt == 82_u32 || vk_fmt == 102_u32 ==> res == 2_u32)
+  ensures (vk_fmt == 81_u32 || vk_fmt == 101_u32 ==> res == 1_u32)
+  ensures (vk_fmt == 103_u32 || vk_fmt == 109_u32 ==> res == 3_u32)
+
+  if vk_fmt == 13_u32 || vk_fmt == 20_u32 || vk_fmt == 41_u32 || vk_fmt == 68_u32 ||
+     vk_fmt == 74_u32 || vk_fmt == 81_u32 || vk_fmt == 95_u32 || vk_fmt == 98_u32 ||
+     vk_fmt == 101_u32 || vk_fmt == 104_u32 || vk_fmt == 107_u32
+    1_u32
+  else
+    if vk_fmt == 14_u32 || vk_fmt == 21_u32 || vk_fmt == 42_u32 || vk_fmt == 75_u32 ||
+       vk_fmt == 82_u32 || vk_fmt == 96_u32 || vk_fmt == 99_u32 || vk_fmt == 102_u32 ||
+       vk_fmt == 105_u32 || vk_fmt == 108_u32
+      2_u32
+    else
+      3_u32
+    end
+  end
 end
 
 pub verified total def dxgi_format_xrgb_alpha_one_needed?(fmt: UInt32) -> res: Bool

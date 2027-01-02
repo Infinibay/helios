@@ -217,7 +217,7 @@ impl LowerCtx
     @bi_point_size
   end
 
-  def init_unit_decls!(unit: sema.CheckedGlslUnit)
+  def init_unit_decls!(unit: sema.CheckedGlslUnit) -> Result[Unit, GlslCompileError]
     # 1. Execution modes
     if @stage == abi.STAGE_PS
       @b.add_exec_mode!(ops.EXEC_MODE_ORIGIN_UPPER_LEFT)
@@ -283,6 +283,9 @@ impl LowerCtx
       while j < blk.fields.size
         f = blk.fields[j]
         al = if f.array_len > 0_u32 && blk.layout_mode == lay.LAYOUT_STD140 then 16_u64 else lay.glsl_base_align(f.gty, blk.layout_mode) end
+        if cursor > 16777216_u64
+          return Err(GlslCompileError::UnsupportedConstruct("interface block exceeds 16 MiB layout limit"))
+        end
         off = lay.glsl_align_up(cursor, al)
         offs.push!(off.to_u32)
         stride = lay.glsl_array_stride(f.gty, blk.layout_mode)
@@ -381,26 +384,52 @@ impl LowerCtx
         name: io.name.clone, gty: io.gty, var_id: var_id,
         storage_class: sc, is_ubo_member: false, member_idx: 0_u32
       ))
+      io_elem = abi.IoSignatureElem.new(
+        semantic_name: io.name.clone,
+        semantic_index: io.location,
+        sys_val: 0_u32,
+        comp_type: gty_scalar(io.gty),
+        reg_idx: io.location,
+        mask: if gty_elem_count(io.gty) == 4_u32 then 0x0F_u32 elsif gty_elem_count(io.gty) == 3_u32 then 0x07_u32 elsif gty_elem_count(io.gty) == 2_u32 then 0x03_u32 else 0x01_u32 end,
+        location: io.location,
+        component: 0_u32
+      )
+      if io.is_input
+        @manifest.inputs.push!(take io_elem)
+      else
+        @manifest.outputs.push!(take io_elem)
+      end
       i += 1
     end
+    Ok(Unit)
   end
 
   # Broadcasts scalar to match vector type when needed
   def coerce_to_gty!(val: TypedVal, target_gty: UInt32) -> TypedVal
     return val if val.gty == target_gty
-    # Scalar int -> float implicit promotion
-    if val.gty == lay.GTY_INT && target_gty == lay.GTY_FLOAT
-      return TypedVal.new(id: @b.emit_op1!(ops.OP_CONVERT_S_TO_F, @b.ty_f32!, val.id), gty: lay.GTY_FLOAT)
-    elsif val.gty == lay.GTY_UINT && target_gty == lay.GTY_FLOAT
-      return TypedVal.new(id: @b.emit_op1!(ops.OP_CONVERT_U_TO_F, @b.ty_f32!, val.id), gty: lay.GTY_FLOAT)
-    elsif val.gty == lay.GTY_INT && target_gty == lay.GTY_UINT
-      return TypedVal.new(id: @b.emit_bitcast!(@b.ty_u32!, val.id), gty: lay.GTY_UINT)
-    elsif val.gty == lay.GTY_UINT && target_gty == lay.GTY_INT
-      return TypedVal.new(id: @b.emit_bitcast!(@b.ty_i32!, val.id), gty: lay.GTY_INT)
+    # Scalar & same-width vector numeric conversions (int/uint/float)
+    vc = gty_elem_count(val.gty)
+    tc = gty_elem_count(target_gty)
+    if vc == tc
+      vs = gty_scalar(val.gty)
+      ts = gty_scalar(target_gty)
+      tty = spv_ty!(target_gty)
+      if vs == lay.GTY_INT && ts == lay.GTY_FLOAT
+        return TypedVal.new(id: @b.emit_op1!(ops.OP_CONVERT_S_TO_F, tty, val.id), gty: target_gty)
+      elsif vs == lay.GTY_UINT && ts == lay.GTY_FLOAT
+        return TypedVal.new(id: @b.emit_op1!(ops.OP_CONVERT_U_TO_F, tty, val.id), gty: target_gty)
+      elsif vs == lay.GTY_FLOAT && ts == lay.GTY_INT
+        return TypedVal.new(id: @b.emit_op1!(ops.OP_CONVERT_F_TO_S, tty, val.id), gty: target_gty)
+      elsif vs == lay.GTY_FLOAT && ts == lay.GTY_UINT
+        return TypedVal.new(id: @b.emit_op1!(ops.OP_CONVERT_F_TO_U, tty, val.id), gty: target_gty)
+      elsif vs == lay.GTY_INT && ts == lay.GTY_UINT
+        return TypedVal.new(id: @b.emit_bitcast!(tty, val.id), gty: target_gty)
+      elsif vs == lay.GTY_UINT && ts == lay.GTY_INT
+        return TypedVal.new(id: @b.emit_bitcast!(tty, val.id), gty: target_gty)
+      end
     end
     # Scalar -> vector splat
-    tc = gty_elem_count(target_gty)
-    if gty_elem_count(val.gty) == 1_u32 && tc > 1_u32
+    if vc == 1_u32 && tc > 1_u32
       sc = coerce_to_gty!(val, gty_scalar(target_gty))
       elems = Array[UInt32].with_capacity(tc.to_u64)
       k: UInt32 = 0_u32
@@ -693,7 +722,7 @@ impl LowerCtx
       spv_op = if op == lex.TOK_EQ
         if is_flt then ops.OP_F_ORD_EQUAL else ops.OP_I_EQUAL end
       elsif op == lex.TOK_NE
-        if is_flt then ops.OP_F_ORD_NOT_EQUAL else ops.OP_I_NOT_EQUAL end
+        if is_flt then ops.OP_F_UNORD_NOT_EQUAL else ops.OP_I_NOT_EQUAL end
       elsif op == lex.TOK_LT
         if is_flt then ops.OP_F_ORD_LESS_THAN elsif is_u then ops.OP_U_LESS_THAN else ops.OP_S_LESS_THAN end
       elsif op == lex.TOK_LE
@@ -703,7 +732,15 @@ impl LowerCtx
       else
         if is_flt then ops.OP_F_ORD_GREATER_THAN_EQUAL elsif is_u then ops.OP_U_GREATER_THAN_EQUAL else ops.OP_S_GREATER_THAN_EQUAL end
       end
-      Ok(TypedVal.new(id: @b.emit_op2!(spv_op, @b.ty_bool!, la.id, rb.id), gty: lay.GTY_BOOL))
+      ec = gty_elem_count(res_gty)
+      if ec > 1_u32
+        bvec_ty = @b.ty_vec!(@b.ty_bool!, ec)
+        vcmp = @b.emit_op2!(spv_op, bvec_ty, la.id, rb.id)
+        red_op = if op == lex.TOK_NE then ops.OP_ANY else ops.OP_ALL end
+        Ok(TypedVal.new(id: @b.emit_op1!(red_op, @b.ty_bool!, vcmp), gty: lay.GTY_BOOL))
+      else
+        Ok(TypedVal.new(id: @b.emit_op2!(spv_op, @b.ty_bool!, la.id, rb.id), gty: lay.GTY_BOOL))
+      end
     else
       Err(GlslCompileError::UnsupportedConstruct("binary op"))
     end
@@ -758,6 +795,26 @@ impl LowerCtx
   end
 
   def eval_call!(ast: parse.GlslAst, name: StrView, arg_ids: Array[Int64]) -> Result[TypedVal, GlslCompileError]
+    # SSBO atomic built-ins take an lvalue pointer as arg 0!
+    if (name == "atomicAdd" || name == "atomicMin" || name == "atomicMax" ||
+        name == "atomicAnd" || name == "atomicOr" || name == "atomicXor" ||
+        name == "atomicExchange") && arg_ids.size == 2
+      (ptr, pgty, _) = try resolve_lvalue_ptr!(ast, arg_ids[0])
+      dv = try eval_expr!(ast, arg_ids[1])
+      dc = coerce_to_gty!(dv, pgty)
+      is_u = pgty == lay.GTY_UINT
+      spv_aop = if name == "atomicAdd" then ops.OP_ATOMIC_I_ADD
+      elsif name == "atomicMin" then (if is_u then ops.OP_ATOMIC_U_MIN else ops.OP_ATOMIC_S_MIN end)
+      elsif name == "atomicMax" then (if is_u then ops.OP_ATOMIC_U_MAX else ops.OP_ATOMIC_S_MAX end)
+      elsif name == "atomicAnd" then ops.OP_ATOMIC_AND
+      elsif name == "atomicOr" then ops.OP_ATOMIC_OR
+      elsif name == "atomicXor" then ops.OP_ATOMIC_XOR
+      else ops.OP_ATOMIC_EXCHANGE
+      end
+      old_v = @b.emit_op4!(spv_aop, spv_ty!(pgty), ptr, @b.const_u32!(ops.SCOPE_DEVICE), @b.const_u32!(ops.SEM_NONE), dc.id)
+      return Ok(TypedVal.new(id: old_v, gty: pgty))
+    end
+
     vals = Array[TypedVal].with_capacity(arg_ids.size.to_u64)
     i: Int64 = 0
     while i < arg_ids.size
@@ -798,18 +855,36 @@ impl LowerCtx
             end
             ai += 1
           end
+          if elems.size.to_u32 != tc
+            return Err(GlslCompileError::UnsupportedConstruct("vector constructor element count mismatch"))
+          end
           return Ok(TypedVal.new(id: @b.emit_composite_construct!(spv_ty!(target_gty), elems), gty: target_gty))
         end
       when None then ()
     end
 
-    # Texture sampling (`texture(sampler, coord [, bias])`, `textureLod(sampler, coord, lod)`)
+    # Texture sampling (`texture(sampler, coord [, bias])`, `textureLod`, `texelFetch`)
     if name == "texture" && vals.size >= 2
+      if vals[0].gty == lay.GTY_SAMPLER2DSHADOW
+        # sampler2DShadow expects (xy, dref=z) -> OpImageSampleDrefImplicitLod returning f32
+        xy = @b.emit_vector_shuffle!(@b.ty_vec2_f32!, vals[1].id, vals[1].id, [0_u32, 1_u32])
+        dref = @b.emit_composite_extract!(@b.ty_f32!, vals[1].id, 2_u32)
+        res = @b.emit_op3!(ops.OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD, @b.ty_f32!, vals[0].id, xy, dref)
+        return Ok(TypedVal.new(id: res, gty: lay.GTY_FLOAT))
+      end
       res = @b.emit_op2!(ops.OP_IMAGE_SAMPLE_IMPLICIT_LOD, @b.ty_vec4_f32!, vals[0].id, vals[1].id)
       return Ok(TypedVal.new(id: res, gty: lay.GTY_VEC4))
     elsif name == "textureLod" && vals.size >= 3
       lod = coerce_to_gty!(vals[2], lay.GTY_FLOAT)
       res = @b.emit_op_n!(ops.OP_IMAGE_SAMPLE_EXPLICIT_LOD, @b.ty_vec4_f32!, [vals[0].id, vals[1].id, ops.IMG_OP_LOD, lod.id])
+      return Ok(TypedVal.new(id: res, gty: lay.GTY_VEC4))
+    elsif name == "texelFetch" && vals.size >= 3
+      dim = if vals[0].gty == lay.GTY_SAMPLER3D then ops.DIM_3D else ops.DIM_2D end
+      arr: UInt32 = if vals[0].gty == lay.GTY_SAMPLER2DARRAY then 1_u32 else 0_u32 end
+      img_ty = @b.ty_image!(@b.ty_f32!, dim, 0_u32, arr, 0_u32, 1_u32, ops.IMG_FMT_UNKNOWN)
+      img = @b.emit_op1!(100_u32, img_ty, vals[0].id) # OpImage
+      lod = coerce_to_gty!(vals[2], lay.GTY_INT)
+      res = @b.emit_op_n!(ops.OP_IMAGE_FETCH, @b.ty_vec4_f32!, [img, vals[1].id, ops.IMG_OP_LOD, lod.id])
       return Ok(TypedVal.new(id: res, gty: lay.GTY_VEC4))
     elsif name == "imageLoad" && vals.size >= 2
       res = @b.emit_op2!(ops.OP_IMAGE_READ, @b.ty_vec4_f32!, vals[0].id, vals[1].id)
@@ -819,6 +894,13 @@ impl LowerCtx
       return Ok(TypedVal.new(id: 0_u32, gty: lay.GTY_VOID))
     elsif name == "barrier"
       @b.emit_void_op!(ops.OP_CONTROL_BARRIER, [@b.const_u32!(ops.SCOPE_WORKGROUP), @b.const_u32!(ops.SCOPE_WORKGROUP), @b.const_u32!(ops.SEM_WORKGROUP_MEMORY | ops.SEM_ACQUIRE_RELEASE)])
+      return Ok(TypedVal.new(id: 0_u32, gty: lay.GTY_VOID))
+    elsif name == "memoryBarrier" || name == "memoryBarrierBuffer" || name == "memoryBarrierShared" || name == "groupMemoryBarrier"
+      sem = if name == "memoryBarrierShared" then ops.SEM_WORKGROUP_MEMORY | ops.SEM_ACQUIRE_RELEASE
+      else ops.SEM_UNIFORM_MEMORY | ops.SEM_WORKGROUP_MEMORY | ops.SEM_IMAGE_MEMORY | ops.SEM_ACQUIRE_RELEASE
+      end
+      scope = if name == "memoryBarrierShared" || name == "groupMemoryBarrier" then ops.SCOPE_WORKGROUP else ops.SCOPE_DEVICE end
+      @b.emit_void_op!(ops.OP_MEMORY_BARRIER, [@b.const_u32!(scope), @b.const_u32!(sem)])
       return Ok(TypedVal.new(id: 0_u32, gty: lay.GTY_VOID))
     elsif name == "dot" && vals.size == 2
       return Ok(TypedVal.new(id: @b.emit_op2!(ops.OP_DOT, @b.ty_f32!, vals[0].id, vals[1].id), gty: lay.GTY_FLOAT))
@@ -835,13 +917,36 @@ impl LowerCtx
     elsif name == "mix" && vals.size == 3
       t_v = coerce_to_gty!(vals[2], vals[0].gty)
       return Ok(TypedVal.new(id: @b.emit_glsl3!(ops.GLSL_FMIX, spv_ty!(vals[0].gty), vals[0].id, vals[1].id, t_v.id), gty: vals[0].gty))
+    elsif name == "smoothstep" && vals.size == 3
+      e0 = coerce_to_gty!(vals[0], vals[2].gty)
+      e1 = coerce_to_gty!(vals[1], vals[2].gty)
+      return Ok(TypedVal.new(id: @b.emit_glsl3!(49_u32, spv_ty!(vals[2].gty), e0.id, e1.id, vals[2].id), gty: vals[2].gty)) # GLSL SmoothStep
+    elsif name == "step" && vals.size == 2
+      e0 = coerce_to_gty!(vals[0], vals[1].gty)
+      return Ok(TypedVal.new(id: @b.emit_glsl2!(48_u32, spv_ty!(vals[1].gty), e0.id, vals[1].id), gty: vals[1].gty)) # GLSL Step
+    elsif name == "fma" && vals.size == 3
+      b_v = coerce_to_gty!(vals[1], vals[0].gty)
+      c_v = coerce_to_gty!(vals[2], vals[0].gty)
+      return Ok(TypedVal.new(id: @b.emit_glsl3!(ops.GLSL_FMA, spv_ty!(vals[0].gty), vals[0].id, b_v.id, c_v.id), gty: vals[0].gty))
+    elsif name == "atan" && vals.size == 2
+      x_v = coerce_to_gty!(vals[1], vals[0].gty)
+      return Ok(TypedVal.new(id: @b.emit_glsl2!(ops.GLSL_ATAN2, spv_ty!(vals[0].gty), vals[0].id, x_v.id), gty: vals[0].gty))
     elsif name == "clamp" && vals.size == 3
       lo = coerce_to_gty!(vals[1], vals[0].gty)
       hi = coerce_to_gty!(vals[2], vals[0].gty)
-      return Ok(TypedVal.new(id: @b.emit_glsl3!(ops.GLSL_FCLAMP, spv_ty!(vals[0].gty), vals[0].id, lo.id, hi.id), gty: vals[0].gty))
+      sc0 = gty_scalar(vals[0].gty)
+      gop = if sc0 == lay.GTY_INT then ops.GLSL_SCLAMP elsif sc0 == lay.GTY_UINT then ops.GLSL_UCLAMP else ops.GLSL_FCLAMP end
+      return Ok(TypedVal.new(id: @b.emit_glsl3!(gop, spv_ty!(vals[0].gty), vals[0].id, lo.id, hi.id), gty: vals[0].gty))
     elsif (name == "min" || name == "max" || name == "pow") && vals.size == 2
       b_v = coerce_to_gty!(vals[1], vals[0].gty)
-      gop = if name == "min" then ops.GLSL_FMIN elsif name == "max" then ops.GLSL_FMAX else ops.GLSL_POW end
+      sc0 = gty_scalar(vals[0].gty)
+      gop = if name == "min"
+        if sc0 == lay.GTY_INT then ops.GLSL_SMIN elsif sc0 == lay.GTY_UINT then ops.GLSL_UMIN else ops.GLSL_FMIN end
+      elsif name == "max"
+        if sc0 == lay.GTY_INT then ops.GLSL_SMAX elsif sc0 == lay.GTY_UINT then ops.GLSL_UMAX else ops.GLSL_FMAX end
+      else
+        ops.GLSL_POW
+      end
       return Ok(TypedVal.new(id: @b.emit_glsl2!(gop, spv_ty!(vals[0].gty), vals[0].id, b_v.id), gty: vals[0].gty))
     elsif name == "dFdx" && vals.size == 1
       return Ok(TypedVal.new(id: @b.emit_op1!(ops.OP_DPDX, spv_ty!(vals[0].gty), vals[0].id), gty: vals[0].gty))
@@ -850,10 +955,14 @@ impl LowerCtx
     elsif name == "fwidth" && vals.size == 1
       return Ok(TypedVal.new(id: @b.emit_op1!(ops.OP_FWIDTH, spv_ty!(vals[0].gty), vals[0].id), gty: vals[0].gty))
     elsif vals.size == 1
-      gop: UInt32 = if name == "abs" then ops.GLSL_FABS
+      sc0 = gty_scalar(vals[0].gty)
+      gop: UInt32 = if name == "abs" then (if sc0 == lay.GTY_INT then ops.GLSL_SABS else ops.GLSL_FABS end)
       elsif name == "sin" then ops.GLSL_SIN
       elsif name == "cos" then ops.GLSL_COS
       elsif name == "tan" then ops.GLSL_TAN
+      elsif name == "asin" then ops.GLSL_ASIN
+      elsif name == "acos" then ops.GLSL_ACOS
+      elsif name == "atan" then ops.GLSL_ATAN
       elsif name == "sqrt" then ops.GLSL_SQRT
       elsif name == "inversesqrt" then ops.GLSL_INV_SQRT
       elsif name == "exp" then ops.GLSL_EXP
@@ -862,6 +971,7 @@ impl LowerCtx
       elsif name == "log2" then ops.GLSL_LOG2
       elsif name == "floor" then ops.GLSL_FLOOR
       elsif name == "ceil" then ops.GLSL_CEIL
+      elsif name == "round" then ops.GLSL_ROUND
       elsif name == "fract" then ops.GLSL_FRACT
       elsif name == "trunc" then ops.GLSL_TRUNC
       elsif name == "sign" then ops.GLSL_FSIGN
@@ -907,7 +1017,7 @@ impl LowerCtx
   end
 
   def lower_stmt!(ast: parse.GlslAst, stmt_id: Int64) -> Result[Unit, GlslCompileError]
-    return Ok(Unit) if stmt_id < 0
+    return Ok(Unit) if stmt_id < 0 || @b.block_terminated?
     s = ast.stmts[stmt_id]
     if s.kind == parse.STMT_BLOCK
       saved_len = @vars.size
@@ -1058,7 +1168,7 @@ pub def compile_glsl(
     loops: Array[LoopTargets].new
   )
 
-  ctx.init_unit_decls!(unit)
+  _ = try ctx.init_unit_decls!(unit)
 
   # Find `main()` function
   main_body: Int64 = -1

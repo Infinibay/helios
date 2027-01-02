@@ -84,11 +84,13 @@ pub struct TgsmBinding
   slot: UInt32
   stride: UInt32
   dword_count: UInt32
+  is_structured: Bool
   var_id: UInt32
 end
 
 pub struct SrvBufBinding
   slot: UInt32
+  is_structured: Bool
   stride: UInt32
   var_id: UInt32
 end
@@ -244,7 +246,7 @@ impl Tier2State
         bind = abi.dxbc_binding_index(ctx.stage, abi.RES_SRV, rs.slot)
         ctx.b.decorate1!(var_id, ops.DEC_DESCRIPTOR_SET, ctx.set_idx)
         ctx.b.decorate1!(var_id, ops.DEC_BINDING, bind)
-        @srv_bufs.push!(SrvBufBinding.new(slot: rs.slot, stride: if rs.stride == 0_u32 then 4_u32 else rs.stride end, var_id: var_id))
+        @srv_bufs.push!(SrvBufBinding.new(slot: rs.slot, is_structured: rs.dim == decls.RES_DIM_STRUCTURED_BUFFER, stride: if rs.stride == 0_u32 then 4_u32 else rs.stride end, var_id: var_id))
         ctx.manifest.add_binding!(ctx.set_idx, bind, abi.RES_SRV, rs.slot, rs.dim)
       end
       i += 1
@@ -254,7 +256,7 @@ impl Tier2State
     i = 0
     while i < d.uavs.size
       uv = d.uavs[i]
-      if !abi.dxbc_reg_in_range?(abi.RES_UAV, uv.slot)
+      if !abi.dxbc_stage_supports_res_kind?(ctx.stage, abi.RES_UAV) || !abi.dxbc_reg_in_range?(abi.RES_UAV, uv.slot)
         return Err(t0.LowerError::BindingOutOfRange(uv.slot))
       end
       bind = abi.dxbc_binding_index(ctx.stage, abi.RES_UAV, uv.slot)
@@ -323,7 +325,7 @@ impl Tier2State
       dc = if dwords == 0_u32 then 1_u32 else dwords end
       arr_ty = ctx.b.ty_array!(u32_ty, dc, 0_u32)
       var_id = ctx.b.add_global_var!(ops.SC_WORKGROUP, arr_ty)
-      @tgsms.push!(TgsmBinding.new(slot: tg.slot, stride: tg.stride, dword_count: dc, var_id: var_id))
+      @tgsms.push!(TgsmBinding.new(slot: tg.slot, stride: tg.stride, dword_count: dc, is_structured: tg.is_structured, var_id: var_id))
       i += 1
     end
 
@@ -349,6 +351,13 @@ impl Tier2State
       elsif inp.oper_type == dec.OPER_OUTPUT_CONTROL_POINT_ID && @bi_inv_id == 0_u32
         @bi_inv_id = ctx.b.add_global_var!(ops.SC_INPUT, u32_ty)
         ctx.b.decorate1!(@bi_inv_id, ops.DEC_BUILT_IN, ops.BI_INVOCATION_ID)
+      elsif inp.oper_type == dec.OPER_INPUT_PRIMITIVEID && @bi_prim_id == 0_u32
+        ctx.b.add_capability!(ops.CAP_GEOMETRY)
+        @bi_prim_id = ctx.b.add_global_var!(ops.SC_INPUT, ctx.b.ty_i32!)
+        ctx.b.decorate1!(@bi_prim_id, ops.DEC_BUILT_IN, ops.BI_PRIMITIVE_ID)
+        if ctx.stage == abi.STAGE_PS
+          ctx.b.decorate!(@bi_prim_id, ops.DEC_FLAT)
+        end
       end
       i += 1
     end
@@ -381,6 +390,8 @@ def load_t2_special_vec4!(mut ctx: t0.DxbcLowerCtx, t2: Tier2State, op: dec.Dxbc
     t2.bi_tess_coord
   elsif op.oper_type == dec.OPER_OUTPUT_CONTROL_POINT_ID
     t2.bi_inv_id
+  elsif op.oper_type == dec.OPER_INPUT_PRIMITIVEID
+    t2.bi_prim_id
   else
     0_u32
   end
@@ -389,6 +400,11 @@ def load_t2_special_vec4!(mut ctx: t0.DxbcLowerCtx, t2: Tier2State, op: dec.Dxbc
   raw_f = if op.oper_type == dec.OPER_INPUT_THREAD_ID_IN_GROUP_FLATTENED || op.oper_type == dec.OPER_OUTPUT_CONTROL_POINT_ID
     s = ctx.b.emit_load!(u32_ty, var_id)
     v = ctx.b.emit_composite_construct!(v4u, [s, s, s, s])
+    ctx.b.emit_bitcast!(v4f, v)
+  elsif op.oper_type == dec.OPER_INPUT_PRIMITIVEID
+    si = ctx.b.emit_load!(ctx.b.ty_i32!, var_id)
+    su = ctx.b.emit_bitcast!(u32_ty, si)
+    v = ctx.b.emit_composite_construct!(v4u, [su, su, su, su])
     ctx.b.emit_bitcast!(v4f, v)
   elsif op.oper_type == dec.OPER_INPUT_DOMAIN_POINT
     v3 = ctx.b.emit_load!(ctx.b.ty_vec3_f32!, var_id)
@@ -478,7 +494,24 @@ def resolve_stride_dwords(t2: Tier2State, res_op: dec.DxbcOperand) -> UInt32
   end
 end
 
+def is_structured_target?(t2: Tier2State, res_op: dec.DxbcOperand) -> Bool
+  if res_op.oper_type == dec.OPER_UAV
+    match t2.find_uav(res_op.idx0)
+      when Some(u) then u.dim == decls.RES_DIM_STRUCTURED_BUFFER
+      when None    then false
+    end
+  elsif res_op.oper_type == dec.OPER_TGSM
+    match t2.find_tgsm(res_op.idx0)
+      when Some(g) then g.is_structured
+      when None    then false
+    end
+  else
+    false
+  end
+end
+
 def lower_raw_or_struct_ld!(mut ctx: t0.DxbcLowerCtx, t2: Tier2State, inst: dec.DxbcInst, is_structured: Bool) -> Result[Unit, t0.LowerError]
+  _ = try t0.need_ops(inst, if is_structured then 4 else 3 end)
   u32_ty = ctx.b.ty_u32!
   v4u = ctx.b.ty_vec4_u32!
   v4f = ctx.b.ty_vec4_f32!
@@ -505,7 +538,8 @@ def lower_raw_or_struct_ld!(mut ctx: t0.DxbcLowerCtx, t2: Tier2State, inst: dec.
   k: UInt32 = 0_u32
   while k < 4_u32
     if (dst.write_mask & (1_u32 << k)) != 0_u32
-      idx_k = if k == 0_u32 then base_dw else ctx.b.emit_op2!(ops.OP_I_ADD, u32_ty, base_dw, ctx.b.const_u32!(k)) end
+      src_c = res_op.swizzle[k.to_i64]
+      idx_k = if src_c == 0_u32 then base_dw else ctx.b.emit_op2!(ops.OP_I_ADD, u32_ty, base_dw, ctx.b.const_u32!(src_c)) end
       (ptr_k, _) = try resolve_ssbo_ptr!(mut ctx, t2, res_op, idx_k)
       lanes.push!(ctx.b.emit_load!(u32_ty, ptr_k))
     else
@@ -519,6 +553,7 @@ def lower_raw_or_struct_ld!(mut ctx: t0.DxbcLowerCtx, t2: Tier2State, inst: dec.
 end
 
 def lower_raw_or_struct_store!(mut ctx: t0.DxbcLowerCtx, t2: Tier2State, inst: dec.DxbcInst, is_structured: Bool) -> Result[Unit, t0.LowerError]
+  _ = try t0.need_ops(inst, if is_structured then 4 else 3 end)
   u32_ty = ctx.b.ty_u32!
   res_op = inst.operands[0]
   val_u4 = try load_src_u32_t2!(mut ctx, t2, if is_structured then inst.operands[3] else inst.operands[2] end)
@@ -552,6 +587,7 @@ def lower_raw_or_struct_store!(mut ctx: t0.DxbcLowerCtx, t2: Tier2State, inst: d
 end
 
 def lower_typed_uav!(mut ctx: t0.DxbcLowerCtx, t2: Tier2State, inst: dec.DxbcInst, is_store: Bool) -> Result[Unit, t0.LowerError]
+  _ = try t0.need_ops(inst, 3)
   u32_ty = ctx.b.ty_u32!
   i32_ty = ctx.b.ty_i32!
   v4i = ctx.b.ty_vec4_i32!
@@ -584,7 +620,12 @@ def lower_typed_uav!(mut ctx: t0.DxbcLowerCtx, t2: Tier2State, inst: dec.DxbcIns
   else
     rd = ctx.b.emit_op2!(ops.OP_IMAGE_READ, texel_ty, img, coord)
     rd_f = if uv.sampled_ty == ctx.b.ty_f32! then rd else ctx.b.emit_bitcast!(v4f, rd) end
-    ctx.store_dst_f32!(inst.operands[0], rd_f, false)
+    swiz = if res_op.swizzle[0] == 0_u32 && res_op.swizzle[1] == 1_u32 && res_op.swizzle[2] == 2_u32 && res_op.swizzle[3] == 3_u32
+      rd_f
+    else
+      ctx.b.emit_vector_shuffle!(v4f, rd_f, rd_f, [res_op.swizzle[0], res_op.swizzle[1], res_op.swizzle[2], res_op.swizzle[3]])
+    end
+    ctx.store_dst_f32!(inst.operands[0], swiz, false)
   end
 end
 
@@ -596,6 +637,7 @@ def lower_atomic!(mut ctx: t0.DxbcLowerCtx, t2: Tier2State, inst: dec.DxbcInst) 
 
   # Special companion counter SSBO atomics: imm_atomic_alloc / imm_atomic_consume
   if op == dec.D3D_OP_IMM_ATOMIC_ALLOC || op == dec.D3D_OP_IMM_ATOMIC_CONSUME
+    _ = try t0.need_ops(inst, 2)
     dst = inst.operands[0]
     uav_op = inst.operands[1]
     uv = match t2.find_uav(uav_op.idx0)
@@ -622,10 +664,21 @@ def lower_atomic!(mut ctx: t0.DxbcLowerCtx, t2: Tier2State, inst: dec.DxbcInst) 
 
   is_imm = op >= dec.D3D_OP_IMM_ATOMIC_IADD && op <= dec.D3D_OP_IMM_ATOMIC_UMIN
   base_idx: Int64 = if is_imm then 1 else 0 end
+  need_cnt: Int64 = base_idx + (if op == dec.D3D_OP_ATOMIC_CMP_STORE || op == dec.D3D_OP_IMM_ATOMIC_CMP_EXCH then 4 else 3 end)
+  _ = try t0.need_ops(inst, need_cnt)
   res_op = inst.operands[base_idx]
   addr_v = try load_src_u32_t2!(mut ctx, t2, inst.operands[base_idx + 1])
-  addr_b = ctx.b.emit_composite_extract!(u32_ty, addr_v, 0_u32)
-  addr_dw = ctx.b.emit_op2!(ops.OP_SHIFT_RIGHT_LOGICAL, u32_ty, addr_b, ctx.b.const_u32!(2_u32))
+  addr_dw = if is_structured_target?(t2, res_op)
+    s_idx = ctx.b.emit_composite_extract!(u32_ty, addr_v, 0_u32)
+    b_off = ctx.b.emit_composite_extract!(u32_ty, addr_v, 1_u32)
+    stride_dw = ctx.b.const_u32!(resolve_stride_dwords(t2, res_op))
+    mul_idx = ctx.b.emit_op2!(ops.OP_I_MUL, u32_ty, s_idx, stride_dw)
+    off_dw = ctx.b.emit_op2!(ops.OP_SHIFT_RIGHT_LOGICAL, u32_ty, b_off, ctx.b.const_u32!(2_u32))
+    ctx.b.emit_op2!(ops.OP_I_ADD, u32_ty, mul_idx, off_dw)
+  else
+    addr_b = ctx.b.emit_composite_extract!(u32_ty, addr_v, 0_u32)
+    ctx.b.emit_op2!(ops.OP_SHIFT_RIGHT_LOGICAL, u32_ty, addr_b, ctx.b.const_u32!(2_u32))
+  end
   (ptr_u32, sc_class) = try resolve_ssbo_ptr!(mut ctx, t2, res_op, addr_dw)
 
   scope_id = ctx.b.const_u32!(if sc_class == ops.SC_WORKGROUP then ops.SCOPE_WORKGROUP else ops.SCOPE_DEVICE end)
@@ -668,6 +721,17 @@ def lower_atomic!(mut ctx: t0.DxbcLowerCtx, t2: Tier2State, inst: dec.DxbcInst) 
   Ok(Unit)
 end
 
+def unpack_u4_to_f64!(mut ctx: t0.DxbcLowerCtx, v4_u: UInt32) -> UInt32
+  f64_ty = ctx.b.ty_float!(64_u32)
+  u64_ty = ctx.b.ty_int!(64_u32, 0_u32)
+  u32_ty = ctx.b.ty_u32!
+  sh32 = ctx.b.const_u32!(32_u32)
+  lo = ctx.b.emit_op1!(ops.OP_U_CONVERT, u64_ty, ctx.b.emit_composite_extract!(u32_ty, v4_u, 0_u32))
+  hi = ctx.b.emit_op1!(ops.OP_U_CONVERT, u64_ty, ctx.b.emit_composite_extract!(u32_ty, v4_u, 1_u32))
+  u64_v = ctx.b.emit_op2!(ops.OP_BITWISE_OR, u64_ty, lo, ctx.b.emit_op2!(ops.OP_SHIFT_LEFT_LOGICAL, u64_ty, hi, sh32))
+  ctx.b.emit_bitcast!(f64_ty, u64_v)
+end
+
 def lower_f64_op!(mut ctx: t0.DxbcLowerCtx, t2: Tier2State, inst: dec.DxbcInst) -> Result[Unit, t0.LowerError]
   op = inst.opcode
   ctx.b.add_capability!(ops.CAP_FLOAT64)
@@ -678,30 +742,54 @@ def lower_f64_op!(mut ctx: t0.DxbcLowerCtx, t2: Tier2State, inst: dec.DxbcInst) 
   f32_ty = ctx.b.ty_f32!
   v4u = ctx.b.ty_vec4_u32!
   v4f = ctx.b.ty_vec4_f32!
-
-  # Pack low 64 bits (xy) of operand into f64 via u64 bitcast
-  a_u4 = try load_src_u32_t2!(mut ctx, t2, inst.operands[1])
-  a_lo = ctx.b.emit_op1!(ops.OP_U_CONVERT, u64_ty, ctx.b.emit_composite_extract!(u32_ty, a_u4, 0_u32))
-  a_hi = ctx.b.emit_op1!(ops.OP_U_CONVERT, u64_ty, ctx.b.emit_composite_extract!(u32_ty, a_u4, 1_u32))
   sh32 = ctx.b.const_u32!(32_u32)
-  a_u64 = ctx.b.emit_op2!(ops.OP_BITWISE_OR, u64_ty, a_lo, ctx.b.emit_op2!(ops.OP_SHIFT_LEFT_LOGICAL, u64_ty, a_hi, sh32))
-  a_f64 = ctx.b.emit_bitcast!(f64_ty, a_u64)
 
-  if op == dec.D3D_OP_DTOF
-    f1 = ctx.b.emit_op1!(ops.OP_F_CONVERT, f32_ty, a_f64)
-    zf = ctx.b.const_f32_bits!(0_u32)
-    v = ctx.b.emit_composite_construct!(v4f, [f1, zf, zf, zf])
-    return ctx.store_dst_f32!(inst.operands[0], v, false)
-  elsif op == dec.D3D_OP_FTOD
-    a_f4 = try load_src_f32_t2!(mut ctx, t2, inst.operands[1])
-    f1 = ctx.b.emit_composite_extract!(f32_ty, a_f4, 0_u32)
-    d1 = ctx.b.emit_op1!(ops.OP_F_CONVERT, f64_ty, f1)
+  if op == dec.D3D_OP_FTOD || op == dec.D3D_OP_ITOD || op == dec.D3D_OP_UTOD
+    _ = try t0.need_ops(inst, 2)
+    d1 = if op == dec.D3D_OP_FTOD
+      a_f4 = try load_src_f32_t2!(mut ctx, t2, inst.operands[1])
+      f1 = ctx.b.emit_composite_extract!(f32_ty, a_f4, 0_u32)
+      ctx.b.emit_op1!(ops.OP_F_CONVERT, f64_ty, f1)
+    elsif op == dec.D3D_OP_ITOD
+      a_u4 = try load_src_u32_t2!(mut ctx, t2, inst.operands[1])
+      s1 = ctx.b.emit_bitcast!(i32_ty, ctx.b.emit_composite_extract!(u32_ty, a_u4, 0_u32))
+      ctx.b.emit_op1!(ops.OP_CONVERT_S_TO_F, f64_ty, s1)
+    else
+      a_u4 = try load_src_u32_t2!(mut ctx, t2, inst.operands[1])
+      u1 = ctx.b.emit_composite_extract!(u32_ty, a_u4, 0_u32)
+      ctx.b.emit_op1!(ops.OP_CONVERT_U_TO_F, f64_ty, u1)
+    end
     bits = ctx.b.emit_bitcast!(u64_ty, d1)
     lo = ctx.b.emit_op1!(ops.OP_U_CONVERT, u32_ty, bits)
     hi = ctx.b.emit_op1!(ops.OP_U_CONVERT, u32_ty, ctx.b.emit_op2!(ops.OP_SHIFT_RIGHT_LOGICAL, u64_ty, bits, sh32))
     zu = ctx.b.const_u32!(0_u32)
     v = ctx.b.emit_composite_construct!(v4u, [lo, hi, zu, zu])
     return ctx.store_dst_f32!(inst.operands[0], ctx.b.emit_bitcast!(v4f, v), false)
+  elsif op == dec.D3D_OP_DMOVC
+    _ = try t0.need_ops(inst, 4)
+    c_u4 = try load_src_u32_t2!(mut ctx, t2, inst.operands[1])
+    c0 = ctx.b.emit_composite_extract!(u32_ty, c_u4, 0_u32)
+    cond_b = ctx.b.emit_op2!(ops.OP_I_NOT_EQUAL, ctx.b.ty_bool!, c0, ctx.b.const_u32!(0_u32))
+    t_f64 = unpack_u4_to_f64!(mut ctx, try load_src_u32_t2!(mut ctx, t2, inst.operands[2]))
+    f_f64 = unpack_u4_to_f64!(mut ctx, try load_src_u32_t2!(mut ctx, t2, inst.operands[3]))
+    sel_f64 = ctx.b.emit_select!(f64_ty, cond_b, t_f64, f_f64)
+    out_u64 = ctx.b.emit_bitcast!(u64_ty, sel_f64)
+    o_lo = ctx.b.emit_op1!(ops.OP_U_CONVERT, u32_ty, out_u64)
+    o_hi = ctx.b.emit_op1!(ops.OP_U_CONVERT, u32_ty, ctx.b.emit_op2!(ops.OP_SHIFT_RIGHT_LOGICAL, u64_ty, out_u64, sh32))
+    zu = ctx.b.const_u32!(0_u32)
+    v = ctx.b.emit_composite_construct!(v4u, [o_lo, o_hi, zu, zu])
+    return ctx.store_dst_f32!(inst.operands[0], ctx.b.emit_bitcast!(v4f, v), false)
+  end
+
+  _ = try t0.need_ops(inst, 2)
+  # Pack low 64 bits (xy) of operand into f64 via u64 bitcast
+  a_f64 = unpack_u4_to_f64!(mut ctx, try load_src_u32_t2!(mut ctx, t2, inst.operands[1]))
+
+  if op == dec.D3D_OP_DTOF
+    f1 = ctx.b.emit_op1!(ops.OP_F_CONVERT, f32_ty, a_f64)
+    zf = ctx.b.const_f32_bits!(0_u32)
+    v = ctx.b.emit_composite_construct!(v4f, [f1, zf, zf, zf])
+    return ctx.store_dst_f32!(inst.operands[0], v, false)
   elsif op == dec.D3D_OP_DTOI || op == dec.D3D_OP_DTOU
     c_op = if op == dec.D3D_OP_DTOI then ops.OP_CONVERT_F_TO_S else ops.OP_CONVERT_F_TO_U end
     cty = if op == dec.D3D_OP_DTOI then i32_ty else u32_ty end
@@ -718,11 +806,8 @@ def lower_f64_op!(mut ctx: t0.DxbcLowerCtx, t2: Tier2State, inst: dec.DxbcInst) 
     one_d = ctx.b.const_f64_bits!(0_u32, 0x3FF0_0000_u32)
     ctx.b.emit_op2!(ops.OP_F_DIV, f64_ty, one_d, a_f64)
   else
-    b_u4 = try load_src_u32_t2!(mut ctx, t2, inst.operands[2])
-    b_lo = ctx.b.emit_op1!(ops.OP_U_CONVERT, u64_ty, ctx.b.emit_composite_extract!(u32_ty, b_u4, 0_u32))
-    b_hi = ctx.b.emit_op1!(ops.OP_U_CONVERT, u64_ty, ctx.b.emit_composite_extract!(u32_ty, b_u4, 1_u32))
-    b_u64 = ctx.b.emit_op2!(ops.OP_BITWISE_OR, u64_ty, b_lo, ctx.b.emit_op2!(ops.OP_SHIFT_LEFT_LOGICAL, u64_ty, b_hi, sh32))
-    b_f64 = ctx.b.emit_bitcast!(f64_ty, b_u64)
+    _ = try t0.need_ops(inst, if op == dec.D3D_OP_DFMA then 4 else 3 end)
+    b_f64 = unpack_u4_to_f64!(mut ctx, try load_src_u32_t2!(mut ctx, t2, inst.operands[2]))
 
     if op == dec.D3D_OP_DADD
       ctx.b.emit_op2!(ops.OP_F_ADD, f64_ty, a_f64, b_f64)
@@ -735,11 +820,7 @@ def lower_f64_op!(mut ctx: t0.DxbcLowerCtx, t2: Tier2State, inst: dec.DxbcInst) 
     elsif op == dec.D3D_OP_DMAX
       ctx.b.emit_glsl2!(ops.GLSL_NMAX, f64_ty, a_f64, b_f64)
     elsif op == dec.D3D_OP_DFMA
-      c_u4 = try load_src_u32_t2!(mut ctx, t2, inst.operands[3])
-      c_lo = ctx.b.emit_op1!(ops.OP_U_CONVERT, u64_ty, ctx.b.emit_composite_extract!(u32_ty, c_u4, 0_u32))
-      c_hi = ctx.b.emit_op1!(ops.OP_U_CONVERT, u64_ty, ctx.b.emit_composite_extract!(u32_ty, c_u4, 1_u32))
-      c_u64 = ctx.b.emit_op2!(ops.OP_BITWISE_OR, u64_ty, c_lo, ctx.b.emit_op2!(ops.OP_SHIFT_LEFT_LOGICAL, u64_ty, c_hi, sh32))
-      c_f64 = ctx.b.emit_bitcast!(f64_ty, c_u64)
+      c_f64 = unpack_u4_to_f64!(mut ctx, try load_src_u32_t2!(mut ctx, t2, inst.operands[3]))
       ctx.b.emit_glsl3!(ops.GLSL_FMA, f64_ty, a_f64, b_f64, c_f64)
     else
       # Double compares: DEQ/DNE/DLT/DGE
@@ -819,24 +900,47 @@ pub def lower_t2_inst!(mut ctx: t0.DxbcLowerCtx, mut t2: Tier2State, inst: dec.D
     _ = try lower_typed_uav!(mut ctx, t2, inst, true)
     return Ok(true)
   elsif op == dec.D3D_OP_BUFINFO
+    _ = try t0.need_ops(inst, 2)
     res_op = inst.operands[1]
-    var_id: UInt32 = if res_op.oper_type == dec.OPER_UAV
-      match t2.find_uav(res_op.idx0)
-        when Some(u) then u.var_id
+    elem_cnt: UInt32 = if res_op.oper_type == dec.OPER_UAV
+      uv = match t2.find_uav(res_op.idx0)
+        when Some(u) then u
         when None    then return Err(t0.LowerError::InvalidOperand(dec.OPER_UAV))
+      end
+      if uv.is_buffer
+        len_dw = ctx.b.emit_op2!(ops.OP_ARRAY_LENGTH, u32_ty, uv.var_id, 0_u32)
+        if uv.dim == decls.RES_DIM_STRUCTURED_BUFFER
+          sdw = if uv.stride >= 4_u32 then uv.stride / 4_u32 else 1_u32 end
+          if sdw == 1_u32 then len_dw else ctx.b.emit_op2!(ops.OP_U_DIV, u32_ty, len_dw, ctx.b.const_u32!(sdw)) end
+        else
+          # Raw ByteAddressBuffer returns byte count
+          ctx.b.emit_op2!(ops.OP_SHIFT_LEFT_LOGICAL, u32_ty, len_dw, ctx.b.const_u32!(2_u32))
+        end
+      else
+        ctx.b.add_capability!(ops.CAP_IMAGE_QUERY)
+        img = ctx.b.emit_load!(uv.img_ty, uv.var_id)
+        ctx.b.emit_op1!(ops.OP_IMAGE_QUERY_SIZE, u32_ty, img)
       end
     else
       match t2.find_srv_buf(res_op.idx0)
-        when Some(s) then s.var_id
-        when None    then return Err(t0.LowerError::InvalidOperand(dec.OPER_RESOURCE))
+        when Some(sb)
+          len_dw = ctx.b.emit_op2!(ops.OP_ARRAY_LENGTH, u32_ty, sb.var_id, 0_u32)
+          if sb.is_structured
+            sdw = if sb.stride >= 4_u32 then sb.stride / 4_u32 else 1_u32 end
+            if sdw == 1_u32 then len_dw else ctx.b.emit_op2!(ops.OP_U_DIV, u32_ty, len_dw, ctx.b.const_u32!(sdw)) end
+          else
+            ctx.b.emit_op2!(ops.OP_SHIFT_LEFT_LOGICAL, u32_ty, len_dw, ctx.b.const_u32!(2_u32))
+          end
+        when None
+          # Typed Buffer<T> SRV (DIM_BUFFER)
+          rb = match ctx.find_resource(res_op.idx0)
+            when Some(r) then r
+            when None    then return Err(t0.LowerError::InvalidOperand(dec.OPER_RESOURCE))
+          end
+          ctx.b.add_capability!(ops.CAP_IMAGE_QUERY)
+          img = ctx.b.emit_load!(rb.img_ty, rb.var_id)
+          ctx.b.emit_op1!(ops.OP_IMAGE_QUERY_SIZE, u32_ty, img)
       end
-    end
-    len_dw = ctx.b.emit_op2!(ops.OP_ARRAY_LENGTH, u32_ty, var_id, 0_u32)
-    stride_dw = resolve_stride_dwords(t2, res_op)
-    elem_cnt = if stride_dw <= 1_u32
-      ctx.b.emit_op2!(ops.OP_SHIFT_LEFT_LOGICAL, u32_ty, len_dw, ctx.b.const_u32!(2_u32))
-    else
-      ctx.b.emit_op2!(ops.OP_U_DIV, u32_ty, len_dw, ctx.b.const_u32!(stride_dw))
     end
     v4u = ctx.b.ty_vec4_u32!
     v = ctx.b.emit_composite_construct!(v4u, [elem_cnt, elem_cnt, elem_cnt, elem_cnt])
@@ -885,10 +989,12 @@ pub def lower_t2_inst!(mut ctx: t0.DxbcLowerCtx, mut t2: Tier2State, inst: dec.D
     return Ok(true)
   elsif (op >= dec.D3D_OP_DADD && op <= dec.D3D_OP_FTOD) ||
         op == dec.D3D_OP_DDIV || op == dec.D3D_OP_DFMA || op == dec.D3D_OP_DRCP ||
-        op == dec.D3D_OP_DTOI || op == dec.D3D_OP_DTOU
+        op == dec.D3D_OP_DTOI || op == dec.D3D_OP_DTOU ||
+        op == dec.D3D_OP_ITOD || op == dec.D3D_OP_UTOD
     _ = try lower_f64_op!(mut ctx, t2, inst)
     return Ok(true)
   elsif op == dec.D3D_OP_MSAD
+    _ = try t0.need_ops(inst, 4)
     # msad4 dst, ref, src, accum (per-lane masked sum of absolute differences across 4 packed bytes)
     v4u = ctx.b.ty_vec4_u32!
     ref_v = try load_src_u32_t2!(mut ctx, t2, inst.operands[1])
@@ -920,6 +1026,7 @@ pub def lower_t2_inst!(mut ctx: t0.DxbcLowerCtx, mut t2: Tier2State, inst: dec.D
     _ = try ctx.store_dst_f32!(inst.operands[0], ctx.b.emit_bitcast!(ctx.b.ty_vec4_f32!, res), false)
     return Ok(true)
   elsif op == dec.D3D_OP_EVAL_CENTROID || op == dec.D3D_OP_EVAL_SAMPLE_INDEX || op == dec.D3D_OP_EVAL_SNAPPED
+    _ = try t0.need_ops(inst, 2)
     ctx.b.add_capability!(ops.CAP_INTERPOLATION_FUNCTION)
     v = try ctx.load_src_f32!(inst.operands[1])
     _ = try ctx.store_dst_f32!(inst.operands[0], v, inst.saturate)
@@ -959,7 +1066,31 @@ def find_matching_endswitch(insts: Array[dec.DxbcInst], start_idx: Int64) -> Opt
   None
 end
 
-pub def compile_dxbc_full(dxbc_bytes: Bytes, spirv_ver: UInt32 = ops.SPIRV_VERSION_1_5, dual_src_o1: Bool = false) -> Result[t0.LoweredShader, t0.LowerError]
+struct ActiveSwitchFrame
+  merge_lbl: UInt32
+  default_lbl: UInt32
+  has_default: Bool
+  default_emitted: Bool
+  case_lbls: Array[UInt32]
+  case_idx: Int64
+  dead: Bool
+end
+
+def u32_list_contains?(arr: Array[UInt32], v: UInt32) -> Bool
+  i: Int64 = 0
+  while i < arr.size
+    return true if arr[i] == v
+    i += 1
+  end
+  false
+end
+
+pub def compile_dxbc_full(
+  dxbc_bytes: Bytes,
+  spirv_ver: UInt32 = ops.SPIRV_VERSION_1_5,
+  dual_src_o1: Bool = false,
+  ps_a8_rt0_swizzle: Bool = false
+) -> Result[t0.LoweredShader, t0.LowerError]
   container = match cont.parse_dxbc_container(dxbc_bytes)
     when Ok(c)  then c
     when Err(e) then return Err(t0.LowerError::ContainerError(e))
@@ -1008,7 +1139,7 @@ pub def compile_dxbc_full(dxbc_bytes: Bytes, spirv_ver: UInt32 = ops.SPIRV_VERSI
   d_t0 = decls.DxbcDecls.new(
     temp_count: d.temp_count,
     global_flags: d.global_flags,
-    indexable_temps: Array[decls.IndexableTempDecl].new,
+    indexable_temps: d.indexable_temps,
     cbuffers: d.cbuffers,
     samplers: d.samplers,
     resources: take sampled_res,
@@ -1040,35 +1171,49 @@ pub def compile_dxbc_full(dxbc_bytes: Bytes, spirv_ver: UInt32 = ops.SPIRV_VERSI
     b: emit.SpirvBuilder.create(em, "main", spirv_ver),
     manifest: abi.ShaderBindingManifest.create(abi_tag, prog.shader_type),
     temps: Array[UInt32].new,
+    x_temps: Array[t0.IndexableTempSlot].new,
     in_shadows: Array[UInt32].new,
     out_shadows: Array[UInt32].new,
     in_bindings: Array[t0.IoBinding].new,
     out_bindings: Array[t0.IoBinding].new,
     depth_out_var: 0_u32,
     depth_shadow_var: 0_u32,
+    coverage_out_var: 0_u32,
+    coverage_shadow_var: 0_u32,
     cbuffers: Array[t0.CBufferBinding].new,
     samplers: Array[t0.SamplerBinding].new,
     resources: Array[t0.ResourceBinding].new,
     icb_var: 0_u32,
     icb_len: 0_u32,
+    ps_a8_rt0_swizzle: ps_a8_rt0_swizzle,
+    bi_global_id: 0_u32,
+    bi_group_id: 0_u32,
+    bi_local_id: 0_u32,
+    bi_local_index: 0_u32,
+    bi_tess_coord: 0_u32,
+    bi_inv_id: 0_u32,
+    bi_prim_id: 0_u32,
     cf_stack: Array[t0.CfFrame].new
   )
 
   _ = try ctx.init_declarations!(d_t0, prog, dual_src_o1)
   t1_st = t1.Tier1State.create
-  t1_st.init_indexable_temps!(mut ctx.b, d)
   t2_st = Tier2State.create
   _ = try t2_st.init_tier2_decls!(mut ctx, d)
+  ctx.bi_global_id = t2_st.bi_global_id
+  ctx.bi_group_id = t2_st.bi_group_id
+  ctx.bi_local_id = t2_st.bi_local_id
+  ctx.bi_local_index = t2_st.bi_local_index
+  ctx.bi_tess_coord = t2_st.bi_tess_coord
+  ctx.bi_inv_id = t2_st.bi_inv_id
+  ctx.bi_prim_id = t2_st.bi_prim_id
   ctx.manifest.finalize_push_descriptor!
 
   _ = ctx.b.begin_entry_fn!
   ctx.emit_prologue!
 
-  # Switch tracking for flat switch/case/default/endswitch blocks
-  sw_merge: UInt32 = 0_u32
-  sw_case_idx: Int64 = 0
-  sw_case_lbls = Array[UInt32].new
-  sw_default_lbl: UInt32 = 0_u32
+  # Nested switch stack for structured switch/case/default/endswitch blocks
+  sw_stack = Array[ActiveSwitchFrame].new
 
   i: Int64 = 0
   while i < prog.insts.size
@@ -1079,67 +1224,119 @@ pub def compile_dxbc_full(dxbc_bytes: Bytes, spirv_ver: UInt32 = ops.SPIRV_VERSI
       next
     end
 
-    # Structured switch/case/default/endswitch lowering
+    # Structured switch/case/default/endswitch lowering (supports arbitrary nesting + if/loop interplay!)
     if op == dec.D3D_OP_SWITCH
+      _ = try t0.need_ops(inst, 1)
       end_idx = match find_matching_endswitch(prog.insts, i)
         when Some(ei) then ei
         when None     then return Err(t0.LowerError::UnbalancedControlFlow)
       end
+      if ctx.b.block_terminated?
+        sw_stack.push!(ActiveSwitchFrame.new(
+          merge_lbl: 0_u32, default_lbl: 0_u32, has_default: false, default_emitted: false,
+          case_lbls: Array[UInt32].new, case_idx: 0, dead: true
+        ))
+        ctx.cf_stack.push!(t0.CfFrame.new(kind: t0.CF_SWITCH, lbl_a: 0_u32, lbl_b: 0_u32, lbl_c: 0_u32, has_else: false, dead: true))
+        i += 1
+        next
+      end
       sw_merge = ctx.b.alloc_id!
       sw_default_lbl = sw_merge
-      sw_case_lbls = Array[UInt32].new
+      has_def = false
+      case_lbls = Array[UInt32].new
+      seen_case_vals = Array[UInt32].new
       targets = Array[UInt32].new
       scan = i + 1
+      nest_depth: Int64 = 0
       while scan < end_idx
         sop = prog.insts[scan].opcode
-        if sop == dec.D3D_OP_CASE && prog.insts[scan].operands.size >= 1
-          lbl = ctx.b.alloc_id!
-          sw_case_lbls.push!(lbl)
-          targets.push!(prog.insts[scan].operands[0].imm32[0])
-          targets.push!(lbl)
-        elsif sop == dec.D3D_OP_DEFAULT
-          sw_default_lbl = ctx.b.alloc_id!
+        if sop == dec.D3D_OP_SWITCH
+          nest_depth += 1
+        elsif sop == dec.D3D_OP_ENDSWITCH
+          nest_depth -= 1
+        elsif nest_depth == 0
+          if sop == dec.D3D_OP_CASE && prog.insts[scan].operands.size >= 1
+            cval = prog.insts[scan].operands[0].imm32[0]
+            if u32_list_contains?(seen_case_vals, cval)
+              return Err(t0.LowerError::UnbalancedControlFlow)
+            end
+            seen_case_vals.push!(cval)
+            lbl = ctx.b.alloc_id!
+            case_lbls.push!(lbl)
+            targets.push!(cval)
+            targets.push!(lbl)
+          elsif sop == dec.D3D_OP_DEFAULT
+            if has_def
+              return Err(t0.LowerError::UnbalancedControlFlow)
+            end
+            has_def = true
+            sw_default_lbl = ctx.b.alloc_id!
+          end
         end
         scan += 1
       end
-      sw_case_idx = 0
       sel_v = try load_src_u32_t2!(mut ctx, t2_st, inst.operands[0])
       sel_s = ctx.b.emit_composite_extract!(ctx.b.ty_u32!, sel_v, 0_u32)
       ctx.b.emit_selection_merge!(sw_merge)
       ctx.b.emit_switch!(sel_s, sw_default_lbl, targets)
-      t1_st.switch_merge_stack.push!(sw_merge)
+      sw_stack.push!(ActiveSwitchFrame.new(
+        merge_lbl: sw_merge, default_lbl: sw_default_lbl, has_default: has_def, default_emitted: false,
+        case_lbls: take case_lbls, case_idx: 0, dead: false
+      ))
+      ctx.cf_stack.push!(t0.CfFrame.new(kind: t0.CF_SWITCH, lbl_a: sw_default_lbl, lbl_b: sw_merge, lbl_c: 0_u32, has_else: has_def, dead: false))
       i += 1
       next
     elsif op == dec.D3D_OP_CASE
-      if sw_case_idx < sw_case_lbls.size
-        lbl = sw_case_lbls[sw_case_idx]
-        sw_case_idx += 1
-        if !ctx.b.block_terminated?
-          ctx.b.emit_branch!(lbl)
+      if sw_stack.empty?
+        return Err(t0.LowerError::UnbalancedControlFlow)
+      end
+      top = sw_stack.size - 1
+      if !sw_stack[top].dead
+        ci = sw_stack[top].case_idx
+        if ci < sw_stack[top].case_lbls.size
+          lbl = sw_stack[top].case_lbls[ci]
+          sw_stack[top].case_idx = ci + 1
+          if !ctx.b.block_terminated?
+            ctx.b.emit_branch!(lbl)
+          end
+          ctx.b.emit_label!(lbl)
         end
-        ctx.b.emit_label!(lbl)
       end
       i += 1
       next
     elsif op == dec.D3D_OP_DEFAULT
-      if !ctx.b.block_terminated?
-        ctx.b.emit_branch!(sw_default_lbl)
+      if sw_stack.empty?
+        return Err(t0.LowerError::UnbalancedControlFlow)
       end
-      ctx.b.emit_label!(sw_default_lbl)
+      top = sw_stack.size - 1
+      if !sw_stack[top].dead
+        if !sw_stack[top].has_default || sw_stack[top].default_emitted
+          return Err(t0.LowerError::UnbalancedControlFlow)
+        end
+        sw_stack[top].default_emitted = true
+        dlbl = sw_stack[top].default_lbl
+        if !ctx.b.block_terminated?
+          ctx.b.emit_branch!(dlbl)
+        end
+        ctx.b.emit_label!(dlbl)
+      end
       i += 1
       next
     elsif op == dec.D3D_OP_ENDSWITCH
-      if !ctx.b.block_terminated?
-        ctx.b.emit_branch!(sw_merge)
+      if sw_stack.empty? || ctx.cf_stack.empty? || ctx.cf_stack[ctx.cf_stack.size - 1].kind != t0.CF_SWITCH
+        return Err(t0.LowerError::UnbalancedControlFlow)
       end
-      ctx.b.emit_label!(sw_merge)
-      if !t1_st.switch_merge_stack.empty?
-        _ = t1_st.switch_merge_stack.pop!
+      top = sw_stack.size - 1
+      is_dead = sw_stack[top].dead
+      mlbl = sw_stack[top].merge_lbl
+      _ = sw_stack.pop!
+      _ = ctx.cf_stack.pop!
+      if !is_dead
+        if !ctx.b.block_terminated?
+          ctx.b.emit_branch!(mlbl)
+        end
+        ctx.b.emit_label!(mlbl)
       end
-      i += 1
-      next
-    elsif op == dec.D3D_OP_BREAK && !t1_st.switch_merge_stack.empty? && ctx.cf_stack.empty?
-      ctx.b.emit_branch!(t1_st.switch_merge_stack[t1_st.switch_merge_stack.size - 1])
       i += 1
       next
     end
@@ -1164,7 +1361,7 @@ pub def compile_dxbc_full(dxbc_bytes: Bytes, spirv_ver: UInt32 = ops.SPIRV_VERSI
     i += 1
   end
 
-  if !ctx.cf_stack.empty?
+  if !ctx.cf_stack.empty? || !sw_stack.empty?
     return Err(t0.LowerError::UnbalancedControlFlow)
   end
   if !ctx.b.block_terminated?

@@ -176,26 +176,26 @@ end
 # ============================================================================
 
 pub def cmd_set_pipeline_state!(mut cl: CommandListState, pso_id: UInt32) -> Bool
-  return false if cl.state != CMD_STATE_RECORDING
+  return false if !push_cmd!(mut cl, CMD_OP_SET_STATE, 1_u32, pso_id, 0_u32, 0_u64)
   cl.bound_pso_id = pso_id
-  push_cmd!(mut cl, CMD_OP_SET_STATE, 1_u32, pso_id, 0_u32, 0_u64)
+  true
 end
 
 pub def cmd_set_descriptor_heaps!(mut cl: CommandListState, cbv_heap_id: UInt32, sampler_heap_id: UInt32) -> Bool
-  return false if cl.state != CMD_STATE_RECORDING || cl.list_type == CMD_LIST_TYPE_COPY
+  return false if !push_cmd!(mut cl, CMD_OP_SET_STATE, 2_u32, cbv_heap_id, sampler_heap_id, 0_u64)
   cl.bound_cbv_heap_id = cbv_heap_id
   cl.bound_sampler_heap_id = sampler_heap_id
-  push_cmd!(mut cl, CMD_OP_SET_STATE, 2_u32, cbv_heap_id, sampler_heap_id, 0_u64)
+  true
 end
 
 pub def cmd_set_root_signature!(mut cl: CommandListState, is_compute: Bool, rs_id: UInt32) -> Bool
-  return false if cl.state != CMD_STATE_RECORDING || cl.list_type == CMD_LIST_TYPE_COPY
+  return false if !push_cmd!(mut cl, CMD_OP_SET_STATE, 3_u32, rs_id, if is_compute then 1_u32 else 0_u32 end, 0_u64)
   if is_compute
     cl.bound_comp_root_sig = rs_id
   else
     cl.bound_gfx_root_sig = rs_id
   end
-  push_cmd!(mut cl, CMD_OP_SET_STATE, 3_u32, rs_id, if is_compute then 1_u32 else 0_u32 end, 0_u64)
+  true
 end
 
 # Resolves inline Root CBV/SRV/UAV via GPUVA AVL interval tree into Set 2 push_descriptor!
@@ -217,7 +217,7 @@ pub def cmd_set_root_32bit_constants!(
   num_values: UInt32,
   dest_offset_dwords: UInt32
 ) -> Bool
-  return false if num_values == 0_u32 || dest_offset_dwords + num_values > desc.MAX_ROOT_SIGNATURE_DWORDS
+  return false if num_values == 0_u32 || num_values > desc.MAX_ROOT_SIGNATURE_DWORDS || dest_offset_dwords > desc.MAX_ROOT_SIGNATURE_DWORDS - num_values
   push_cmd!(mut cl, CMD_OP_PUSH_CONSTANTS, root_param_idx, num_values, dest_offset_dwords, 0_u64)
 end
 
@@ -260,16 +260,19 @@ pub def cmd_resource_barrier!(
   state_before: UInt32,
   state_after: UInt32
 ) -> br.Sync2BarrierDesc
-  b = br.translate_resource_barrier(
+  mut b = br.translate_resource_barrier(
     barrier_type, flags, resource_id, subresource, state_before, state_after, cl.split_barrier_active
   )
   return b if !b.valid
+  if !push_cmd!(mut cl, CMD_OP_BARRIER, resource_id, b.old_layout, b.new_layout, b.dst_stage_mask)
+    b.valid = false
+    return b
+  end
   if flags == br.BARRIER_FLAG_BEGIN_ONLY
     cl.split_barrier_active = true
   elsif flags == br.BARRIER_FLAG_END_ONLY
     cl.split_barrier_active = false
   end
-  _ = push_cmd!(mut cl, CMD_OP_BARRIER, resource_id, b.old_layout, b.new_layout, b.dst_stage_mask)
   b
 end
 
@@ -281,11 +284,13 @@ pub def cmd_begin_render_pass!(
   width: UInt32,
   height: UInt32
 ) -> Bool
+  return false if cl.state != CMD_STATE_RECORDING || !cmd_op_allowed_for_list_type?(cl.list_type, CMD_OP_BEGIN_RP) || cl.cmd_count.to_i64 >= CMD_LIST_RING_CAP
   return false if !br.begin_dynamic_render_pass!(mut cl.render_pass, color_count, has_dsv, dsv_id, width, height, 1_u32)
   push_cmd!(mut cl, CMD_OP_BEGIN_RP, color_count, width, height, dsv_id.to_u64)
 end
 
 pub def cmd_end_render_pass!(mut cl: CommandListState) -> Bool
+  return false if cl.state != CMD_STATE_RECORDING || !cmd_op_allowed_for_list_type?(cl.list_type, CMD_OP_END_RP) || cl.cmd_count.to_i64 >= CMD_LIST_RING_CAP
   return false if !br.end_dynamic_render_pass!(mut cl.render_pass)
   push_cmd!(mut cl, CMD_OP_END_RP, 0_u32, 0_u32, 0_u32, 0_u64)
 end
@@ -297,14 +302,16 @@ pub def cmd_copy_buffer_region!(
   byte_len: UInt64
 ) -> Bool
   return false if byte_len == 0_u64
+  return false if !push_cmd!(mut cl, CMD_OP_COPY_BUFFER, dst_res_id, src_res_id, 0_u32, byte_len)
   cl.coherent_shm_dirty_bytes += byte_len
-  push_cmd!(mut cl, CMD_OP_COPY_BUFFER, dst_res_id, src_res_id, 0_u32, byte_len)
+  true
 end
 
 pub def cmd_copy_texture_region!(mut cl: CommandListState, dst_res_id: UInt32, src_res_id: UInt32, byte_len: UInt64) -> Bool
   return false if byte_len == 0_u64
+  return false if !push_cmd!(mut cl, CMD_OP_COPY_TEXTURE, dst_res_id, src_res_id, 0_u32, byte_len)
   cl.coherent_shm_dirty_bytes += byte_len
-  push_cmd!(mut cl, CMD_OP_COPY_TEXTURE, dst_res_id, src_res_id, 0_u32, byte_len)
+  true
 end
 
 pub def cmd_resolve_subresource!(mut cl: CommandListState, dst_res_id: UInt32, src_res_id: UInt32, dxgi_fmt: UInt32) -> Bool
@@ -324,8 +331,9 @@ pub def cmd_clear_uav!(mut cl: CommandListState, uav_id: UInt32) -> Bool
 end
 
 pub def cmd_set_predication!(mut cl: CommandListState, enable: Bool, buf_id: UInt32) -> Bool
+  return false if !push_cmd!(mut cl, CMD_OP_PREDICATION, if enable then 1_u32 else 0_u32 end, buf_id, 0_u32, 0_u64)
   cl.predication_active = enable
-  push_cmd!(mut cl, CMD_OP_PREDICATION, if enable then 1_u32 else 0_u32 end, buf_id, 0_u32, 0_u64)
+  true
 end
 
 # ============================================================================
@@ -389,7 +397,10 @@ pub def queue_execute_command_list!(mut q: CommandQueueState, cl: CommandListSta
   if cl.state != CMD_STATE_CLOSED || q.timeline_value == UInt64::MAX
     return QueueSubmitPacket.new(ok: false, wire_opcode: 0_u16, flushed_shm_bytes: 0_u64, submitted_cmds: 0_u32, dma_token: empty_tok)
   end
-  if q.queue_type == CMD_LIST_TYPE_COPY && cl.list_type != CMD_LIST_TYPE_COPY
+  # D3D12 forbids submitting Bundles directly to any CommandQueue; Compute queues cannot execute Direct lists; Copy queues only execute Copy lists.
+  if cl.list_type == CMD_LIST_TYPE_BUNDLE ||
+     (q.queue_type == CMD_LIST_TYPE_COPY && cl.list_type != CMD_LIST_TYPE_COPY) ||
+     (q.queue_type == CMD_LIST_TYPE_COMPUTE && cl.list_type == CMD_LIST_TYPE_DIRECT)
     return QueueSubmitPacket.new(ok: false, wire_opcode: 0_u16, flushed_shm_bytes: 0_u64, submitted_cmds: 0_u32, dma_token: empty_tok)
   end
 
